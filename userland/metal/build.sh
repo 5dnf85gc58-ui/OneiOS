@@ -30,9 +30,11 @@
 # siblings. On macOS ios-clang is Xcode's clang and ld, and xcrun's other answers are Xcode's; on Linux the cross toolchain.
 # The staged copies differ from upstream in the few lines `stage` prints. Before the compile, the plug-in's shared
 # cache addresses are replaced with this guest's (hooks/<product>-<build>.json) and OneiOS files are appended: for
-# backboardd drivers/brightness/BacklightMode.inc and DisplayWide.inc (half floats with oneios-display-wide=1); for every
-# client DisplayLinks.inc (UIKit's animation links at the panel's rate), KeepRoom.inc (the pools' room kept ahead) and
-# CompileDeadline.inc (a longer compile deadline, not in backboardd); for SpringBoard SnapshotFormat.inc (app snapshots
+# backboardd drivers/brightness/BacklightMode.inc, DisplayWide.inc (half floats with oneios-display-wide=1) and
+# ScreenRecord.inc (opt-in CPU scaler with oneios-screenrec=1); for every client DisplayLinks.inc (UIKit's animation
+# links at the panel's rate), KeepRoom.inc (the pools' room kept ahead), CompileDeadline.inc (a longer compile deadline,
+# not in backboardd), PrewarmSwitches.inc (opt-in oneios-prewarm=1, oneios-prewarm-archive=1, oneios-prewarm-max=N,
+# oneios-client-cache=temp), CommandPoolRow.inc and ShaderFix.inc; for SpringBoard SnapshotFormat.inc (app snapshots
 # JPEG or PNG, not ATX); `finish` then marks the bundle with
 # `oneios-target`, which is what lets the root tweaks (`oneios-tool image tweaks`) place it.
 #
@@ -64,7 +66,7 @@ esac
 [ "$TARGET_ID" = "iPhone18,2 24A446" ] || DEFAULT_OUT=$DEFAULT_OUT-${TARGET_ID#* }
 W=${METAL_WORK:-$DEFAULT_WORK}
 R=$W/root
-EXT=$ROOT/external
+EXT=${ONEIOS_METAL_EXT:-$ROOT/external}
 BASE=$EXT/Droid-VM-UniXNU
 OUT=${METAL_OUT:-$DEFAULT_OUT}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
@@ -210,6 +212,15 @@ stage() {
   # display-format=rgba16f) backboardd's framebuffer is half floats ('RGhA'), which the display path then keeps whole.
   cat "$HERE/DisplayWide.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/DisplayWide.inc appended (backboardd: CA_FORCE_FP16_FRAMEBUFFER with oneios-display-wide=1)"
+  # userland/metal/ScreenRecord.inc (owner: display): opt-in CPU IOSurfaceAccelerator scaler in backboardd for screen
+  # recording (oneios-screenrec=1, default OFF; skips cleanly if the target's hooks file lacks scaler gate addresses).
+  cat "$HERE/ScreenRecord.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+  say "staged NativeAdrenoMetalPlugin.mm: userland/metal/ScreenRecord.inc appended (backboardd: opt-in CPU scaler for screen recording with oneios-screenrec=1)"
+  # userland/metal/PrewarmSwitches.inc (owner: gpu): opt-in switches for render pipeline prewarm (oneios-prewarm=1,
+  # default OFF), async binary-archive compile (oneios-prewarm-archive=1, default OFF), cap (oneios-prewarm-max=N),
+  # and client cache override (oneios-client-cache=temp).
+  cat "$HERE/PrewarmSwitches.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
+  say "staged NativeAdrenoMetalPlugin.mm: userland/metal/PrewarmSwitches.inc appended (opt-in oneios-prewarm=1, oneios-prewarm-archive=1, oneios-prewarm-max=N, oneios-client-cache=temp)"
   # userland/metal/DisplayLinks.inc (owner: display): UIKit's in-process animations at the panel's rate (oneios-dl-full=0: off).
   cat "$HERE/DisplayLinks.inc" >> "$R/drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm"
   say "staged NativeAdrenoMetalPlugin.mm: userland/metal/DisplayLinks.inc appended (UIKit's in-process animation links at the panel's rate; oneios-dl-full=0: off)"
@@ -261,6 +272,17 @@ turnip() {
 }
 
 plugin() {
+  # Restore OneiOSTurnipBuild.h from the Turnip build directory when stage() ran after turnip() (rsync --delete clears
+  # drivers/AdrenoMetal/), so PrimeShaders.h and the shader-cache proof line keep Turnip's -Dtu-build-id.
+  local tu_id_file=$R/build/mesa-tu-ios27/oneios-tu-build-id.txt tu_id
+  if [ -f "$tu_id_file" ]; then
+    tu_id=$(tr -d '\n' < "$tu_id_file")
+    case "$tu_id" in
+      ''|*[!0-9a-f]*) echo "metal: $tu_id_file is not a hex id: $tu_id" >&2; exit 1 ;;
+    esac
+    printf '#define ONEIOS_TURNIP_BUILD "%s"\n' "$tu_id" > "$R/drivers/AdrenoMetal/OneiOSTurnipBuild.h"
+    say "Turnip pipeline cache id $tu_id -> drivers/AdrenoMetal/OneiOSTurnipBuild.h"
+  fi
   # METAL_RUNTIME=rt: the bridge library is metal2vulkan-rt's, built into the place the plug-in script links (its stage
   # edit took the old bridge's build out).
   if [ "$RUNTIME" = rt ]; then
