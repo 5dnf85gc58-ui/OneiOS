@@ -2274,7 +2274,7 @@ now counts (2026-11-13: host-tested; the hosted kernel built on the Linux PC (`H
 |---|---|---|
 | Actuator's user clients (DroidVMAudio.cpp as staged) | `ONEIOS HAPTIC: Actuator: user client N opened by audiomxd`, `... asks for N channels at R Hz (the device: 1 at 48000 Hz: the same\|differs, refused ...)`, `... selector N refused`, `... maps memory type 0x...` (the first 24) | whether VirtualAudio opened the device at all, and whether it refused our format |
 | The device's I/O | `ONEIOS HAPTIC: Actuator: I/O started by audiomxd (start N)` and `I/O stopped: ...` (as before) | whether a VAD ran I/O |
-| The samples | `ONEIOS HAPTIC: counters: Actuator N opens (N closed, last by X), N selectors (N StartIO, N StopIO, N refused, N formats asked, last S), N maps; N periods (N ms), N with samples, N loud, peak P of 32768; N requests to the motor \| vibrator service N requests \| /dev/oneios-haptic N frames \| bridge N vib + N stop sent, N failed, N with no host actuator` (every 30 s while a figure moved; `oneios_haptic_report=0` leaves it out) | whether samples reached the ring (`with samples`), were loud enough (`loud`, above 256), became requests and went over the bridge |
+| The samples | `ONEIOS HAPTIC: counters: Actuator N opens (N closed, last by X), N selectors (N StartIO, N StopIO, N refused, N formats asked, last S), N maps; N periods (N ms), N with samples, N loud, peak P of 32768` and `ONEIOS HAPTIC: counters: N requests to the motor \| vibrator service N requests \| /dev/oneios-haptic N frames \| bridge N vib + N stop + N impacts sent, N failed, N with no host actuator` (two lines since 2026-11-29 so each stays under XNU's 255-byte console buffer; every 30 s while a figure moved; `oneios_haptic_report=0` leaves it out) | whether samples reached the ring (`with samples`), were loud enough (`loud`, above 256), became requests and went over the bridge |
 | xnuhost's bridge | `haptics: effect N played on /dev/input/eventN: N ms, period N ms, level N (intensity N, N Hz asked)` (the first 8, then 16, 32, 64, ...), `haptics: counters: N requests from the guest (N vibrate, N stop; N replaced before they started), N effects played, N stopped, N failed on ...` (at 16, 32, ... and at the end), `haptics: 60 s: +N requests (+N vibrate, +N stop, +N impacts), +N played, +N failed` (xnuhost, every 60 s when they moved: docs/booter.md 2.9b) | whether the requests arrived and the force-feedback device took them |
 
 **The power key (fault 2) and this fault** [V for what is read; I where marked]: backboardd's
@@ -2619,7 +2619,9 @@ video in step: since 2026-11-15 xnuhost passes the helper's measured latency, it
 the default 720 = 15 ms, the MMAP path's prediction; 6480 = 135 ms before), `oneios-audio-ring=FRAMES` (the
 speaker's ring, default 1920: iOS's I/O buffer is at most 0.375 of it, "Latency end to end" below),
 `oneios-audio-rt=0` (the engines at kernel priority and their wait `clock_delay_until`'s, as before 2026-11-24;
-default 1: "Late periods" below), `oneios-audio-report=0`, `oneios-audio-selftest=SECONDS`
+default 1: "Late periods" below), `oneios-audio-curve=0` (linear -64..0 dB volume; default 1: sheng -36 dB squared),
+`oneios-audio-zero-step=N` (steps `0..N` silenced to gain 0, default `0`, clamped to `0..127`),
+`oneios-audio-report=0`, `oneios-audio-selftest=SECONDS`
 (1..10: 3 s after the start a 1 kHz sine at -30 dBFS straight into the transport, before iOS's audio server: the
 guest kernel to the speaker without iOS; UniXNU-droidvm's `droidvm-snd-selftest` is a full-scale sawtooth, never with
 a speaker).
@@ -3098,6 +3100,19 @@ dB") and maps the volume s (0..1) to -36 x (1 - s)^2 dB. Here, with `oneios-audi
   step 0 silent). Step 43 (a third) is -15.9 dB, 64 (half) -9.0 dB, 70 -7.4 dB, 100 -1.7 dB; before, -42.5, -32.0,
   -29.0 and -14.0 dB.
 - `oneios-audio-curve=0`: -64..0 dB in 0.5 dB steps, applied as reported (before 2026-11-25).
+- `oneios-audio-zero-step=N` (2026-11-29; default `0`, keeping S24 Ultra unchanged; clamped to `0..127`): silences
+  speaker steps `0..N` to gain `0` under either curve (e.g. `oneios-audio-zero-step=12` for routes whose slider zero
+  stops at step 12 / -58 dB).
+
+### Microphone input data source control (`'dsrc'` / `'ssrc'`, 2026-11-29; host-tested, not booted)
+
+VirtualAudio's recording route (`RoutingHandler_PlaybackAndRecord_GenericConfig1`) queries input data sources
+(`['ssrc', 'inpt', 0]`) on the `Mic` device and rejects the route (`AURemoteIO -10851`, Safari `-66637`) when none is
+published. The staged `DroidVMAudio.cpp` (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`) now publishes
+`OneiosMicSourceID = 2` (`'slct'` / `'dsrc'` / `'inpt'`, `multi-selector = true`, items `'mc01'..'mc04'`) on `Mic` and
+handles `SetControlValue` (selector 2) and `SetMultiControlValue` (selector 8), mapping every selected ID to the single
+mono capture stream and logging `DroidVMAudio: mic: data sources ... set by NAME[PID], set N`. Host-tested
+(`cargo test -p oneios-kernel`); not booted on the phone.
 
 Why not a range map of several ranges shaped like the curve (the plan's first idea): the HAL's scalar and audiomxd's
 curve are fractions of the dB range [I from the IOAudio2 range-map form and audiomxd's "dB range ... transfer function"

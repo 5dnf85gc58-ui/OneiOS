@@ -681,6 +681,14 @@ step iOS sets (a third of iOS's volume about -16 dB, half -9 dB), behind the boo
 change. Built with `HOSTED_OUT=audiovol` (docs/switches.md "Tests"); not booted. `docs/hardware.md` section 6, "The
 volume curve".
 
+Since 2026-11-29 (`staged/audio.rs`): `oneios-audio-zero-step=N` (default `0`, keeping the S24 Ultra default
+unchanged; clamped to `0..127`) silences speaker steps `0..N` to gain `0` under either `oneios-audio-curve=0` or `1`
+(e.g. `oneios-audio-zero-step=12` for routes whose slider zero stops at step 12 / -58 dB). The `Mic` device also
+publishes a multi-selector input data source control (`OneiosMicSourceID = 2`, `'slct'`/`'dsrc'`/`'inpt'`, items
+`'mc01'..'mc04'`) and accepts `SetControlValue` (selector 2) and `SetMultiControlValue` (selector 8), so CoreAudio's
+HAL serves `'ssrc'` and VirtualAudio's `RoutingHandler_PlaybackAndRecord_GenericConfig1` no longer fails recording
+routes with `AURemoteIO -10851` / Safari `-66637`. Host-tested (`cargo test -p oneios-kernel`); not booted on the phone.
+
 ### The Actuator device (media, 2026-11-12)
 
 The archive also stages a third IOAudio2Device into `DroidVMAudio.cpp`: UID `Actuator` (VirtualAudio's
@@ -2556,3 +2564,33 @@ then two compares a notification), and for a shared queue from `IOSharedDataQueu
 static member of a subclass that is never made). Nothing changes with both off, which is every S24 Ultra session.
 Tested: the series applies (`kernel/tests/host.sh`) and the kernel builds; the phone proof is a boot with `encoder=auto`
 that passes SpringBoard and plays a Safari video, with no `Kernel data abort` in `IODataQueue`.
+
+## 0111-iogpu-role-client.patch (2026-11-29)
+
+Opt-in (`oneios-gpu-role=1`; default `0`, off), `#if XNU_HOSTED`, `iokit/Kernel/IOUserClient.cpp`
+(`is_io_service_open_extended`). RunningBoard (`-[RBXNUWrapper init]`) looks up `IOGPU` (the GPU archive's
+`AGXAccelerator`, which adopts `IOGPU`) and opens it with type `1 | options << 16`; `AGXAccelerator::newUserClient`
+refuses that type (`0xe00002c7`), leaving a nil `IOGPUDevice` ref and logging
+`setGPURole:pid: failed due to nil IOGPU device ref` on app transitions. With `oneios-gpu-role=1`, an open of
+`AGXAccelerator` with IOGPU type `1` (`options < 0x100`) by a task holding `com.apple.private.set-gpu-role` gets
+`OneiOSGPURoleUserClient` (adopting `IOGPUDeviceUserClient` once before the first instance), which answers
+`IOGPUDeviceCreate`'s reads (selectors 0, 2, 4: `0x40`, `0x218`, `0x20` zero bytes) and `IOGPUDeviceSetAppGPURole`
+(selector 33, scalars `{pid, role}`) with success; every other selector returns `kIOReturnUnsupported`. GPU
+scheduling is unchanged. The boot-arg check runs first, before any pointer dereference or `getMetaClass()` call, so
+with the default `0` the hook returns immediately. Not booted on the phone yet; `git apply --check` verified against
+the patched XNU `IOUserClient.cpp` and checked by `kernel/tests/host.sh` and `.github/scripts/check-invariants.sh`.
+
+## 0112-display-trim-layers.patch (2026-11-29)
+
+Opt-in (`oneios-display-trim-layers=1`; default `0`, off), `#if XNU_HOSTED`, `iokit/Kernel/IOUserClient.cpp`
+(`is_io_connect_method`, before `callExternalMethod`). `NativeLegacyDisplay` advertises `IOMFBNumLayers`
+`MaxNumLayers = 1` and scans out only layer 0, but QuartzCore calls `swap_set_layer(1, NULL)` and
+`swap_set_layer(2, NULL)` on frames with Metal/video layers, leaving surface ID `0` with both the updated and disabled
+bits set. `IOMobileFramebufferLegacy::swap_submit` looks up every updated layer without skipping ID `0`, producing two
+`SID: 0x0 ... not found` lines per swap. With `oneios-display-trim-layers=1`, empty disabled layers at or past
+`MaxNumLayers` that have never carried a surface in the boot are cleared from the in-band `0x6e0`-byte swap's updated
+and disabled masks before `callExternalMethod`, and logged at the 1st, 100th, 10,000th, and 1,000,000th trimmed swap
+(`oneios-display: ... swap N disables layers 0x6 with no surface on a display of 1 layer ...: taken out of the swap`).
+The boot-arg check runs first, before any pointer dereference, `getMetaClass()`, `getProvider()`, or `OSDynamicCast`
+call, so with the default `0` the hook returns immediately. Not booted on the phone yet; `git apply --check` verified
+against the patched XNU `IOUserClient.cpp` and checked by `kernel/tests/host.sh` and `.github/scripts/check-invariants.sh`.
