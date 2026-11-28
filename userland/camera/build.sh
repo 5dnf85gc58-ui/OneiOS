@@ -36,8 +36,8 @@ oneios_tool "$REPO"
 echo "camera: SDK $IOS_SDK_VERSION ($IOS_SDK); stubs $([ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] && echo "$IOS_TBD" || echo "none: the SDK's own"); $("$IOS_CLANG" --version | head -1)"
 "$IOS_DIR/ios-clang" -target "$TARGET" -O2 -Wall -Wextra -Werror -DONEIOS_CAMERA_IOKIT -I"$HERE" -I"$REPO/drivers/camera" \
   -dynamiclib -install_name "/System/Library/MediaCapture/$NAME" \
-  "$HERE/OneiOSCamera.c" "$HERE/OneiOSCaptureDevice.c" "$HERE/oneios_camera_formats.c" "$HERE/oneios_camera_scale.c" "$HERE/oneios_camera_reader.c" \
-  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOKit -o "$OUT/$NAME"
+  "$HERE/OneiOSCamera.c" "$HERE/OneiOSCaptureDevice.c" "$HERE/oneios_camera_formats.c" "$HERE/oneios_camera_pool.c" "$HERE/oneios_camera_scale.c" "$HERE/oneios_camera_reader.c" \
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -framework IOKit -o "$OUT/$NAME"
 "$ONEIOS_TOOL" ios sign --identifier com.oneios.H9ISP "$OUT/$NAME" >/dev/null
 "$ONEIOS_TOOL" image tweaks cdhash "$OUT/$NAME" | tee "$OUT/cdhashes.txt"
 grep -q "$ARCH pages=4096" "$OUT/cdhashes.txt" || { echo "build.sh: $NAME is not $ARCH with 4 KiB signature pages" >&2; exit 1; }

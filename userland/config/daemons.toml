@@ -207,3 +207,23 @@ labels = [
   "com.apple.biometrickitd.pearl", "com.apple.cloudpaird", "com.apple.sirittsd", "com.apple.PerfPowerServices",
   "com.apple.biomed",
 ]
+
+# ---- jetsam memory floors: Metal-using system daemons and XPC services -------------------------------------
+# NativeAdrenoMetal + Turnip + metal2vulkan-rt carry a >16 MiB GPU slab baseline, which trips iOS's stock 15 MB
+# per-process daemon jetsam limit (JETSAM_REASON_MEMORY_PERPROCESSLIMIT). Raised via the Supplemental cryptex
+# jetsam overlay on a sealed root (/private/preboot/Cryptexes/Supplemental/System/Library/JetsamProperties/
+# com.apple.jetsamproperties.cryptex.plist, merged by iOS 27 launchd; /private/var/oneios/preboot is union-bound
+# over /private/preboot by hosted 0004) and in-place in com.apple.jetsamproperties.*.plist on a rw root.
+[[jetsam]]
+label = "com.apple.iconservices.iconservicesagent"
+kinds = ["Daemon"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): iconservicesagent loads NativeAdrenoMetal + libvulkan_freedreno.dylib (124 MiB GPU blobs) and was killed by memorystatus per-process-limit at 26742-28526 KB (JETSAM_REASON_MEMORY_PERPROCESSLIMIT) while rendering Home Screen icons"
+
+[[jetsam]]
+label = "com.apple.MapKit.SnapshotService"
+kinds = ["Daemon", "XPCService"]
+active_soft_mb = 128
+inactive_hard_mb = 128
+source = "phone v0.1.44/v0.1.46 ioslog (2026-11-28): com.apple.MapKit.SnapshotService was killed by memorystatus per-process-limit at 15959-16799 KB (type:daemon, JETSAM_REASON_MEMORY_PERPROCESSLIMIT) under Metal/RenderBox snapshot load"

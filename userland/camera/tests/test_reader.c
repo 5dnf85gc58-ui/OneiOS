@@ -24,8 +24,11 @@ static void put(const char *path, const void *a, size_t na, const void *b, size_
 int main(void)
 {
   enum { W = 64, H = 48, STRIDE = 80 };                       // a host picture with row padding
-  char dir[] = "/tmp/oneios-reader-XXXXXX", path[64];
+  const char *tmp = getenv("TMPDIR");
+  char dir[256], path[300];
   static uint8_t picture[STRIDE * H * 3 / 2], y[H][72], cbcr[H / 2][96];
+  if (!tmp || !tmp[0]) tmp = "/tmp";
+  snprintf(dir, sizeof dir, "%s/oneios-reader-XXXXXX", tmp);
   if (!mkdtemp(dir)) return 2;
   snprintf(path, sizeof path, "%s/node", dir);
   for (unsigned i = 0; i < sizeof picture; i++) picture[i] = (uint8_t)(i % STRIDE < W ? i * 31 + i / STRIDE : 0xee);

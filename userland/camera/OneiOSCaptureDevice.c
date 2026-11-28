@@ -37,9 +37,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +51,7 @@
 #include <unistd.h>
 #include "OneiOSCamera.h"
 #include "oneios_camera_formats.h"
+#include "oneios_camera_pool.h"
 #include "oneios_camera_proto.h"
 #include "oneios_camera_reader.h"
 
@@ -292,10 +296,11 @@ supported(const struct prop *p, size_t n)
 #define PF_420V 0x34323076u     /* '420v' */
 #define PF_X420 0x78343230u     /* 'x420': 10-bit 4:2:0 video range (V54's -10Bit device formats) */
 #define PF_X422 0x78343232u     /* 'x422': 10-bit 4:2:2 video range (V54's -422-10Bit device formats) */
+#define PF_XF20 0x78663230u     /* 'xf20': 10-bit 4:2:0 full range */
+#define PF_XF22 0x78663232u     /* 'xf22': 10-bit 4:2:2 full range */
 #define PF_BGRA 0x42475241u     /* 'BGRA' */
 #define MAX_STREAMS 2
 #define OUTPUTS 3
-#define HELD 3                  /* pictures kept after they are given, so the pool hands out others (HakiOS) */
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
 struct camera {
@@ -495,10 +500,13 @@ static CFDictionaryRef
 output_info(int width, int height)
 {
 	CFMutableDictionaryRef o = new_dict();
-	CFNumberRef pf[5] = { number_i(PF_420F), number_i(PF_420V), number_i(PF_X420), number_i(PF_X422), number_i(PF_BGRA) };
+	CFNumberRef pf[7] = {
+		number_i(PF_420F), number_i(PF_420V), number_i(PF_X420), number_i(PF_X422),
+		number_i(PF_XF20), number_i(PF_XF22), number_i(PF_BGRA)
+	};
 
-	put(o, "SupportedPixelFormats", CFArrayCreate(NULL, (const void **)pf, 5, &kCFTypeArrayCallBacks));
-	for (int i = 0; i < 5; i++) {
+	put(o, "SupportedPixelFormats", CFArrayCreate(NULL, (const void **)pf, 7, &kCFTypeArrayCallBacks));
+	for (int i = 0; i < 7; i++) {
 		CFRelease(pf[i]);
 	}
 	put(o, "NativeWidth", number_i(width));
@@ -908,10 +916,9 @@ struct output {
 	CFDictionaryRef config;         /* from VideoOutputConfigurations */
 	bool enabled;
 	void *handler;                  /* a block ^(CVPixelBufferRef, CMTime) */
-	uint64_t delivered, refused;
+	uint64_t delivered, refused, busy_skipped;
 	bool said_pool, said_format;
-	CVPixelBufferRef held[HELD];
-	unsigned held_next;
+	struct ocp_held held;
 };
 
 struct stream {
@@ -926,12 +933,15 @@ struct stream {
 	struct output out[OUTPUTS];
 	pthread_mutex_t lock;
 	pthread_t worker;
-	volatile bool running, graph_running;
+	_Atomic bool running, graph_running;
 	bool worker_started;
 	uint64_t frames;
+	uint64_t last_pts_units;
 };
 
-static CMBaseObjRef all_streams[MAX_STREAMS];
+/* Serializes stream start/stop across all FigCaptureDevice instances (the kernel allows one open client at a time). */
+static pthread_mutex_t lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static CMBaseObjRef active_stream;
 
 static struct stream *
 stream_of(CMBaseObjRef o)
@@ -950,15 +960,46 @@ output_index(CFTypeRef name)
 	return -1;
 }
 
+static void *
+pb_pool_create(void *ctx)
+{
+	CVPixelBufferRef pb = NULL;
+
+	return ctx != NULL && CVPixelBufferPoolCreatePixelBuffer(NULL, (CVPixelBufferPoolRef)ctx, &pb) == kCVReturnSuccess ? pb : NULL;
+}
+
+static bool
+pb_is_in_use(void *ctx, void *buf)
+{
+	IOSurfaceRef surf;
+
+	(void)ctx;
+	if (buf == NULL) {
+		return false;
+	}
+	surf = CVPixelBufferGetIOSurface((CVPixelBufferRef)buf);
+	return surf != NULL && IOSurfaceIsInUse(surf);
+}
+
+static void
+pb_release(void *ctx, void *buf)
+{
+	(void)ctx;
+	if (buf != NULL) {
+		CVPixelBufferRelease((CVPixelBufferRef)buf);
+	}
+}
+
+static const struct ocp_ops pb_ops = {
+	.create = pb_pool_create,
+	.is_in_use = pb_is_in_use,
+	.release = pb_release,
+};
+
 static void
 let_go(struct output *out)
 {
-	for (unsigned i = 0; i < HELD; i++) {
-		if (out->held[i] != NULL) {
-			CVPixelBufferRelease(out->held[i]);
-			out->held[i] = NULL;
-		}
-	}
+	ocp_release_all(&out->held, &pb_ops, NULL);
 }
 
 static OSStatus
@@ -1119,9 +1160,16 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 					CFRelease(out->config);
 				}
 				let_go(out);
+				out->said_pool = false;
+				out->said_format = false;
 				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
 			} else if (enabled) {
-				out->enabled = number_of(values[i], 1) != 0;
+				bool now_enabled = number_of(values[i], 1) != 0;
+
+				if (out->enabled && !now_enabled) {
+					let_go(out);
+				}
+				out->enabled = now_enabled;
 			} else {
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
@@ -1158,11 +1206,13 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 }
 
 /* ---- the frames ---- */
+/* Called with s->lock held. Never hands out an IOSurface that a consumer (e.g. backboardd/Camera) is still reading. */
 static CVPixelBufferRef
 output_buffer(struct output *out)
 {
 	CFTypeRef value = out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
-	CVPixelBufferRef pb = NULL;
+	unsigned skipped = 0;
+	CVPixelBufferRef pb;
 
 	if (value == NULL || CFGetTypeID(value) != CVPixelBufferPoolGetTypeID()) {
 		if (!out->said_pool) {
@@ -1171,56 +1221,79 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
-	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, (CVPixelBufferPoolRef)value, &pb) != kCVReturnSuccess && i < HELD; i++) {
-		unsigned oldest = (out->held_next + i) % HELD;
-
-		if (out->held[oldest] != NULL) {
-			CVPixelBufferRelease(out->held[oldest]);
-			out->held[oldest] = NULL;
-		}
-	}
+	pb = ocp_acquire(&out->held, &pb_ops, (void *)value, OCP_MAX_TRIES, &skipped);
+	out->busy_skipped += skipped;
 	if (pb == NULL && out->refused++ % 300 == 0) {
-		oneios_camera_say("%s: the graph's pool has no buffer to spare (%llu frames so)", out->name,
-		    (unsigned long long)out->refused);
+		oneios_camera_say("%s: the graph's pool has no idle buffer to spare (%llu frames dropped, %llu in-use skips)", out->name,
+		    (unsigned long long)out->refused, (unsigned long long)out->busy_skipped);
 	}
 	return pb;
 }
 
-static void
-deliver(struct stream *s, struct output *out, const struct oneios_camera_frame *f, const uint8_t *picture)
+/* Called with s->lock held; releases s->lock across CPU scaling and the PixelBufferHandler callback, then re-acquires it. */
+static bool
+deliver_locked(struct stream *s, struct output *out, bool still, const struct oneios_camera_frame *f, const uint8_t *picture,
+    uint64_t pts_units)
 {
 	CVPixelBufferRef pb = output_buffer(out);
+	void *handler;
 	uint32_t pf, width, height;
+	CVReturn lock_rc;
 	int e = -EINVAL;
 
 	if (pb == NULL) {
-		return;
+		return false;
 	}
+	handler = (void *)CFRetain(out->handler);
+	pthread_mutex_unlock(&s->lock);
+
 	pf = CVPixelBufferGetPixelFormatType(pb);
 	width = (uint32_t)CVPixelBufferGetWidth(pb);
 	height = (uint32_t)CVPixelBufferGetHeight(pb);
-	if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+	lock_rc = CVPixelBufferLockBaseAddress(pb, 0);
+	if (lock_rc == kCVReturnSuccess) {
 		if ((pf == PF_420F || pf == PF_420V) && CVPixelBufferGetPlaneCount(pb) == 2) {
-			e = oneios_camera_scale_nv12(f, picture, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-			    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height, pf == PF_420V);
-		} else if ((pf == PF_X420 || pf == PF_X422) && CVPixelBufferGetPlaneCount(pb) == 2) {
-			e = oneios_camera_scale_10bit(f, picture, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-			    CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height, pf == PF_X422);
+			uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+			uint8_t *cbcr = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+
+			if (y != NULL && cbcr != NULL) {
+				e = oneios_camera_scale_nv12(f, picture, y, CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+				    cbcr, CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height, pf == PF_420V);
+			}
+		} else if ((pf == PF_X420 || pf == PF_X422 || pf == PF_XF20 || pf == PF_XF22) && CVPixelBufferGetPlaneCount(pb) == 2) {
+			uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+			uint8_t *cbcr = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+
+			if (y != NULL && cbcr != NULL) {
+				e = oneios_camera_scale_10bit_range(f, picture, y, CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+				    cbcr, CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height, pf == PF_X422 || pf == PF_XF22,
+				    pf == PF_X420 || pf == PF_X422);
+			}
 		} else if (pf == PF_BGRA) {
-			e = oneios_camera_scale_bgra(f, picture, CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), width, height);
+			uint8_t *bgra = CVPixelBufferGetBaseAddress(pb);
+
+			if (bgra != NULL) {
+				e = oneios_camera_scale_bgra(f, picture, bgra, CVPixelBufferGetBytesPerRow(pb), width, height);
+			}
 		}
 		CVPixelBufferUnlockBaseAddress(pb, 0);
 	}
-	if (e != 0) {
-		if (!out->said_format) {
+	if (lock_rc != kCVReturnSuccess || e != 0) {
+		CVPixelBufferRelease(pb);
+		CFRelease(handler);
+		pthread_mutex_lock(&s->lock);
+		if (lock_rc == kCVReturnSuccess && !out->said_format) {
 			out->said_format = true;
 			oneios_camera_say("%s: %ux%u '%c%c%c%c' buffers are not filled here", out->name, width, height, (char)(pf >> 24),
 			    (char)(pf >> 16), (char)(pf >> 8), (char)pf);
 		}
-		CVPixelBufferRelease(pb);
-		return;
+		return false;
 	}
-	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	/* Clear recycled pool buffer attachments so metadata from prior frames cannot leak across frames. */
+	CVBufferRemoveAllAttachments(pb);
+	if (pf != PF_BGRA) {
+		CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	}
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	if (md_attachment != NULL) {
@@ -1232,13 +1305,12 @@ deliver(struct stream *s, struct output *out, const struct oneios_camera_frame *
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
-	((pixel_buffer_handler)out->handler)(pb, CMClockMakeHostTimeFromSystemUnits(f->time));
-	if (strcmp(out->name, "StillImage") != 0) {
-		if (out->held[out->held_next] != NULL) {
-			CVPixelBufferRelease(out->held[out->held_next]);
-		}
-		out->held[out->held_next] = pb;
-		out->held_next = (out->held_next + 1) % HELD;
+	((pixel_buffer_handler)handler)(pb, CMClockMakeHostTimeFromSystemUnits(pts_units));
+	CFRelease(handler);
+
+	pthread_mutex_lock(&s->lock);
+	if (!still && atomic_load(&s->graph_running) && out->enabled) {
+		ocp_hold(&out->held, &pb_ops, NULL, pb);
 	} else {
 		CVPixelBufferRelease(pb);
 	}
@@ -1246,6 +1318,7 @@ deliver(struct stream *s, struct output *out, const struct oneios_camera_frame *
 		oneios_camera_say("%s %s: the first picture given (%ux%u '%c%c%c%c' from %ux%u)", s->camera->name, out->name, width, height,
 		    (char)(pf >> 24), (char)(pf >> 16), (char)(pf >> 8), (char)pf, f->width, f->height);
 	}
+	return true;
 }
 
 static void *
@@ -1264,15 +1337,19 @@ worker(void *context)
 		if (reader.scratch) {
 			oneios_camera_reader_close(&reader);
 		}
-		s->running = false;
+		atomic_store(&s->running, false);
 		return NULL;
 	}
 	oneios_camera_say("stream %s: reading frames through %s", s->camera->name, reader.connect ? "AppleH9CamIn" : ONEIOS_CAMERA_DEVICE);
-	while (s->running) {
+	while (atomic_load(&s->running)) {
 		struct oneios_camera_frame header;
 		const uint8_t *picture;
+		uint64_t pts_units;
 
 		if ((e = oneios_camera_reader_next(&reader, &header, &picture)) != 0) {
+			if (!atomic_load(&s->running)) {
+				break;
+			}
 			if (quiet++ % 30 == 0) {
 				oneios_camera_say("stream %s: no frame: %s", s->camera->name, strerror(-e));
 			}
@@ -1284,16 +1361,16 @@ worker(void *context)
 			oneios_camera_say("stream %s: the first frame: %ux%u, camera %u, turned %u", s->camera->name, header.width, header.height,
 			    header.sensor, header.orientation);
 		}
+		pts_units = ocp_next_pts(header.time, mach_absolute_time(), &s->last_pts_units);
 		pthread_mutex_lock(&s->lock);
-		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
+		for (int i = 0; atomic_load(&s->graph_running) && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 			bool still = i == 2;
 
-			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0) || (still && s->stills_wanted == 0)) {
+			if (out->handler == NULL || out->config == NULL || !out->enabled || (still && s->stills_wanted == 0)) {
 				continue;
 			}
-			deliver(s, out, &header, picture);
-			if (still) {
+			if (deliver_locked(s, out, still, &header, picture, pts_units) && still && s->stills_wanted > 0) {
 				s->stills_wanted--;
 				oneios_camera_say("stream %s: the photograph is given", s->camera->name);
 			}
@@ -1360,6 +1437,30 @@ post(CMBaseObjRef o, CFStringRef name)
 	}
 }
 
+/* Called with lifecycle_lock held. Stops the worker and releases held buffers; clears active_stream if it was o. */
+static void
+stream_stop_locked(CMBaseObjRef o)
+{
+	struct stream *s = stream_of(o);
+
+	pthread_mutex_lock(&s->lock);
+	atomic_store(&s->graph_running, false);
+	for (int i = 0; i < OUTPUTS; i++) {
+		let_go(&s->out[i]);
+	}
+	pthread_mutex_unlock(&s->lock);
+	atomic_store(&s->running, false);
+	if (s->worker_started) {
+		pthread_join(s->worker, NULL);
+		s->worker_started = false;
+		oneios_camera_say("stream %s: stopped (%llu pictures given, %llu in-use skips)", s->camera->name,
+		    (unsigned long long)s->out[0].delivered, (unsigned long long)s->out[0].busy_skipped);
+	}
+	if (active_stream == o) {
+		active_stream = NULL;
+	}
+}
+
 /* Frames are read from the graph's Start on and given out while it runs (stream_stop ends both). */
 static OSStatus
 stream_begin(CMBaseObjRef o, bool graph)
@@ -1368,29 +1469,34 @@ stream_begin(CMBaseObjRef o, bool graph)
 
 	if (graph) {
 		pthread_mutex_lock(&s->lock);
-		s->graph_running = true;
+		atomic_store(&s->graph_running, true);
+		s->last_pts_units = 0;
 		pthread_mutex_unlock(&s->lock);
 		oneios_camera_say("stream %s: the graph starts the stream (format %d)", s->camera->name, s->format_index);
 	}
-	if (s->running) {
+	pthread_mutex_lock(&lifecycle_lock);
+	if (atomic_load(&s->running)) {
+		pthread_mutex_unlock(&lifecycle_lock);
 		return 0;
 	}
 	if (s->worker_started) {
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 	}
-	for (int i = 0; i < MAX_STREAMS; i++) {         /* one camera at a time: the kernel has one client */
-		if (all_streams[i] != NULL && all_streams[i] != o && stream_of(all_streams[i])->running) {
-			(void)stream_stop(all_streams[i]);
-		}
+	/* One camera at a time: the kernel has one client, across all FigCaptureDevice instances. */
+	if (active_stream != NULL && active_stream != o) {
+		stream_stop_locked(active_stream);
 	}
-	s->running = true;
+	atomic_store(&s->running, true);
 	s->frames = 0;
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
-		s->running = false;
+		atomic_store(&s->running, false);
+		pthread_mutex_unlock(&lifecycle_lock);
 		return ERR_UNSUPPORTED;
 	}
 	s->worker_started = true;
+	active_stream = o;
+	pthread_mutex_unlock(&lifecycle_lock);
 	return 0;
 }
 
@@ -1408,25 +1514,24 @@ stream_start(CMBaseObjRef o)
 }
 
 static OSStatus
+stream_stop_internal(CMBaseObjRef o, bool notify)
+{
+	if (notify) {
+		post(o, CFSTR("StreamStopping"));   /* every Stop, as Jesvi-iOS posts them: the graph waits for StreamStopped */
+	}
+	pthread_mutex_lock(&lifecycle_lock);
+	stream_stop_locked(o);
+	pthread_mutex_unlock(&lifecycle_lock);
+	if (notify) {
+		post(o, CFSTR("StreamStopped"));
+	}
+	return 0;
+}
+
+static OSStatus
 stream_stop(CMBaseObjRef o)
 {
-	struct stream *s = stream_of(o);
-
-	post(o, CFSTR("StreamStopping"));   /* every Stop, as Jesvi-iOS posts them: the graph waits for StreamStopped */
-	pthread_mutex_lock(&s->lock);
-	s->graph_running = false;
-	for (int i = 0; i < OUTPUTS; i++) {
-		let_go(&s->out[i]);
-	}
-	pthread_mutex_unlock(&s->lock);
-	s->running = false;
-	if (s->worker_started) {
-		pthread_join(s->worker, NULL);
-		s->worker_started = false;
-		oneios_camera_say("stream %s: stopped (%llu pictures given)", s->camera->name, (unsigned long long)s->out[0].delivered);
-	}
-	post(o, CFSTR("StreamStopped"));
-	return 0;
+	return stream_stop_internal(o, true);
 }
 
 static OSStatus
@@ -1450,7 +1555,7 @@ stream_add_attachments(CMBaseObjRef o, CMSampleBufferRef sbuf, CFDictionaryRef o
 static OSStatus
 stream_invalidate(CMBaseObjRef o)
 {
-	return stream_stop(o);
+	return stream_stop_internal(o, true);
 }
 
 static void
@@ -1458,12 +1563,8 @@ stream_finalize(CMBaseObjRef o)
 {
 	struct stream *s = stream_of(o);
 
-	(void)stream_stop(o);
-	for (int i = 0; i < MAX_STREAMS; i++) {
-		if (all_streams[i] == o) {
-			all_streams[i] = NULL;
-		}
-	}
+	/* Never post notifications on an object being finalized. */
+	(void)stream_stop_internal(o, false);
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
@@ -1520,6 +1621,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
 	}
+	s->out[0].enabled = true;       /* PrimaryScaler defaults enabled unless VideoOutputsEnabled turns it off */
 	s->formats = formats_for(camera);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
 	return o;
@@ -1583,20 +1685,19 @@ static OSStatus
 device_relinquish_streams(CMBaseObjRef o, CFArrayRef streams, CFDictionaryRef options)
 {
 	static unsigned said;
+	struct device *d = derived_storage(o);
 
-	(void)o;
 	(void)options;
 	if (said++ < 5) {
 		oneios_camera_say("device: streams given back (%ld)", streams ? (long)CFArrayGetCount(streams) : 0L);
 	}
-	/* a stream given back is not read any more: the phone's camera closes with it */
-	for (CFIndex i = 0; streams != NULL && i < CFArrayGetCount(streams); i++) {
+	/* A stream given back is not read any more: close the phone's camera when this device's stream was active. */
+	for (CFIndex i = 0; streams != NULL && d->streams != NULL && i < CFArrayGetCount(streams); i++) {
 		CMBaseObjRef stream = (CMBaseObjRef)CFArrayGetValueAtIndex(streams, i);
 
-		for (int k = 0; k < MAX_STREAMS; k++) {
-			if (all_streams[k] == stream && stream_of(stream)->running) {
-				(void)stream_stop(stream);
-			}
+		if (CFArrayContainsValue(d->streams, CFRangeMake(0, CFArrayGetCount(d->streams)), stream) &&
+		    atomic_load(&stream_of(stream)->running)) {
+			(void)stream_stop(stream);
 		}
 	}
 	return 0;
@@ -1636,28 +1737,48 @@ static const struct base_class device_base = {
 static const struct device_class device_derived = { 3, NULL, device_request_streams, device_relinquish_streams, NULL, { NULL, NULL, NULL } };
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
-/* Which of the known cameras the kernel has: from its list, or (a reader without the list) the back one. */
+/* Which of the known cameras the kernel has: from its list, or cached across -EBUSY, or the back one. */
 static unsigned
 cameras_there(const struct camera **out)
 {
+	static uint32_t cached_mask;
+	static bool cached_valid;
 	oneios_camera_reader r;
 	struct oc_camera list[OC_MAX_CAMERAS];
 	unsigned n = 0, have = 0;
+	uint32_t mask = 0;
 	int e = oneios_camera_reader_open(&r, NULL);
 
 	if (e == 0) {
 		have = oneios_camera_reader_cameras(&r, list, OC_MAX_CAMERAS);
 		oneios_camera_reader_close(&r);
-	} else if (e != -EBUSY) {
+		for (unsigned k = 0; k < MAX_STREAMS; k++) {
+			for (unsigned i = 0; i < have; i++) {
+				if (list[i].role == known[k].role) {
+					mask |= 1u << k;
+				}
+			}
+		}
+		if (mask != 0) {
+			pthread_mutex_lock(&lifecycle_lock);
+			cached_mask = mask;
+			cached_valid = true;
+			pthread_mutex_unlock(&lifecycle_lock);
+		}
+	} else if (e == -EBUSY) {
+		/* Another stream holds the single kernel client: reuse the previously discovered camera set. */
+		pthread_mutex_lock(&lifecycle_lock);
+		if (cached_valid) {
+			mask = cached_mask;
+		}
+		pthread_mutex_unlock(&lifecycle_lock);
+	} else {
 		oneios_camera_say("the kernel's camera: %s", strerror(-e));
 		return 0;
 	}
 	for (unsigned k = 0; k < MAX_STREAMS; k++) {
-		bool listed = have == 0 && known[k].role == ONEIOS_CAMERA_WIDE;
+		bool listed = mask != 0 ? (mask & (1u << k)) != 0 : known[k].role == ONEIOS_CAMERA_WIDE;
 
-		for (unsigned i = 0; i < have; i++) {
-			listed = listed || list[i].role == known[k].role;
-		}
 		if (listed) {
 			out[n++] = &known[k];
 		}
@@ -1725,9 +1846,6 @@ H9ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CMBa
 	memset(d, 0, sizeof(*d));
 	d->streams = CFArrayCreate(NULL, (const void **)streams, (CFIndex)n, &kCFTypeArrayCallBacks);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	for (unsigned i = 0; i < MAX_STREAMS; i++) {
-		all_streams[i] = i < n ? streams[i] : NULL;
-	}
 	for (unsigned i = 0; i < n; i++) {
 		oneios_camera_say("the device made: stream %u %s (%ld formats)", i, cams[i]->name, (long)CFArrayGetCount(stream_of(streams[i])->formats));
 		CFRelease(streams[i]);
