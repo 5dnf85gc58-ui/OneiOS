@@ -1702,7 +1702,7 @@ rt (all 184 functions of NativeMetal's C ABI plus `nmb_encoder_memory_barrier` f
 barriers and `nmb_*_swizzle` texture creation entry points forwarding `MTLTextureDescriptor.swizzle`, all 81 device
 queries answered including `maxFramebufferStorageBits=512` and `supportsLossyCompression=false`, dynamic vertex stride
 `MTLBufferLayoutStrideDynamic` (`u64::MAX` -> `None`), atomic `Indices::sampler_ids`, 1D zero-stride `replaceRegion`/
-`getBytes`, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0017
+`getBytes`, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0018
 (including `0009` 100 ms `vkWaitSemaphores` polling while GPU work is in flight so KGSL resets surface
 `VK_ERROR_DEVICE_LOST`, `0010` porting OneiOS's large indexed constant blob fixes `0101`/`0102`, `0011` GPU compute
 conversion for two-plane YCbCr/RGB IOSurface video textures with storage descriptors and conversion flags preserved on
@@ -1711,8 +1711,10 @@ views, `0012` Apple's extended-range forms over a buffer or a surface, `BGR10_XR
 compute pass with `_sRGB` view updates, `0013` lowering `undef`/`poison` pointer operands in arena/blob/handle phis,
 `0014` identity texture swizzle fast path, `0015` dynamic `StorageTextureFormat` compute variants plus admitting
 `StorageTextureNumericType` under `IdentityDomains` for `cameracaptured`'s `rwppCornerResponseShort`, `0016`
-`Type1D`/`Type1DArray` render pass attachments, and `0017` keying `OverCopy`/`Overs`/`Batch` by conversion parameters
-so parent and `_sRGB` views of a shared YCbCr/XR10 image do not alias stale pixels;
+`Type1D`/`Type1DArray` render pass attachments, `0017` keying `OverCopy`/`Overs`/`Batch` by conversion parameters
+so parent and `_sRGB` views of a shared YCbCr/XR10 image do not alias stale pixels, and `0018` on-demand
+`word_bound_buffers` render pipeline variants for 4-byte-aligned buffer offsets below declared 8/16-byte alignment,
+fixing the 62 live `v0.1.48` `backboardd` buffer-index-9 command buffer refusals;
 userland/metal/rt/README.md), in `out/metal-rt`; the 624bab3
 build stays as fallback (docs/switches.md, "The Metal add-on"). `RtSwitches.inc` also disables QuartzCore's Apple-GPU
 compression paths (`CA_DISABLE_LOSSY_TEXTURES=1`, `CA_DISABLE_COMPRESSED_CG_IMAGES=1` via both `setenv` and
