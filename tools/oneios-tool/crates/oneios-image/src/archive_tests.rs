@@ -108,3 +108,49 @@ fn verify_refuses_what_is_not_the_manifests_set() {
     let not_zstd = tmp.write("text.tar.zst", b"not a zstd stream");
     assert_eq!(refusal(&not_zstd), "ARCHIVE: empty file");
 }
+
+#[test]
+fn archive_pack_excludes_conf_and_verify_allows_legacy_conf_edits() {
+    if need_zstd().is_err() {
+        eprintln!("skipped: no zstd");
+        return;
+    }
+    let tmp = Tmp::new("archive-conf");
+    let setdir = fake_set(&tmp, true, true);
+    std::fs::create_dir_all(format!("{setdir}/overlay/userland")).unwrap();
+    std::fs::write(format!("{setdir}/overlay/userland/xnuhost.conf"), b"scale=3\npen=auto\n").unwrap();
+    let profile = profile::load_profile(&tmp.path("test.toml")).unwrap();
+    manifest::make_manifest(&profile, &setdir, None, None, None).unwrap();
+
+    // `pack` excludes overlay/userland/xnuhost.conf and verifies cleanly.
+    let out = tmp.path("new.tar.zst");
+    pack(&setdir, &out).unwrap();
+    verify_archive(&out).unwrap();
+    let tar = std::process::Command::new("zstd").args(["-dc", &out]).output().unwrap().stdout;
+    let mut archive = ::tar::Archive::new(&tar[..]);
+    let names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+    assert!(!names.iter().any(|n| n.ends_with("xnuhost.conf")), "packed archive must not contain xnuhost.conf: {names:?}");
+
+    // Legacy archive whose manifest still lists overlay/userland/xnuhost.conf with an older hash still verifies.
+    let mpath = format!("{setdir}/manifest.json");
+    let mut legacy = oneios_common::json::load(&mpath).unwrap();
+    let mut entry = Value::dict();
+    entry.set("path", "overlay/userland/xnuhost.conf");
+    entry.set("size", 8u64);
+    entry.set("sha256", oneios_common::sha256_hex(b"scale=3\n"));
+    entry.set("role", "overlay");
+    legacy.get_mut("files").unwrap().push(entry);
+    std::fs::write(&mpath, oneios_common::json::dumps(&legacy, Some(2), false) + "\n").unwrap();
+    std::fs::write(format!("{setdir}/overlay/userland/xnuhost.conf"), b"scale=3\npen=off\nencoder=auto\n").unwrap();
+    let listed: Vec<String> = legacy
+        .get("files")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .map(|f| f.get("path").and_then(Value::as_str).unwrap().to_string())
+        .collect();
+    let mut members: Vec<&str> = vec!["manifest.json"];
+    members.extend(listed.iter().map(String::as_str));
+    let legacy_arc = archive_of(&tmp, "legacy-edited.tar.zst", &setdir, &members);
+    verify_archive(&legacy_arc).unwrap();
+}

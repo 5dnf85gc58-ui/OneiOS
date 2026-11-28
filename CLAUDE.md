@@ -113,7 +113,7 @@ not; mark guesses as guesses.
 ## The phone
 
 All phone work goes through `oneios-tool phone` (`status`, `switch --version-code N`, `return`, `stage
-runtime|runtime-asis|image`, `manifest DIR --stage`, `sums`, `log [--follow] [--grep] [--pen]`, `pull-log`,
+runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|clear`, `sums`, `log [--follow] [--grep] [--pen]`, `pull-log`,
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
 no command yet (say so, and add the command).
 
@@ -121,12 +121,13 @@ no command yet (say so, and add the command).
   `ioslog health`, `ioslog keyboard` and `ioslog haptics`); `phone log --save FILE` for `xnuhost.log`; then `oneios-tool log summary`,
   `log stacks`, `log gpu|cpu|display|perf|pen`. `phone pull-data` (the whole store) only when the store itself is needed.
 - **A test boot:** stage the runtime (`phone stage runtime-asis DIR` for a copy of the phone's runtime with new
-  binaries) and the image's changed files (`phone manifest DIR --stage`, e.g. `kernel.kc`, `kernel.kc.hashes`,
-  `overlay/userland/xnuhost.conf`), then `phone switch`; keep the kernel you replace (its sha256 in `phone sums`) so
-  you can stage it back.
-- **Settings of a session** live in the image's `overlay/userland/xnuhost.conf` (`pen=auto`, `encoder=auto`,
-  `boot-args=...`). The kernel's debugging switches (`oneios-ubt=`, `oneios-sysfail=`) are lasting tools: use them in
-  a boot that tests a fix, and take them out of the config again after.
+  binaries) and the image's changed files (`phone manifest DIR --stage`, e.g. `kernel.kc`, `kernel.kc.hashes`),
+  then `phone switch`; keep the kernel you replace (its sha256 in `phone sums`) so you can stage it back.
+- **Settings of a session** live in the separate mutable config `/data/local/tmp/oneios/config/xnuhost.conf` (edited
+  via `oneios-tool phone conf set|push|unset|clear`, outside `image/` and `manifest.json` so changing them never needs
+  `phone manifest --stage` or breaks verification), overriding any legacy `image/overlay/userland/xnuhost.conf`. The
+  kernel's debugging switches (`oneios-ubt=`, `oneios-sysfail=`) are lasting tools: use them in a boot that tests a
+  fix, and take them out of the config again after.
 
 ## Several agents and helpers
 

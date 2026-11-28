@@ -155,8 +155,18 @@ check "manifest DIR: a file that is not in the set is refused" 1 "other.bin is n
 phone manifest "$I" --out "$W/manifest.json" > /dev/null 2>&1
 [ "$("$TOOL" json lines "$W/manifest.json" files path | paste -sd' ')" = "data.seed kernel.kc kernel.kc.hashes overlay/userland/xnuhost.conf" ] \
   && [ "$("$TOOL" json get "$W/manifest.json" build)" = 24A446 ] && ok "manifest --out: every entry and key kept, in order" || bad "manifest --out: the file"
-check "manifest DIR --stage: the files and their manifest, then the check" 0 "image: manifest.json and the 4 files it lists agree" phone manifest "$I" --stage
-check "image-check: the set agrees again" 0 "image: manifest.json and the 4 files it lists agree" phone image-check
+check "manifest DIR --stage: the files and their manifest, then the check" 0 "image: manifest.json and the 3 files it lists agree" phone manifest "$I" --stage
+check "image-check: the set agrees again" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
+# Editing overlay/userland/xnuhost.conf alone never breaks image-check even on a legacy manifest that lists it.
+IC=$W/onlyconf; mkdir -p "$IC/overlay/userland"; echo "pen=off" > "$IC/overlay/userland/xnuhost.conf"
+check "stage image of xnuhost.conf alone: image-check still agrees" 0 "image: manifest.json and the 3 files it lists agree" sh -c "'$TOOL' phone stage image '$IC' 2>&1"
+check "image-check after xnuhost.conf edit: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
+# Separate mutable user config at STAGE/config/xnuhost.conf via `phone conf`: never touches manifest.json or image/.
+check "phone conf set: writes STAGE/config/xnuhost.conf" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf set pen=off encoder=auto
+check "phone conf show: shows the separate config" 0 "pen=off" phone conf show
+check "phone conf unset: removes one key" 0 "staged [0-9a-f]{64}  config/xnuhost.conf" phone conf unset pen
+check "phone conf clear: removes STAGE/config/xnuhost.conf" 0 "removed config/xnuhost.conf" phone conf clear
+check "image-check after phone conf: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
 
 # ---- phone addon (hosted 0090): a boot addon beside the set, its CDHashes in owner-trust.json; on a copy of the phone
 # whose set lists an owner-trust.json, as a real set does
@@ -169,7 +179,7 @@ cam=$W/camera-out; mkdir -p "$cam"; echo "a capture plug-in (stand-in)" > "$cam/
 "$TOOL" ios addon "$W/cam.gpuaddon" --camera "$cam" > /dev/null
 echo "3927e183aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa camera/MediaCapture/H9ISP.mediacapture" > "$W/cam.gpuaddon.cdhashes"
 pa() { FAKE_PHONE=$PA "$TOOL" phone "$@"; }
-check "addon: staged with the new CDHash, the set agrees" 0 "image: manifest.json and the 5 files it lists agree" sh -c "FAKE_PHONE='$PA' '$TOOL' phone addon '$W/cam.gpuaddon' 2>&1"
+check "addon: staged with the new CDHash, the set agrees" 0 "image: manifest.json and the 4 files it lists agree" sh -c "FAKE_PHONE='$PA' '$TOOL' phone addon '$W/cam.gpuaddon' 2>&1"
 cmp -s "$W/cam.gpuaddon" "$SA/image/kernel.kc.gpuaddon" && grep -q "  kernel.kc.gpuaddon$" "$SA/image.sha256" && grep -q " kernel.kc.gpuaddon$" "$SA/image.ids" \
   && ok "addon: image/kernel.kc.gpuaddon and its two list lines" || bad "addon: the sidecar" "$(tail -n 3 "$SA/image.sha256" | tr '\n' '|')"
 OT=$SA/image/overlay/userland/owner-trust.json
@@ -179,7 +189,7 @@ OT=$SA/image/overlay/userland/owner-trust.json
 check "addon: again, nothing new" 0 "1 CDHashes of the addon, 0 new" pa addon "$W/cam.gpuaddon"
 [ "$(grep -c "  kernel.kc.gpuaddon$" "$SA/image.sha256")" = 1 ] && ok "addon: staged twice, one list line" || bad "addon: staged twice"
 check "addon: a file that is not an addon is refused" 1 "not a boot addon" pa addon "$cam/H9ISP.mediacapture"
-check "addon --remove: gone, the set agrees" 0 "image: manifest.json and the 5 files it lists agree" pa addon --remove
+check "addon --remove: gone, the set agrees" 0 "image: manifest.json and the 4 files it lists agree" pa addon --remove
 [ ! -e "$SA/image/kernel.kc.gpuaddon" ] && ! grep -q "kernel.kc.gpuaddon" "$SA/image.sha256" "$SA/image.ids" && ok "addon --remove: the file and its lines" || bad "addon --remove"
 check "addon: a set without owner-trust.json is refused" 1 "lists no overlay/userland/owner-trust.json" phone addon "$W/cam.gpuaddon"
 

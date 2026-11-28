@@ -105,9 +105,10 @@ A tool the package lacks is shown as "Not in this runtime", not as a failure.
 }
 ```
 
-  `files` lists every file except `manifest.json`. The app checks `format`, every size and SHA-256 while it
-  unpacks; root checks each file again as it writes it. Sub-folders are allowed (`overlay/...`).
-  Keys the app does not know are ignored, so image-build may add its own.
+  `files` lists every verified file except `manifest.json` and mutable session config (`xnuhost.conf`,
+  `overlay/userland/xnuhost.conf`; separated 2026-11-29 so editing session config never breaks image verification).
+  The app checks `format`, every size and SHA-256 while it unpacks; root checks each file again as it writes it.
+  Sub-folders are allowed (`overlay/...`). Keys the app does not know are ignored, so image-build may add its own.
 - If `docs/image-format.md` says otherwise for any of these keys, tell oneos: the verifier follows that file.
 
 ## 3. Stage on the phone
@@ -122,6 +123,7 @@ A tool the package lacks is shown as "Not in this runtime", not as a failure.
 | `runtime.sha256` | `sha256sum` list of `runtime/` | root at staging |
 | `image/` | the unpacked image set, `manifest.json` included; read-only in a session | app, as root |
 | `image.sha256`, `image.ids` | `sha256sum` list of `image/`; `dev:inode:size:mtime` of each file | root at staging |
+| `config/xnuhost.conf` | optional mutable user/session config, outside `image/` and `manifest.json` (2026-11-29); overrides `image/xnuhost.conf` and `image/overlay/userland/xnuhost.conf`, survives image/runtime restaging. Visible to xnuhost as `/data/config/xnuhost.conf` | `oneios-tool phone conf` (and follow-up app `do_conf`) |
 | `data/` | the guest's writable state (Data store, anything xnuhost keeps). Survives a new runtime or image | xnuhost |
 | `session/` | this session: `xnuhost.pid`, `xnuhost.log`, `xnuhost.exit` (how xnuhost ended, the inner shell's record, section 4), `ready`, `return.request`, `tmp/`, the baseline | switch, xnuhost |
 | `logs/` | earlier sessions' `xnuhost-<epoch>.log` (the last 5; the next switch moves `session/xnuhost.log` there, so the epoch is that switch's time and the file's own time is its session's last line) | switch |
@@ -232,8 +234,20 @@ The fork's side: its `docs/oneios.md`, "Android takeover" (fork branch `takeover
 1. root's `switch <versionCode> <ack> takeover` (the iOS 27 card's Switch sheet, its "Android takeover (faster,
    experimental)" box, offered on the S24 Ultra and S26 Ultra profiles only) passes `ONEIOS_SESSION_MODE=takeover`;
    without the third word nothing is passed;
-2. else the last `session-mode=` line of the staged image's `xnuhost.conf`, then `overlay/userland/xnuhost.conf`;
+2. else the last `session-mode=` line of `image/xnuhost.conf`, then `image/overlay/userland/xnuhost.conf`, then (once
+   the fork follows `config/xnuhost.conf`) `config/xnuhost.conf`;
 3. else `hosted`.
+
+**Follow-up asked of the fork (2026-11-29, separate `config/xnuhost.conf`):** xnuhost and `oneios-tool` now separate
+mutable session config into `$STAGE/config/xnuhost.conf` (outside `image/` and `manifest.json`), and `manifest.json`
+no longer lists `overlay/userland/xnuhost.conf`. Until the fork updates `oneios_switch.sh` and `oneios_root.sh`:
+(a) `oneios_switch.sh`'s preflight (`session_mode_pick`, `display_back_pick`, `takeover_stops_pick`, `takeover_conf`,
+`takeover_checks`, `--stop-loop`) still reads only `$STAGE/image/xnuhost.conf` and `$STAGE/image/overlay/userland/xnuhost.conf`
+(it should append `$STAGE/config/xnuhost.conf` last, and bind-mount `/data/config` read-only in `--inner`);
+(b) `oneios_root.sh` `do_conf` (`CONF_REL=overlay/userland/xnuhost.conf`, `conf_lists`, `manifest_refile`) still edits
+`$STAGE/image/overlay/userland/xnuhost.conf` and requires it in `manifest.json` (it should switch to
+`$STAGE/config/xnuhost.conf` and drop the manifest/list rewrites). All other xnuhost settings in `$STAGE/config/xnuhost.conf`
+already work immediately without a fork update because `--inner` binds `$STAGE` to `/data`.
 
 `hosted` is the session of sections 4 to 6 exactly as it was: no file, no line, no step, the same xnuhost command line.
 Another word is refused by the preflight (`session-mode 'X' ... is not hosted or takeover`).

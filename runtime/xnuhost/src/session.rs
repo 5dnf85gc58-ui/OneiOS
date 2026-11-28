@@ -685,6 +685,9 @@ pub fn main() -> i32 {
     let _ = SESSION_DIR.set(config.session.clone());
     READY_WAIT.store(config.ready_content_wait, Ordering::Relaxed);
     logi!("xnuhost: session ABI {}, mode {}, pid {}", config.session_abi, config.mode, std::process::id());
+    for warning in &config.conf_warnings {
+        loge!("config: warning: {}", warning);
+    }
     // Which runtime, kernel, image and app made this log (docs/booter.md 2.9b); again in the stop summary.
     let app = std::env::var(crate::imageset::APP_VERSION_ENV).ok();
     logi!(

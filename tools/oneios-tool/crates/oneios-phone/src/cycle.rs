@@ -361,7 +361,11 @@ impl Cycle<'_> {
             if let Some((key, value)) = line.split_once('=').filter(|(k, _)| !k.contains(' ')) {
                 map.insert(format!("conf:{key}"), value.to_string());
             } else if let Some((sha, path)) = line.split_once("  ") {
-                let key = if path.starts_with("image/") || path == "data.seed" { path.to_string() } else { format!("runtime/{path}") };
+                let key = if path.starts_with("image/") || path.starts_with("config/") || path == "data.seed" {
+                    path.to_string()
+                } else {
+                    format!("runtime/{path}")
+                };
                 map.insert(key, sha.to_string());
             }
         }
@@ -421,7 +425,8 @@ impl Cycle<'_> {
                     fs::copy(&src, &dst)?;
                 }
             }
-            if !image.iter().any(|rel| rel == "manifest.json") {
+            let needs_manifest = image.iter().any(|rel| rel != "manifest.json" && !phone::is_session_config(rel));
+            if needs_manifest && !image.iter().any(|rel| rel == "manifest.json") {
                 // the files staged need their own entries in the set's manifest, or xnuhost refuses the set
                 let (text, changed) = phone::manifest_for(adb, &part.display().to_string())?;
                 fs::write(part.join("manifest.json"), text)?;

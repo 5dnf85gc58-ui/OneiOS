@@ -2191,8 +2191,13 @@ oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
 oneios-tool phone log --list                  # the logs by name, with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
-oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), as xnuhost will (read only)
+oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs
+oneios-tool phone conf show                   # read STAGE/config/xnuhost.conf (outside image/ and manifest.json; read only)
+oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE/config/xnuhost.conf (no manifest update)
+oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf in place (no manifest update)
+oneios-tool phone conf unset NAME...          # remove settings from STAGE/config/xnuhost.conf
+oneios-tool phone conf clear                  # remove STAGE/config/xnuhost.conf (fall back to image/host defaults)
 oneios-tool phone addon FILE [--cdhashes LIST]   # a boot addon (ios addon) as image/kernel.kc.gpuaddon, owner-trust.json plus its CDHashes, a manifest
 oneios-tool phone addon --remove              # no boot addon at the next boot (owner-trust.json is left as it is)
 oneios-tool phone switch [--version-code N]   # busybox setsid sh oneios_root.sh switch <the installed app's versionCode> 1
@@ -2289,18 +2294,25 @@ The rules of `docs/building.md` section 6 are in the tool (`crates/oneios-phone/
 What each does:
 - `image-check` reads the staged `image/manifest.json` and `image.sha256` (the sums the app and `stage image` write
   when they stage a file; nothing is hashed on the phone) and names every entry whose staged file has another
-  SHA-256 or is missing. xnuhost refuses such a set ("trust caches of /data/image: a file of the image set is not
-  the one manifest.json lists"): on 2026-11-12 23:04 a cycle staged the Mac's own `out/image/24A446/manifest.json`
-  (another set: `data.seed` `58db87e4`, the phone's is `f201d6ca`) with a new kernel, and the session ended 2 s
-  after One UI was stopped. `switch` runs it first and refuses before anything is stopped; `stage image` runs it
-  after staging and warns.
+  SHA-256 or is missing, skipping mutable session config (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) so
+  editing session config never blocks a switch even on legacy manifests. xnuhost refuses a set whose verified files
+  differ ("trust caches of /data/image: a file of the image set is not the one manifest.json lists"): on 2026-11-12
+  23:04 a cycle staged the Mac's own `out/image/24A446/manifest.json` (another set: `data.seed` `58db87e4`, the
+  phone's is `f201d6ca`) with a new kernel, and the session ended 2 s after One UI was stopped. `switch` runs it
+  first and refuses before anything is stopped; `stage image` runs it after staging and warns.
+- `conf show|push|set|unset|clear` (2026-11-29) reads or edits the separate mutable session config at
+  `STAGE/config/xnuhost.conf` (visible to xnuhost as `/data/config/xnuhost.conf`), outside `image/` and
+  `manifest.json`. `push`, `set`, and `unset` validate against the built-in switch catalog (`oneios-conf`) and write
+  atomically (`root:root`, `0644` inside `0700` `config/`) without touching `image/`, `manifest.json`, `image.sha256`,
+  or `image.ids`, so changing session config never requires `phone manifest --stage`. `show` is read-only and works
+  beside an open session; the write commands refuse during a session.
 - `manifest DIR` makes the manifest for files staged on their own (a new `kernel.kc` and `kernel.kc.hashes`): the
   phone's `manifest.json` (read with oneios-common's `json`, so the key order is kept, and written with an indent of 2,
   the layout the fork's `manifest_rekernel` awk reads line by line), each entry of DIR's
   files set to their SHA-256 and size. Every other entry must already list the staged file, and a file of DIR
-  that the manifest does not list is refused. Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
+  that the manifest does not list is refused (except `kernel.kc.gpuaddon` and session config `xnuhost.conf`). Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
   staged together, then `image-check`. Run on the phone: the manifest it replaced by hand that night (21 entries,
-  all equal to `image.sha256`). The kernel's boot addon `kernel.kc.gpuaddon` is the one file DIR may hold that the
+  all equal to `image.sha256`). The kernel's boot addon `kernel.kc.gpuaddon` is a sidecar DIR may hold that the
   manifest does not list (xnuhost reads a sidecar beside the kernel itself): it is staged new, its lines added.
 - `addon FILE` (2026-11-23, hosted 0090): `ios addon`'s sidecar staged as `image/kernel.kc.gpuaddon` with the phone's
   `overlay/userland/owner-trust.json` plus the CDHashes of `FILE.cdhashes` (`--cdhashes LIST`; sorted, each once, every

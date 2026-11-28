@@ -187,9 +187,13 @@ phone boot of 24B156 passes.
 
 Rules:
 
-- `files` lists every file of the set except `manifest.json`, sorted by `path`. `path`, `size` and `sha256`
-  are always there; these three and the top-level `format`, `name`, `os`, `version`, `build`, `device` are
-  what the OneOS fork's verifier reads (`oneos/interface.md`, section 2).
+- `files` lists every verified file of the set except `manifest.json` and mutable session config (`xnuhost.conf`,
+  `overlay/userland/xnuhost.conf`), sorted by `path`. `path`, `size` and `sha256` are always there; these three and
+  the top-level `format`, `name`, `os`, `version`, `build`, `device` are what the OneOS fork's verifier reads
+  (`oneos/interface.md`, section 2). Excluding `xnuhost.conf` from `manifest.json` (2026-11-29) keeps editing session
+  settings from ever failing image verification; `image verify` and `phone image-check` also ignore `xnuhost.conf`
+  mismatches on legacy manifests that still list `overlay/userland/xnuhost.conf`. `image pack` packs only `manifest.json`
+  and its `files` entries, so archives stay compatible with existing OneOS fork importers.
 - A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only.
 - `role` says what the file is for: `os`, `systemos`, `app`, `trust-*`, `roothash-*`, `data-seed`, `kernel`,
   `overlay`, `hashes`. `hashes` on an entry names its chunk hash list, which is itself a listed file.

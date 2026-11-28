@@ -722,9 +722,12 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 that ran end to end for v0.1.49 (download and check, `phone stage runtime`, the on-phone 24B156 prelink and `finish
 kernel`, the `kernel.kc.hashes` manifest sync, the checks, the switch, the logs, the return and `restore kernel`).
 
-**Switches.** Each change since v0.1.19 can be turned back by one key of the image's `overlay/userland/xnuhost.conf`
-(or a boot-arg through `boot-args-add=`): [switches.md](switches.md) has the table, the sample fragment and the
-`switches:` line xnuhost logs at the start. Stage the changed conf with `oneios-tool phone manifest DIR --stage`.
+**Switches.** Each change since v0.1.19 can be turned back by one key of `xnuhost.conf` (or a boot-arg through
+`boot-args-add=`): [switches.md](switches.md) has the table, the sample fragment and the `switches:` line xnuhost logs
+at the start. Edit session settings on the phone in the separate mutable config `/data/local/tmp/oneios/config/xnuhost.conf`
+with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `image/` and `manifest.json`: never needs
+`phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
+as a lower-precedence fallback and ignored by manifest verification.
 
 ### Test cycle on the phone
 
@@ -744,8 +747,12 @@ $T phone status                    # root, the host phone (host: NAME ... defaul
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths
 $T phone sums                      # the staged files' sha256
-$T phone image-check               # the staged manifest.json lists the staged files (switch checks it first)
+$T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
+$T phone conf show                 # read STAGE/config/xnuhost.conf (separate from image/ and manifest.json)
+$T phone conf set pen=auto encoder=auto   # edit STAGE/config/xnuhost.conf directly (no manifest update needed)
+$T phone conf push my.conf         # validate and push a local xnuhost.conf to STAGE/config/xnuhost.conf (--force to skip errors)
+$T phone conf unset pen            # remove a setting from STAGE/config/xnuhost.conf (`phone conf clear` removes the file)
 $T phone addon out/userland/camera/H9ISP.gpuaddon   # a rebuilt plug-in without a new seed (hosted 0090): the sidecar, its CDHashes in owner-trust.json
 $T phone addon --remove            # the sidecar away again (the kernel's unions go back to the Data seed's folders)
 $T phone switch                    # oneios_root.sh switch <the installed app's versionCode> 1
