@@ -65,11 +65,42 @@ vsc(void)
 	}
 }
 
+static void
+dup_bypass(void)
+{
+	struct obt_shim s = { 0 };
+	uint8_t ev[OBT_LOCAL_EVENT_MAX];
+	const uint8_t bypass_on[] = { 1, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 0x01, 0, 0, 0 };
+	const uint8_t bypass_off[] = { 1, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 0x00, 0, 0, 0 };
+	uint8_t scan_leg[] = { 1, 0x0c, 0x20, 2, 0x01, 0x01 };
+	uint8_t scan_ext[] = { 1, 0x42, 0x20, 6, 0x01, 0x01, 0, 0, 0, 0 };
+	uint8_t le_host[] = { 1, 0x6d, 0x0c, 2, 0x01, 0x01 };
+
+	s.vsc_empty = true;
+	/* Without bypass, Filter_Duplicates stays untouched; 0x0c6d still clears Simultaneous_LE_Host. */
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 0 && scan_leg[5] == 1);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 0 && scan_ext[5] == 1);
+	assert(obt_fix_command(&s, le_host, sizeof(le_host)) == 1 && le_host[5] == 0);
+
+	/* 0xfce2 sub-op 0x1e non-zero mask enables bypass; both legacy and extended scan clear Filter_Duplicates. */
+	assert(obt_local_answer(&s, bypass_on, sizeof(bypass_on), ev) == 7 && ev[6] == 0 && s.dup_bypass);
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 1 && scan_leg[5] == 0);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 1 && scan_ext[5] == 0);
+
+	/* Zero mask turns bypass back off. */
+	scan_leg[5] = 1;
+	scan_ext[5] = 1;
+	assert(obt_local_answer(&s, bypass_off, sizeof(bypass_off), ev) == 7 && ev[6] == 0 && !s.dup_bypass);
+	assert(obt_fix_command(&s, scan_leg, sizeof(scan_leg)) == 0 && scan_leg[5] == 1);
+	assert(obt_fix_command(&s, scan_ext, sizeof(scan_ext)) == 0 && scan_ext[5] == 1);
+}
+
 int
 main(void)
 {
 	env();
 	vsc();
-	printf("drivers: bluetooth env and vendor answers ok\n");
+	dup_bypass();
+	printf("drivers: bluetooth env, vendor answers, and BLE dup-bypass ok\n");
 	return 0;
 }

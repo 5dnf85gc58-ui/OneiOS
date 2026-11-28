@@ -56,8 +56,27 @@ pub struct AwdlFrame {
     pub signal_dbm: Option<i8>,
 }
 
+/// One parsed radiotap + 802.11 frame from Wonder's monitor interface, with the raw 802.11 MPDU (FCS stripped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadiotapRx<'a> {
+    pub tsf_us: Option<u64>,
+    pub freq_mhz: Option<u16>,
+    pub rssi_dbm: Option<i8>,
+    pub bad_fcs: bool,
+    pub frame: AwdlFrame,
+    pub mpdu: &'a [u8],
+}
+
+/// Prepend a minimal 8-byte radiotap header to an 802.11 MPDU for monitor-mode TX injection on Wonder.
+pub fn radiotap_tx(mpdu: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + mpdu.len());
+    out.extend_from_slice(&[0, 0, 8, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(mpdu);
+    out
+}
+
 /// None: not a radiotap frame with a whole 802.11 header (counted as unparsed).
-pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
+pub fn radiotap_rx(f: &[u8]) -> Option<RadiotapRx<'_>> {
     let n = f.len();
     if n < 8 || f[0] != 0 {
         return None; // radiotap version 0
@@ -82,6 +101,8 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     const ALIGN: [usize; 6] = [8, 1, 1, 2, 1, 1];
     const SIZE: [usize; 6] = [8, 1, 1, 4, 2, 1];
     let mut out = AwdlFrame::default();
+    let mut tsf_us = None;
+    let mut freq_mhz = None;
     let mut flags = 0u8;
     for b in 0..6 {
         if present >> b & 1 == 0 {
@@ -92,8 +113,17 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
             return None;
         }
         match b {
-            0 => out.tsft = true,
+            0 => {
+                out.tsft = true;
+                tsf_us = Some(le::u64(f, at));
+            }
             1 => flags = f[at],
+            3 => {
+                let mhz = le::u16(f, at);
+                if mhz != 0 {
+                    freq_mhz = Some(mhz);
+                }
+            }
             5 => out.signal_dbm = Some(f[at] as i8),
             _ => {}
         }
@@ -110,7 +140,14 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     }
     out.frame_type = h[0] >> 2 & 3;
     if out.frame_type == 1 {
-        return Some(out); // control: no source we count
+        return Some(RadiotapRx {
+            tsf_us,
+            freq_mhz,
+            rssi_dbm: out.signal_dbm,
+            bad_fcs: out.bad_fcs,
+            frame: out,
+            mpdu: &h[..len],
+        }); // control: no source we count
     }
     if len < 24 {
         return None;
@@ -130,7 +167,19 @@ pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
     } else if out.frame_type == 2 && h[1] & 3 == 0 && h[16..22] == AWDL_BSSID {
         out.kind = AwdlKind::Data;
     }
-    Some(out)
+    Some(RadiotapRx {
+        tsf_us,
+        freq_mhz,
+        rssi_dbm: out.signal_dbm,
+        bad_fcs: out.bad_fcs,
+        frame: out,
+        mpdu: &h[..len],
+    })
+}
+
+/// None: not a radiotap frame with a whole 802.11 header (counted as unparsed).
+pub fn radiotap_frame(f: &[u8]) -> Option<AwdlFrame> {
+    radiotap_rx(f).map(|r| r.frame)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -341,6 +390,8 @@ pub trait WonderOps {
     fn open_frames(&mut self, ifindex: u32) -> Result<i32, i32>;
     /// A frame into `buffer`: its length, 0 when none came in `wait_ms`.
     fn receive(&mut self, handle: i32, buffer: &mut [u8], wait_ms: u32) -> Result<usize, i32>;
+    /// Transmit a radiotap-prefixed raw 802.11 frame on the monitor socket.
+    fn send_frame(&mut self, handle: i32, frame: &[u8]) -> Result<(), i32>;
     fn close_frames(&mut self, handle: i32);
     /// up: associated, and its AP.
     fn link(&mut self, ifname: &str) -> Result<Link, i32>;

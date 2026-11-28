@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: MIT
+//! Live AWDL / AirDrop bridge over Samsung / Google Wonder 1.5 (`wondermon0` / `wondertap0` PASSTHRU vdev beside
+//! `wlan0`, docs/hardware.md section 4a).
+//!
+//! Translates between the guest kernel's `OW_AWDL_*` in-band control messages (`drivers/net/oneios_wifi_proto.h`) and
+//! Wonder 1.5's nl80211 vendor commands + `AF_PACKET` raw 802.11 monitor socket:
+//!   - `probe`: read-only check for a Wonder wiphy with vendor commands 1/4/5 and `wlan0` present -> `OW_AWDL_CAPS`.
+//!   - `enable`: opens `wondermon0`, configures country / channel / HT MCS 0 / AWDL BSSID filter, brings `wondermon0` up
+//!     (opening `wondertap0`), reads `GET_IF_MAC_ADDR`, binds `AF_PACKET`, and reports `OW_AWDL_STATE`.
+//!   - `set_channel` / `tx`: retunes `SET_FREQUENCY` when needed and injects radiotap-prefixed raw 802.11 MPDUs.
+//!   - RX path: reads radiotap frames from `wondermon0`, filters to valid AWDL action & data frames (dropping bad FCS,
+//!     non-AWDL frames, and our own vdev's echoed frames), and delivers `OW_AWDL_RX` to the guest.
+//!   - `disable` / `Drop`: closes `AF_PACKET`, brings `wondermon0` down (closing `wondertap0`), and deletes `wondermon0`
+//!     so One UI's Wi-Fi and Quick Share always return to a clean state.
+
+use super::p2p::{OUI_GOOGLE, WONDER_IFNAME};
+use super::proto::{self, *};
+use super::wonder::{
+    freq_ok, mac_reply, radiotap_rx, radiotap_tx, set_bssid_filter, set_fixed_tx_rate, set_frequency, set_regulatory,
+    AwdlKind, WonderOps, AWDL_BSSID,
+};
+use crate::hal::binder::{last_errno, strerror};
+use crate::proto::wire::Wire;
+use crate::{br_error, br_info};
+use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use xh_core::thread::lock;
+
+const CMD_QUEUE_MAX: usize = 128;
+
+/// Parse an incoming guest Ethernet control frame header, returning `(msg_kind, payload)`.
+pub fn parse_guest_control(frame: &[u8]) -> Option<(u16, &[u8])> {
+    if frame.len() < 14 || u16::from_be_bytes([frame[12], frame[13]]) != OW_ETHERTYPE {
+        return None;
+    }
+    let (hdr, payload) = proto::message(frame)?;
+    Some((hdr.kind, payload))
+}
+
+/// True for guest->host message types handled by the AWDL bridge.
+pub fn is_awdl_msg(kind: u16) -> bool {
+    matches!(kind, OW_AWDL_ENABLE | OW_AWDL_CHANNEL | OW_AWDL_TX)
+}
+
+#[derive(Debug)]
+struct Active {
+    ifindex: u32,
+    handle: i32,
+    up: bool,
+    freq_mhz: u16,
+    vdev_mac: [u8; 6],
+    tx_frames: u64,
+    tx_errors: u64,
+    rx_frames: u64,
+    rx_dropped: u64,
+}
+
+/// Pure, synchronous Wonder 1.5 AWDL session over [`WonderOps`]. Teardown is guaranteed on [`disable`] and [`Drop`].
+pub struct AwdlSession<O: WonderOps> {
+    ops: O,
+    station: String,
+    name: String,
+    guest_mac: [u8; 6],
+    active: Option<Active>,
+}
+
+impl<O: WonderOps> AwdlSession<O> {
+    pub fn new(ops: O, station: impl Into<String>, guest_mac: [u8; 6]) -> Self {
+        Self {
+            ops,
+            station: station.into(),
+            name: WONDER_IFNAME.to_owned(),
+            guest_mac,
+            active: None,
+        }
+    }
+
+    pub fn ops(&self) -> &O {
+        &self.ops
+    }
+
+    pub fn ops_mut(&mut self) -> &mut O {
+        &mut self.ops
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn rx_handle(&self) -> Option<i32> {
+        self.active.as_ref().map(|a| a.handle)
+    }
+
+    pub fn active_freq(&self) -> u16 {
+        self.active.as_ref().map_or(0, |a| a.freq_mhz)
+    }
+
+    pub fn vdev_mac(&self) -> [u8; 6] {
+        self.active.as_ref().map_or([0; 6], |a| a.vdev_mac)
+    }
+
+    /// Read-only probe of Wonder 1.5 availability: never opens `wondermon0` or touches `wondertap0`.
+    pub fn probe(&mut self) -> OwAwdlCaps {
+        let Ok(radios) = self.ops.radios() else {
+            return OwAwdlCaps::default();
+        };
+        let Some(w) = radios.wonder() else {
+            br_info!("awdl: no Wonder radio found: AWDL unavailable");
+            return OwAwdlCaps::default();
+        };
+        if ![1, 4, 5].iter().all(|s| w.has_vendor(OUI_GOOGLE, *s)) {
+            br_info!("awdl: Wonder wiphy {} lacks SET_FREQUENCY/SET_REGULATORY/GET_IF_MAC_ADDR", w.wiphy);
+            return OwAwdlCaps::default();
+        }
+        if !radios.ifaces.iter().any(|f| f.name == self.station) {
+            br_info!("awdl: station {} missing: AWDL unavailable", self.station);
+            return OwAwdlCaps::default();
+        }
+        let caps = OwAwdlCaps {
+            capable: 1,
+            channels_mask: OW_AWDL_CH_6 | OW_AWDL_CH_44 | OW_AWDL_CH_149,
+            max_frame: OW_AWDL_MAX_FRAME as u16,
+            pad: 0,
+        };
+        br_info!(
+            "awdl: Wonder wiphy {} ({}) available for AirDrop/AWDL (channels 6/44/149, max {} B)",
+            w.wiphy,
+            if w.name.is_empty() { "?" } else { &w.name },
+            caps.max_frame
+        );
+        caps
+    }
+
+    /// Enable Wonder 1.5 (`wondermon0` + `wondertap0`) on `req.freq_mhz` and return the resulting `OwAwdlState`.
+    pub fn enable(&mut self, req: &OwAwdlEnable) -> OwAwdlState {
+        if let Some(a) = &self.active {
+            let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { a.freq_mhz };
+            if freq != a.freq_mhz {
+                let _ = self.set_channel(freq);
+            }
+            let a = self.active.as_ref().expect("active");
+            return OwAwdlState {
+                running: 1,
+                error: 0,
+                freq_mhz: a.freq_mhz,
+                mac: a.vdev_mac,
+                tsf_us: 0,
+            };
+        }
+
+        let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { 5745 };
+        match self.open_wonder(freq) {
+            Ok(active) => {
+                let state = OwAwdlState {
+                    running: 1,
+                    error: 0,
+                    freq_mhz: active.freq_mhz,
+                    mac: active.vdev_mac,
+                    tsf_us: 0,
+                };
+                self.active = Some(active);
+                state
+            }
+            Err(err) => OwAwdlState {
+                running: 0,
+                error: err,
+                freq_mhz: 0,
+                mac: [0; 6],
+                tsf_us: 0,
+            },
+        }
+    }
+
+    fn open_wonder(&mut self, freq_mhz: u16) -> Result<Active, i32> {
+        let mut radios = self.ops.radios().inspect_err(|rc| {
+            br_error!("awdl: radios not read: {}", strerror(*rc));
+        })?;
+        let Some(w) = radios.wonder() else {
+            return Err(-libc::ENODEV);
+        };
+        let wiphy = w.wiphy;
+        let has_filter = w.has_vendor(OUI_GOOGLE, 2);
+        let has_rate = w.has_vendor(OUI_GOOGLE, 3);
+        if ![1, 4, 5].iter().all(|s| w.has_vendor(OUI_GOOGLE, *s)) {
+            return Err(-libc::EOPNOTSUPP);
+        }
+
+        // Remove any stale wondermon0 left by an earlier crashed session.
+        if let Some(old) = radios.ifaces.iter().find(|f| f.name == self.name && f.wiphy == wiphy).cloned() {
+            br_info!("awdl: removing stale {} (index {})", self.name, old.ifindex);
+            let _ = self.ops.set_up(&self.name, false);
+            self.ops.del_iface(old.ifindex)?;
+            radios = self.ops.radios()?;
+            if radios.wonder().is_none() {
+                return Err(-libc::ENODEV);
+            }
+        }
+        if radios.ifaces.iter().any(|f| f.wiphy == wiphy || f.name.starts_with("wondertap")) {
+            br_error!("awdl: Wonder is busy (Quick Share active?): refusing");
+            return Err(-libc::EBUSY);
+        }
+        let Some(sta) = radios.ifaces.iter().find(|f| f.name == self.station) else {
+            br_error!("awdl: {} not present", self.station);
+            return Err(-libc::ENODEV);
+        };
+
+        // Always use the station radio's own regulatory domain so Wonder's init never alters One UI's country.
+        let cc2: [u8; 2] = self
+            .ops
+            .country(sta.wiphy)
+            .ok()
+            .and_then(|c| {
+                let b = c.as_bytes();
+                (b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()).then_some([b[0], b[1]])
+            })
+            .unwrap_or(*b"US");
+
+        let ifindex = self.ops.new_monitor(wiphy, &self.name)?;
+        let mut up = false;
+        let mut handle = None;
+
+        let setup = (|| -> Result<Active, i32> {
+            self.ops.vendor(ifindex, 4, &set_regulatory(64, &cc2).unwrap_or_default())?;
+            self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default())?;
+            if has_rate {
+                self.ops.vendor(ifindex, 3, &set_fixed_tx_rate(64).unwrap_or_default())?;
+            }
+            if has_filter {
+                self.ops.vendor(ifindex, 2, &set_bssid_filter(64, &AWDL_BSSID).unwrap_or_default())?;
+            }
+            self.ops.set_up(&self.name, true)?;
+            up = true;
+            let vdev_mac = self.ops.vendor(ifindex, 5, &[]).ok().and_then(|r| mac_reply(&r)).unwrap_or([0; 6]);
+            let h = self.ops.open_frames(ifindex)?;
+            handle = Some(h);
+            br_info!(
+                "awdl: Wonder {} up on {} MHz (country {}{}, vdev {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                self.name,
+                freq_mhz,
+                cc2[0] as char,
+                cc2[1] as char,
+                vdev_mac[0],
+                vdev_mac[1],
+                vdev_mac[2],
+                vdev_mac[3],
+                vdev_mac[4],
+                vdev_mac[5]
+            );
+            Ok(Active {
+                ifindex,
+                handle: h,
+                up: true,
+                freq_mhz,
+                vdev_mac,
+                tx_frames: 0,
+                tx_errors: 0,
+                rx_frames: 0,
+                rx_dropped: 0,
+            })
+        })();
+
+        if setup.is_err() {
+            if let Some(h) = handle {
+                self.ops.close_frames(h);
+            }
+            if up {
+                let _ = self.ops.set_up(&self.name, false);
+            }
+            let _ = self.ops.del_iface(ifindex);
+        }
+        setup
+    }
+
+    /// Tune Wonder to another AWDL social channel (2437, 5220, or 5745 MHz).
+    pub fn set_channel(&mut self, freq_mhz: u16) -> Result<(), i32> {
+        if !freq_ok(u32::from(freq_mhz)) {
+            return Err(-libc::EINVAL);
+        }
+        let Some(a) = self.active.as_mut() else {
+            return Err(-libc::ENETDOWN);
+        };
+        if a.freq_mhz == freq_mhz {
+            return Ok(());
+        }
+        let ifindex = a.ifindex;
+        self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default())?;
+        if let Some(a) = self.active.as_mut() {
+            a.freq_mhz = freq_mhz;
+        }
+        Ok(())
+    }
+
+    /// Transmit one guest raw 802.11 AWDL frame over Wonder, retuning channel first if requested.
+    pub fn tx(&mut self, hdr: &OwAwdlTx, mpdu: &[u8]) -> Result<(), i32> {
+        if mpdu.is_empty() || mpdu.len() > OW_AWDL_MAX_FRAME {
+            return Err(-libc::EMSGSIZE);
+        }
+        if hdr.freq_mhz != 0 && freq_ok(u32::from(hdr.freq_mhz)) {
+            let need_tune = self.active.as_ref().is_some_and(|a| a.freq_mhz != hdr.freq_mhz);
+            if need_tune {
+                let _ = self.set_channel(hdr.freq_mhz);
+            }
+        }
+        let Some(a) = self.active.as_mut() else {
+            return Err(-libc::ENETDOWN);
+        };
+        let handle = a.handle;
+        let rt = radiotap_tx(mpdu);
+        match self.ops.send_frame(handle, &rt) {
+            Ok(()) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.tx_frames += 1;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.tx_errors += 1;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Convert one received radiotap frame from Wonder into an `OW_AWDL_RX` Ethernet control frame for the guest,
+    /// returning `None` for non-AWDL, malformed, bad-FCS, oversized, or self-echoed frames.
+    pub fn filter_rx(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
+        let a = self.active.as_mut()?;
+        let rx = radiotap_rx(raw)?;
+        if rx.bad_fcs {
+            a.rx_dropped += 1;
+            return None;
+        }
+        if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
+            return None;
+        }
+        if a.vdev_mac != [0; 6] && rx.frame.source == a.vdev_mac {
+            return None; // drop our own echoed transmissions
+        }
+        if rx.mpdu.len() > OW_AWDL_MAX_FRAME {
+            a.rx_dropped += 1;
+            return None;
+        }
+        let mut flags = 0u8;
+        if rx.tsf_us.is_some() {
+            flags |= OW_AWDL_RX_HAS_TSF;
+        }
+        if rx.rssi_dbm.is_some() {
+            flags |= OW_AWDL_RX_HAS_RSSI;
+        }
+        if rx.frame.kind == AwdlKind::Data {
+            flags |= OW_AWDL_RX_DATA;
+        }
+        let hdr = OwAwdlRx {
+            tsf_us: rx.tsf_us.unwrap_or(0),
+            freq_mhz: rx.freq_mhz.unwrap_or(a.freq_mhz),
+            rssi_dbm: rx.rssi_dbm.unwrap_or(-60),
+            flags,
+            pad: 0,
+        };
+        let hdr_bytes = hdr.to_bytes();
+        a.rx_frames += 1;
+        proto::frame(&self.guest_mac, &OW_ADDRESS, OW_AWDL_RX, &[&hdr_bytes, rx.mpdu])
+    }
+
+    /// Receive up to one frame from Wonder (`wait_ms = 0` for non-blocking drain) and filter it into `OW_AWDL_RX`.
+    pub fn recv_once(&mut self, wait_ms: u32, buf: &mut [u8]) -> Result<Option<Vec<u8>>, i32> {
+        let Some(handle) = self.rx_handle() else {
+            return Ok(None);
+        };
+        match self.ops.receive(handle, buf, wait_ms) {
+            Ok(0) => Ok(None),
+            Ok(n) => Ok(self.filter_rx(&buf[..n])),
+            Err(e) if e == -libc::EAGAIN || e == -libc::EINTR => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Idempotent teardown: closes `AF_PACKET`, brings `wondermon0` down (closing `wondertap0`), and deletes it.
+    pub fn disable(&mut self) -> OwAwdlState {
+        if let Some(a) = self.active.take() {
+            self.ops.close_frames(a.handle);
+            if a.up {
+                let _ = self.ops.set_up(&self.name, false);
+            }
+            let _ = self.ops.del_iface(a.ifindex);
+            br_info!(
+                "awdl: Wonder {} closed (tx {} err {}, rx {} drop {})",
+                self.name,
+                a.tx_frames,
+                a.tx_errors,
+                a.rx_frames,
+                a.rx_dropped
+            );
+        }
+        OwAwdlState::default()
+    }
+}
+
+impl<O: WonderOps> Drop for AwdlSession<O> {
+    fn drop(&mut self) {
+        let _ = self.disable();
+    }
+}
+
+// ---- live asynchronous worker owned by Wlan -------------------------------------------------------------------------
+enum Cmd {
+    Probe,
+    Guest(Vec<u8>),
+    Quit,
+}
+
+/// Live Wonder 1.5 AWDL bridge worker for `Wlan`.
+///
+/// Sleeps on `poll([rx_fd, wake_fd], -1)` while Wonder is active (or `[wake_fd]` while idle): zero polling, instant
+/// wakeup on both incoming 802.11 frames and guest `OW_AWDL_*` commands, and guaranteed teardown of `wondermon0` /
+/// `wondertap0` in [`AwdlBridge::close`].
+pub struct AwdlBridge {
+    queue: Arc<Mutex<VecDeque<Cmd>>>,
+    wake_tx: OwnedFd,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AwdlBridge {
+    pub fn spawn<O, F>(
+        station: String,
+        guest_mac: [u8; 6],
+        deliver: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+        open_ops: F,
+    ) -> Option<Self>
+    where
+        O: WonderOps + Send + 'static,
+        F: FnOnce() -> Option<O> + Send + 'static,
+    {
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: pipe2 writes two new file descriptors, owned below.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        // SAFETY: two newly created fds.
+        let (wake_rx, wake_tx) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let q = queue.clone();
+        let handle = std::thread::Builder::new()
+            .name("oneios-awdl".into())
+            .spawn(move || worker_loop(station, guest_mac, deliver, open_ops, q, wake_rx))
+            .ok()?;
+        Some(Self { queue, wake_tx, worker: Mutex::new(Some(handle)) })
+    }
+
+    fn kick(&self) {
+        let b = [1u8];
+        // SAFETY: writing one byte to our non-blocking wake pipe.
+        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+
+    fn push(&self, cmd: Cmd) {
+        let mut q = lock(&self.queue);
+        if matches!(cmd, Cmd::Quit) {
+            q.clear();
+            q.push_back(cmd);
+        } else if q.len() < CMD_QUEUE_MAX {
+            q.push_back(cmd);
+        }
+        drop(q);
+        self.kick();
+    }
+
+    pub fn probe(&self) {
+        self.push(Cmd::Probe);
+    }
+
+    pub fn guest_message(&self, frame: &[u8]) {
+        self.push(Cmd::Guest(frame.to_vec()));
+    }
+
+    /// Stop the worker thread and synchronously tear down `wondermon0` / `wondertap0`.
+    pub fn close(&self) {
+        self.push(Cmd::Quit);
+        if let Some(h) = lock(&self.worker).take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AwdlBridge {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn drain_pipe(fd: RawFd) {
+    let mut tmp = [0u8; 64];
+    loop {
+        // SAFETY: non-blocking read from our wake pipe.
+        let n = unsafe { libc::read(fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn send_state(deliver: &(dyn Fn(&[u8]) -> bool + Send + Sync), mac: &[u8; 6], st: &OwAwdlState) {
+    let buf = st.to_bytes();
+    if let Some(frame) = proto::frame(mac, &OW_ADDRESS, OW_AWDL_STATE, &[&buf]) {
+        let _ = deliver(&frame);
+    }
+}
+
+fn send_caps(deliver: &(dyn Fn(&[u8]) -> bool + Send + Sync), mac: &[u8; 6], caps: &OwAwdlCaps) {
+    let buf = caps.to_bytes();
+    if let Some(frame) = proto::frame(mac, &OW_ADDRESS, OW_AWDL_CAPS, &[&buf]) {
+        let _ = deliver(&frame);
+    }
+}
+
+fn worker_loop<O, F>(
+    station: String,
+    guest_mac: [u8; 6],
+    deliver: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+    open_ops: F,
+    queue: Arc<Mutex<VecDeque<Cmd>>>,
+    wake_rx: OwnedFd,
+) where
+    O: WonderOps + Send + 'static,
+    F: FnOnce() -> Option<O>,
+{
+    let mut session = open_ops().map(|ops| AwdlSession::new(ops, station, guest_mac));
+    let mut rx_buf = vec![0u8; 8192];
+
+    loop {
+        // Drain all queued commands first so TX / channel / disable stay responsive.
+        loop {
+            let cmd = lock(&queue).pop_front();
+            match cmd {
+                None => break,
+                Some(Cmd::Quit) => {
+                    if let Some(s) = session.as_mut() {
+                        let _ = s.disable();
+                    }
+                    return;
+                }
+                Some(Cmd::Probe) => {
+                    let caps = session.as_mut().map_or_else(OwAwdlCaps::default, |s| s.probe());
+                    send_caps(deliver.as_ref(), &guest_mac, &caps);
+                }
+                Some(Cmd::Guest(frame)) => {
+                    let Some((msg_type, payload)) = parse_guest_control(&frame) else {
+                        continue;
+                    };
+                    match msg_type {
+                        OW_AWDL_ENABLE => {
+                            let Some(en) = OwAwdlEnable::parse(payload) else {
+                                continue;
+                            };
+                            let st = match session.as_mut() {
+                                None => OwAwdlState { error: -libc::ENODEV, ..Default::default() },
+                                Some(s) if en.enable != 0 => s.enable(&en),
+                                Some(s) => s.disable(),
+                            };
+                            send_state(deliver.as_ref(), &guest_mac, &st);
+                        }
+                        OW_AWDL_CHANNEL => {
+                            if let (Some(s), Some(ch)) = (session.as_mut(), OwAwdlChannel::parse(payload)) {
+                                if let Err(e) = s.set_channel(ch.freq_mhz) {
+                                    br_error!("awdl: set_channel {} MHz failed: {}", ch.freq_mhz, strerror(e));
+                                }
+                            }
+                        }
+                        OW_AWDL_TX => {
+                            if payload.len() > OwAwdlTx::SIZE {
+                                if let (Some(s), Some(hdr)) =
+                                    (session.as_mut(), OwAwdlTx::parse(&payload[..OwAwdlTx::SIZE]))
+                                {
+                                    let _ = s.tx(&hdr, &payload[OwAwdlTx::SIZE..]);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Wait until either a new command arrives or Wonder delivers a raw 802.11 frame.
+        let rx_fd = session.as_ref().and_then(|s| s.rx_handle());
+        let mut fds = [
+            libc::pollfd { fd: wake_rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: rx_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        ];
+        let nfds: libc::nfds_t = if rx_fd.is_some() { 2 } else { 1 };
+        // SAFETY: polling our own valid wake pipe and optional AF_PACKET fd.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+        if rc < 0 {
+            if last_errno() == -libc::EINTR {
+                continue;
+            }
+            break;
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            drain_pipe(wake_rx.as_raw_fd());
+        }
+        if nfds == 2 && fds[1].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+            if let Some(s) = session.as_mut() {
+                for _ in 0..32 {
+                    match s.recv_once(0, &mut rx_buf) {
+                        Ok(Some(frame)) => {
+                            let _ = deliver(&frame);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            br_error!("awdl: Wonder RX error ({}): disabling", strerror(e));
+                            let mut st = s.disable();
+                            st.error = e;
+                            send_state(deliver.as_ref(), &guest_mac, &st);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(s) = session.as_mut() {
+        let _ = s.disable();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wifi::p2p::{Caps, Iface, Radios, VendorCmd};
+    use crate::wifi::station::Link;
+
+    const T_STA: u32 = 2;
+    const T_MON: u32 = 6;
+
+    #[derive(Default)]
+    struct MockWonder {
+        has_wonder: bool,
+        busy: bool,
+        country: String,
+        vdev_mac: [u8; 6],
+        monitor_created: bool,
+        monitor_up: bool,
+        frames_open: bool,
+        rx_queue: VecDeque<Vec<u8>>,
+        tx_frames: Vec<Vec<u8>>,
+        freq_history: Vec<u32>,
+        calls: Vec<String>,
+    }
+
+    impl MockWonder {
+        fn with_wonder() -> Self {
+            Self {
+                has_wonder: true,
+                country: "US".into(),
+                vdev_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                ..Default::default()
+            }
+        }
+    }
+
+    impl WonderOps for MockWonder {
+        fn radios(&mut self) -> Result<Radios, i32> {
+            self.calls.push("radios".into());
+            let mut r = Radios::default();
+            r.wiphys.push(Caps { have_wiphy: true, wiphy: 0, name: "phy0".into(), ..Default::default() });
+            r.ifaces.push(Iface {
+                name: "wlan0".into(),
+                ifindex: 10,
+                wiphy: 0,
+                iftype: T_STA,
+                freq_mhz: 5180,
+                mac: [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc],
+            });
+            if self.has_wonder {
+                let mut w = Caps { have_wiphy: true, wiphy: 1, name: "wonder".into(), ..Default::default() };
+                for s in 1..=5 {
+                    w.commands.push(VendorCmd { oui: OUI_GOOGLE, subcmd: s });
+                }
+                r.wiphys.push(w);
+                if self.busy {
+                    r.ifaces.push(Iface {
+                        name: "wondertap0".into(),
+                        ifindex: 51,
+                        wiphy: 0,
+                        iftype: T_MON,
+                        freq_mhz: 5745,
+                        mac: [0; 6],
+                    });
+                }
+                if self.monitor_created {
+                    r.ifaces.push(Iface {
+                        name: WONDER_IFNAME.into(),
+                        ifindex: 52,
+                        wiphy: 1,
+                        iftype: T_MON,
+                        freq_mhz: 0,
+                        mac: [0; 6],
+                    });
+                }
+            }
+            Ok(r)
+        }
+
+        fn country(&mut self, _wiphy: u32) -> Result<String, i32> {
+            self.calls.push("country".into());
+            Ok(self.country.clone())
+        }
+
+        fn new_monitor(&mut self, _wiphy: u32, name: &str) -> Result<u32, i32> {
+            self.calls.push(format!("new_monitor:{name}"));
+            self.monitor_created = true;
+            Ok(52)
+        }
+
+        fn del_iface(&mut self, ifindex: u32) -> Result<(), i32> {
+            self.calls.push(format!("del_iface:{ifindex}"));
+            self.monitor_created = false;
+            Ok(())
+        }
+
+        fn set_up(&mut self, name: &str, up: bool) -> Result<(), i32> {
+            self.calls.push(format!("set_up:{name}:{up}"));
+            self.monitor_up = up;
+            Ok(())
+        }
+
+        fn vendor(&mut self, _ifindex: u32, subcmd: u32, data: &[u8]) -> Result<Vec<u8>, i32> {
+            self.calls.push(format!("vendor:{subcmd}"));
+            if subcmd == 1 && data.len() >= 8 {
+                let freq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                self.freq_history.push(freq);
+            }
+            if subcmd == 5 {
+                let mut reply = vec![0x0a, 0x00, 0x01, 0x00];
+                reply.extend_from_slice(&self.vdev_mac);
+                reply.extend_from_slice(&[0, 0]);
+                return Ok(reply);
+            }
+            Ok(Vec::new())
+        }
+
+        fn open_frames(&mut self, ifindex: u32) -> Result<i32, i32> {
+            self.calls.push(format!("open_frames:{ifindex}"));
+            self.frames_open = true;
+            Ok(99)
+        }
+
+        fn receive(&mut self, _handle: i32, buffer: &mut [u8], _wait_ms: u32) -> Result<usize, i32> {
+            let Some(pkt) = self.rx_queue.pop_front() else {
+                return Ok(0);
+            };
+            let n = pkt.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+
+        fn send_frame(&mut self, _handle: i32, frame: &[u8]) -> Result<(), i32> {
+            self.calls.push("send_frame".into());
+            self.tx_frames.push(frame.to_vec());
+            Ok(())
+        }
+
+        fn close_frames(&mut self, handle: i32) {
+            self.calls.push(format!("close_frames:{handle}"));
+            self.frames_open = false;
+        }
+
+        fn link(&mut self, _ifname: &str) -> Result<Link, i32> {
+            Ok(Link::default())
+        }
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+        fn pause_ms(&mut self, _ms: u32) {}
+    }
+
+    fn make_radiotap_awdl(tsf: u64, freq: u16, rssi: i8, bad_fcs: bool, src: [u8; 6], data: bool) -> Vec<u8> {
+        // Radiotap present: TSFT(0) | FLAGS(1) | CHANNEL(3) | DBM_ANTSIGNAL(5) = 0x2b
+        // Layout: 8B hdr + 8B TSFT (@8) + 1B flags (@16) + 1B pad + 4B channel (@18) + 1B rssi (@22) + 1B pad = 24B
+        let mut f = vec![0u8; 24];
+        f[2] = 24;
+        f[4..8].copy_from_slice(&0x0000_002bu32.to_le_bytes());
+        f[8..16].copy_from_slice(&tsf.to_le_bytes());
+        f[16] = if bad_fcs { 0x40 } else { 0x00 };
+        f[18..20].copy_from_slice(&freq.to_le_bytes());
+        f[22] = rssi as u8;
+        if data {
+            let mut mpdu = vec![0u8; 32];
+            mpdu[0] = 0x08; // Data
+            mpdu[10..16].copy_from_slice(&src);
+            mpdu[16..22].copy_from_slice(&AWDL_BSSID);
+            f.extend_from_slice(&mpdu);
+        } else {
+            let mut mpdu = vec![0u8; 40];
+            mpdu[0] = 0xd0; // Action
+            mpdu[4..10].copy_from_slice(&[0xff; 6]);
+            mpdu[10..16].copy_from_slice(&src);
+            mpdu[16..22].copy_from_slice(&AWDL_BSSID);
+            mpdu[24] = 127; // vendor specific
+            mpdu[25..28].copy_from_slice(&[0x00, 0x17, 0xf2]);
+            mpdu[28] = 8; // AWDL
+            mpdu[29] = 0x10;
+            mpdu[30] = 0; // PSF
+            f.extend_from_slice(&mpdu);
+        }
+        f
+    }
+
+    #[test]
+    fn probe_reports_unavailable_without_wonder() {
+        let mut s = AwdlSession::new(MockWonder::default(), "wlan0", [2; 6]);
+        let caps = s.probe();
+        assert_eq!(caps.capable, 0);
+        assert_eq!(caps.channels_mask, 0);
+    }
+
+    #[test]
+    fn busy_wonder_refuses_cleanly() {
+        let mut mock = MockWonder::with_wonder();
+        mock.busy = true;
+        let mut s = AwdlSession::new(mock, "wlan0", [2; 6]);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        assert_eq!(st.running, 0);
+        assert_eq!(st.error, -libc::EBUSY);
+        assert!(!s.is_running());
+    }
+
+    #[test]
+    fn full_lifecycle_tx_rx_channel_and_teardown() {
+        let guest_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut s = AwdlSession::new(MockWonder::with_wonder(), "wlan0", guest_mac);
+
+        let caps = s.probe();
+        assert_eq!(caps.capable, 1);
+        assert_eq!(caps.channels_mask, OW_AWDL_CH_6 | OW_AWDL_CH_44 | OW_AWDL_CH_149);
+        assert_eq!(caps.max_frame as usize, OW_AWDL_MAX_FRAME);
+
+        // Enable Wonder on ch 149 (5745 MHz)
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, ..Default::default() });
+        assert_eq!(st.running, 1);
+        assert_eq!(st.error, 0);
+        assert_eq!(st.freq_mhz, 5745);
+        assert_eq!(st.mac, [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        assert!(s.is_running());
+
+        // Queue RX frames: bad FCS (drop), self-echo (drop), peer PSF (keep), peer Data (keep)
+        let peer_mac = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(100, 5745, -45, true, peer_mac, false));
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(200, 5745, -30, false, st.mac, false));
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(300, 5745, -52, false, peer_mac, false));
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(400, 5220, -48, false, peer_mac, true));
+
+        let mut buf = [0u8; 2048];
+        assert!(s.recv_once(0, &mut buf).unwrap().is_none()); // bad FCS dropped
+        assert!(s.recv_once(0, &mut buf).unwrap().is_none()); // self-echo dropped
+
+        let psf_frame = s.recv_once(0, &mut buf).unwrap().expect("PSF forwarded");
+        let (msg_type, payload) = parse_guest_control(&psf_frame).expect("control frame");
+        assert_eq!(msg_type, OW_AWDL_RX);
+        let rx_hdr = OwAwdlRx::parse(&payload[..OwAwdlRx::SIZE]).unwrap();
+        assert_eq!(rx_hdr.tsf_us, 300);
+        assert_eq!(rx_hdr.freq_mhz, 5745);
+        assert_eq!(rx_hdr.rssi_dbm, -52);
+        assert_eq!(rx_hdr.flags, OW_AWDL_RX_HAS_TSF | OW_AWDL_RX_HAS_RSSI);
+        assert_eq!(payload.len(), OwAwdlRx::SIZE + 40);
+
+        let data_frame = s.recv_once(0, &mut buf).unwrap().expect("Data forwarded");
+        let (_, payload) = parse_guest_control(&data_frame).unwrap();
+        let rx_hdr = OwAwdlRx::parse(&payload[..OwAwdlRx::SIZE]).unwrap();
+        assert_eq!(rx_hdr.tsf_us, 400);
+        assert_eq!(rx_hdr.freq_mhz, 5220);
+        assert_eq!(rx_hdr.flags, OW_AWDL_RX_HAS_TSF | OW_AWDL_RX_HAS_RSSI | OW_AWDL_RX_DATA);
+        assert_eq!(payload.len(), OwAwdlRx::SIZE + 32);
+
+        // TX on channel 44 (5220 MHz) retunes Wonder first and wraps in 8-byte radiotap header
+        let mpdu = [0xd0u8; 40];
+        s.tx(&OwAwdlTx { freq_mhz: 5220, flags: 1, stay_us: 16384 }, &mpdu).unwrap();
+        assert_eq!(s.active_freq(), 5220);
+        assert_eq!(s.ops().freq_history, vec![5745, 5220]);
+        assert_eq!(s.ops().tx_frames.len(), 1);
+        assert_eq!(&s.ops().tx_frames[0][..8], &[0, 0, 8, 0, 0, 0, 0, 0]);
+        assert_eq!(&s.ops().tx_frames[0][8..], &mpdu);
+
+        // Channel switch to ch 6 (2437 MHz)
+        s.set_channel(2437).unwrap();
+        assert_eq!(s.active_freq(), 2437);
+        assert_eq!(s.ops().freq_history, vec![5745, 5220, 2437]);
+        assert_eq!(s.set_channel(5180), Err(-libc::EINVAL)); // non-AWDL channel refused
+
+        // Clean teardown closes AF_PACKET, brings wondermon0 down, deletes wondermon0
+        let off = s.disable();
+        assert_eq!(off.running, 0);
+        assert!(!s.is_running());
+        assert!(!s.ops().frames_open);
+        assert!(!s.ops().monitor_up);
+        assert!(!s.ops().monitor_created);
+    }
+}

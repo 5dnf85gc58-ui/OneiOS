@@ -342,6 +342,10 @@ impl WonderOps for FakeNl {
     fn close_frames(&mut self, _handle: i32) {
         self.call("close");
     }
+    fn send_frame(&mut self, _handle: i32, _frame: &[u8]) -> Result<(), i32> {
+        self.call("send");
+        Ok(())
+    }
     fn link(&mut self, ifname: &str) -> Result<Link, i32> {
         self.call("link");
         if ifname != "wlan0" {
