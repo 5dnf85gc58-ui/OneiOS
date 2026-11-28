@@ -237,11 +237,14 @@ lane_runtime() {
       cached_build "metal-${METAL_RT:-default}-24A446" "$(plugin_key "${METAL_TARGETS[0]}" "$METAL_RT" "${metal_in[@]}")" "$g" \
         env METAL_RUNTIME="$METAL_RT" METAL_OUT="$g" userland/metal/build.sh
       cached_build camera "$(plugin_key camera userland/camera "${tools[@]}")" "$g/camera" userland/camera/build.sh "$g/camera"
+      . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
+      "$ONEIOS_TOOL" ios addon "$g/NativeAdrenoMetal.gpuaddon" --metal "$g/NativeAdrenoMetal.bundle" --camera "$g/camera/H9ISP.mediacapture"
       for target in "${METAL_TARGETS[@]:1}"; do
         t=$g-${target#* }
         cached_build "metal-${METAL_RT:-default}-${target#* }" "$(plugin_key "$target" "$METAL_RT" "${metal_in[@]}")" "$t" \
           env METAL_RUNTIME="$METAL_RT" ONEIOS_METAL_TARGET="$target" METAL_OUT="$t" userland/metal/build.sh
         rm -rf "$t/camera"; cp -R "$g/camera" "$t/camera"
+        "$ONEIOS_TOOL" ios addon "$t/NativeAdrenoMetal.gpuaddon" --metal "$t/NativeAdrenoMetal.bundle" --camera "$t/camera/H9ISP.mediacapture"
         more_metal="$more_metal $t"
       done
       guest=(METAL_DIR="$g" CAMERA_DIR="$g/camera" REQUIRE_METAL=1 METAL_BOOT_ADDON=1) ;;

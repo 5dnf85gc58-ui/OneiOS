@@ -149,11 +149,11 @@ uint16_t socialMaskFromHost(uint32_t hostMask)
 {
     uint16_t m = 0;
     if (hostMask & OW_AWDL_CH_6)
-        m |= SWITCH_AWDL_SOCIAL_CH6;
+        m |= 0x1u;
     if (hostMask & OW_AWDL_CH_44)
-        m |= SWITCH_AWDL_SOCIAL_CH44;
+        m |= 0x2u;
     if (hostMask & OW_AWDL_CH_149)
-        m |= SWITCH_AWDL_SOCIAL_CH149;
+        m |= 0x4u;
     return m;
 }
 
@@ -912,7 +912,7 @@ public:
     {
         if (type != 0)
             return kIOReturnBadArgument;
-        const bool entitled = IOTaskHasEntitlement(task, SWITCH_A80211_AWDL_CLIENT_ENTITLEMENT);
+        const bool entitled = IOTaskHasEntitlement(task, ONEIOS_A80211_AWDL_CLIENT_ENTITLEMENT);
         const bool admin = IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
         if (!entitled && !admin)
             return kIOReturnNotPrivileged;
@@ -952,9 +952,9 @@ void publishService()
     s->setProperty("IOInterfaceName", gName);
     s->setProperty("BSD Name", gName);
     s->setProperty("IOInterfaceNamePrefix", "awdl");
-    s->setProperty("IO80211InterfaceRole", SWITCH_A80211_AWDL_ROLE);
-    s->setProperty("IO80211VirtualInterfaceRole", SWITCH_A80211_AWDL_VIRTUAL_ROLE);
-    s->setProperty("NativeSandboxGrantProcess", SWITCH_A80211_AWDL_CLIENT_PROCESS);
+    s->setProperty("IO80211InterfaceRole", ONEIOS_A80211_AWDL_ROLE);
+    s->setProperty("IO80211VirtualInterfaceRole", ONEIOS_A80211_AWDL_VIRTUAL_ROLE);
+    s->setProperty("NativeSandboxGrantProcess", ONEIOS_A80211_AWDL_CLIENT_PROCESS);
     if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(gUnit), 32)) {
         s->setProperty("IOInterfaceUnit", n);
         n->release();
