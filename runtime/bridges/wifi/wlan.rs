@@ -110,6 +110,10 @@ const PACKET_MR_ALLMULTI: u16 = 2;
 const VNET_HDR: usize = 10; // struct virtio_net_hdr
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = frames::GSO_UDP_L4; // Linux 6.2 and later write it (UDP GRO, the driver's own)
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+/// The frames for iOS not handed on that get a line of their own (what the receive path gave), the first of a session.
+const DROPS_SAID: u32 = 8;
 const SIOCETHTOOL: u32 = 0x8946;
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
@@ -533,6 +537,7 @@ struct Wlan {
     joined_scan_flags: AtomicUsize, // the index in JOINED_SCAN_FLAGS of the flags the driver took last
     dhcp_said: AtomicU32,           // iOS's DHCP messages logged since the last join (the first of them)
     dhcp_others: AtomicU32,         // other stations' DHCP messages seen since the last join (the first is logged)
+    drops_said: AtomicU32,          // frames for iOS not handed on that had a line (the first DROPS_SAID)
     awdl: Option<AwdlBridge>,       // Wonder 1.5 AirDrop/AWDL bridge (opened lazily on OW_AWDL_ENABLE)
 }
 
@@ -852,26 +857,60 @@ impl Wlan {
         }
         self.say_dhcp(frame, false);
         // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
-        let coalesced = gso_type != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
-        let mss = if gso_type != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+        let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+        let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
         let (mut taken, mut bytes, mut full) = (0u64, 0u64, 0u64);
-        let n = frames::segment(frame, mss, coalesced, |f| {
+        let mut take = |f: &[u8]| {
             if self.deliver(f) {
                 taken += 1;
                 bytes += f.len() as u64;
             } else {
                 full += 1;
             }
-        });
+        };
+        // A UDP flow the receive path aggregated (UDP_L4: a kernel of 6.2 or later, UDP GRO or the Wi-Fi driver's own
+        // flow aggregation) goes as its datagrams. One UI's 6.1 kernel never hands one up (the EINVAL above).
+        let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
+        let n = if udp {
+            frames::segment_udp(frame, gso_size, &mut take)
+        } else {
+            let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+            frames::segment(frame, mss, coalesced, &mut take)
+        };
         let t = &self.traffic;
         if n == 0 {
-            Traffic::add(&t.rx_too_long, 1);
+            self.dropped(frame, flags, gso_type, gso_size);
         } else if n > 1 {
             Traffic::add(&t.rx_cut, 1);
+            if udp {
+                Traffic::add(&t.rx_udp_cut, 1);
+            }
         }
         Traffic::add(&t.rx_frames, taken);
         Traffic::add(&t.rx_bytes, bytes);
         Traffic::add(&t.rx_ring_full, full);
+    }
+
+    /// A frame for iOS that could not be handed on: counted by kind (frames::RxDrop, the `wifi: 60 s:` line), and the
+    /// first DROPS_SAID of the session each with a line of what the receive path gave (the take17 session of
+    /// YumikoHayamato/OneiOS dropped 15 % of the frames for iOS and no line said which they were).
+    fn dropped(&self, frame: &[u8], flags: u8, gso_type: u8, gso_size: u16) {
+        let kind = frames::drop_kind(frame, gso_type & !VIRTIO_NET_HDR_GSO_ECN);
+        Traffic::add(&self.traffic.rx_drops[kind as usize], 1);
+        let said = self.drops_said.fetch_add(1, Ordering::Relaxed);
+        if said >= DROPS_SAID {
+            self.drops_said.store(DROPS_SAID, Ordering::Relaxed); // no wrap
+            return;
+        }
+        br_info!(
+            "wifi: a frame for iOS not handed on ({} of the first {DROPS_SAID}): {} bytes, {} (ethertype {:04x}, \
+             protocol {}), gso type {gso_type} size {gso_size}, flags {flags:#x}",
+            said + 1,
+            frame.len(),
+            kind.name(),
+            frames::ethertype(frame),
+            frames::ip_protocol(frame)
+        );
     }
 
     /// One packet (the virtio_net_hdr and the frame) on the AF_PACKET socket, never waiting. Errors are positive
@@ -1357,6 +1396,7 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
             joined_scan_flags: AtomicUsize::new(0),
             dhcp_said: AtomicU32::new(0),
             dhcp_others: AtomicU32::new(0),
+            drops_said: AtomicU32::new(0),
             awdl,
         }
     });
@@ -1423,15 +1463,16 @@ fn close_session(s: Session) {
     }
     let t = w.traffic.read();
     br_info!(
-        "wifi: closed ({} frames to the guest ({} bytes), {} from it ({} bytes), {} cut from coalesced frames; dropped: {} with the guest's ring full, {} too long, {} receive errors; {} of the guest's refused, {} sends failed; {} waited for the send buffer: {} sent, {} dropped after the wait, {} dropped with the waiting list full)",
+        "wifi: closed ({} frames to the guest ({} bytes), {} from it ({} bytes), {} cut from coalesced frames ({} of them UDP); dropped: {} with the guest's ring full, {} receive errors, not handed on: {}; {} of the guest's refused, {} sends failed; {} waited for the send buffer: {} sent, {} dropped after the wait, {} dropped with the waiting list full)",
         t.rx_frames,
         t.rx_bytes,
         t.tx_frames,
         t.tx_bytes,
         t.rx_cut,
+        t.rx_udp_cut,
         t.rx_ring_full,
-        t.rx_too_long,
         t.rx_errors,
+        frames::RxDrop::ALL.iter().map(|k| format!("{} {}", t.rx_drops[*k as usize], k.name())).collect::<Vec<_>>().join(", "),
         t.tx_refused,
         t.tx_failed,
         t.tx_waited,
@@ -1685,7 +1726,8 @@ mod tests {
             ("PACKET_VNET_HDR", PACKET_VNET_HDR.into()), ("PACKET_IGNORE_OUTGOING", PACKET_IGNORE_OUTGOING.into()),
             ("PACKET_MR_ALLMULTI", v(PACKET_MR_ALLMULTI)), ("ETH_P_ALL", v(ETH_P_ALL)),
             ("sizeof(struct virtio_net_hdr)", VNET_HDR as i64), ("VIRTIO_NET_HDR_F_NEEDS_CSUM", c(VIRTIO_NET_HDR_F_NEEDS_CSUM)),
-            ("VIRTIO_NET_HDR_GSO_NONE", c(VIRTIO_NET_HDR_GSO_NONE)), ("SIOCETHTOOL", SIOCETHTOOL as i64),
+            ("VIRTIO_NET_HDR_GSO_NONE", c(VIRTIO_NET_HDR_GSO_NONE)),
+            ("VIRTIO_NET_HDR_GSO_UDP_L4", c(VIRTIO_NET_HDR_GSO_UDP_L4)), ("VIRTIO_NET_HDR_GSO_ECN", c(VIRTIO_NET_HDR_GSO_ECN)), ("SIOCETHTOOL", SIOCETHTOOL as i64),
             ("SIOCGIFFLAGS", SIOCGIFFLAGS as i64), ("SIOCSIFFLAGS", SIOCSIFFLAGS as i64), ("ETHTOOL_GGRO", ETHTOOL_GGRO.into()),
             ("ETHTOOL_SGRO", ETHTOOL_SGRO.into()), ("sizeof(struct ifreq)", 40), ("sizeof(struct packet_mreq)", 16),
         ];
