@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build, check and publish a OneiOS release from this machine, without waiting for GitHub Actions: the runtime
 # package, the phone's oneios-tool and the OneOS APK, the same files and checks as .github/workflows/release.yml.
-#   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
+#   scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal]
 #            [--metal-amd-dir DIR | --no-metal-amd]
 #   scripts/bg.sh release scripts/release/release.sh 0.1.14     (it takes 10-20 minutes: run it in tmux)
 # VERSION is N.N.N or N.N.N-suffix; the release is the tag vVERSION, made at HEAD (which must be on origin/main).
@@ -24,15 +24,16 @@
 #   apk      app/ as it is checked out (its commit must be on the fork's origin/oneios): the guest app, then
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
-#   tests    .github/scripts/check-tracked-files.sh and the host tests CI runs (each in its own temporary folder).
+#   tests    .github/scripts/check-tracked-files.sh, .github/scripts/check-invariants.sh and the host tests CI runs (each in its own temporary folder).
 # Then every .sha256 is checked, the notes are written and the release is published: a draft with every asset first,
 # then made public, which creates the tag. The tag's own CI run builds and tests again, and its release job leaves a
 # release that exists alone (the plan job's "published from a machine" check), so nothing is uploaded twice.
 # --build-only builds and checks, and publishes nothing. --runtime-only and --apk-only are CI's "runtime only" and
-# "apk only" (an APK-only release is not marked latest). --skip-tests leaves out the tests lane. --metal-rt builds the
-# Metal plug-in on metal2vulkan-rt (METAL_RUNTIME=rt, userland/metal/rt) instead of the default 624bab3 one: v0.1.36 was
-# made so, and its backboardd aborted at every boot (issue #81: rt refuses a blend into BGR10_XR); since 2026-11-27 the rt
-# bridge holds those formats in ones rt blends (userland/metal/rt/README.md, "Issue #81").
+# "apk only" (an APK-only release is not marked latest). --skip-tests leaves out the tests lane. By default the Metal
+# plug-in is built on metal2vulkan-rt (METAL_RUNTIME=rt, userland/metal/rt; release default since v0.1.38, with real
+# XR10/YCbCr conversion in rt 0011/0012); --metal-rt is accepted as an explicit no-op. --metal-legacy selects the old
+# 624bab3 fallback; publishing a legacy 624bab3 release (via --metal-legacy or a 624bab3 --metal-dir) is refused unless
+# ONEIOS_ALLOW_LEGACY_METAL=1 is set explicitly so a release cannot silently downgrade from metal2vulkan-rt.
 # --metal-dir DIR takes a Metal plug-in built before (userland/metal/build.sh's output folder, with camera/ holding
 # H9ISP.mediacapture when the capture plug-in goes too) instead of building one; --metal-more-dir DIR (with
 # --metal-dir, repeatable) adds another iOS build's (ONEIOS_METAL_TARGET="iPhone18,2 24B156" userland/metal/build.sh); --no-metal makes a runtime without
@@ -56,7 +57,7 @@ FORK_REPO=akshaynexus/OneOS
 KEYSTORE=$ROOT/secrets/oneios-debug.keystore
 die() { echo "release: $*" >&2; exit 1; }
 
-VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 METAL=build METAL_RT= METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
+VERSION= PUBLISH=1 RUNTIME=1 APK=1 TESTS=1 METAL=build METAL_RT=rt METAL_FROM= METAL_MORE_FROM= METAL_AMD=build METAL_AMD_FROM=
 # The iOS builds the Metal plug-in is built for: the default first (lib/guest/), then each other (lib/guest/<build>/;
 # userland/metal/hooks/<device>-<build>.json).
 METAL_TARGETS=("iPhone18,2 24A446" "iPhone18,2 24B156")
@@ -69,6 +70,7 @@ for a in "$@"; do
   --metal-dir) want_dir=1 ;;
   --metal-more-dir) want_dir=2 ;;
   --metal-rt) METAL_RT=rt ;;
+  --metal-legacy) METAL_RT= ;;
   --no-metal) METAL=none ;;
   --metal-amd-dir) want_amd=1 ;;
   --no-metal-amd) METAL_AMD=none ;;
@@ -100,8 +102,33 @@ if [ "$METAL" = dir ]; then
   [ -f "$METAL_FROM/NativeAdrenoMetal.bundle/NativeAdrenoMetal" ] || die "--metal-dir $METAL_FROM holds no NativeAdrenoMetal.bundle"
 fi
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]] \
-  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
+  || die "usage: scripts/release/release.sh VERSION [--build-only] [--runtime-only | --apk-only] [--skip-tests] [--metal-rt | --metal-legacy] [--metal-dir DIR [--metal-more-dir DIR]... | --no-metal] [--metal-amd-dir DIR | --no-metal-amd]"
 [ "$RUNTIME$APK" != 00 ] || die "--runtime-only and --apk-only together build nothing"
+# Refuse silent downgrades from metal2vulkan-rt back to legacy 624bab3 (default since v0.1.38; v0.1.37 downgraded by mistake).
+METAL_RUNTIME_KIND=none
+if [ "$RUNTIME" = 1 ]; then
+  case $METAL in
+    build) METAL_RUNTIME_KIND=${METAL_RT:-624bab3} ;;
+    dir)
+      if [ -f "$METAL_FROM/NativeAdrenoMetal.runtime" ]; then
+        METAL_RUNTIME_KIND=$(tr -d '[:space:]' < "$METAL_FROM/NativeAdrenoMetal.runtime")
+      else
+        METAL_RUNTIME_KIND=unknown
+      fi
+      for a in $METAL_MORE_FROM; do
+        if [ -f "$a/NativeAdrenoMetal.runtime" ] && [ "$(tr -d '[:space:]' < "$a/NativeAdrenoMetal.runtime")" = 624bab3 ]; then
+          METAL_RUNTIME_KIND=624bab3
+        fi
+      done ;;
+    none) METAL_RUNTIME_KIND=none ;;
+  esac
+  if [ "$METAL_RUNTIME_KIND" = 624bab3 ]; then
+    if [ "$PUBLISH" = 1 ] && [ "${ONEIOS_ALLOW_LEGACY_METAL:-0}" != 1 ]; then
+      die "refusing to publish legacy 624bab3 Metal plug-in without explicit owner approval (ONEIOS_ALLOW_LEGACY_METAL=1): metal2vulkan-rt is the release default since v0.1.38"
+    fi
+    echo "release: WARNING: packaging legacy 624bab3 Metal plug-in (metal2vulkan-rt is the release default)" >&2
+  fi
+fi
 TAG=v$VERSION
 
 # --- What is released: HEAD of main as origin has it, the fork's commit as its origin has it.
@@ -283,7 +310,12 @@ lane_runtime() {
       || { echo "runtime.json names no Metal plug-in"; return 1; }
     "$ONEIOS_TOOL" json get "$d/runtime.json" metal.cdhashes >> "$OUT/metal.txt"
     "$ONEIOS_TOOL" json get --default none "$d/runtime.json" camera.cdhash >> "$OUT/metal.txt"
-    echo "runtime: Metal plug-in for $(head -n 1 "$OUT/metal.txt"), capture plug-in $(tail -n 1 "$OUT/metal.txt")"
+    case $METAL_RUNTIME_KIND in
+      rt) echo "metal2vulkan-rt" ;;
+      624bab3) echo "624bab3 (legacy)" ;;
+      *) echo "$METAL_RUNTIME_KIND" ;;
+    esac >> "$OUT/metal.txt"
+    echo "runtime: Metal plug-in ($(sed -n 4p "$OUT/metal.txt")) for $(head -n 1 "$OUT/metal.txt"), capture plug-in $(sed -n 3p "$OUT/metal.txt")"
   fi
   if [ "$METAL_AMD" != none ]; then
     . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
@@ -323,6 +355,7 @@ lane_apk() {
 
 lane_tests() {
   .github/scripts/check-tracked-files.sh
+  .github/scripts/check-invariants.sh
   git ls-files -z '*.sh' | xargs -0 -n1 bash -n
   if command -v shellcheck > /dev/null; then
     # shellcheck disable=SC2046
@@ -385,7 +418,7 @@ cd "$ROOT"
     echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$REPO/blob/$SHA/docs/releases.md)."
     echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
     if [ -s "$OUT/metal.txt" ]; then
-      echo "- **Metal plug-in** in the runtime (\`lib/guest/\`, built from source; its licences and sources in \`lib/guest/NOTICE\`): NativeAdrenoMetal for \`$(sed -n 1p "$OUT/metal.txt")\`, CDHashes \`$(sed -n 2p "$OUT/metal.txt")\`; the capture plug-in \`$(sed -n 3p "$OUT/metal.txt")\`. An image made on the phone with this runtime (Make iOS image) has them in its Data seed and their CDHashes in its owner trust list, so iOS composites on the GPU."
+      echo "- **Metal plug-in** in the runtime (\`lib/guest/\`, built from source on \`$(sed -n 4p "$OUT/metal.txt")\`; its licences and sources in \`lib/guest/NOTICE\`): NativeAdrenoMetal for \`$(sed -n 1p "$OUT/metal.txt")\`, CDHashes \`$(sed -n 2p "$OUT/metal.txt")\`; the capture plug-in \`$(sed -n 3p "$OUT/metal.txt")\`. An image made on the phone with this runtime (Make iOS image) has them in its Data seed and their CDHashes in its owner trust list, so iOS composites on the GPU."
     else
       echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made on the phone with it composites on the CPU."
     fi

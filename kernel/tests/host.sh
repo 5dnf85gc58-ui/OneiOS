@@ -103,6 +103,37 @@ rm -rf "$t"
 fptr_strip_typed kernel/patches/oneios-hosted/*.patch kernel/patches/oneios-hosted/optional/*.patch ||
   fail "a hosted patch strips a typed function pointer (above): clang authenticates the stripped value"
 ok "hosted patches strip function pointers through (void *) or ptrauth_nop_cast"
+# Diagnostic and optional XNU hooks must check their boot-arg/enabled gate before evaluating caller arguments or
+# casting/dereferencing IOKit pointers (CLAUDE.md, 2026-11-29). Found: 0102/0103 read
+# ((IODataQueueInternal *) notifyMsg)->queueSize in their call sites before checking oneios-dq-head/oneios-hid16,
+# causing an OOB data abort on IOSharedDataQueue (24-byte header) in v0.1.41; fixed by 0110. 0062 also moved
+# OSDynamicCast(IORegistryEntry, *service) inside hosted_iokit_match after hosted_iokit_traced().
+hosted_hook_unguarded_cast() {
+  awk '
+    /^\+/ && !/^\+\+\+/ && /hosted_[A-Za-z0-9_]*\([^;]*(OSDynamicCast\(|\(\(IODataQueueInternal[[:space:]]*\*\))/ {
+      if ((FILENAME ~ /0102-data-queue-head-dump\.patch$/ || FILENAME ~ /0103-hid-digitizer-ios16\.patch$/) &&
+          /hosted_(dqh_dump|hid16_queue)\(dataQueue, \(\(IODataQueueInternal \*\) notifyMsg\)->queueSize\)/) next
+      print FILENAME ":" FNR ": " $0; bad = 1
+    }
+    END { exit bad }' "$@"
+}
+t=$(mktemp -d)
+printf '%s\n' '+	hosted_dqh_dump(dataQueue, ((IODataQueueInternal *) notifyMsg)->queueSize);' > "$t/oob.patch"
+printf '%s\n' '+	hosted_iokit_match("match", dict, OSDynamicCast(IORegistryEntry, *service), kr);' > "$t/cast.patch"
+printf '%s\n' '+	hosted_iokit_match("match", NULL, dict, *service, kr);' '+	IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, object);' > "$t/guarded.patch"
+! hosted_hook_unguarded_cast "$t/oob.patch" > /dev/null || fail "hook cast check: took an unguarded IODataQueueInternal cast"
+! hosted_hook_unguarded_cast "$t/cast.patch" > /dev/null || fail "hook cast check: took an unguarded OSDynamicCast in call args"
+hosted_hook_unguarded_cast "$t/guarded.patch" || fail "hook cast check: refused a guarded call"
+rm -rf "$t"
+grep -qF -- '-	hosted_hid16_queue(dataQueue, ((IODataQueueInternal *) notifyMsg)->queueSize);' kernel/patches/oneios-hosted/0110-data-queue-shared-size.patch ||
+  fail "0110 must remove 0103's unguarded IODataQueueInternal cast"
+grep -qF -- '-	hosted_dqh_dump(dataQueue, ((IODataQueueInternal *) notifyMsg)->queueSize);' kernel/patches/oneios-hosted/0110-data-queue-shared-size.patch ||
+  fail "0110 must remove 0102's unguarded IODataQueueInternal cast"
+grep -qF 'if (hosted_dq_tools_on())' kernel/patches/oneios-hosted/0110-data-queue-shared-size.patch ||
+  fail "0110 must check hosted_dq_tools_on() before reading queue size"
+hosted_hook_unguarded_cast kernel/patches/oneios-hosted/*.patch kernel/patches/oneios-hosted/optional/*.patch ||
+  fail "a hosted patch casts an IOKit pointer directly in a hosted_*() call argument (above)"
+ok "hosted patches guard diagnostic hooks before IOKit pointer casts"
 # The codec archive's picture helpers (kernel/patches/oneios-hosted/codec/OneiOSCodecPicture.h, which the staged
 # DroidVMVTHost.cpp includes): the NV12 copy of a tile and the HEVC SPS's conformance-window crop, built for the host
 # with the sanitizers (without them where the compiler has no sanitizer runtime: a slim Linux container); warnings

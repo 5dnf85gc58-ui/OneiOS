@@ -239,7 +239,9 @@ guest plug-ins.
   job. It does not publish a release or feed the runtime job.
 - **runtime**: what `ci.yml` and the old `release.yml` did, on every build. `app/` must be an empty submodule
   folder (this job never checks the fork out); no firmware and no Python in git (`check-tracked-files.sh`: a
-  tracked `*.py`, or an executable with a python shebang, fails it since 2026-11-21); `bash -n`, `shellcheck -S error`; NDK 28.2.13676358, Rust and
+  tracked `*.py`, or an executable with a python shebang, fails it since 2026-11-21); key runtime, kernel, Metal, and
+  release invariants (`.github/scripts/check-invariants.sh`); `bash -n`, `shellcheck -S error` (including
+  `scripts/release/*.sh`); NDK 28.2.13676358, Rust and
   **oneios-tool** (`.github/scripts/setup-build.sh`: a current stable Rust with `rustfmt` and `clippy`, the targets
   `aarch64-linux-android` (the runtime and oneios-tool for the phone) and `aarch64-unknown-none` (the task stub and
   the test kernel), `qemu-user` (the test kernel's boots), `cargo build --release --manifest-path
@@ -671,7 +673,7 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   (its target and CDHashes go into the notes);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
   the APK's signer is that key;
-- **tests**: `check-tracked-files.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
+- **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
 When all three pass, it checks every `.sha256` and writes the same notes as CI. It then creates the release as a
 draft with every asset and makes it public, which creates the tag at HEAD. The tag's CI run sees the release
@@ -694,6 +696,10 @@ Options:
 - `--runtime-only` and `--apk-only` are CI's "runtime only" and "apk only"; an APK-only release is not marked
   latest.
 - `--skip-tests` leaves out the tests lane.
+- By default the runtime lane builds the Metal plug-in on `metal2vulkan-rt` (`METAL_RUNTIME=rt`, the release default
+  since v0.1.38; `--metal-rt` is accepted as an explicit no-op). `--metal-legacy` builds the legacy `624bab3` fallback
+  instead. Release notes explicitly name which Metal bridge runtime (`metal2vulkan-rt` or `624bab3 (legacy)`) was
+  packaged.
 - `--metal-dir DIR` packs a Metal plug-in built before (`userland/metal/build.sh`'s output folder; `DIR/camera/` with
   `H9ISP.mediacapture` packs the capture plug-in too) instead of building one; `--metal-more-dir DIR` (with `--metal-dir`,
   repeatable) adds another iOS build's (`lib/guest/<build>/`); without `--metal-dir` the runtime lane builds every target
@@ -714,7 +720,10 @@ Options:
 The script refuses:
 - uncommitted changes to tracked files, in OneiOS or in `app/`;
 - a HEAD that is not on `origin/main`, or an `app/` commit that is not on the fork's `origin/oneios`;
-- a tag or release that already exists.
+- a tag or release that already exists;
+- publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
+  is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
+  `metal2vulkan-rt`, as happened in v0.1.37).
 
 Notes on the build:
 - Unlike CI, the APK is built from the commit checked out in `app/`, not from the head of `oneios`. `git -C app

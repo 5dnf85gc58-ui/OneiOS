@@ -1042,8 +1042,10 @@ no transport opened). For the processes of the boot argument `oneios-iokit=NAME[
 
 A request is logged when first made, when its answer changes, and at its 16th, 64th, 256th, ... asking (a polling loop
 shows with its count), at most 800 lines a boot. The property wrappers rename the original routines
-(`hosted_impl_...`) and call them; nothing else changes. Built in `HOSTED_OUT=fixbt` on 2026-11-13 (see
-`docs/hardware.md` 4 for what it showed on the PC); not run on the phone.
+(`hosted_impl_...`) and call them; nothing else changes. On 2026-11-29 `hosted_iokit_match` was tightened so
+`OSDynamicCast(IORegistryEntry, ...)` and `"notify %s"` formatting run only after `hosted_iokit_traced()` confirms
+`oneios-iokit=` is active for the caller (no unguarded IOKit cast or formatting in the call site). Built in
+`HOSTED_OUT=fixbt` on 2026-11-13 (see `docs/hardware.md` 4 for what it showed on the PC); not run on the phone.
 
 ## 0066-free-page-runs.patch (hang, 2026-11-13)
 

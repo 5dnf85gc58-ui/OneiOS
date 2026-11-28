@@ -4,8 +4,10 @@ The owner's decision of 2026-11-23: "We need to refactor our patches on top of t
 from metal2vulkan `624bab3` (2026-10-29) to the newest `development` of
 [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan), where the runtime was rewritten as
 `metal2vulkan-runtime` 0.2 ("rt": one path for every device, no vendor identity, no environment gate). Our work is
-carried as a new, smaller patch set on top. The old add-on (624bab3, `userland/metal/build.sh`) stays the default and
-the fallback until a phone boot of the new one passes (docs/switches.md, the add-on row).
+carried as a new, smaller patch set on top. Since v0.1.38 `rt` is the release default (`scripts/release/release.sh`
+builds `METAL_RUNTIME=rt` by default and refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`);
+the old add-on (624bab3, standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset) stays as the fallback
+(docs/switches.md, the add-on row).
 
 Pin of this port: `development` **89fb42079** (2026-11-27; bumped 2026-11-28 from `6462199fa`, +494 upstream commits: unattached trailing color attachments, lock-free arena block take, host-confirmed event values, Managed texture `synchronizeResource:`, float/half function-constant predicates, barrier-cause metrics, undefined-layout copy-in).
 
@@ -304,8 +306,9 @@ once, then kept in the plug-in's cache directory): not measured on the phone. On
 of QuartzCore and two CoreImage libraries took 0.11 + 0.05 + 0.14 s through Turnip's compiler (noop shim); the phone's
 cores are slower and the real clients make many more variants than one per function.
 
-**6, the fallback.** Both add-ons are kept: the 624bab3 one (`METAL_RUNTIME` unset, the default) and the rt one; the
-Mac stages either with `oneios-tool phone addon FILE` (docs/switches.md, "The Metal add-on").
+**6, the fallback.** Both add-ons are kept: the rt one (release default since v0.1.38 in `scripts/release/release.sh`)
+and the 624bab3 fallback (`--metal-legacy`, or standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset); the Mac
+stages either with `oneios-tool phone addon FILE` (docs/switches.md, "The Metal add-on").
 
 ## Milestone 3: the bridge on rt (tested on the laptop; in the rt add-on since milestone 5)
 
@@ -450,8 +453,9 @@ a `BGRA10_XR` GPU texture's `replaceRegion` and `getBytes` return the same Apple
 bridge's unit tests. **Not booted on a phone.** What proves it there: `supportsExtendedXR10Formats` true for the poster
 extensions, no `extended-range texture over a buffer` refusals in `ioslog`, the `b3a8` surfaces made (no `RGB10A8_2P_XR10
 ... not made` line), and page transitions and the lock screen with no garbage. Left: a blit between an XR texture and a
-buffer copies the `RGBA16Float` rt holds, not Apple's bytes (no caller seen); a view of an XR texture over a buffer
-takes CPU bytes as `RGBA16Float`.
+buffer copies the `RGBA16Float` rt holds, not Apple's bytes (no caller seen). Views of an XR texture over a buffer
+propagate `xr_over` and update `encoding.srgb` (`19713f13`), and two-plane `RGB10A8_2P_XR10` CPU `replaceRegion`/`getBytes`
+refuse cleanly.
 
 ## Issue #86: the same abort on v0.1.38, from the image's old plug-in (2026-11-28)
 

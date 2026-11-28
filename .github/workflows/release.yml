@@ -118,11 +118,13 @@ jobs:
           [ -z "$(ls -A app 2>/dev/null)" ] || { echo "::error::app/ has files: the runtime job must not check out the fork"; exit 1; }
       - name: No firmware, no large binaries and no Python in git
         run: .github/scripts/check-tracked-files.sh
+      - name: Key runtime, kernel, Metal and release invariants
+        run: .github/scripts/check-invariants.sh
       - name: Script syntax
         run: |
           set -euo pipefail
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n
-          shellcheck -S error $(git ls-files 'kernel/*.sh' 'runtime/*.sh' '.github/*.sh')
+          shellcheck -S error $(git ls-files 'kernel/*.sh' 'runtime/*.sh' '.github/*.sh' 'scripts/release/*.sh')
       - name: NDK 28.2.13676358, the Rust target and oneios-tool
         run: .github/scripts/setup-build.sh
       - name: Sources the runtime links (Droid-VM's virglrenderer for drm2kgsl, the 3D GPU)
