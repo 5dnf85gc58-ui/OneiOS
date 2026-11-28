@@ -306,7 +306,8 @@ the old route; xnuhost runs them only with `wifi=tap`.
    mDNS are groups Linux has not joined on wlan0; the membership ends with the socket). EAPOL (0x888e) is not
    passed either way: it is the supplicant's. GRO is turned off on wlan0
    for the session (`ETHTOOL_SGRO`); a coalesced TCP frame that still arrives (its `virtio_net_hdr` says GSO or
-   "needs checksum") is cut back into MTU-sized segments with fresh IPv4/TCP checksums. The Linux side keeps quiet
+   "needs checksum") is cut back into MTU-sized segments with fresh IPv4/TCP checksums, and a coalesced UDP frame
+   (GSO type UDP_L4, a 6.2+ kernel only) into its datagrams (section "Coalesced UDP" below). The Linux side keeps quiet
    on wlan0: its IPv4 addresses are removed (`ip -4 addr flush dev wlan0`) and `disable_ipv6` is 1. `ip_forward`
    stays as it is (0 on the phone: a frame for iOS's address is dropped by Linux, not forwarded or answered), and
    with no address on wlan0 Linux answers no ARP request for iOS. netd, which keeps running, is not asked for
@@ -426,7 +427,7 @@ networks on 24A446, so its join details are the ones used) and iOSPlus10's 20H39
 
 | File | What |
 |---|---|
-| `frames.rs` | which frames cross (above), and the cut of a coalesced TCP frame |
+| `frames.rs` | which frames cross (above), the cut of a coalesced TCP frame and of a coalesced UDP (UDP_L4) frame into datagrams, what a dropped frame was (`RxDrop`) |
 | `traffic.rs` | the counts of frames and bytes each way, the drops and why, the waits for the send buffer, and the `wifi: 60 s:` line (section "After the join") |
 | `uplink.rs` | the guest's frames that find the AF_PACKET socket's send buffer full: they wait in order for `POLLOUT`, 20 ms at most (section "The uplink's full send buffer") |
 | `station.rs` | the station the guest's driver talks to: its messages become calls on a radio back end, the radio's reports become messages; while joined, a scan soon after the last one is answered from its networks |
@@ -554,7 +555,8 @@ Changed (runtime and the Wi-Fi archive of the hosted kernel):
    `wifi: 60 s: to iOS 1200 frames (1.5 MiB, 3 cut from coalesced), from iOS 400 frames (39.1 KiB); dropped to iOS: 2
    the guest's ring full; from iOS: none; ring full and waited 9 (longest wait that got a buffer 1500 us); 2 scans
    while joined (scan flags 0x1)`. The drops to iOS: `the guest's ring full` (the wait below ran out), `too long`
-   (longer than the link and not TCP), `receive errors` (with `last errno N`); from iOS: `refused` (not a frame the
+   (longer than the link and not TCP; since 2026-11-29 split by kind, section "Coalesced UDP" below), `receive
+   errors` (with `last errno N`); from iOS: `refused` (not a frame the
    radio may send), `send failed` (with the errno: `ENOBUFS`/`EAGAIN` is wlan0's queue full). The stop's `wifi:
    closed (...)` line has the same totals with bytes. Since the 19:40 session an `EAGAIN` waits instead and the line
    counts the waits (section "The uplink's full send buffer" below).
@@ -607,7 +609,8 @@ joined, got its lease, posted `RSSI_CHANGED` at the join and on each change (`si
   session (`0 cut from coalesced` in every line), so these are UDP frames that the driver itself joined [I:
   Qualcomm's FISA, the driver's own UDP aggregation, which ethtool's GRO switch does not turn off; iOS's QUIC]. Not
   fixed: the frame is gone before the bridge sees it, and AF_PACKET on 6.1 cannot say a UDP frame's segment size.
-  They are counted, and few (13 in 4 minutes).
+  They are counted, and few (13 in 4 minutes). A kernel of 6.2 or later describes such a frame (UDP_L4) and the
+  bridge cuts it into datagrams since 2026-11-29 (section "Coalesced UDP" below); not One UI 6.1.
 - **Scans while joined**: `wifi: scans while joined: flags 0x0`: this phone's driver takes neither low-priority
   flag, so each of wifid's scans (about every 35 s while joined) takes the radio off the network's channel for about
   5 s.
@@ -656,6 +659,42 @@ networks, ...)` with most of them answered. Not tested on the phone: whether 2 M
 long a wait for `POLLOUT` takes on it (the line's longest wait says), and whether wifid accepts an answer this quick
 while joined (the guest's driver already answers within 8 s of a scan from its own copy, `reused` in its line).
 
+### Coalesced UDP (UDP_L4) cut into datagrams, the drops to iOS by kind (2026-11-29)
+
+Ported from YumikoHayamato/OneiOS `01a98305` (take18, `wifi/frames.c` `br_wifi_segment_udp`, `br_wifi_drop_kind`;
+their take17 session lost 15 % of the frames for iOS: QUIC aggregated past the link's size, which QUIC answers by
+sending slower). For other phones and kernels: on a kernel of 6.2 or later, `virtio_net_hdr_from_skb` describes a
+coalesced UDP frame (GSO type `VIRTIO_NET_HDR_GSO_UDP_L4`, 5: UDP GRO, or a Wi-Fi driver's own flow aggregation such
+as Qualcomm's), and the frame reaches the bridge, up to 64 KiB. **No change on the S24 Ultra**: One UI's 6.1 kernel
+cannot describe such a frame and `recv` gives `EINVAL` before the bridge sees it (the `receive errors` above), so
+the new path never runs there; no default changed.
+
+1. **`frames::segment_udp`** (`wifi/frames.rs`): a UDP_L4 frame (the ECN bit masked) is cut into datagrams of
+   `gso_size` payload bytes, the last one the rest, IPv4 or IPv6: each one's UDP length and checksum over the
+   pseudo-header made again (a sum of 0 is sent as `0xffff`), its IP length (IPv4: total length, the identifier
+   counted on from the first one's, the header checksum; IPv6: the payload length). Always cut, also when the whole
+   fits the link: two datagrams handed on as one are one bad datagram. A datagram cannot be made smaller, so a
+   datagram that does not fit the link, a frame that is not UDP, an IPv4 fragment, a bad IHL, or IPv6 with extension
+   headers is dropped (one datagram under a `gso_size` past the link's still fits and goes). TCP GSO is cut by
+   `frames::segment` as before.
+2. **The drops to iOS by kind** (`frames::RxDrop`, `wifi/traffic.rs`): the `wifi: 60 s:` line's `too long` is now
+   split into `UDP aggregated not cut` (UDP_L4 that `segment_udp` refused), `other aggregated not cut` (another GSO
+   type, or a TCP one that could not be parsed), `too long UDP`, `too long IP`, `too long not IP`; the cut count says
+   `N cut from coalesced, M of them UDP` when any UDP frame was cut. The stop's `wifi: closed (...)` line has the
+   totals (`N cut from coalesced frames (M of them UDP); dropped: ..., not handed on: 0 UDP aggregated not cut, ...`).
+3. **The first 8 frames for iOS not handed on** in a session each get a line (for example `wifi: a frame for iOS not handed on
+   (1 of the first 8): 3742 bytes, UDP aggregated not cut (ethertype 0800, protocol 17), gso type 5 size 1480, flags
+   0x1`). A lasting line, 8 at most.
+
+Host tests (`cargo test -p onebridges`): `wifi::frames` `udp_l4_segments_ipv4` (3700 bytes at 1252: 1252, 1252 and
+the short 1196; lengths, identifiers, checksums, payload order, ports; two datagrams that fit the link together
+stay two; an exact multiple; the identifier wrapping), `udp_l4_segments_ipv6`, `udp_l4_checksum_zero_is_sent_as_ffff`
+(IPv4 and IPv6), `udp_l4_malformed_and_oversized` (a datagram past the link, size 0, headers only, cut short, TCP,
+an IPv4 fragment, an IPv6 extension header, a bad IHL; one datagram under a large `gso_size`; the drop kinds, a
+VLAN tag), `tcp_gso_unchanged`; `wifi::traffic` `drops_by_kind_and_udp_cut`; `wifi::wlan`
+`numbers_match_the_c_headers` checks `VIRTIO_NET_HDR_GSO_UDP_L4` and `VIRTIO_NET_HDR_GSO_ECN` against
+`linux/virtio_net.h`. Not booted: the S24 Ultra never takes this path; a phone on a 6.2+ kernel (a fork's) shows
+it with `M of them UDP` in its `wifi: 60 s:` lines and few `UDP aggregated not cut`.
 ### en0 late: two minutes before iOS turns Wi-Fi on (fix-wifi-late, 2026-11-13)
 
 On the phone (boot of 2026-11-12 23:45, main ea06d46, kernel.kc through 0058, the Data store kept) xnuhost had wlan0
@@ -1207,6 +1246,21 @@ join enabled requested by "..." enabled 1`). The Settings switch off and on, or 
   hwservicemanager (WHY), no android.hardware.bluetooth.IBluetoothHci/default from servicemanager (WHY)`.
   `bluetooth=hidl` (no probe) always opens the HIDL HAL: on an A56 use the default `bluetooth=auto`. Host-tested
   (`test_hidl_binder`'s AIDL scenarios, below); not run on an A56.
+- AIDL takeover of a HAL that still holds Android's client (same file, 2026-11-29; ported from SuperManzDev/OneiOS
+  `63272210`, `bt/hci_hidl.c`; AIDL only: the S24 Ultra's HIDL 1.1 path is not changed). The AIDL HAL serves one
+  HCI client; at the switch Android's Bluetooth process is gone (zygote stopped) before the HAL may have handled its
+  binder death, and then answers our `initialize` with `initializationComplete(ALREADY_INITIALIZED)` (Status 1).
+  Two parts: (1) every open calls `close()` first (idempotent in the stable AIDL HAL), with the `SYST` header, then
+  `VNDR` when the HAL refuses that token; the header it took is the one `initialize` and every later call use (a
+  close that fails otherwise is logged, `bluetooth: AIDL ownership: close before initialize failed: WHY (initialising
+  anyway)`, and the open goes on; `initialize`'s own `SYST`-then-`VNDR` try stays for that case). Line: `bluetooth:
+  AIDL ownership: any previous client's session closed (token header SYST)`. (2) An `ALREADY_INITIALIZED` that was
+  waited for is answered first (the HAL waits for that reply), then one more `close` and open are queued for the
+  caller thread: `bluetooth: HAL still had the previous AIDL client (status 1, ALREADY_INITIALIZED): closing it and
+  initialising once more`. One retry per open of the guest's: a second `ALREADY_INITIALIZED` fails the controller
+  (`bluetooth: HAL initialisation failed (status 1)`), never a loop; bluetoothd's next open gets its one retry
+  again. Host-tested (`test_hidl_binder`'s AIDL `Stale` and `Busy` scenarios, and `bt::hci_hidl`
+  `already_initialized_retried_once`); not run on an AIDL phone.
 - `devices/bridge_dev.rs`: an `OB_HCI_OPEN` while the controller is failed (the HAL died or never finished) closes it and
   opens it again, so a new bluetoothd client starts over.
 - `hidl_parcel.rs` (on `hal/hidl.rs`, `hal/binder.rs`): the parcels (interface token, `hidl_string`, `hidl_vec<uint8_t>` as scatter-gather buffer
@@ -1560,8 +1614,11 @@ PowerState|restarting"`) which of the two it was.
   `hal::aidl`): the probe line, initialize with our callback object, its descriptor and version asked from the HAL's
   own thread, initializationComplete, Reset and Read BD_ADDR answered through hciEventReceived before they return,
   ACL (8 bytes and 5000, past the 4 KiB parcel), ISO and SCO echoed, close; a HAL that refuses the `SYST` header
-  (the `VNDR` retry); neither HAL (the line naming both, the HIDL error returned); an AIDL HAL that dies (the state
-  turns failed). The parcels' bytes against libbinder's layout: `bt::aidl_parcel`'s unit tests. SELinux on
+  (the `VNDR` retry, since 2026-11-29 found by the close before initialize); neither HAL (the line naming both, the
+  HIDL error returned); an AIDL HAL that dies (the state turns failed). Since 2026-11-29: the close before every
+  initialize, in the order of the HAL's calls; a HAL whose first initialize answers `ALREADY_INITIALIZED` (`Stale`:
+  close, open again, on, Reset answered, no error line); one that always does (`Busy`: one retry, then failed; two
+  opens of the guest's make exactly four initializes, never more). The parcels' bytes against libbinder's layout: `bt::aidl_parcel`'s unit tests. SELinux on
   `/dev/binder` (the HAL calling back into our domain) is [U] as for HIDL; the A56 fork's session found the HAL, so
   the lookup is allowed there [F]. On an A56, `bridgectl bt` prints `HAL AIDL (android.hardware.bluetooth.IBluetoothHci/default) registered`
   and must print the same two Command Complete events.
