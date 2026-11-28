@@ -313,6 +313,31 @@ pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
 /// - NBLibrary answers newFunctionWithName:constantValues:pipelineLibrary:error: (and its completionHandler: form):
 ///   CMImaging's -[FigMetalContext computePipelineStateFor:constants:additionalPipelineOptions:reflection:] asks it,
 ///   and the unknown selector's nil was `Fig assert: "function" ... function is nil` (FigMetalContext.m:565).
+/// NativeMetal b0d6a07's choice of the encode thread's scheduling: round-robin at a fixed priority (54) in the render
+/// server, or in any process with /private/var/ngpu/debug/encode-priority.
+const ENCODE_PRIORITY_UPSTREAM: &str = concat!(
+    "static bool encodePriorityWanted() {\n",
+    " if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n",
+    " return access(\"/private/var/ngpu/debug/encode-priority\",F_OK)==0 || isRenderServer();\n",
+    "}\n"
+);
+
+/// Ours: the fixed priority only where the file asks for it. v0.1.49 (iOS's log): "thread
+/// native-metal-encode [B5E] in process backboardd [63] triggered fail-safe by spinning for at least 1000000us at fixed
+/// priority" (policy 2, SCHED_RR, priority 54): a long batch (a shader compile, a heavy frame) at a fixed priority above
+/// every app thread ran 1 s without a block, and XNU demoted it. At QOS_CLASS_USER_INTERACTIVE (SCHED_OTHER, decayed
+/// and shared) a long batch takes its share and no fail-safe fires.
+const ENCODE_PRIORITY_ONEIOS: &str = concat!(
+    "// OneiOS (oneios-tool ios metal-stage-edit): not the render server by default. backboardd's encode thread at SCHED_RR 54\n",
+    "// ran a long batch (a shader compile, a heavy frame) past 1 s without blocking and XNU's fixed-priority fail-safe fired\n",
+    "// (v0.1.49: \"native-metal-encode ... in process backboardd ... spinning for at least 1000000us at fixed priority\"). The\n",
+    "// user-interactive QoS everywhere; /private/var/ngpu/debug/encode-priority still asks the fixed priority (its number).\n",
+    "static bool encodePriorityWanted() {\n",
+    " if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n",
+    " return access(\"/private/var/ngpu/debug/encode-priority\",F_OK)==0;\n",
+    "}\n"
+);
+
 fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
     vec![
         (
@@ -437,13 +462,27 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             concat!(
                 "- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}\n",
                 "- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}\n",
-                "- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {(void)s;(void)a;(void)b;if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"memoryBarrier\"]);}\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): a barrier on the render targets alone (textureBarrier, or a scope of\n",
+                "// MTLBarrierScopeRenderTargets only: 1 << 2, the enum is not in iOS's SDK) is the rt bridge's texture barrier (attachment\n",
+                "// writes before later reads in the pass), not the full memory barrier; weak, and the full one where the bridge has none\n",
+                "// (the 624bab3 bridge and an rt bridge before it). An empty scope is no barrier. A scope with buffers or textures, and\n",
+                "// memoryBarrierWithResources: (its resources may be buffers or textures), stay the full memory barrier.\n",
+                "extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));\n",
+                "static bool (*nbRenderTargetBarrier())(NmbEncoder *) {return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;}\n",
+                "- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {(void)a;(void)b;if(!s)return;",
+                "if((s&~(MTLBarrierScope)4)==0){bool (*f)(NmbEncoder *)=nbRenderTargetBarrier();if(f)ENCODE([self check:f(self.handle) what:\"memoryBarrier(renderTargets)\"]);return;}",
+                "if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"memoryBarrier\"]);}\n",
                 "- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {(void)r;(void)n;(void)a;(void)b;if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"memoryBarrierWithResources\"]);}\n",
-                "- (void)textureBarrier {if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"textureBarrier\"]);}\n",
+                "- (void)textureBarrier {bool (*f)(NmbEncoder *)=nbRenderTargetBarrier();if(f)ENCODE([self check:f(self.handle) what:\"textureBarrier\"]);}\n",
                 "@end\n"
             )
             .into(),
-            "NBRenderEncoder forwards memoryBarrierWithScope:, memoryBarrierWithResources:count:, and textureBarrier to rt",
+            "NBRenderEncoder forwards memoryBarrierWithScope:, memoryBarrierWithResources:count:, and textureBarrier to rt (render targets alone: nmb_encoder_texture_barrier, weak, else the full barrier)",
+        ),
+        (
+            ENCODE_PRIORITY_UPSTREAM,
+            ENCODE_PRIORITY_ONEIOS.into(),
+            "the encode thread keeps the user-interactive QoS in the render server too (fixed priority only with /private/var/ngpu/debug/encode-priority): backboardd's at SCHED_RR 54 hit XNU's 1 s fixed-priority spin fail-safe",
         ),
         (
             "  dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));\n",
@@ -1296,6 +1335,59 @@ mod tests {
         // any other folder name is the Adreno plug-in, as before
         assert_eq!(addon_bundle_name(Path::new("out/userland-rt/NativeAdrenoMetal.bundle")), "NativeAdrenoMetal");
         assert_eq!(addon_bundle_name(Path::new("x/OneiOSRadeonMetalX.bundle")), "NativeAdrenoMetal");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The render encoder's barriers: render targets alone go to nmb_encoder_texture_barrier (weak, the full barrier where
+    /// the bridge has none), an empty scope to none, any other scope and the resource form to the full one; the encode
+    /// thread's fixed priority only with the debug file.
+    fn check_barrier_and_priority(text: &str) {
+        assert_eq!(text.matches("extern \"C\" bool nmb_encoder_texture_barrier(NmbEncoder *) __attribute__((weak));").count(), 1);
+        assert!(text.contains("return nmb_encoder_texture_barrier?nmb_encoder_texture_barrier:nmb_encoder_memory_barrier;"));
+        // the texture barrier is declared after the memory barrier it falls back to
+        assert!(text.find("extern \"C\" bool nmb_encoder_memory_barrier(").unwrap() < text.find("extern \"C\" bool nmb_encoder_texture_barrier(").unwrap());
+        assert!(text.contains("- (void)textureBarrier {bool (*f)(NmbEncoder *)=nbRenderTargetBarrier();if(f)ENCODE([self check:f(self.handle) what:\"textureBarrier\"]);}"));
+        let scope = text.lines().find(|l| l.starts_with("- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:")).unwrap();
+        let (empty, rt, full) = (scope.find("if(!s)return;").unwrap(), scope.find("if((s&~(MTLBarrierScope)4)==0){").unwrap(), scope.find("nmb_encoder_memory_barrier(self.handle)").unwrap());
+        assert!(empty < rt && rt < full, "{scope}");
+        assert!(scope[rt..full].contains("nbRenderTargetBarrier()") && scope[rt..full].contains("return;}"), "{scope}");
+        let resources = text.lines().find(|l| l.contains("memoryBarrierWithResources:") && l.contains("afterStages:")).unwrap();
+        assert!(resources.contains("nmb_encoder_memory_barrier(self.handle)") && !resources.contains("texture_barrier"));
+        // the compute encoder's stay the full barrier
+        assert!(text.contains("- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE("));
+        assert!(!text.contains("|| isRenderServer();"));
+        assert!(text.contains(" return access(\"/private/var/ngpu/debug/encode-priority\",F_OK)==0;\n}\n"));
+        assert!(text.contains(" if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n"));
+    }
+
+    #[test]
+    fn render_target_barriers_and_encode_priority() {
+        let dir = std::env::temp_dir().join(format!("oneios-ios-barrier-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let edits = frontend_camera_edits();
+        let stand_in: String = edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
+        std::fs::write(dir.join("d/F.mm"), &stand_in).unwrap();
+        edit(&dir, "d/F.mm", &edits).unwrap();
+        check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every frontend edit against the pinned NativeMetal's NativeBridgeMetalFrontend.mm (when external/ has it), as
+    /// stage_edit makes them: the supportsFamily: block out, then each anchor found exactly once, in order.
+    #[test]
+    fn the_frontend_edits_fit_the_pinned_frontend() {
+        let upstream = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeBridgeMetalFrontend.mm");
+        let Ok(text) = std::fs::read_to_string(&upstream) else {
+            eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
+            return;
+        };
+        let (begin, end) = ("static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);\n", "static void installAnswers(Class cls) {\n");
+        let (b, e) = (text.find(begin).unwrap(), text.find(end).unwrap());
+        let dir = std::env::temp_dir().join(format!("oneios-ios-frontend-pin-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/F.mm"), format!("{}{}", &text[..b], &text[e..])).unwrap();
+        edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
+        check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

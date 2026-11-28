@@ -155,6 +155,16 @@ pub fn open(loader: &str, cache: Option<&str>) -> Result<NmbDevice, String> {
             options.extensions.push(rt::DeviceExtension::new(c"VK_KHR_global_priority"));
             options.extensions.push(rt::DeviceExtension::new(c"VK_EXT_global_priority"));
         }
+        // rt 0019: the pool's footprint of this process, set before its first device (a later set is refused and changes
+        // nothing): METAL2VULKAN_BLOCK_MIB the unit (1..=64 MiB, default 16), METAL2VULKAN_FREE_RESERVE_MS how long the
+        // idle reserves, the last empty texture block and the staging region are kept (default 0: for the device's life,
+        // made ahead of need). A small client (iconservicesagent, jetsam-killed at 24.6 MB in v0.1.49 holding two idle
+        // 16 MiB reserves) takes a small unit and gives its memory back.
+        let var = |name: &str| std::env::var(name).ok();
+        rt::Footprint::set(rt::Footprint::parse(
+            var("METAL2VULKAN_BLOCK_MIB").as_deref(),
+            var("METAL2VULKAN_FREE_RESERVE_MS").as_deref(),
+        ));
         // A driver may refuse the priority (VK_ERROR_NOT_PERMITTED_KHR: ANV without CAP_SYS_NICE): the device is made
         // at the default one then, as Vulkan asks of an application.
         let device = match rt::Device::new(&physical, options.clone()) {
@@ -769,8 +779,9 @@ pub extern "C" fn m2v_pool_report(_out: *mut u8, _size: usize) -> usize {
 }
 
 /// The GPU memory row's census (userland/metal/CommandPoolRow.inc, the GM and RP lines), in its 16 words, from rt's gauges:
-/// [0] 16 MiB units holding a block, [1] the bytes of rt's allocations, [2] the bytes placed in them (blocks and textures),
-/// [3] idle allocations (counted as units of 16 MiB), [4] their bytes, [5] 0, [6] textures' allocations of their own,
+/// [0] units (16 MiB, or METAL2VULKAN_BLOCK_MIB: rt 0019) holding a block, [1] the bytes of rt's allocations, [2] the bytes placed
+/// in them (blocks and textures),
+/// [3] idle allocations (counted as units of the unit), [4] their bytes, [5] 0, [6] textures' allocations of their own,
 /// [7], [8] 0 (rt keeps no spare image blocks: an idle allocation goes after 250 ms), [9] imports, [10] their bytes, [11] 0,
 /// [12] render encoders ended, [13] their render passes begun (one each and one per split), [14] splits, [15] splits at a
 /// memory barrier (rt 0008). Returns 16 once a device is open, else 0.
@@ -793,7 +804,7 @@ pub unsafe extern "C" fn m2v_memory_census(out: *mut u64, count: usize) -> usize
             g.private_units,
             g.shared_allocation_bytes + g.private_allocation_bytes,
             g.shared_placed_bytes + g.private_placed_bytes + g.texture_block_bytes,
-            idle.div_ceil(16 << 20),
+            idle.div_ceil(rt::MemoryClass::Private.block_len()),
             idle,
             0,
             g.texture_own_bytes,

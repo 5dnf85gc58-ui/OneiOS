@@ -401,6 +401,23 @@ pub extern "C" fn nmb_encoder_memory_barrier(encoder_: *mut NmbEncoder) -> bool 
     })
 }
 
+/// `textureBarrier` and `memoryBarrierWithScope:` of `MTLBarrierScopeRenderTargets` alone (rt 0020): on a render
+/// encoder, orders what earlier draws rendered before later reads of the attachments through textures without ending
+/// the rendering, even after draws that wrote buffers (which only the buffer or texture scope orders,
+/// [`nmb_encoder_memory_barrier`]); on a compute encoder, the memory barrier (it has no render targets to narrow to).
+/// Live v0.1.49: `backboardd` split its passes 22229 times at barriers (`RP ... barrier +22229`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_texture_barrier(encoder_: *mut NmbEncoder) -> bool {
+    guard(false, || {
+        match &mut encoder(encoder_)?.kind {
+            Kind::Compute(c) => c.memory_barrier(),
+            Kind::Render(r) => r.texture_barrier().map_err(e("texture barrier"))?,
+            Kind::Blit(_) => {}
+        }
+        Ok(true)
+    })
+}
+
 fn usage(raw_usage: u64) -> rt::ResourceUsage {
     let mut u = rt::ResourceUsage::READ;
     if raw_usage & 2 != 0 {
