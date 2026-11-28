@@ -303,11 +303,12 @@ fn policy_the_policy_does_not_contradict_itself() {
     assert!(!chosen.iter().any(|l| d.keep.contains(l)));
     assert!(!chosen.iter().any(|l| d.idle.iter().any(|(i, _)| i == l)));
     // vphone's base list of 134, less generativeexperiencesd (kept) and the four OTA jobs (replace)
-    // analyticsd (2026-11-12), navd (2026-11-22) and duetexpertd (2026-11-23) went to keep; 16 to telemetry (2026-11-23), with
+    // analyticsd (2026-11-12), navd (2026-11-22), duetexpertd (2026-11-23) and email.maild (2026-11-29) went to keep;
+    // 16 to telemetry (2026-11-23), with
     // osanalyticshelper and its second job, osanalyticshelper.agent (0094)
-    assert_eq!(d.group("base").unwrap().labels.len(), 110);
+    assert_eq!(d.group("base").unwrap().labels.len(), 109);
     assert_eq!(d.group("telemetry").unwrap().labels.len(), 18);
-    for label in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.CommCenter", "com.apple.sleepd", "com.apple.generativeexperiencesd", "com.apple.bluetoothd", "com.apple.locationd", "com.apple.navd", "com.apple.duetexpertd"] {
+    for label in ["com.apple.SpringBoard", "com.apple.backboardd", "com.apple.CommCenter", "com.apple.sleepd", "com.apple.generativeexperiencesd", "com.apple.bluetoothd", "com.apple.locationd", "com.apple.navd", "com.apple.duetexpertd", "com.apple.email.maild"] {
         assert!(d.keep.contains(label), "{label}");
     }
     // on by default: replace, hardware (aned) and the crash loops; base, extra and signin run since 2026-11-23
@@ -367,8 +368,9 @@ fn policy_the_kernels_enable_list_is_what_the_policy_runs_again() {
     for g in ["base", "extra", "signin"] {
         assert!(!d.group(g).unwrap().default, "{g} is off by default");
     }
-    // kept since the seeds that disabled them: analyticsd (0044), navd (0083), duetexpertd (0092); fairplayd.H2 left hardware
-    for label in ["com.apple.analyticsd", "com.apple.navd", "com.apple.duetexpertd", "com.apple.fairplayd.H2"] {
+    // kept since the seeds that disabled them: analyticsd (0044), navd (0083), duetexpertd and email.maild (0092); fairplayd.H2
+    // left hardware
+    for label in ["com.apple.analyticsd", "com.apple.navd", "com.apple.duetexpertd", "com.apple.email.maild", "com.apple.fairplayd.H2"] {
         want.push(label.to_string());
     }
     want.sort();

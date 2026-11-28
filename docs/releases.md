@@ -221,12 +221,14 @@ guest plug-ins.
 
 | Trigger | Builds | Releases |
 |---|---|---|
-| a pull request, a push to `main` | runtime, apk, apk-macos | nothing (the runtime package and APK are Actions artifacts) |
+| a pull request, a push to `main` | runtime, apk, apk-macos; a change of only the `app/` pointer (with `docs/` or top-level `*.md`) skips runtime | nothing (the runtime package and APK are Actions artifacts) |
 | a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all three build jobs | the runtime and the APK on the release of the tag |
 | a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | runtime and/or apk as selected; apk-macos with apk | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24A446`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: whether the run releases, the version (`0.0.0-ci` when not), what it builds. A release's version must be
+- **plan**: whether the run releases, the version (`0.0.0-ci` when not), what it builds. For a pull request or a push to
+  a branch whose only changes are the `app/` submodule pointer, `docs/` and top-level `*.md`, it sets `runtime=false`
+  (the runtime job never checks out `app/`); tags, dispatches and any other changed path keep the runtime job. A release's version must be
   `N.N.N[-suffix]` and its commit on `main`. A tag whose release exists already (published from a build machine by
   `scripts/release/release.sh`, "Releasing from a build machine" below) does not release again: its run builds and
   tests only.

@@ -301,9 +301,81 @@ fn local_files(dir: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The script root runs for `stage image`: each file replaces the staged one, and its lines in image.sha256 and
-/// image.ids are written again.
+/// The script root runs for `stage image`. With an image already staged (`image/` and `image.conf`): each file
+/// replaces the staged one, and its lines in image.sha256 and image.ids are written again (image_replace_script,
+/// unchanged). With none: the first import, through oneios_root.sh `begin/receive/finish image` (what the OneOS
+/// app's import does), each pushed copy removed once it is received. Ported from YumikoHayamato/OneiOS 1fadd759.
 pub fn image_script(dir: &str) -> Result<String> {
+    let replace = image_replace_script(dir)?;
+    // A folder of changed files only (kernel.kc and its hashes, the usual test boot) has no manifest.json: it can
+    // still replace staged files, and only the phone knows whether a set is staged, so the import's refusal is
+    // said there, not here.
+    let import = match image_import_script(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            let why: String = format!("{e:#}").chars().filter(|c| c.is_ascii_alphanumeric() || " ._:/,-".contains(*c)).collect();
+            format!("echo 'no image is staged, and this folder is not a whole image set to import: {why}'\nexit 1\n")
+        }
+    };
+    Ok(format!(
+        "cd {STAGE} || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n{replace})\nelse\n(\n{import})\nfi\n"
+    ))
+}
+
+/// The first import of an image set: every file with its size and SHA-256 (manifest.json's; the manifest's own and
+/// any file it does not list computed here), then `finish image FILES FORMAT VERSION BUILD` from the manifest
+/// (oneios_root.sh's `receive <kind> <path> <bytes> <sha256> <mode>` and `finish image <files> <format> <version>
+/// <build>`).
+pub fn image_import_script(dir: &str) -> Result<String> {
+    if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
+        bail!("no folder {dir}");
+    }
+    let raw = fs::read(format!("{dir}/manifest.json")).with_context(|| format!("{dir} has no manifest.json"))?;
+    let m: serde_json::Value = serde_json::from_slice(&raw).with_context(|| format!("{dir}/manifest.json"))?;
+    let word = |key: &str| -> Result<String> {
+        let w = match m.get(key) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => bail!("manifest.json has no \"{key}\""),
+        };
+        plain(&w, &format!("manifest.json's {key}"))?;
+        Ok(w)
+    };
+    let (format, version, build) = (word("format")?, word("version")?, word("build")?);
+    if format.is_empty() || !format.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("manifest.json's format {format:?} is not a number (oneios_root.sh finish image)");
+    }
+    let mut listed = BTreeMap::new();
+    for f in m.get("files").and_then(|f| f.as_array()).ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))? {
+        if let (Some(p), Some(s)) = (f.get("path").and_then(|p| p.as_str()), f.get("sha256").and_then(|s| s.as_str())) {
+            listed.insert(p.to_string(), s.to_ascii_lowercase());
+        }
+    }
+    let files = local_files(dir)?;
+    let mut script = format!("set -e; R=\"sh {STAGE}/bin/oneios_root.sh\"\n$R begin image\n");
+    for p in &files {
+        plain(p, "the file name")?;
+        let path = format!("{dir}/{p}");
+        let size = fs::metadata(&path).with_context(|| path.clone())?.len();
+        let sha = match listed.get(p) {
+            Some(s) => s.clone(),
+            None if p == "manifest.json" => sha256_of(&raw),
+            None => {
+                let mut f = fs::File::open(&path).with_context(|| path.clone())?;
+                let mut h = Sha256::new();
+                std::io::copy(&mut f, &mut h).with_context(|| path.clone())?;
+                oneios_common::hex(&h.finalize())
+            }
+        };
+        script += &format!("$R receive image {p} {size} {sha} 0644 < {TMP}/{p}; rm -f {TMP}/{p}\n");
+    }
+    script += &format!("$R finish image {} {format} {version} {build}\n", files.len());
+    script += &format!("cat {STAGE}/image.conf; rm -rf {TMP}\n");
+    Ok(script)
+}
+
+/// Replacing the files of a staged image set (image_script).
+fn image_replace_script(dir: &str) -> Result<String> {
     if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
         bail!("no folder {dir}");
     }
@@ -772,7 +844,7 @@ pub fn sparse_write(out: &str, gunzip: bool, expect: Option<u64>) -> Result<()> 
 
 #[cfg(test)]
 mod addon_tests {
-    use super::{cdhash_list, image_script, owner_trust_with};
+    use super::{cdhash_list, image_import_script, image_replace_script, image_script, owner_trust_with};
 
     #[test]
     fn cdhash_lines_and_the_trust_file() {
@@ -793,12 +865,58 @@ mod addon_tests {
         std::fs::create_dir_all(dir.join("overlay/userland")).unwrap();
         std::fs::write(dir.join("kernel.kc.gpuaddon"), b"NGPUADD2").unwrap();
         std::fs::write(dir.join("overlay/userland/owner-trust.json"), b"{}").unwrap();
-        let s = image_script(&dir.display().to_string()).unwrap();
+        let s = image_replace_script(&dir.display().to_string()).unwrap();
         // the sidecar: no "not staged" refusal, its lines added when missing; every other file as before
         assert!(!s.contains("not staged: $f\"; exit 1; }\ncp /data/local/tmp/oneios-stage-tmp/kernel.kc.gpuaddon"));
         assert!(s.contains("f=image/kernel.kc.gpuaddon\n"));
         assert!(s.contains("END { if (!d) print s \"  \" p }"));
         assert!(s.contains("f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_import_of_an_image_set() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("oneios-phone-import-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("overlay/userland")).unwrap();
+        std::fs::write(dir.join("kernel.kc"), b"KC").unwrap();
+        std::fs::write(dir.join("overlay/userland/extra.txt"), b"hello").unwrap();
+        let listed = "a".repeat(64);
+        let manifest = format!(
+            "{{\"format\": 3, \"version\": \"27.0.1\", \"build\": \"24A446\", \"files\": [{{\"path\": \"kernel.kc\", \"sha256\": \"{}\"}}]}}",
+            listed.to_uppercase()
+        );
+        std::fs::write(dir.join("manifest.json"), &manifest).unwrap();
+        let d = dir.display().to_string();
+        let s = image_import_script(&d).unwrap();
+        let tmp = "/data/local/tmp/oneios-stage-tmp";
+        assert!(s.starts_with("set -e; R=\"sh /data/local/tmp/oneios/bin/oneios_root.sh\"\n$R begin image\n"), "{s}");
+        // manifest.json's SHA-256 for the files it lists, the file's own for the manifest and the rest
+        assert!(s.contains(&format!("$R receive image kernel.kc 2 {listed} 0644 < {tmp}/kernel.kc; rm -f {tmp}/kernel.kc\n")), "{s}");
+        let own = |b: &[u8]| oneios_common::hex(&Sha256::digest(b));
+        assert!(s.contains(&format!("$R receive image manifest.json {} {} 0644 <", manifest.len(), own(manifest.as_bytes()))), "{s}");
+        assert!(s.contains(&format!("$R receive image overlay/userland/extra.txt 5 {} 0644 <", own(b"hello"))), "{s}");
+        assert!(s.contains("$R finish image 3 3 27.0.1 24A446\n"), "{s}");
+        assert!(s.ends_with(&format!("cat /data/local/tmp/oneios/image.conf; rm -rf {tmp}\n")), "{s}");
+        // the whole script: the replace path when a set is staged, the import when none is; the replace unchanged
+        let whole = image_script(&d).unwrap();
+        let replace = image_replace_script(&d).unwrap();
+        assert!(whole.starts_with("cd /data/local/tmp/oneios || exit 1\nif [ -d image ] && [ -f image.conf ]; then\n(\n"));
+        assert!(whole.contains(&format!("(\n{replace})\nelse\n(\n{s})\nfi\n")), "{whole}");
+        assert!(replace.contains("f=image/kernel.kc; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
+        // refusals: no manifest, a format that is not a number, a name with a space
+        std::fs::write(dir.join("manifest.json"), "{\"format\": \"x\", \"version\": \"1\", \"build\": \"b\", \"files\": []}").unwrap();
+        assert!(image_import_script(&d).is_err());
+        std::fs::write(dir.join("manifest.json"), &manifest).unwrap();
+        std::fs::write(dir.join("a b"), b"").unwrap();
+        assert!(image_import_script(&d).is_err());
+        std::fs::remove_file(dir.join("a b")).unwrap();
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        assert!(image_import_script(&d).is_err());
+        // changed files only (no manifest.json): the replace path stays, the import is refused on the phone
+        let (whole, replace) = (image_script(&d).unwrap(), image_replace_script(&d).unwrap());
+        assert!(whole.contains(&format!("(\n{replace})\nelse\n(\necho 'no image is staged, and this folder is not a whole image set to import: ")), "{whole}");
+        assert!(whole.ends_with("'\nexit 1\n)\nfi\n"), "{whole}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
