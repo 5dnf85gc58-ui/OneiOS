@@ -1699,26 +1699,39 @@ the laptop through ANV: 1000 of 1000 outputs right), Turnip as an Adreno 750 aga
 patch 0002; no `VK_EXT_device_generated_commands`, so rt refuses Metal indirect command buffers there) and a census
 of the guest's own metallibs. `METAL_RUNTIME=rt userland/metal/build.sh` builds the plug-in with the bridge rewritten on
 rt (all 184 functions of NativeMetal's C ABI plus `nmb_encoder_memory_barrier` for intra-encoder compute/render
-barriers, all 79 device queries answered, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0016
+barriers and `nmb_*_swizzle` texture creation entry points forwarding `MTLTextureDescriptor.swizzle`, all 81 device
+queries answered including `maxFramebufferStorageBits=512` and `supportsLossyCompression=false`, dynamic vertex stride
+`MTLBufferLayoutStrideDynamic` (`u64::MAX` -> `None`), atomic `Indices::sampler_ids`, 1D zero-stride `replaceRegion`/
+`getBytes`, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0017
 (including `0009` 100 ms `vkWaitSemaphores` polling while GPU work is in flight so KGSL resets surface
 `VK_ERROR_DEVICE_LOST`, `0010` porting OneiOS's large indexed constant blob fixes `0101`/`0102`, `0011` GPU compute
 conversion for two-plane YCbCr/RGB IOSurface video textures with storage descriptors and conversion flags preserved on
 views, `0012` Apple's extended-range forms over a buffer or a surface, `BGR10_XR`, `BGRA10_XR`, the two-plane
 `RGB10A8_2P_XR10` and their `_sRGB` twins, decoded from Apple's bytes into an `RGBA16Float` image and encoded back by a
 compute pass with `_sRGB` view updates, `0013` lowering `undef`/`poison` pointer operands in arena/blob/handle phis,
-`0014` identity texture swizzle fast path, `0015` dynamic `StorageTextureFormat` compute variants for imageblock-slice
-kernels such as `cameracaptured`'s `rwppCornerResponseShort`, and `0016` `Type1D`/`Type1DArray` render pass attachments;
+`0014` identity texture swizzle fast path, `0015` dynamic `StorageTextureFormat` compute variants plus admitting
+`StorageTextureNumericType` under `IdentityDomains` for `cameracaptured`'s `rwppCornerResponseShort`, `0016`
+`Type1D`/`Type1DArray` render pass attachments, and `0017` keying `OverCopy`/`Overs`/`Batch` by conversion parameters
+so parent and `_sRGB` views of a shared YCbCr/XR10 image do not alias stale pixels;
 userland/metal/rt/README.md), in `out/metal-rt`; the 624bab3
-build stays as fallback (docs/switches.md, "The Metal add-on"). Staged frontend edits (`oneios-tool ios
-metal-stage-edit`) also retain `watchIdleMemory`'s dispatch timer statically under ARC, count two-plane YCbCr surfaces
-in `backboardd` in use only from commit to completion (`ONEIOS_SURFACE_USE`), implement `__waitUntilCompletedAsync:` for
-Swift async waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureAlignmentBytes`), answer
+build stays as fallback (docs/switches.md, "The Metal add-on"). `RtSwitches.inc` also disables QuartzCore's Apple-GPU
+compression paths (`CA_DISABLE_LOSSY_TEXTURES=1`, `CA_DISABLE_COMPRESSED_CG_IMAGES=1` via both `setenv` and
+`CAGetDebugOptionEnvVariableName`/`CASetDebugOption`) and bounds `backboardd`'s freed-BO cache to `48 + 12 MiB` while
+`CommandPoolRow.inc` trims idle cached BOs every 20 s (15 s age) and fixes `GM`/`RP` reporting on `rt`. Staged frontend
+edits (`oneios-tool ios metal-stage-edit`) forward `MTLTextureDescriptor.swizzle` to the weak `nmb_*_swizzle` entry
+points, compute block-row lengths in `replaceRegion:`/`getBytes:` (fixing the 4× OOB read on 4×4 ASTC format 204
+icons), retain `watchIdleMemory`'s dispatch timer statically under ARC, count two-plane YCbCr surfaces in `backboardd`
+in use only from commit to completion (`ONEIOS_SURFACE_USE`), implement `__waitUntilCompletedAsync:` for Swift async
+waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureAlignmentBytes`), answer
 `cameracaptured`'s `NBComputeEncoder globalTraceObjectID` / `NBFunction returnType`/`arguments` / `NBTexture
-isCompressed`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than the
-dylib's per-link `LC_UUID`. `DisplayLinks.inc` also unthrottles pre-existing ProMotion animation display links made
+isCompressed`, honor `tQuietProblems` in `NBLOG`, skip `MH_MAGIC_64` Apple-GPU binary archives and `tile_*` kernels in
+`PrimeShaders.h`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than
+the dylib's per-link `LC_UUID`. `DisplayLinks.inc` also unthrottles pre-existing ProMotion animation display links made
 before the plug-in loaded (`min >= 10`, `max >= 120`, `0 < preferred < 120`). Host-tested 2026-11-28 (`rt` lib tests
-214/214, `abi_smoke` 52/52 on Intel Vulkan, `m2v-rt-check --selftest` 41/41 QuartzCore kernels, `oneios-ios` 25/25,
-real-source `metal-stage-edit`); not yet booted on the phone.
+214/214, `metal2vulkan` `lower::select` 4/4 + `identity`, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan,
+`m2v-rt-check --selftest` 41/41 QuartzCore kernels, Turnip A750 noop census, 35/35 Mesa patches applied cleanly,
+`oneios-ios` unit tests + real-source `metal-stage-edit` for `24A446`/`24B156` + `trace-metal-surfaces.patch -F 0`);
+not yet booted on the phone.
 
 Built with the toolchain of [building.md](building.md) section 9: Xcode's on macOS, the cross toolchain on Linux. The
 same command on both; every link is against this guest's own iOS 27 stubs (`out/ios27-tbd`).
@@ -1731,7 +1744,7 @@ scripts/bg.sh metal userland/metal/build.sh      # stage, turnip, plugin, finish
 
 | Piece | Source | Notes |
 |---|---|---|
-| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's `userland/metal/trace-turnip-init.patch`, `turnip-idle-bo-cache.patch`, `turnip-submit-split.patch` (Droid-VM/UniXNU fb9fb47: a kernel submission ends only where a command buffer begins) and `turnip-clear-unused-sp-xs-bases.patch` (Mesa 78fd465c, `CHIP >= A8XX`: clear unused `SP_xS_BASE` registers for gen8 forks; appended to the staged list by `ios metal-stage-edit`) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
+| `libvulkan_freedreno.dylib` | `external/mesa-droidvm` cecc0e9 (Droid-VM/mesa, `droidvm`) + the 30 patches listed in Droid-VM-UniXNU `scripts/data/adreno-compiler-inputs.json` (`patches/mesa/`: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, ...), then this project's `userland/metal/trace-turnip-init.patch`, `turnip-idle-bo-cache.patch` (with `darwin_stats_lock` teardown serialization), `turnip-submit-split.patch` (Droid-VM/UniXNU fb9fb47: a kernel submission ends only where a command buffer begins), `turnip-clear-unused-sp-xs-bases.patch` (Mesa 78fd465c, `CHIP >= A8XX`: clear unused `SP_xS_BASE` registers for gen8 forks), and `turnip-gmem-mutable-swap.patch` (GMEM swap fixup, linear `view->is_mutable`, `tu_copy_image_to_image` `dst_image` fix, `tu_attachment_unpadded`, lazy-BO GMEM preference; appended to the staged list by `ios metal-stage-edit`) | meson cross build, `-Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin`, release. Its 5633 weak flat-namespace imports are bound to the image itself (`macho-weak-self-binds.py`) |
 | `libadreno_metal_bridge.a` | `external/metal2vulkan` 624bab3 + NativeMetal `bridge/patches` 0001-0024 (without 0020) + Droid-VM-UniXNU `patches/metal2vulkan` 0011-0038 + this project's `userland/metal/trace-metal-vulkan-init.patch`, `m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` (appended to the bridge script's list by `ios metal-stage-edit`) + `userland/metal/patches/metal2vulkan/` 0101, 0102 and 0110 (staged as 9xxx and appended after those, the Adreno-generic shader-translation fixes of hakios-arm64e-dada and their switch, off without `oneios-m2v-shader-fix=1`; 0103 staged but in no list; `0104…NEEDS-REBASE` stays out, and the Mesa/nativemetal sets stay out as the wrong tree), behind `bridge/NativeMetalBridge.rs` | Rust 1.98.0, target `arm64e-apple-ios`, std built from `rust-src`, fat LTO. No `Cargo.lock` is pinned upstream: the crates are the newest that fit at build time |
 | `NativeAdrenoMetal` | `external/NativeMetal` b0d6a07 (`NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`), `external/AdrenoPM4`, the bridge | The Rust objects' callback imports go through `RustPacBoundary.c`; their indirect branches through its trampolines (`rust-pac-rewrite.py`) |
 

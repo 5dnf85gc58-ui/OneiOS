@@ -529,7 +529,10 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
             inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
                                                                                 a.offset as u32, a.buffer as u32));
             if let Some(l) = d.layouts.get(a.buffer as usize) {
-                let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                // MTLBufferLayoutStrideDynamic is NSUIntegerMax (u64::MAX): pass None so metal2vulkan lowers a dynamic
+                // stride instead of truncating to Some(u32::MAX).
+                let stride = if l.stride == u64::MAX { None } else { Some(l.stride as u32) };
+                let mut layout = VertexBufferLayoutDescriptor::new(stride);
                 layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
                 layout.step_rate = l.step_rate as u32;
                 inputs.layouts.insert(a.buffer as u32, layout);

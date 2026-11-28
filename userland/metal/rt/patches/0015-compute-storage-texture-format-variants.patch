@@ -264,3 +264,18 @@ index 0655cb1..774c276 100644
              };
              let held = (core.kernels.find(&key(&tiled))).expect("the tiled kernel");
              let ours = (core.kernels.find(&key(&observing))).expect("the observing kernel");
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index 81a055eec..b5a0919a4 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1827,7 +1827,9 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
+             | RuntimeFact::ImageViewShape { .. }
+             | RuntimeFact::TexelBufferRange { .. }
+             | RuntimeFact::HeapNumericType { .. }
+-            | RuntimeFact::StorageTextureNumericType { .. }
++            // RuntimeFact::StorageTextureNumericType is sourced at pipeline creation via
++            // LoweringInputs.storage_images (Sint default) and dispatch-time Uint variants in
++            // metal2vulkan-runtime (OneiOS patch 0015).
+             | RuntimeFact::BicubicTexels { .. }
+             | RuntimeFact::SparseTexture { .. }
+             | RuntimeFact::SrgbTexture { .. }

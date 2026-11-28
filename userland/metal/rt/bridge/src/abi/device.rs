@@ -455,6 +455,8 @@ const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
     // Filled dynamically from VkPhysicalDeviceLimits::max_compute_shared_memory_size below.
     ("maxComputeThreadgroupMemory", Some(0)),
     ("maxComputeThreadgroupMemoryAlignmentBytes", Some(16)),
+    // Adreno 750 tile/imageblock storage bits (RenderBox / CoreImage inspect this for tile-sized storage queries).
+    ("maxFramebufferStorageBits", Some(512)),
     ("maxPredicatedNestingDepth", Some(4294967295)),
     ("maxRasterizationRateLayerCount", Some(2)),
     ("maxTextureWidth2D", Some(0)),
@@ -486,6 +488,9 @@ const PRIVATE_FLAGS: &[(&str, Option<bool>)] = &[
     ("supportsFloat16BCubicFiltering", Some(false)),
     ("supportsHeapWithAddressRanges", Some(false)),
     ("supportsImageBlocks", Some(false)),
+    // Adreno 750 / Turnip does not implement Apple's lossy texture compression; reporting false keeps QuartzCore/UIKit
+    // off lossy-compressed surfaces when CADeviceIsVirtualized=0.
+    ("supportsLossyCompression", Some(false)),
     ("supportsMemoryOrderAtomics", Some(true)),
     ("supportsNativeHardwareFP16", Some(true)),
     ("supportsNonSquareTileShaders", Some(false)),
