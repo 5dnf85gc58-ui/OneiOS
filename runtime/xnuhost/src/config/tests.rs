@@ -1717,16 +1717,35 @@ fn the_switches() {
         line.contains(" display-post=serial display-present=window decoder=off decoder-codecs=vp9,av1 astc=0 "),
         "{line}"
     );
-    assert!(
-        line.contains(
-            " oneios-wifi-rssi=0 oneios-telemetry-jobs=1 oneios-pool-cut=0 oneios-pressure-big=0 oneios-disable-allowed=0 \
-             oneios-nested-exact=0 oneios-upgrade-flush=1 oneios-fill-fast-fault=0 oneios-audio-rt=0 oneios-audio-curve=0 \
-             oneios-codec-irq=0 oneios-idle-spares=0 oneios-bo-cache-idle=0 oneios-keep-room=0 oneios-dl-full=0 sheng-vsync-min=24 sheng-vsync-fixed=0 \
-             oneios-compile-s=0 oneios-snapshot-astc=1 oneios-camera-notify=0 oneios-m2v-shader-fix=0 oneios-dont-care=1 \
-             oneios-queue-priority=0 (docs/switches.md)"
-        ),
-        "{line}"
-    );
+    // Each kernel switch by its key (orumanayurpanjayat-ux/OneiOS 0f57b388): a new switch placed between two others
+    // in the summary does not break this check; their order is still checked by the "not at the default" list below.
+    for (key, value) in [
+        ("oneios-wifi-rssi", "0"),
+        ("oneios-telemetry-jobs", "1"),
+        ("oneios-pool-cut", "0"),
+        ("oneios-pressure-big", "0"),
+        ("oneios-disable-allowed", "0"),
+        ("oneios-nested-exact", "0"),
+        ("oneios-upgrade-flush", "1"),
+        ("oneios-fill-fast-fault", "0"),
+        ("oneios-audio-rt", "0"),
+        ("oneios-audio-curve", "0"),
+        ("oneios-codec-irq", "0"),
+        ("oneios-idle-spares", "0"),
+        ("oneios-bo-cache-idle", "0"),
+        ("oneios-keep-room", "0"),
+        ("oneios-dl-full", "0"),
+        ("sheng-vsync-min", "24"),
+        ("sheng-vsync-fixed", "0"),
+        ("oneios-compile-s", "0"),
+        ("oneios-snapshot-astc", "1"),
+        ("oneios-camera-notify", "0"),
+        ("oneios-m2v-shader-fix", "0"),
+        ("oneios-dont-care", "1"),
+    ] {
+        assert!(line.contains(&format!(" {key}={value} ")), "{key}={value}: {line}");
+    }
+    assert!(line.contains(" oneios-queue-priority=0 (docs/switches.md)"), "{line}");
     assert!(
         line.ends_with(
             "not at the default: stop-loop timer-coalesce uclamp-rule gpu-down gpu-kgsl-ui-rb gpu-off-level gpu-blob-entries wifi-ring-wait wifi-send-wait \

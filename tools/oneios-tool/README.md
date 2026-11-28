@@ -411,7 +411,7 @@ nothing arrives.
 block written in place into the part (`pwrite`) as it arrives, the pieces in rising order. `connections` is a key
 of `download`, `zip-get` and `fetch`: 1 to 8, default 8, and never more than the request's `jobs`. The connections
 are threads of the request (scoped: joined before its last event); a `download` has one more thread for the
-SHA-256. **A piece is a 4th of a connection's share of the file, 8 to 256 MiB** (1 GiB by 8 connections: 32 pieces
+SHA-256. **A piece is a 4th of a connection's share of the file, 8 to 256 MiB** (a lower cap with `ONEIOS_FETCH_RANGE_MIB=N`, N from 8 to 256, for a network that throttles long responses; out of that range, 256; a transfer that resumes keeps its recorded piece size) (1 GiB by 8 connections: 32 pieces
 of 32 MiB; a file under 16 MiB: one piece, one connection), and **each piece is one request on a new
 connection.** The reason is ureq 2: a connection it takes back from its pool has no read timeout any more, so a
 reused connection that goes silent would hold its thread for good and a cancel would not be seen; a new one has the
@@ -2186,7 +2186,11 @@ oneios-tool phone stage runtime DIR           # an unpacked runtime package, thr
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256
-oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow
+oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow.
+                                              #   With no image staged (no image/, image.conf) and a whole set in DIR
+                                              #   (its manifest.json): the first import, oneios_root.sh begin, receive
+                                              #   each file (manifest.json's size and SHA-256), finish image; each pushed
+                                              #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
 oneios-tool phone log --list                  # the logs by name, with sizes

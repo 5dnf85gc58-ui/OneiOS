@@ -9,7 +9,8 @@
 #          ├── apk-macos  (xcode-27)     ./gradlew test of the same checkout on a Mac (core:root's script tests)
 #          └──────────────── release     needs runtime and apk; a tag v* or a dispatch only
 #
-# Triggers: a pull request or a push to main builds both and releases nothing. A tag vN.N.N[-suffix] on main builds
+# Triggers: a pull request or a push to main builds both and releases nothing (one that changes only the app/ pointer,
+# with docs/ or top-level *.md, skips the runtime job: plan). A tag vN.N.N[-suffix] on main builds
 # both and releases both. A dispatch (Actions, "build and release", Run workflow) on main takes a version and
 # "both", "runtime only" or "apk only".
 # The runtime job never checks out app/: the fork's tree cannot reach the package. Nothing of Apple's, Samsung's,
@@ -81,6 +82,39 @@ jobs:
           if [ "$release" = true ] && [ "$EVENT" = push ] && gh release view "$REF_NAME" --repo "$REPO" > /dev/null 2>&1; then
             echo "release $REF_NAME exists already (published from a machine): this run builds and tests only"
             release=false
+          fi
+          # The runtime job never checks out app/: a pull request or a push to a branch (never a tag, never a
+          # dispatch) that changes only the app/ submodule pointer, with docs/ or top-level *.md beside it, cannot
+          # change the runtime package, so its runtime job is skipped and the APK jobs still run
+          # (orumanayurpanjayat-ux/OneiOS 538c1174). Any other path, or commits git cannot compare, keep the runtime job.
+          if [ "$release" = false ] && { [ "$EVENT" = pull_request ] || { [ "$EVENT" = push ] && [[ $REF != refs/tags/* ]]; }; }; then
+            base= head= range=..
+            if [ "$EVENT" = pull_request ]; then
+              base=$(jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH")
+              head=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH")
+              range=...
+            else
+              base=$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")
+              head=$GITHUB_SHA
+            fi
+            if [[ $base =~ ^[0-9a-f]{40}$ && $head =~ ^[0-9a-f]{40}$ && $base != 0000000000000000000000000000000000000000 ]] &&
+               git cat-file -e "$base^{commit}" 2>/dev/null && git cat-file -e "$head^{commit}" 2>/dev/null &&
+               changed=$(git diff --name-only --no-renames "$base$range$head" 2>/dev/null) && [ -n "$changed" ]; then
+              app_changed=false other=false
+              while IFS= read -r path; do
+                case "$path" in
+                  app) app_changed=true ;;
+                  docs/*) ;;
+                  */*) other=true ;;
+                  *.md) ;;
+                  *) other=true ;;
+                esac
+              done <<< "$changed"
+              if [ "$app_changed" = true ] && [ "$other" = false ]; then
+                runtime=false
+                echo "only the app/ submodule pointer (and docs) changed: the runtime job is skipped, the APK jobs run"
+              fi
+            fi
           fi
           echo "release=$release version=$version runtime=$runtime apk=$apk"
           { echo "release=$release"; echo "version=$version"; echo "runtime=$runtime"; echo "apk=$apk"; } >> "$GITHUB_OUTPUT"
