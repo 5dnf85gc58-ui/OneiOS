@@ -11,11 +11,13 @@
 //                                         choosing GMEM or sysmem per pass with turnip-gmem-mutable-swap.patch,
 //                                         avoiding sysmem's stale runs and garbled composited layers on Adreno 750;
 //                                         sheng-tu-debug= still overrides).
+#include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <os/log.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 namespace oneios_rt {
 
@@ -29,30 +31,63 @@ static bool bootWord(const char *args, const char *word) {
     return false;
 }
 
-// Disable QuartzCore's Apple-GPU lossy texture and CGImage compression paths across all iOS 27 builds:
-// NativeAdrenoMetalPlugin.mm writes CADeviceIsVirtualized=0, which otherwise leaves CADeviceUseCompression enabled,
-// causing QuartzCore to compress >=32x32 CGImages (app icons) and lossy textures with Apple GPU layouts that Turnip
-// cannot decode. Looking up option numbers by name via CAGetDebugOptionEnvVariableName works across 24A446 and 24B156
-// even if QuartzCore's init_debug already ran before this plug-in loaded.
-static void disableAppleCompression() {
-    setenv("CA_DISABLE_LOSSY_TEXTURES", "1", 0);
-    setenv("CA_DISABLE_COMPRESSED_CG_IMAGES", "1", 0);
+// Turn off every QuartzCore compression path that lays pixels out for Apple's GPU, which Turnip cannot decode (app icons
+// drawn as horizontal stripes, sliced or blocky). NativeAdrenoMetalPlugin.mm holds CADeviceIsVirtualized at 0, so
+// ___CADeviceUseCompression_block_invoke (iPhone18,2 24A446 cache 77BC8C63, out/ios27-cache: 0x1845406b4) answers
+// "ChipID not in its no-compression table": on, unless the CFPreferences boolean CAEnableIOSurfaceCompression (CFString
+// 0x1e90252e0, read with an exists flag) says false. The answer is taken once per process, so the preference is written
+// here, as the plug-in loads, and not only in clientDevice() later; only when it does not already read false (no cfprefsd
+// write per launch). CAEnableFramebufferCompression (CADeviceUseFramebufferCompression) matters in the render server only.
+// The debug options are a second, separate gate: CAGetDebugOptionEnvVariableName is bounds-checked (NULL above option
+// 292 in 24A446; 24B156 has 300 options, hooks/iPhone18,2-24B156.json) and CASetDebugOption stores a bool byte in
+// _ca_debug_options, so every CA_DISABLE_* option whose name says COMPRESS or LOSSY is set by name (both builds have
+// CA_DISABLE_LOSSY_TEXTURES, CA_DISABLE_COMPRESSED_CG_IMAGES and CA_DISABLE_FRAMEBUFFER_COMPRESSION), even when
+// QuartzCore's init_debug read the environment before this plug-in loaded. An option set to 0 in the environment is left
+// alone (an A/B). `names` gets the options set, without their CA_DISABLE_ prefix.
+static bool prefIsFalse(CFStringRef key) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+    const bool isFalse = value && CFGetTypeID(value) == CFBooleanGetTypeID() && !CFBooleanGetValue((CFBooleanRef)value);
+    if (value) CFRelease(value);
+    return isFalse;
+}
+static void holdPrefFalse(CFStringRef key) {
+    if (!prefIsFalse(key)) CFPreferencesSetAppValue(key, kCFBooleanFalse, kCFPreferencesCurrentApplication);
+}
+static bool compressionOption(const char *name) {
+    return !strncmp(name, "CA_DISABLE_", 11) && (strstr(name, "COMPRESS") || strstr(name, "LOSSY"));
+}
+static unsigned disableAppleCompression(bool renderServer, char *names, size_t size) {
+    names[0] = 0;
+    holdPrefFalse(CFSTR("CAEnableIOSurfaceCompression"));
+    if (renderServer) holdPrefFalse(CFSTR("CAEnableFramebufferCompression"));
+    static const char *const known[] = {"CA_DISABLE_LOSSY_TEXTURES", "CA_DISABLE_COMPRESSED_CG_IMAGES",
+                                        "CA_DISABLE_FRAMEBUFFER_COMPRESSION"};
+    for (const char *name : known) setenv(name, "1", 0);
     auto nameFn = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
     auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
-    if (!nameFn || !setOption) return;
-    unsigned found = 0;
-    for (unsigned option = 0; option < 1024 && found < 2; ++option) {
-        const char *text = nameFn(option);
-        if (!text) continue;
-        if (!strcmp(text, "CA_DISABLE_LOSSY_TEXTURES") || !strcmp(text, "CA_DISABLE_COMPRESSED_CG_IMAGES")) {
-            setOption(option, true);
-            ++found;
-        }
+    if (!nameFn || !setOption) {
+        strlcpy(names, "(no CASetDebugOption)", size);
+        return 0;
     }
+    unsigned found = 0;
+    for (unsigned option = 0; option < 1024; ++option) {
+        const char *text = nameFn(option);
+        if (!text || !compressionOption(text)) continue;
+        const char *env = getenv(text);
+        if (env && !strcmp(env, "0")) continue;
+        setenv(text, "1", 0);
+        setOption(option, true);
+        if (found++) strlcat(names, ",", size);
+        strlcat(names, text + 11, size);
+    }
+    return found;
 }
 
 __attribute__((constructor)) static void rtSwitches() {
-    disableAppleCompression();
+    const char *name = getprogname();
+    const bool renderServer = name && !strcmp(name, "backboardd");
+    char compression[160];
+    const unsigned disabled = disableAppleCompression(renderServer, compression, sizeof compression);
     char args[1024] = {};
     size_t size = sizeof(args) - 1;
     const bool haveArgs = (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0);
@@ -70,15 +105,29 @@ __attribute__((constructor)) static void rtSwitches() {
     // Bound backboardd's freed-BO cache (48 + 12 MiB instead of Turnip's 96 + 16 MiB default; clients already use
     // 16 + 8 MiB via NativeAdrenoMetalPlugin.mm) so host KGSL imported_mem (udmabuf) stays bounded during post-boot
     // bursts while keeping hot frame BOs cached. overwrite=0 so explicit overrides still win.
-    if (getprogname() && !strcmp(getprogname(), "backboardd")) {
+    if (renderServer) {
         setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
         setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
+    } else {
+        // A client's pooled GPU memory (rt 0019, client memory footprint): 4 MiB blocks instead of 16, and a freed block
+        // given back after 2 s instead of kept warm. Every block is wired guest memory, and a resident app or extension
+        // drawing a few small layers held whole 16 MiB blocks; backboardd keeps 16 MiB and the warm reserve so its frames
+        // never wait on an allocation. overwrite=0, and /private/var/ngpu/debug/block-mib (the plug-in's
+        // boundPooledBlocks(), which runs later with overwrite=0 too) still wins when the file is there.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
     }
     const char *tu = getenv("TU_DEBUG");
     const char *dc = getenv("METAL2VULKAN_DONT_CARE_STORES");
     const char *qp = getenv("METAL2VULKAN_QUEUE_PRIORITY");
-    os_log(OS_LOG_DEFAULT, "OneiOS rt switches: TU_DEBUG=%{public}s dont_care=%{public}s queue_priority=%{public}s bootargs=%d",
-           tu ? tu : "(unset)", dc ? dc : "0", qp ? qp : "(default)", haveArgs ? 1 : 0);
+    const char *block = getenv("METAL2VULKAN_BLOCK_MIB");
+    const char *reserve = getenv("METAL2VULKAN_FREE_RESERVE_MS");
+    os_log(OS_LOG_DEFAULT,
+           "OneiOS rt switches: TU_DEBUG=%{public}s dont_care=%{public}s queue_priority=%{public}s block_mib=%{public}s "
+           "free_reserve_ms=%{public}s ca_disable=%u(%{public}s) iosurface_compression=%{public}s bootargs=%d",
+           tu ? tu : "(unset)", dc ? dc : "0", qp ? qp : "(default)", block ? block : "(default)",
+           reserve ? reserve : "(default)", disabled, compression,
+           prefIsFalse(CFSTR("CAEnableIOSurfaceCompression")) ? "off" : "on?", haveArgs ? 1 : 0);
 }
 
 }  // namespace oneios_rt

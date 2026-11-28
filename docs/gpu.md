@@ -1295,13 +1295,13 @@ Two lasting rows with the command pool row (`userland/metal/CommandPoolRow.inc`)
 runtime's census as of its last idle trim):
 
 ```
-oneios-gpu-text: backboardd[64] GM p 7/448M u 210M e 2/128M d 11/400M s 3/150M bo -78M
+oneios-gpu-text: backboardd[64] GM p 7/448M u 210M e 2/128M d 11/400M s 3/150M bo -78M tuc 78M
 oneios-gpu-text: backboardd[64] RP enc +36000 inst +36100 split +100 barrier +0
 ```
 
-`GM` (every 60 s when a figure moved by 8 MiB, or the trim gave BOs back): `p` pooled blocks with a placement / MiB, `u`
+`GM` (every 60 s when a figure, `tuc` included, moved by 8 MiB, or the trim gave BOs back): `p` pooled blocks with a placement / MiB, `u`
 MiB placed in them, `e` kept empty pooled blocks / MiB, `d` dedicated blocks / MiB, `s` spare image blocks / MiB, `bo`
-MiB of Turnip's cache given back since the last row. So `p` far above `u` is room in pooled blocks (the 64 MiB block size
+MiB of Turnip's cache given back since the last row, `tuc` Turnip's cache of freed BOs now (also carried on `GM` since 2026-11-29 because `rt`'s `m2v_command_pool_census` returns 0 so `CP` never prints; if a wide row would exceed `streamText`'s 63-character limit, it splits into `GM p ... d ...` and `GM s ... bo ... tuc ...`). So `p` far above `u` is room in pooled blocks (the 64 MiB block size
 and the room kept ahead, below), `d` is large images, `s` spares. `RP` (every 5 minutes while encoders end): render
 encoders ended, their render pass instances, the splits, of them at the program's memory barriers (section 7,
 "Mobile").
@@ -1670,12 +1670,14 @@ their subject; those below are the ones about memory held at rest):
   between two passes (fragment or compute to the next pass's reads) that wait comes whatever the masks say, so a
   narrower stage mask saves little there (read in the code, not measured). The full-barrier switch (Droid-VM 0025) is a
   diagnostic and stays off.
-- The GPU block size: 64 MiB (`BLOCK_BYTES`). 16 MiB (`METAL2VULKAN_BLOCK_MIB`, Droid-VM 0019, from
+- The GPU block size: 64 MiB (`BLOCK_BYTES`) on the legacy `624bab3` runtime. 16 MiB (`METAL2VULKAN_BLOCK_MIB`, Droid-VM 0019, from
   `/private/var/ngpu/debug/block-mib`) hung the render server's GPU context in 3 of 5 app open and close cycles (0 of 5
-  at 64; NativeMetal `NativeAdrenoMetalPlugin.mm` `boundPooledBlocks`). Why is not known: the only record is that note,
-  which says that with 16 MiB more images take dedicated blocks and spares (anything past 8 MiB). Not fixed upstream in
-  the old runtime (its blocks stayed 64 and 68 MiB); the new runtime has no pooled blocks of its own (the consumer
-  takes them). Left at 64; the `GM` row now says how much of the pooled bytes hold placements.
+  at 64; NativeMetal `NativeAdrenoMetalPlugin.mm` `boundPooledBlocks`). On `metal2vulkan-rt` (`rt 0019` + `RtSwitches.inc`,
+  2026-11-29), the default unit is 16 MiB with warm reserves in `backboardd` for zero-alloc frame latency, while every
+  non-`backboardd` client defaults to `METAL2VULKAN_BLOCK_MIB=4` and `METAL2VULKAN_FREE_RESERVE_MS=2000` (lazy/evictable
+  reserves, empty texture blocks, and staging region, avoiding `iconservicesagent`'s `InactiveHard 15 MB` jetsam kill
+  and 2 GiB client blob explosion). The `GM` row now says how much of the pooled bytes hold placements, empty reserves,
+  and Turnip's `tuc` BO cache.
 - Turnip's own knobs: the plug-in sets `TU_DEBUG=nocb` in every Metal process (concurrent binning off: BV ran ahead
   of BR and the two stopped waiting on each other inside a pass, int-261p, int-262, int-265), and `sysmem,nocb` with
   `sheng-fb-bgra=1`. In `metal2vulkan-rt`'s `RtSwitches.inc`, the default on 8-bit BGRA displays is `TU_DEBUG=nocb`
@@ -1698,11 +1700,12 @@ pipelines, and later boots hit.
 the laptop through ANV: 1000 of 1000 outputs right), Turnip as an Adreno 750 against rt's floor (above it with rt
 patch 0002; no `VK_EXT_device_generated_commands`, so rt refuses Metal indirect command buffers there) and a census
 of the guest's own metallibs. `METAL_RUNTIME=rt userland/metal/build.sh` builds the plug-in with the bridge rewritten on
-rt (all 184 functions of NativeMetal's C ABI plus `nmb_encoder_memory_barrier` for intra-encoder compute/render
-barriers and `nmb_*_swizzle` texture creation entry points forwarding `MTLTextureDescriptor.swizzle`, all 81 device
+rt (all 184 functions of NativeMetal's C ABI plus `nmb_encoder_memory_barrier` / `nmb_encoder_texture_barrier` for
+intra-encoder compute/render barriers and `nmb_*_swizzle` texture creation entry points forwarding
+`MTLTextureDescriptor.swizzle`, all 81 device
 queries answered including `maxFramebufferStorageBits=512` and `supportsLossyCompression=false`, dynamic vertex stride
 `MTLBufferLayoutStrideDynamic` (`u64::MAX` -> `None`), atomic `Indices::sampler_ids`, 1D zero-stride `replaceRegion`/
-`getBytes`, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0018
+`getBytes`, and 3D color attachment `depth_plane` forwarded) and rt patches 0001-0021
 (including `0009` 100 ms `vkWaitSemaphores` polling while GPU work is in flight so KGSL resets surface
 `VK_ERROR_DEVICE_LOST`, `0010` porting OneiOS's large indexed constant blob fixes `0101`/`0102`, `0011` GPU compute
 conversion for two-plane YCbCr/RGB IOSurface video textures with storage descriptors and conversion flags preserved on
@@ -1712,15 +1715,26 @@ compute pass with `_sRGB` view updates, `0013` lowering `undef`/`poison` pointer
 `0014` identity texture swizzle fast path, `0015` dynamic `StorageTextureFormat` compute variants plus admitting
 `StorageTextureNumericType` under `IdentityDomains` for `cameracaptured`'s `rwppCornerResponseShort`, `0016`
 `Type1D`/`Type1DArray` render pass attachments, `0017` keying `OverCopy`/`Overs`/`Batch` by conversion parameters
-so parent and `_sRGB` views of a shared YCbCr/XR10 image do not alias stale pixels, and `0018` on-demand
+so parent and `_sRGB` views of a shared YCbCr/XR10 image do not alias stale pixels, `0018` on-demand
 `word_bound_buffers` render pipeline variants for 4-byte-aligned buffer offsets below declared 8/16-byte alignment,
-fixing the 62 live `v0.1.48` `backboardd` buffer-index-9 command buffer refusals;
+fixing the 62 live `v0.1.48` `backboardd` buffer-index-9 command buffer refusals, `0019` per-process pool footprint
+(`METAL2VULKAN_BLOCK_MIB`, `METAL2VULKAN_FREE_RESERVE_MS`: lazy/evictable reserves, empty `Places` texture blocks, and
+scaled/evictable `StagingRegion`), `0020` `RenderCommandEncoder::texture_barrier()` avoiding render-pass splits on
+render-target-only barriers after buffer writes, and `0021` allowing non-default swizzles with `MTLTextureUsageUnknown`
+and converted XR/YCbCr textures while preserving read usage on unknown-usage XR/YCbCr;
 userland/metal/rt/README.md), in `out/metal-rt`; the 624bab3
-build stays as fallback (docs/switches.md, "The Metal add-on"). `RtSwitches.inc` also disables QuartzCore's Apple-GPU
-compression paths (`CA_DISABLE_LOSSY_TEXTURES=1`, `CA_DISABLE_COMPRESSED_CG_IMAGES=1` via both `setenv` and
-`CAGetDebugOptionEnvVariableName`/`CASetDebugOption`) and bounds `backboardd`'s freed-BO cache to `48 + 12 MiB` while
-`CommandPoolRow.inc` trims idle cached BOs every 20 s (15 s age) and fixes `GM`/`RP` reporting on `rt`. Staged frontend
-edits (`oneios-tool ios metal-stage-edit`) forward `MTLTextureDescriptor.swizzle` to the weak `nmb_*_swizzle` entry
+build stays as fallback (docs/switches.md, "The Metal add-on"). `RtSwitches.inc` sets
+`CAEnableIOSurfaceCompression=false` (plus `CAEnableFramebufferCompression=false` in `backboardd`) early in its
+constructor before QuartzCore's `dispatch_once` `CADeviceUseCompression` check, sweeps all `CA_DISABLE_*COMPRESS*`/
+`*LOSSY*` QuartzCore debug options (`LOSSY_TEXTURES`, `COMPRESSED_CG_IMAGES`, `FRAMEBUFFER_COMPRESSION`) via both
+`setenv` and `CAGetDebugOptionEnvVariableName`/`CASetDebugOption`, sets `METAL2VULKAN_BLOCK_MIB=4` and
+`METAL2VULKAN_FREE_RESERVE_MS=2000` for non-`backboardd` clients, and bounds `backboardd`'s freed-BO cache to
+`48 + 12 MiB` while `CommandPoolRow.inc` trims idle cached BOs every 20 s (15 s age) and reports `tuc` directly on
+`GM` rows (splitting into two rows above `streamText`'s 63-char cap). Staged frontend
+edits (`oneios-tool ios metal-stage-edit`) route `NBRenderEncoder::textureBarrier` and render-targets-only
+`memoryBarrierWithScope:` to weak `nmb_encoder_texture_barrier`, keep `backboardd`'s `native-metal-encode` thread on
+`QOS_CLASS_USER_INTERACTIVE` by default instead of fixed-priority `SCHED_RR` 54 (fixing XNU's 1 s fixed-priority spin
+fail-safe; `/private/var/ngpu/debug/encode-priority` still opts in), forward `MTLTextureDescriptor.swizzle` to the weak `nmb_*_swizzle` entry
 points, compute block-row lengths in `replaceRegion:`/`getBytes:` (fixing the 4× OOB read on 4×4 ASTC format 204
 icons), retain `watchIdleMemory`'s dispatch timer statically under ARC, count two-plane YCbCr surfaces in `backboardd`
 in use only from commit to completion (`ONEIOS_SURFACE_USE`), implement `__waitUntilCompletedAsync:` for Swift async
@@ -1728,12 +1742,12 @@ waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureA
 `cameracaptured`'s `NBComputeEncoder globalTraceObjectID` / `NBFunction returnType`/`arguments` / `NBTexture
 isCompressed`, honor `tQuietProblems` in `NBLOG`, skip `MH_MAGIC_64` Apple-GPU binary archives and `tile_*` kernels in
 `PrimeShaders.h`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than
-the dylib's per-link `LC_UUID`. `DisplayLinks.inc` also unthrottles pre-existing ProMotion animation display links made
-before the plug-in loaded (`min >= 10`, `max >= 120`, `0 < preferred < 120`). Host-tested 2026-11-28 (`rt` lib tests
-214/214, `metal2vulkan` `lower::select` 4/4 + `identity`, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan,
-`m2v-rt-check --selftest` 41/41 QuartzCore kernels, Turnip A750 noop census, 35/35 Mesa patches applied cleanly,
-`oneios-ios` unit tests + real-source `metal-stage-edit` for `24A446`/`24B156` + `trace-metal-surfaces.patch -F 0`);
-not yet booted on the phone.
+the dylib's per-link `LC_UUID`. `DisplayLinks.inc` restricts unmarked pre-existing ProMotion display-link promotion to
+interactive animation ranges (`min >= 20`, `max >= 120`, `30 <= preferred < 120`) so idle `10..120/10` and `15..120/15`
+links stay at their asked rate instead of redrawing a still home screen at 98 fps. Host-tested 2026-11-29 (`rt` lib
+tests 225/225, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan with 80 MiB default -> 12 MiB client footprint,
+`--cfg m2v_gpu` 50/50 pool/places/staging + 85/85 barrier/swizzle/over tests on Intel Iris Xe, `oneios-ios` 24 unit +
+3 integration tests including pinned `NativeBridgeMetalFrontend.mm` verification); not yet booted on the phone.
 
 Built with the toolchain of [building.md](building.md) section 9: Xcode's on macOS, the cross toolchain on Linux. The
 same command on both; every link is against this guest's own iOS 27 stubs (`out/ios27-tbd`).

@@ -104,8 +104,9 @@ stage() {
   fi
   # Lasting debug tooling, off by default (each patch only logs when its environment variable is set:
   # ONEIOS_VK_INIT, ONEIOS_SURFACE_TRACE): the trace patches staged beside the base's own, applied by the
-  # `ios metal-stage-edit` below. Re-running stage is idempotent: the mesa-work copy is applied only once, after its
-  # clone below (a fresh METAL_WORK has no mesa-work yet: applied before the clone, stage stopped with git's status 128).
+  # `ios metal-stage-edit` below. Re-running stage is idempotent: the mesa-work copy is patched after its clone below,
+  # again from the pin only when a patch or the list changed (build/mesa-patches.stamp; a fresh METAL_WORK has no
+  # mesa-work yet: applied before the clone, stage stopped with git's status 128).
   cp "$HERE/trace-turnip-init.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-idle-bo-cache.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
@@ -130,37 +131,46 @@ stage() {
   if [ "$IOS_HOST" = Darwin ] && [ -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ]; then
     ln -sf "$(brew --prefix bison)/bin/bison" "$R/.cache/mesa-tools/bin/bison"
   fi
-  if [ ! -d "$R/.cache/mesa-work/.git" ]; then
-    git clone -q "$EXT/mesa-droidvm" "$R/.cache/mesa-work"
-    pins=$R/scripts/data/adreno-compiler-inputs.json
-    n=$("$ONEIOS_TOOL" json len "$pins" patches)
-    i=0
-    while [ "$i" -lt "$n" ]; do
-      git -C "$R/.cache/mesa-work" apply "$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")"
-      i=$((i + 1))
-    done
-    say "Mesa $(git -C "$R/.cache/mesa-work" rev-parse --short HEAD) with the recorded patches in $R/.cache/mesa-work"
+  # Mesa's work tree: the pin, the base's recorded patches (adreno-compiler-inputs.json "patches", in its order), then
+  # this folder's, in the order `ios metal-stage-edit` appends them to that list (build-turnip-darwin.py checks the tree
+  # is the pin plus exactly that list):
+  #   trace-turnip-init.patch            lasting debug tooling, logs only with ONEIOS_VK_INIT set
+  #   turnip-idle-bo-cache.patch         the idle trim of Turnip's cached BOs (tu_darwin_bo_cache_trim_idle,
+  #                                      userland/metal/CommandPoolRow.inc; switch oneios-bo-cache-idle=0)
+  #   turnip-submit-split.patch          a kernel submission ends only where a command buffer begins (Droid-VM/UniXNU
+  #                                      fb9fb47: the GPU hang at 5-10% of backboardd's starts)
+  #   turnip-clear-unused-sp-xs-bases.patch  Mesa 78fd465c (CHIP >= A8XX): no stale shader bases on gen8 GPUs
+  #   turnip-gmem-mutable-swap.patch     GMEM mutable-view swap fixup, unpadded linear attachment load/store, lazy-BO GMEM
+  #                                      preference (needed for TU_DEBUG=nocb)
+  # The list and every patch in it are remembered (a checksum in build/mesa-patches.stamp, as the translator's in
+  # m2v-patches.stamp below). Until 2026-11-29 each of ours was applied once ("not applied yet": git apply --reverse
+  # --check), so a patch edited after the first stage (turnip-gmem-mutable-swap.patch) left the old one in the tree, or
+  # failed to apply over it. Now, when the checksum differs (or no stage recorded one), the tree goes back to the pin and
+  # the whole list is applied again; Turnip is built again only if the tree's diff then differs (the build's own key).
+  local mesa=$R/.cache/mesa-work pins=$R/scripts/data/adreno-compiler-inputs.json mstamp=$R/build/mesa-patches.stamp
+  local mpatches=() n i mwant
+  n=$("$ONEIOS_TOOL" json len "$pins" patches)
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    mpatches+=("$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")")
+    i=$((i + 1))
+  done
+  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-gmem-mutable-swap; do
+    mpatches+=("$R/patches/mesa/$p.patch")
+  done
+  mwant=$(cat "$pins" "${mpatches[@]}" | cksum)
+  if [ ! -d "$mesa/.git" ]; then
+    git clone -q "$EXT/mesa-droidvm" "$mesa"
+    rm -f "$mstamp"
+  elif [ ! -f "$mstamp" ] || [ "$(cat "$mstamp")" != "$mwant" ]; then
+    git -C "$mesa" checkout -q -- . && git -C "$mesa" clean -qfd
+    rm -f "$mstamp"
+    say "Mesa's patch list or a patch changed since the last stage: $mesa is back at the pin, the list is applied again"
   fi
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/trace-turnip-init.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/trace-turnip-init.patch"
-  fi
-  # Turnip's cached BOs that no allocation took for 30 s go back at the plug-in's call (tu_darwin_bo_cache_trim_idle,
-  # userland/metal/CommandPoolRow.inc; switch oneios-bo-cache-idle=0), applied once, as the trace patch.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-idle-bo-cache.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-idle-bo-cache.patch"
-  fi
-  # A kernel submission ends only where a command buffer begins (Droid-VM/UniXNU fb9fb47: the GPU hang at 5-10% of
-  # backboardd's starts), after the idle one, applied once as well.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-submit-split.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-submit-split.patch"
-  fi
-  # Mesa 78fd465c (CHIP >= A8XX): clear unused SP_xS_BASE registers so gen8 GPUs do not fetch stale shader bases.
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-clear-unused-sp-xs-bases.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-clear-unused-sp-xs-bases.patch"
-  fi
-  # GMEM mutable-view swap fixup, unpadded linear attachment load/store, and lazy-BO GMEM preference (required for TU_DEBUG=nocb).
-  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-gmem-mutable-swap.patch" 2>/dev/null; then
-    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-gmem-mutable-swap.patch"
+  if [ ! -f "$mstamp" ]; then
+    for p in "${mpatches[@]}"; do git -C "$mesa" apply "$p"; done
+    printf '%s\n' "$mwant" > "$mstamp"
+    say "Mesa $(git -C "$mesa" rev-parse --short HEAD) with ${#mpatches[@]} patches (the recorded ones and OneiOS's) in $mesa"
   fi
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
   # The staged scripts and sources: what differs from upstream, each said.

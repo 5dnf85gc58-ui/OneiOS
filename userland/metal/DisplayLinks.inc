@@ -21,10 +21,12 @@
 // display-based path, a guess from the class name): each that exists is hooked, marking is the same in all three.
 //
 // Switch: boot argument oneios-dl-full=0 (boot-args-add=oneios-dl-full=0 in the image set's xnuhost.conf) keeps every
-// rate asked (docs/switches.md). A link made before the plug-in loaded has no target class recorded; if it asks a
-// ProMotion animation range (min >= 10, max >= 120, 0 < preferred < 120 — SpringBoard's pre-existing animation links
-// ask 15..120, 15 / 10..120, 10 / 60..120, 60), it is raised to the panel's rate too while 1 Hz clock links (min < 10)
-// and fixed low-rate links (_UIMotionEffectEngine 32..32, max < 120) stay untouched.
+// rate asked (docs/switches.md). A link made before the plug-in loaded has no target class recorded; if it asks an
+// interactive animation range (min >= 20, max >= 120, 30 <= preferred < 120: 20..120, 30 / 60..120, 60), it is raised
+// to the panel's rate too. The idle ranges SpringBoard's pre-existing links ask on a still screen (10..120, 10 and
+// 15..120, 15: the clock's second hand, the ambient links) keep their rate: raising them (v0.1.49) redrew a still home
+// screen at 98 fps (982 flushes in 10 s, backboardd 240% CPU, 16.8 GB of copies in 10 s, the SoC at 95 C). 1 Hz clock
+// links (min < 10) and fixed low-rate links (_UIMotionEffectEngine 32..32, max < 120) stay untouched as before.
 //
 // What it logs (iOS's log, each process that loads the plug-in; lasting, a handful of lines a process):
 //   "OneiOS display links: hooked (made M fps 1 range 1)"   M: the makers hooked, of 3
@@ -32,6 +34,8 @@
 //   "OneiOS display links: <process> pre-existing animation link at the panel's rate (asked MIN..MAX, PREF)"  first unmarked one
 //   "OneiOS display links: <process> kept: <class> asks MIN..MAX, PREF"   the first 4 other links that ask under 120: the
 //                                                                         class to match if the animations stay slow
+//                                                                         ("(made before the plug-in)" for the idle
+//                                                                         10..120, 10 / 15..120, 15 pre-existing ones)
 // nothing with oneios-dl-full=0.
 #include <CoreFoundation/CoreFoundation.h>
 #include <objc/runtime.h>
@@ -55,12 +59,14 @@ static std::atomic<unsigned> kept{0};
 static bool full(id link) { return link && objc_getAssociatedObject(link, &fullKey) != nil; }
 
 // Links created before NativeAdrenoMetal loaded (SpringBoard's InProcessAnimationManager creates its CADisplayLink
-// early, then updates its range on every animation: 10..120/10, 15..120/15, 60..120/60) have no classKey. Raise
-// unmarked ProMotion animation ranges while leaving 1 Hz clocks (minimum < 10) and fixed low-rate links (maximum < 120)
-// untouched.
+// early, then updates its range on every animation: 20..120/30, 60..120/60) have no classKey. Raise only the
+// interactive animation ranges (minimum >= 20, 30 <= preferred < 120, maximum >= 120). The idle ranges of a still
+// screen (10..120/10, 15..120/15: SpringBoard's clock second hand and ambient links) keep theirs: at 120 Hz they redrew
+// a still home screen at 98 fps (v0.1.49). 1 Hz clocks (minimum < 10) and fixed low-rate links (maximum < 120) are
+// untouched; every kept one is named by sayKept (its first 4 a process).
 static bool preExistingAnimation(id link, const Range &asked) {
     if (!link || objc_getAssociatedObject(link, &classKey) != nil) return false;
-    return asked.maximum >= 120.0f && asked.minimum >= 10.0f && asked.preferred > 0.0f && asked.preferred < 120.0f;
+    return asked.maximum >= 120.0f && asked.minimum >= 20.0f && asked.preferred >= 30.0f && asked.preferred < 120.0f;
 }
 
 static void sayPreExisting(const Range &asked) {
