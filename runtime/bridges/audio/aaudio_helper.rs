@@ -187,6 +187,21 @@ pub const CHUNK: u32 = 240;
 pub const fn frames_ms(f: u32) -> u32 {
     (f as u64 * 1000 / RATE as u64) as u32
 }
+/// The largest magnitude of the S16 samples `pcm` and `peak` (0 to 32768: -32768 is 32768).
+pub fn pcm_peak(pcm: &[i16], peak: u32) -> u32 {
+    pcm.iter().fold(peak, |p, s| p.max(u32::from(s.unsigned_abs())))
+}
+
+/// The speaker report's guest signal: "guest PCM peak N/32768 in M frames", or that none came. A peak of 0 in frames
+/// that came is a silent guest (iOS sends zeros); a peak above 0 with nothing heard is the host's side.
+pub fn pcm_signal(frames: u64, peak: u32) -> String {
+    if frames == 0 {
+        "no guest PCM this interval".to_owned()
+    } else {
+        format!("guest PCM peak {peak}/32768 in {frames} frames")
+    }
+}
+
 pub const fn ms_frames(ms: u32) -> u32 {
     ms * (RATE / 1000)
 }
@@ -300,6 +315,11 @@ pub struct OutStats {
     pub target_peak: u32,
     /// AAudio's own underruns (AAudioStream_getXRunCount) seen by the writer
     pub xruns: u64,
+    /// The guest's PCM since the last report: its frames put in the ring, and their largest magnitude (of 32768): a
+    /// silent guest (0) from a silent host (AAudio playing frames that are not silent) in one line
+    /// (Clysmic590/OneIOS-s25plus 224aba7d).
+    pub pcm_frames: u64,
+    pub pcm_peak: u32,
     /// End to end, per guest period that arrived while AAudio had a timestamp: iOS's sample time to the speaker, and
     /// the guest's lateness in it (s).
     pub e2e_sum: f64,
@@ -1063,6 +1083,8 @@ impl Helper {
             r.stats.e2e_max = 0.0;
             r.stats.late_sum = 0.0;
             r.stats.e2e_n = 0;
+            r.stats.pcm_frames = 0; // the guest's signal is per report too
+            r.stats.pcm_peak = 0;
             (s, r.count, r.target, r.pulls.size, r.pulls.period, r.continuous, r.out_path)
         };
         let dir = self.dir(true);
@@ -1094,12 +1116,13 @@ impl Helper {
         } else {
             format!("end-to-end not measured (no guest period with a timestamp; iOS is told {told})")
         };
+        let signal = pcm_signal(s.pcm_frames, s.pcm_peak);
         let started = dir.as_ref().map_or(time::monotonic_s(), |d| d.started());
         let ms_of = |q: Option<i64>| q.map_or(-1, |q| frames_ms(q as u32) as i64);
         eprintln!(
             "oneios-audio: speaker {when}: {:.1} s, {} frames in, {} played, {} underruns, {} overflows ({} frames \
              dropped), slips +{}/-{}, {} frames of silence cut, ring {} ms ({}..{}, target {}, peak {}), margin {} ms, \
-             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}",
+             {pulled}, AAudio {} ms queued, {xruns} xruns; latency about {} ms; {e2e}; {signal}",
             time::monotonic_s() - started,
             s.r#in,
             s.played,
@@ -1644,6 +1667,8 @@ impl Helper {
             r.ring[at] = pcm[2 * i as usize];
             r.ring[at + 1] = pcm[2 * i as usize + 1];
         }
+        r.stats.pcm_peak = pcm_peak(&pcm[..2 * frames as usize], r.stats.pcm_peak);
+        r.stats.pcm_frames += u64::from(frames);
         r.count += frames;
         if r.count > r.stats.fill_max {
             r.stats.fill_max = r.count;
@@ -2024,5 +2049,25 @@ mod prefill_tests {
         std::env::set_var("ONEIOS_AUDIO_PROBE_PREFILL", "0");
         assert!(!Settings::from_env().probe_prefill);
         std::env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    }
+}
+
+#[cfg(test)]
+mod pcm_signal_tests {
+    use super::*;
+
+    /// The speaker report's guest PCM peak (Clysmic590/OneIOS-s25plus 224aba7d): the largest magnitude of both
+    /// channels, -32768 as 32768, kept across periods until the report, and "no guest PCM" when none came.
+    #[test]
+    fn peak_and_line() {
+        assert_eq!(pcm_peak(&[], 0), 0);
+        assert_eq!(pcm_peak(&[0, 0, 0, 0], 0), 0);
+        assert_eq!(pcm_peak(&[3, -7, 5, 2], 0), 7);
+        assert_eq!(pcm_peak(&[1, 2], 9), 9); // the earlier periods' peak stays
+        assert_eq!(pcm_peak(&[i16::MIN, 0], 0), 32768);
+        assert_eq!(pcm_peak(&[i16::MAX, -1], 0), 32767);
+        assert_eq!(pcm_signal(0, 0), "no guest PCM this interval");
+        assert_eq!(pcm_signal(480, 0), "guest PCM peak 0/32768 in 480 frames");
+        assert_eq!(pcm_signal(96000, 12000), "guest PCM peak 12000/32768 in 96000 frames");
     }
 }

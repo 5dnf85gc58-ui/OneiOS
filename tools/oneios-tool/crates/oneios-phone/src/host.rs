@@ -65,6 +65,17 @@ pub const TABLE: &[HostDevice] = &[
         takeover: false,
     },
     HostDevice {
+        name: "galaxy-s25-plus",
+        label: "Galaxy S25+ (SM-S936, SM8750)",
+        models: &["SM-S936"],
+        devices: &["pa2q"],
+        socs: &["SM8750"],
+        platforms: &["sun"],
+        config: &["panel-fallback=1440x3120@120", "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    HostDevice {
         name: "galaxy-s26-ultra",
         label: "Galaxy S26 Ultra (SM-S948, SM8850)",
         models: &["SM-S948"],
@@ -262,6 +273,11 @@ mod tests {
         }
         assert_eq!(name(&facts("SM-S938B", "pa3q", "sun", "SM8750")), "galaxy-s25-ultra");
         assert_eq!(name(&facts("SM-S931B", "pa1q", "sun", "SM8750")), "galaxy-s25");
+        // The S25+ (Clysmic590/OneIOS-s25plus): by its model, its codename alone, and never the S25 Ultra's SoC entry.
+        assert_eq!(name(&facts("SM-S936B", "pa2q", "sun", "SM8750")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("SM-S936U1", "pa2q", "sun", "SM8750")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("", "pa2q", "", "")), "galaxy-s25-plus");
+        assert_eq!(name(&facts("SM-S936B", "", "", "SM8750")), "galaxy-s25-plus");
         assert_eq!(name(&facts("SM-S948B", "", "", "SM8850")), "galaxy-s26-ultra");
         // The S26 Ultra by its codename and platform alone (port-sm8850-s26: m3q, canoe [F]), as a ROM that renames it.
         assert_eq!(name(&facts("Galaxy S26 Ultra", "m3q", "", "")), "galaxy-s26-ultra");
@@ -289,6 +305,8 @@ mod tests {
         assert_eq!(line(&f), "host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto");
         let f = parse("ro.product.model=SM-A566E\nro.soc.model=s5e8855\n");
         assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1");
+        let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
+        assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");

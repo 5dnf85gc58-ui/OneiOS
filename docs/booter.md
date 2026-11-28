@@ -288,6 +288,18 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   limits follow the RAM). xnuhost writes it on the finished tree (after a shipped tree's nodes). Hosted 0084 keeps
   MobileGestalt's cache while it stays the same and removes it once when it changes ([userland.md](userland.md),
   "MobileGestalt's cache follows the tree"). xnuhost logs it: `identity: <16 hex digits> (/chosen oneios-identity: ...)`.
+  **`/product device-perf-memory-class` (`Machine::memory_class`, 2026-11-29, opt-in):** CoreUI's memory performance
+  class, from `YumikoHayamato/OneiOS` take23 (`d851adef`; take19's whole-GiB rule `01a98305` is not taken). Off by
+  default: the tree, and so the identity hash, is as before (an identity tree's own value stays; a tree without one
+  has none). `ONEIOS_MEMORY_CLASS` in xnuhost's environment turns it on (`MemoryClass::from_env`, read by
+  `Machine::default`): `auto` writes the largest of CoreUI's classes (`machine::MEMORY_CLASSES`, its
+  `_gThemeMemoryPerformanceClasses` in 24A446's shared cache: 0 512 MB, 1 1 GB, 15 1.5 GB, 2 2 GB, 4 3 GB, 3 4 GB, 6 6 GB,
+  8 8 GB, 9 9 GB, 12 12 GB, 16 16 GB; the value is not the GiB) whose size the RAM the device is said to have holds
+  (`view_size`, `ram-view=`, else the kernel's window `dram_size`), at most Apple's own class by size (the identity
+  tree's, else the iPhone18,2's 12); a number of the table writes that class, at most Apple's; `off`, empty or any other
+  text: nothing. Written in the width of the identity's property (4 bytes without one). Host tests: `xnuloader`'s
+  `machine::memory_class_tests` (every tier, parse, the tree with and without an identity, off leaves the hash). Not
+  booted: on the phone `ONEIOS_MEMORY_CLASS=auto` changes the identity hash once (MobileGestalt's cache is rebuilt).
 - `boot.rs`: `boot_args` (1024-byte command line of Darwin 23+, or the 608-byte one), the sidecar checks
   (trust caches, packed RAM disk `DBRDISK1`, GPU addon, root policies) and the placement in DarwinBoot's
   order: kernel, `boot_args`, tree, RAM disk, trust caches, addon, policies; memory-map entries filled.

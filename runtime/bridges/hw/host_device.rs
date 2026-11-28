@@ -84,7 +84,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 7] = [
+static TABLE: [HostDevice; 8] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -156,6 +156,31 @@ static TABLE: [HostDevice; 7] = [
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
         ],
+        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        takeover: false,
+    },
+    // docs/s25.md "Galaxy S25+", profiles/host-galaxy-s25-plus-sm8750.toml. [F] SM-S936B, pa2q, SM8750; platform sun [I]
+    // (Clysmic590/OneIOS-s25plus: the fork's S25+ and the OneOS app's S_PLUS_8750 profile, SM-S936* + pa2q + SM8750;
+    // runtime 0.1.34 to 0.1.45, 2026-11). Before this row an S25+ matched the S25 Ultra's by its SoC.
+    // panel-fallback=1440x3120@120 [F]: the S25+'s panel is QHD+ 1440x3120 at up to 120 Hz (the fork's docs/s25-plus.md;
+    // the display helper's SurfaceFlinger report still wins). Not the base S25's 1080x2340, which the fork's row
+    // assumed: such a session would draw at 0.56 times the panel's pixels and be scaled up at every flush. It is the
+    // built-in fallback's mode too, said here so that this phone keeps it.
+    // boot-args-add [I]: the side keys and power key as built-in Consumer Control buttons with their haptic, as on the
+    // base S25 (NoNameBuilder/OneiOS 23b9b85f; the fork's 0.1.34 config adds oneios-hid-buttons-builtin=1 for this
+    // phone). The SoC rule as the S25 Ultra's [I] (same SM8750, the fork's sessions keep it): the thresholds come from
+    // this phone's own trips, never under 95/105 C.
+    // Not taken from the fork: its RAM share (ram-percent 56 and a headroom step), its memory reaper and vm_compressor
+    // settings (iOS's RAM is never swapped, docs/booter.md), its skin/battery thermal thresholds (one phone's tuning,
+    // unmeasured here), and its 1080x2340 fallback. Backlight top, corner radius, Bluetooth HAL and node names [U].
+    HostDevice {
+        name: "galaxy-s25-plus",
+        label: "Galaxy S25+ (SM-S936, SM8750)",
+        models: &["SM-S936"],
+        devices: &["pa2q"],
+        socs: &["SM8750"],
+        platforms: &["sun"],
+        config: &["panel-fallback=1440x3120@120", "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },

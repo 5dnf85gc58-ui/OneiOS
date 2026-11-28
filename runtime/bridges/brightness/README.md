@@ -142,6 +142,11 @@ this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N]
   return scripts do not write the node themselves.
 - `ONEIOS_TSP_OFF=0` (or `touch-sleep=0` in the image's `xnuhost.conf`, which sets it): the IC is never put to sleep
   (only the wakes are written), not even for iOS's display off.
+- `ONEIOS_BRIGHTNESS_HOLD_OFF=1` (opt-in, 2026-11-29; off by default and on the S24 Ultra): a level iOS sets while its
+  display is off is held for the display on instead of written (a 0 after it dropped). From Clysmic590/OneIOS-s25plus
+  `ddb13693`. Tests: `tests.rs` `hold_off`, `hold_off_env`; the default's behaviour stays in `touch`.
+- A failed panel write is logged, always: `brightness: panel write NODE <- VALUE: WHY`, at the first failure and every
+  64th after it (a fade writes every 16 ms); a write that works ends the run (`session.rs` `panel_write_tests`).
 - `brightctl` does not touch the IC.
 
 ## The light sensor

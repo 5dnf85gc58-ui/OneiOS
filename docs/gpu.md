@@ -572,6 +572,30 @@ sees beyond that is the virtio round trip and the guest's own wake-ups. The rend
 **Session rules** (`docs/booter.md` 2.9): nothing new outside the process. KGSL contexts, the VBO and the dma-bufs
 are descriptors of xnuhost and go with it at SIGKILL; drm2kgsl's fence threads are ordinary threads.
 
+### 2.4c `drm2kgsl/patches/0013-sync-file-fences-without-the-export-table.patch` (2026-11-29)
+
+Ported from `Clysmic590/OneIOS-s25plus` (Galaxy S25+, SM8750, Adreno 830; runtime 0.1.31 `b3468b72` and 0.1.36
+`a7ce15d9`, the fork's `drm2kgsl/disable-fence-export.patch`). It touches only the sync-file fence path
+(`TIMESTAMP_EVENT(FENCE)`, `NCTX_NO_WAITTS=1`, patch 0007's A/B on the Adreno 830); the default on every GPU (the S24
+Ultra's Adreno 750 and the A830 alike) is `WAITTIMESTAMP_CTXTID`, which this patch does not reach.
+
+The cause: `drm_timeline_submit_fence` registered each sync file in `virgl_fence.c`'s process-wide table with
+`virgl_fence_set_fd(fence_id, fd)`. Nothing in xnuhost reads that table (fences retire through each timeline's
+`fence_retire` callback; there is no `virgl_fence_get_fd` caller), and it cost on every fence: a sync_wait (a `poll`,
+a syscall, ~70 us here) of every fence the table held (up to 64) and one more `dup`; and its key is the guest's fence
+id alone, so two contexts that both submit fence 1 collided (`-EBUSY`, an error line `virgl_fence_set_fd: failed
+err=-16` per collision on the fork's S25+). `drm_fence_create` also dup'd the timeline's descriptor and closed the
+original: one dup and one close per fence.
+
+Now: the call is gone, `virgl_fence.c` is no longer built (`drm2kgsl/build.rs`) nor its table initialised
+(`glue/oneios_glue.c`; [s25.md](s25.md)'s `virgl_fence_table_init` of 2026-11-21 is undone), and `drm_fence_create`
+takes the timeline's descriptor as it is when it is close-on-exec (KGSL's sync file is), duplicating only one that is
+not; the original is closed only when it was duplicated. Host test: `drm2kgsl-sys`'s `sys::tests::fence_timelines`
+(`glue/oneios_fence_check.c`, host builds only): two contexts' timelines with the same fence id each retire on their
+own descriptor's signal, a close-on-exec descriptor is reused (still open, `FD_CLOEXEC`) and another duplicated (its
+original closed); and `gpu3d_kgsl`'s 22 scenarios (`a830`'s `NCTX_NO_WAITTS` submit among them) pass as before.
+Not booted: on the phone the proof is an `NCTX_NO_WAITTS=1` session on an SM8750 with no `virgl_fence_set_fd` line.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with

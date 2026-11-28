@@ -1,3 +1,4 @@
+| `galaxy-s25-plus` | `SM-S936*`, `pa2q`, `SM8750` [F], platform `sun` [I] (Clysmic590/OneIOS-s25plus, 2026-11-29; record `profiles/host-galaxy-s25-plus-sm8750.toml`) | `panel-fallback=1440x3120@120`, `boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1`, `ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` | [F] a QHD+ 1440x3120 panel up to 120 Hz (the fork's row had the base S25's 1080x2340: not taken); the built-in side keys as the base S25 [I]; the SoC rule as the S25 Ultra's [I]. Not taken: the fork's RAM share, reaper and `vm_compressor` swap (iOS's RAM is never swapped), its skin/battery thresholds. Before this row an S25+ got the S25 Ultra's by its SoC. Not booted on this tree ([s25.md](s25.md) "Galaxy S25+") |
 # Hardware: what the Galaxy S24 Ultra has and how iOS reaches it
 
 Owner of this file: the bridges agent (`drivers/`, `runtime/bridges/`). Date: 2026-11-10.
@@ -3215,6 +3216,15 @@ never started: no Speaker, no volume, no haptics (the Actuator is a VirtualAudio
 phone lines: section 7, "The model name stopped all audio". `oneios-tool ioslog health` says in its `audio` line
 whether VirtualAudio started (`started 1`) and which precondition failed.
 
+### The guest's signal in the speaker report (2026-11-29)
+
+The helper's `oneios-audio: speaker running|stopped: ...` line ends in `guest PCM peak N/32768 in M frames` (the largest
+sample magnitude of the guest's PCM put in the ring since the last report, both channels; -32768 counts as 32768) or
+`no guest PCM this interval`. A peak of 0 in frames that came is a silent guest (iOS sent zeros: its route or volume);
+a peak above 0 with nothing heard is the host's side (AAudio, the HAL, the route). Ported from
+Clysmic590/OneIOS-s25plus `224aba7d` (its S25+ played silence; the line told the two apart). One compare per sample
+under the ring's lock, already held for the copy. Host test: `aaudio_helper::pcm_signal_tests`. Not booted.
+
 ### Missing, unknown
 
 - **Not run yet in a test cycle of mine:** `owner-hide-vmm=audiomxd,com.apple.WebKit.GPU` (VirtualAudio's Null device
@@ -3680,6 +3690,14 @@ Details and the phone test: `runtime/bridges/brightness/README.md`, `drivers/bri
 - Two backends (section 7e): samsung, the above; treble, the standard backlight class by named paths
   (`panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel`), the whole range, the touch IC left
   alone, no light sensor yet. `runtime/bridges/brightness/README.md`, "The two backends".
+- A failed panel write is logged, always on and rate-limited (2026-11-29, from Clysmic590/OneIOS-s25plus `ddb13693`):
+  `brightness: panel write NODE <- VALUE: WHY` at the first failure and every 64th after it; a write that works ends the
+  run. Before, a refused write was silent. `written` is not updated, so the next write of the value tries again.
+- `ONEIOS_BRIGHTNESS_HOLD_OFF=1` (opt-in, 2026-11-29, same source; **off by default, the S24 Ultra unchanged** until an
+  A/B phone boot): while iOS's display is off a level it sets is not written but held, a 0 after it is dropped, and the
+  display on lights the panel at the held level (`brightness: ONEIOS_BRIGHTNESS_HOLD_OFF=1: ...` at open). Without it a
+  level set while off is written at once (the lock screen's level lit the S25+'s locked panel). Host tests:
+  `brightness::tests::hold_off`, `hold_off_env`, `session::panel_write_tests`.
 
 ### Missing, unknown
 
@@ -4602,7 +4620,7 @@ decoder"):
 One tree for every known host phone: xnuhost finds which phone it runs on at its start and takes that phone's
 defaults from one compiled-in table, `runtime/bridges/hw/host_device.rs` (its API: `onebridges::hw::host_*`).
 The table is the source of truth: the host profile files (`profiles/host-galaxy-s24-ultra-sm8650.toml`, one for every S24 Ultra model number,
-the SM-S928W too; `profiles/host-galaxy-s25-ultra-sm8750.toml`, `profiles/host-galaxy-s25-sm8750.toml`, `profiles/host-galaxy-s26-ultra-sm8850.toml`, `profiles/host-galaxy-s26-sm8850.toml`, `profiles/host-galaxy-s26-exynos-s5e9965.toml`) are records for
+the SM-S928W too; `profiles/host-galaxy-s25-ultra-sm8750.toml`, `profiles/host-galaxy-s25-sm8750.toml`, `profiles/host-galaxy-s25-plus-sm8750.toml`, `profiles/host-galaxy-s26-ultra-sm8850.toml`, `profiles/host-galaxy-s26-sm8850.toml`, `profiles/host-galaxy-s26-exynos-s5e9965.toml`) are records for
 the port docs and are read by no code (the runtime package carries them in `lib/profiles/`, beside the IPSW profiles). The bridges' ctl tools (`brightctl`, `batteryctl`, `thermalctl`,
 `bridgectl`) and `oneios-tool phone status` use the same table.
 
