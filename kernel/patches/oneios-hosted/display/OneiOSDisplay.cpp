@@ -186,8 +186,32 @@ void native_legacy_display_late_probe(void)
               ? "to the virtio scanout as they are, wide colour and EDR kept (oneios-display-wide=1)"
               : "narrowed to 8-bit sRGB by the CPU (xnuhost's frame is 8-bit; display-format=rgba16f keeps them)");
     oneios_display_power_on();
-    if (native_legacy_stage == 10)
-        oneios_display_properties(reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_legacy_object)));
+    if (native_legacy_stage == 10) {
+        IOService *display = reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_legacy_object));
+        // QuartzCore CA::WindowServer::AppleDisplay::update_display_limits (24B156 0x1844e84a8) reads these two
+        // dictionaries from IOMobileFramebuffer to align linear display surfaces. Publishing 64 matches Adreno 750's
+        // 64-byte fd6_layout linear pitch alignment and silences backboardd's missing-property warnings.
+        if (display) {
+            if (OSDictionary *stride = OSDictionary::withCapacity(2)) {
+                if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                    stride->setObject("StrideLinearHorizontal", n);
+                    stride->setObject("StrideLinearVertical", n);
+                    n->release();
+                }
+                display->setProperty("DisplayPipeStrideRequirements", stride);
+                stride->release();
+            }
+            if (OSDictionary *align = OSDictionary::withCapacity(1)) {
+                if (OSNumber *n = OSNumber::withNumber(64ULL, 32)) {
+                    align->setObject("PlaneBaseAlignmentLinear", n);
+                    n->release();
+                }
+                display->setProperty("DisplayPipePlaneBaseAlignment", align);
+                align->release();
+            }
+        }
+        oneios_display_properties(display);
+    }
 }
 
 // The display is on: said to the family the way the power manager says it.

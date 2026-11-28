@@ -417,6 +417,8 @@ enum Cmd {
 /// Sleeps on `poll([rx_fd, wake_fd], -1)` while Wonder is active (or `[wake_fd]` while idle): zero polling, instant
 /// wakeup on both incoming 802.11 frames and guest `OW_AWDL_*` commands, and guaranteed teardown of `wondermon0` /
 /// `wondertap0` in [`AwdlBridge::close`].
+type DeliverFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 pub struct AwdlBridge {
     queue: Arc<Mutex<VecDeque<Cmd>>>,
     wake_tx: OwnedFd,
@@ -424,12 +426,7 @@ pub struct AwdlBridge {
 }
 
 impl AwdlBridge {
-    pub fn spawn<O, F>(
-        station: String,
-        guest_mac: [u8; 6],
-        deliver: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
-        open_ops: F,
-    ) -> Option<Self>
+    pub fn spawn<O, F>(station: String, guest_mac: [u8; 6], deliver: DeliverFn, open_ops: F) -> Option<Self>
     where
         O: WonderOps + Send + 'static,
         F: FnOnce() -> Option<O> + Send + 'static,
@@ -519,7 +516,7 @@ fn send_caps(deliver: &(dyn Fn(&[u8]) -> bool + Send + Sync), mac: &[u8; 6], cap
 fn worker_loop<O, F>(
     station: String,
     guest_mac: [u8; 6],
-    deliver: Arc<dyn Fn(&[u8]) -> bool + Send + Sync>,
+    deliver: DeliverFn,
     open_ops: F,
     queue: Arc<Mutex<VecDeque<Cmd>>>,
     wake_rx: OwnedFd,
@@ -569,13 +566,11 @@ fn worker_loop<O, F>(
                                 }
                             }
                         }
-                        OW_AWDL_TX => {
-                            if payload.len() > OwAwdlTx::SIZE {
-                                if let (Some(s), Some(hdr)) =
-                                    (session.as_mut(), OwAwdlTx::parse(&payload[..OwAwdlTx::SIZE]))
-                                {
-                                    let _ = s.tx(&hdr, &payload[OwAwdlTx::SIZE..]);
-                                }
+                        OW_AWDL_TX if payload.len() > OwAwdlTx::SIZE => {
+                            if let (Some(s), Some(hdr)) =
+                                (session.as_mut(), OwAwdlTx::parse(&payload[..OwAwdlTx::SIZE]))
+                            {
+                                let _ = s.tx(&hdr, &payload[OwAwdlTx::SIZE..]);
                             }
                         }
                         _ => {}
