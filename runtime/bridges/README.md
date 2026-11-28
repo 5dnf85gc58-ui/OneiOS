@@ -182,13 +182,13 @@ module, platform driver, `.ko` files and `mosey_server` (named paths, `present` 
 session on Wonder's raw path beside wlan0, in Samsung's Wonder 1.5 order (`wifi/wonder.rs`): wlan0's link read; the
 refusals (no Wonder; Wonder in use: another interface on its wiphy or a `wondertap*` vdev up; no wlan0; the
 driver's country not known or another than `--country`: Wonder's init sets the driver's country to the one given);
-a monitor interface `wondermon0` on Wonder's wiphy; `SET_REGULATORY` (the driver's own country), `SET_FREQUENCY`
+a monitor interface `wonder0` on Wonder's wiphy; `SET_REGULATORY` (the driver's own country), `SET_FREQUENCY`
 (20 MHz), `SET_FIXED_TX_RATE` (HT MCS 0, one stream), `SET_FILTER` (AWDL's BSSID `00:25:00:ff:94:73`); up (the
 provider's init opens `wondertap0`); `GET_IF_MAC_ADDR`; `AF_PACKET` on it and N s of frames counted (AWDL's action
 frames by subtype, AWDL's data frames, the peers' addresses and best signal, frames without the radiotap TSFT); then
 in reverse, also after any failed step or Ctrl-C: the socket closed, down (the provider's deinit), the interface
 removed; last wlan0's link against its link before (waited for up to 10 s; `-ENOLINK` when it was associated and is
-not). Each step is a `wonder:` line with its result. A killed `wonder` leaves `wondermon0`: the next one removes it
+not). Each step is a `wonder:` line with its result. A killed `wonder` leaves `wonder0`: the next one removes it
 first. Host-tested on a stand-in nl80211 (`wifi/test_wonder.rs` `wonder_session`, the port of `tests/test_wifi.c`'s `test_wonder_session`); **not run on the phone**.
 `oneios-tool phone wifi p2p|wonder` runs both from the Mac (docs/hardware.md 4a has the phone checks).
 

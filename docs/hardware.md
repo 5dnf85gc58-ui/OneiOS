@@ -28,7 +28,7 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 | GPU | UniXNU-droidvm's virtio-gpu 3D + NativeAdreno user client (unchanged) | booter's `runtime/xnuhost/src/virtio_gpu.rs` + drm2kgsl | booter's; not owned here (section 2) |
 | Wi-Fi / network | `kernel/patches/oneios-hosted/net`: `IO80211Controller`/`IO80211Interface` under the collection's `IOEthernetController`/`IOEthernetInterface`, a station that asks the host, UniXNU-droidvm's virtio-net transport (section 3) | `runtime/bridges/wifi`: wlan0 is iOS's for the session: frames by AF_PACKET, scans by nl80211, joins by the vendor's supplicant (AIDL V2 over `/dev/binder`); `wifictl`; the old tap/NAT route only with `wifi=tap` | both built; host tested (132 + 35 checks, the binder client on a real binder driver); on the phone beside One UI: the supplicant's service and an nl80211 scan (53 networks) answer our client; **not yet run in a session** (wifid, a join, DHCP) |
 | Bluetooth | `drivers/bluetooth` (port of iOSPlus10's transport) on `drivers/bridge` | `runtime/bridges/bt`: the HAL over `/dev/hwbinder` (HIDL), or over `/dev/binder` when the phone has only the AIDL HAL (the Galaxy A56, 2026-11-24; host-tested, not run on an A56) | both built; on by default in a session since 2026-11-11; the HAL (HIDL 1.1) is found in every session, but until 2026-11-23 bluetoothd never powered on (in a VM it powers on only with transport 10). Fixed 2026-11-23 (section 4, "Bluetooth powers on"): the nub's transport-encoding 10 and `BT_HCI_TRANSPORT=H4:POSIX` in bluetoothd's environment (hosted 0087); host-tested and built, not yet booted |
-| AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` BLE duplicate-filter bypass (`0xfce2` sub-op `0x1e` -> clear `Filter_Duplicates` on `0x200c`/`0x2042`) | `runtime/bridges/wifi/awdl.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wondermon0`/`wondertap0` over `OW_AWDL_*`, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-28, not yet booted on phone)**: C11 AWDL core tests, `onebridges` `awdl` & `proto` tests, `oneios-kernel` tests, and Bluetooth BLE dup-bypass tests all pass; requires kernel rebuild (`liboneiosnet.a`), runtime rebuild, and phone boot to verify live AirDrop with an iPhone (section 4a) |
+| AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` BLE duplicate-filter bypass (`0xfce2` sub-op `0x1e` -> clear `Filter_Duplicates` on `0x200c`/`0x2042`) | `runtime/bridges/wifi/awdl.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-28, not yet booted on phone)**: C11 AWDL core tests, `onebridges` `awdl` & `proto` tests, `oneios-kernel` tests, and Bluetooth BLE dup-bypass tests all pass; requires kernel rebuild (`liboneiosnet.a`), runtime rebuild, and phone boot to verify live AirDrop with an iPhone (section 4a) |
 | Haptics | `drivers/haptics` (port of iOSPlus10's LaurelVibrator and haptic node) and, since 2026-11-12, the Actuator IOAudio2Device of the audio archive (UI and keyboard taps) | `runtime/bridges/haptics`: evdev force feedback | **fully working on the phone (the owner, 2026-11-28, SM-S928B)**: UI, keyboard, Core Haptics and system haptics through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge (section 5) |
 | Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
 | Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
@@ -1800,22 +1800,22 @@ interface (`WIPHY_VENDOR_CMD_NEED_NETDEV`), not its being up. The steps, each on
    `SET_REGULATORY` or `GET_IF_MAC_ADDR`, when Wonder is in use (another interface on its wiphy, or a `wondertap*`
    up: One UI's Quick Share holds it), when there is no `wlan0`, when the driver's country (`GET_REG` for `wlan0`'s
    wiphy) is not known (`00`) and no `--country` was given, or when `--country` is another than the driver's (it
-   would change the phone's country). A `wondermon0` left on Wonder's wiphy by a killed session is removed first.
-3. `wondermon0`, a monitor interface on Wonder's wiphy (`NL80211_CMD_NEW_INTERFACE`).
+   would change the phone's country). A `wonder0` left on Wonder's wiphy by a killed session is removed first.
+3. `wonder0`, a monitor interface on Wonder's wiphy (`NL80211_CMD_NEW_INTERFACE`).
 4. `SET_REGULATORY` (the driver's own country, `"GB\0"`), `SET_FREQUENCY` (the frequency, 20 MHz),
    `SET_FIXED_TX_RATE` (HT, MCS 0, one stream, 20 MHz, 0.8 us), `SET_FILTER` (BSSID, AWDL's `00:25:00:ff:94:73`);
    the last two only when the radio lists them. A line says when `wlan0` is on another channel (the radio then
    shares its time: MCC).
-5. `wondermon0` up (`SIOCSIFFLAGS`): Wonder's start, the provider's init, `wondertap0`. Then `GET_IF_MAC_ADDR` and
+5. `wonder0` up (`SIOCSIFFLAGS`): Wonder's start, the provider's init, `wondertap0`. Then `GET_IF_MAC_ADDR` and
    the interfaces on Wonder's wiphy and `wondertap*` with their channel.
-6. `AF_PACKET` on `wondermon0`: N s of frames counted (a 500 ms `poll`, no busy loop). Each frame's radiotap
+6. `AF_PACKET` on `wonder0`: N s of frames counted (a 500 ms `poll`, no busy loop). Each frame's radiotap
    (TSFT, flags with FCS and bad FCS, signal) and 802.11 header are read: AWDL's action frames (category 127,
    Apple's OUI, type 8) by subtype (0 PSF, 3 MIF, others), AWDL's data frames (addr3 AWDL's BSSID, no DS bits), the
    peers (up to 16) with their counts and best signal, and the frames without the radiotap TSFT (Mosey drops
    those, and an engine needs it for the sync).
 7. In reverse, also after any failed step and after Ctrl-C, `SIGTERM` or `SIGHUP` (they end the count; `SIGPIPE` is
-   ignored, so a dropped adb never stops the teardown): the socket closed, `wondermon0` down (deinit: `wondertap0`
-   closes), `wondermon0` removed (`NL80211_CMD_DEL_INTERFACE`).
+   ignored, so a dropped adb never stops the teardown): the socket closed, `wonder0` down (deinit: `wondertap0`
+   closes), `wonder0` removed (`NL80211_CMD_DEL_INTERFACE`).
 8. `wlan0`'s link after, against the link before: asked again each second for up to 10 s while it is down; the end
    is `-ENOLINK` and `wlan0 lost its link` when it was associated before and is not again; `a roam` when its access
    point changed.
@@ -1834,14 +1834,14 @@ without `SET_FILTER` and `SET_FIXED_TX_RATE`, a signal, `wlan0` back after 3 s, 
 
 Instead of GPL-3.0 OWL, OneiOS ports the clean-room `BSD-2-Clause-Patent` AWDL stack from `brunostjohn/ios-on-switch-lmao`
 (`drivers/SwitchWLAN/awdl/` and `SwitchWLANAwdl*.{cpp,c,h}`) directly into the hosted kernel's Wi-Fi archive and bridges its
-raw 802.11 action and data frames onto Samsung / Google Wonder 1.5 (`wondermon0` / `wondertap0`) in `xnuhost`:
+raw 802.11 action and data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuhost`:
 
 ```
  iOS 27: sharingd (BLE type 0x05 + HTTPS/Bonjour) <-> wifip2pd (awdl0 ioctls + 64 KiB event ring)
    -> OneiOSAwdl.cpp + OneiOSAwdlNeighbor.c          awdl0 ifnet (IFEF_AWDL/ND6ALT, MTU 1420), AirLink IOService + IOUserClient
    -> drivers/net/awdl/*.c (C11, BSD-2-Clause-Patent) sync, election, channel schedule, A-MSDU/LLC data, D2D services, Apple80211 facade
    -> OneiOSWifi.cpp (en0)                            capability bit 32, VIRTUAL_IF_CREATE/DELETE/STATE, OW_AWDL_* over virtio-net
-   -> runtime/bridges/wifi/awdl.rs + wonder.rs        non-blocking poll worker -> Wonder 1.5 (wondermon0 / wondertap0 PASSTHRU vdev)
+   -> runtime/bridges/wifi/awdl.rs + wonder.rs        non-blocking poll worker -> Wonder 1.5 (wonder0 / wondertap0 PASSTHRU vdev)
 ```
 
 - **Wire protocol (`drivers/net/oneios_wifi_proto.h`, `runtime/bridges/wifi/proto.rs`)**: extends the in-band `0x88b5`
@@ -1868,15 +1868,15 @@ raw 802.11 action and data frames onto Samsung / Google Wonder 1.5 (`wondermon0`
 - **Host Wonder 1.5 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
   - `OW_HELLO` triggers a read-only `probe()` (`OW_AWDL_CAPS`); Wonder is never opened until `wifip2pd` sends
     `OW_AWDL_ENABLE { enable: 1 }`.
-  - On enable, `AwdlSession` opens `wondermon0`, applies Samsung Wonder 1.5's required order (`SET_REGULATORY` with
+  - On enable, `AwdlSession` opens `wonder0`, applies Samsung Wonder 1.5's required order (`SET_REGULATORY` with
     `wlan0`'s own country, `SET_FREQUENCY`, `SET_FIXED_TX_RATE` HT MCS 0, `SET_FILTER` `00:25:00:ff:94:73`), brings
-    `wondermon0` up (`wondertap0`), reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
+    `wonder0` up (`wondertap0`), reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
   - The `oneios-awdl` worker sleeps on `poll([wake_pipe, rx_fd], -1)` (no polling loops or `sleep`), filters incoming
     radiotap frames via `wonder::radiotap_rx` (stripping FCS, dropping bad-FCS, non-AWDL, and self-echoed frames),
     forwards AWDL action & data frames as `OW_AWDL_RX` with TSFT/RSSI/frequency metadata, and wraps outbound guest MPDUs
     with `wonder::radiotap_tx` (retuning `SET_FREQUENCY` when the target social channel changes).
   - On `OW_AWDL_ENABLE { enable: 0 }`, `VIRTUAL_IF_DELETE`, or `Wlan::close_session()` / `Drop`, `AwdlSession::disable()`
-    closes `AF_PACKET`, brings `wondermon0` down (closing `wondertap0`), and deletes `wondermon0` so One UI's Wi-Fi and
+    closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes `wonder0` so One UI's Wi-Fi and
     Quick Share remain clean.
 - **Bluetooth BLE AirDrop discovery (`drivers/bluetooth/oneios_bt_h4.c`, `oneios_bt.h`, `oneios_bt_ios.c`)**:
   `bluetoothd` sends Broadcom VSC `0xfce2` sub-op `0x1e` (duplicate-filter bypass) so repeated AirDrop/Continuity BLE
@@ -1892,8 +1892,8 @@ raw 802.11 action and data frames onto Samsung / Google Wonder 1.5 (`wondermon0`
   - `cd tools/oneios-tool && cargo test -p oneios-kernel`: `build_oneios_net` golden/layout tests.
   - `drivers/bluetooth/test_bt_env.c`: `0xfce2` sub-op `0x1e` duplicate-filter bypass on `0x200c` and `0x2042`.
 - **Phone proof lines (after rebuilding `kernel.kc` + `xnuhost` and booting on SM-S928B)**:
-  - Host (`xnuhost.log`): `awdl: Wonder wiphy ... available for AirDrop/AWDL`, `awdl: Wonder wondermon0 up on 5745 MHz`,
-    `awdl: Wonder wondermon0 closed (...)` on disable / return to One UI.
+  - Host (`xnuhost.log`): `awdl: Wonder wiphy ... available for AirDrop/AWDL`, `awdl: Wonder wonder0 up on 5745 MHz`,
+    `awdl: Wonder wonder0 closed (...)` on disable / return to One UI.
   - Guest (`xnuhost.log` / `ioslog`): `ONEIOS AWDL: available via Wonder`, `ONEIOS AWDL: awdl0 created (..., MTU 1420)`,
     `ONEIOS AWDL: enabling Wonder on 5745 MHz`, `ONEIOS AWDL: Wonder active on 5745 MHz`.
 
@@ -1925,10 +1925,10 @@ What proves each:
 - **(b)** started while the share sheet looks for the iPhone: `p2p: Wonder: in use: ...` (Mosey's interface on
   Wonder's wiphy and its type), `the PASSTHRU vdev wondertap0 (index N, wiphy M) is up on F MHz` (the channel
   Google's engine chose: 2437 or 5745), `process: ... mosey_server`. The diff with (a) is One UI's AWDL path.
-- **(c)** `wonder: wondermon0 up (...): ok`, `the PASSTHRU vdev's address ...`, `up: wondertap0 (...) 5745 MHz`,
+- **(c)** `wonder: wonder0 up (...): ok`, `the PASSTHRU vdev's address ...`, `up: wondertap0 (...) 5745 MHz`,
   then `AWDL: N action frames (P PSF, M MIF, ...) ... from K peer(s)` with N > 0 and an `AWDL peer:` line (the iPhone's
   AWDL address, random) prove that Wonder receives AWDL on this phone; no `radiotap: ... frames without the TSFT`
-  line proves the TSFT an engine needs; `wondermon0 removed (...): ok` and `wlan0: the same link as before` (or
+  line proves the TSFT an engine needs; `wonder0 removed (...): ok` and `wlan0: the same link as before` (or
   `a roam`) prove that the way back works. `refused: Wonder is in use` means that Quick Share still holds it (close
   its sheet); `up (...): Device or resource busy` means a connection in progress (try again);
   `AWDL: no frame at all` means Wonder's receive path gave nothing (the firmware or the filter); `no AWDL frame`
@@ -1961,7 +1961,7 @@ them:
 
 **2. The engine on the host.** It owns the Wonder session for the length of a session (opened when wifip2pd turns
 AWDL on, closed when it turns it off and always at the return: the way back). It reads radiotap frames from
-`wondermon0`'s `AF_PACKET` socket and writes radiotap-headed 802.11 frames to it (mac80211's monitor TX, then
+`wonder0`'s `AF_PACKET` socket and writes radiotap-headed 802.11 frames to it (mac80211's monitor TX, then
 Wonder's `tx`, then `dev_queue_xmit` on `wondertap0`). What it must do:
 
 1. **Synchronization**: keep its availability-window counter in step with the master's (the sync parameters TLV:
@@ -1988,7 +1988,7 @@ own clock from the TSFT; the firmware holds the channel (Wonder 1.5) [I: OWL doe
 send:    sharingd, mDNSResponder (iOS) -> awdl0 (OneiOSWifi's virtual interface)
          -> virtio-net: a second net device of xnuhost for awdl0, or an OW message on en0's link
          -> the AWDL engine (host): Ethernet -> 802.11 data + LLC/SNAP + AWDL header, held to the next window
-         -> AF_PACKET on wondermon0 (a radiotap TX header) -> mac80211 -> Wonder tx -> wondertap0 -> firmware
+         -> AF_PACKET on wonder0 (a radiotap TX header) -> mac80211 -> Wonder tx -> wondertap0 -> firmware
 receive: firmware -> wondertap0 -> Wonder rx_handler -> mac80211 monitor -> AF_PACKET (radiotap with TSFT)
          -> the engine: action frames to the sync, election and peers; data frames to Ethernet
          -> virtio-net -> awdl0

@@ -1400,7 +1400,7 @@ pub fn close() {
 
 fn close_session(s: Session) {
     let w = &s.wlan;
-    // Tear down Wonder (wondermon0 / wondertap0) before restoring wlan0 so One UI's Wi-Fi and Quick Share stay clean.
+    // Tear down Wonder (wonder0 / wondertap0) before restoring wlan0 so One UI's Wi-Fi and Quick Share stay clean.
     if let Some(a) = &w.awdl {
         a.close();
     }

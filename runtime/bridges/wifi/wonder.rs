@@ -538,11 +538,20 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
         br_error!("wonder: refused: wiphy {wiphy} lacks SET_FREQUENCY, SET_REGULATORY or GET_IF_MAC_ADDR: not a Wonder this tool knows");
         return Err(-libc::EOPNOTSUPP);
     }
-    if let Some(old) = radios.ifaces.iter().find(|f| f.name == name).filter(|f| f.wiphy == wiphy).cloned() {
+    if let Some(old) = radios
+        .ifaces
+        .iter()
+        .find(|f| (f.name == name || f.name == "wondermon0") && f.wiphy == wiphy)
+        .cloned()
+    {
         // a session of ours that did not end (a kill): ours to remove
-        br_info!("wonder: {name} (index {}) is left from a session that did not end: removed first", old.ifindex);
+        br_info!(
+            "wonder: {} (index {}) is left from a session that did not end: removed first",
+            old.name,
+            old.ifindex
+        );
         let mut left = Ok(());
-        remove_iface(ops, name, old.ifindex, true, &mut left);
+        remove_iface(ops, &old.name, old.ifindex, true, &mut left);
         left?;
         radios = ops
             .radios()

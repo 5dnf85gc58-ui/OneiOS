@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! Live AWDL / AirDrop bridge over Samsung / Google Wonder 1.5 (`wondermon0` / `wondertap0` PASSTHRU vdev beside
+//! Live AWDL / AirDrop bridge over Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0` PASSTHRU vdev beside
 //! `wlan0`, docs/hardware.md section 4a).
 //!
 //! Translates between the guest kernel's `OW_AWDL_*` in-band control messages (`drivers/net/oneios_wifi_proto.h`) and
 //! Wonder 1.5's nl80211 vendor commands + `AF_PACKET` raw 802.11 monitor socket:
 //!   - `probe`: read-only check for a Wonder wiphy with vendor commands 1/4/5 and `wlan0` present -> `OW_AWDL_CAPS`.
-//!   - `enable`: opens `wondermon0`, configures country / channel / HT MCS 0 / AWDL BSSID filter, brings `wondermon0` up
+//!   - `enable`: opens `wonder0`, configures country / channel / HT MCS 0 / AWDL BSSID filter, brings `wonder0` up
 //!     (opening `wondertap0`), reads `GET_IF_MAC_ADDR`, binds `AF_PACKET`, and reports `OW_AWDL_STATE`.
 //!   - `set_channel` / `tx`: retunes `SET_FREQUENCY` when needed and injects radiotap-prefixed raw 802.11 MPDUs.
-//!   - RX path: reads radiotap frames from `wondermon0`, filters to valid AWDL action & data frames (dropping bad FCS,
+//!   - RX path: reads radiotap frames from `wonder0`, filters to valid AWDL action & data frames (dropping bad FCS,
 //!     non-AWDL frames, and our own vdev's echoed frames), and delivers `OW_AWDL_RX` to the guest.
-//!   - `disable` / `Drop`: closes `AF_PACKET`, brings `wondermon0` down (closing `wondertap0`), and deletes `wondermon0`
+//!   - `disable` / `Drop`: closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes `wonder0`
 //!     so One UI's Wi-Fi and Quick Share always return to a clean state.
 
 use super::p2p::{OUI_GOOGLE, WONDER_IFNAME};
@@ -101,7 +101,7 @@ impl<O: WonderOps> AwdlSession<O> {
         self.active.as_ref().map_or([0; 6], |a| a.vdev_mac)
     }
 
-    /// Read-only probe of Wonder 1.5 availability: never opens `wondermon0` or touches `wondertap0`.
+    /// Read-only probe of Wonder 1.5 availability: never opens `wonder0` or touches `wondertap0`.
     pub fn probe(&mut self) -> OwAwdlCaps {
         let Ok(radios) = self.ops.radios() else {
             return OwAwdlCaps::default();
@@ -133,7 +133,7 @@ impl<O: WonderOps> AwdlSession<O> {
         caps
     }
 
-    /// Enable Wonder 1.5 (`wondermon0` + `wondertap0`) on `req.freq_mhz` and return the resulting `OwAwdlState`.
+    /// Enable Wonder 1.5 (`wonder0` + `wondertap0`) on `req.freq_mhz` and return the resulting `OwAwdlState`.
     pub fn enable(&mut self, req: &OwAwdlEnable) -> OwAwdlState {
         if let Some(a) = &self.active {
             let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { a.freq_mhz };
@@ -187,10 +187,15 @@ impl<O: WonderOps> AwdlSession<O> {
             return Err(-libc::EOPNOTSUPP);
         }
 
-        // Remove any stale wondermon0 left by an earlier crashed session.
-        if let Some(old) = radios.ifaces.iter().find(|f| f.name == self.name && f.wiphy == wiphy).cloned() {
-            br_info!("awdl: removing stale {} (index {})", self.name, old.ifindex);
-            let _ = self.ops.set_up(&self.name, false);
+        // Remove any stale wonder0 (or legacy wondermon0) left by an earlier crashed session.
+        if let Some(old) = radios
+            .ifaces
+            .iter()
+            .find(|f| (f.name == self.name || f.name == "wondermon0") && f.wiphy == wiphy)
+            .cloned()
+        {
+            br_info!("awdl: removing stale {} (index {})", old.name, old.ifindex);
+            let _ = self.ops.set_up(&old.name, false);
             self.ops.del_iface(old.ifindex)?;
             radios = self.ops.radios()?;
             if radios.wonder().is_none() {
@@ -378,7 +383,7 @@ impl<O: WonderOps> AwdlSession<O> {
         }
     }
 
-    /// Idempotent teardown: closes `AF_PACKET`, brings `wondermon0` down (closing `wondertap0`), and deletes it.
+    /// Idempotent teardown: closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes it.
     pub fn disable(&mut self) -> OwAwdlState {
         if let Some(a) = self.active.take() {
             self.ops.close_frames(a.handle);
@@ -415,7 +420,7 @@ enum Cmd {
 /// Live Wonder 1.5 AWDL bridge worker for `Wlan`.
 ///
 /// Sleeps on `poll([rx_fd, wake_fd], -1)` while Wonder is active (or `[wake_fd]` while idle): zero polling, instant
-/// wakeup on both incoming 802.11 frames and guest `OW_AWDL_*` commands, and guaranteed teardown of `wondermon0` /
+/// wakeup on both incoming 802.11 frames and guest `OW_AWDL_*` commands, and guaranteed teardown of `wonder0` /
 /// `wondertap0` in [`AwdlBridge::close`].
 type DeliverFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
@@ -473,7 +478,7 @@ impl AwdlBridge {
         self.push(Cmd::Guest(frame.to_vec()));
     }
 
-    /// Stop the worker thread and synchronously tear down `wondermon0` / `wondertap0`.
+    /// Stop the worker thread and synchronously tear down `wonder0` / `wondertap0`.
     pub fn close(&self) {
         self.push(Cmd::Quit);
         if let Some(h) = lock(&self.worker).take() {
@@ -886,7 +891,7 @@ mod tests {
         assert_eq!(s.ops().freq_history, vec![5745, 5220, 2437]);
         assert_eq!(s.set_channel(5180), Err(-libc::EINVAL)); // non-AWDL channel refused
 
-        // Clean teardown closes AF_PACKET, brings wondermon0 down, deletes wondermon0
+        // Clean teardown closes AF_PACKET, brings wonder0 down, deletes wonder0
         let off = s.disable();
         assert_eq!(off.running, 0);
         assert!(!s.is_running());

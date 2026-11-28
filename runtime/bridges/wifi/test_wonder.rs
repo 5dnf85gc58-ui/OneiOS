@@ -251,7 +251,7 @@ impl WonderOps for FakeNl {
                 freq_mhz,
                 mac: [0; 6],
             };
-            out.ifaces.push(iface("wondermon0", 52, 1, 0));
+            out.ifaces.push(iface("wonder0", 52, 1, 0));
             if self.up_now {
                 out.ifaces.push(iface("wondertap0", 51, 0, 5745));
             }
@@ -417,7 +417,7 @@ fn wonder_session() {
     assert_eq!(rc, Ok(()));
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open close down del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open close down del(52) link"
     );
     assert_eq!(f.freq_data, set_frequency(64, 5745).unwrap());
     assert!(
@@ -442,29 +442,29 @@ fn wonder_session() {
         "wonder: wlan0 is on 5180 MHz, Wonder on 5745 MHz: the radio shares its time between them (MCC), on one band\n"
     ));
     assert!(
-        logged("wonder: wondermon0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok\n")
-            && logged("wonder: wondermon0 is index 52\n")
+        logged("wonder: wonder0: a monitor interface on wiphy 1 (NL80211_CMD_NEW_INTERFACE): ok\n")
+            && logged("wonder: wonder0 is index 52\n")
     );
     assert!(logged("wonder: country (vendor 00:1a:11 subcommand 4 SET_REGULATORY): ok\n"));
     assert!(logged("wonder: 5745 MHz, 20 MHz wide (vendor 00:1a:11 subcommand 1 SET_FREQUENCY): ok\n"));
     assert!(logged("subcommand 3 SET_FIXED_TX_RATE): ok\n"));
     assert!(logged("wonder: BSSID filter 00:25:00:ff:94:73 (AWDL's) (vendor 00:1a:11 subcommand 2 SET_FILTER): ok\n"));
-    assert!(logged("wonder: wondermon0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok\n"));
+    assert!(logged("wonder: wonder0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): ok\n"));
     assert!(logged("wonder: the PASSTHRU vdev's address 02:99:88:77:66:55 (GET_IF_MAC_ADDR)\n"));
     assert!(
-        logged("wonder: up: wondermon0 (index 52) monitor, wiphy 1, 0 MHz\n")
+        logged("wonder: up: wonder0 (index 52) monitor, wiphy 1, 0 MHz\n")
             && logged("wonder: up: wondertap0 (index 51) monitor, wiphy 0, 5745 MHz\n")
     );
     assert!(
-        logged("wonder: counting wondermon0's frames for 30 s\n")
+        logged("wonder: counting wonder0's frames for 30 s\n")
             && logged("wonder: frames: 4 in 30 s: 4 management (3 action)")
     );
     assert!(logged("wonder: AWDL: 3 action frames (2 PSF, 1 MIF, 0 other subtypes), 0 data frames to AWDL's BSSID, from 2 peer(s)\n"));
     assert!(logged("wonder: AWDL peer: 02:aa:00:00:00:01: 2 action, 0 data, best -40 dBm\n"));
-    assert!(logged("wonder: AF_PACKET on wondermon0 closed\n"));
-    assert!(logged("wonder: wondermon0 down (Wonder's stop: the provider's deinit closes the PASSTHRU vdev): ok\n"));
+    assert!(logged("wonder: AF_PACKET on wonder0 closed\n"));
+    assert!(logged("wonder: wonder0 down (Wonder's stop: the provider's deinit closes the PASSTHRU vdev): ok\n"));
     assert!(
-        logged("wonder: wondermon0 removed (NL80211_CMD_DEL_INTERFACE): ok\n")
+        logged("wonder: wonder0 removed (NL80211_CMD_DEL_INTERFACE): ok\n")
             && logged("wonder: wlan0: the same link as before\n")
     );
     // no error line of its own (the capture holds the lines of every thread meanwhile: another test's error too)
@@ -540,8 +540,8 @@ fn wonder_session() {
     let mut f = fake_phone();
     f.monitor = true;
     let (rc, logs) = session(&mut f, &p, &mut r);
-    assert!(rc.is_ok() && f.calls().starts_with("link radios down del(52) radios country(0) new(1,wondermon0) "));
-    assert!(logs.contains("wonder: wondermon0 (index 52) is left from a session that did not end: removed first\n"));
+    assert!(rc.is_ok() && f.calls().starts_with("link radios down del(52) radios country(0) new(1,wonder0) "));
+    assert!(logs.contains("wonder: wonder0 (index 52) is left from a session that did not end: removed first\n"));
     let mut f = fake_phone();
     f.monitor = true;
     f.del_rc = Some(-libc::EPERM);
@@ -553,14 +553,14 @@ fn wonder_session() {
     f.new_rc = Some(-libc::EOPNOTSUPP);
     let (rc, _) = session(&mut f, &p, &mut r);
     assert!(
-        rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wondermon0) link" && r.link_after
+        rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wonder0) link" && r.link_after
     );
     let mut f = fake_phone();
     f.vendor_fail = Some((1, -libc::EINVAL)); // SET_FREQUENCY refused: removed, never up
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(
         rc == Err(-libc::EINVAL)
-            && f.calls() == "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) del(52) link"
+            && f.calls() == "link radios country(0) new(1,wonder0) vendor(4) vendor(1) del(52) link"
             && !f.monitor
     );
     assert!(logs
@@ -571,10 +571,10 @@ fn wonder_session() {
     assert!(rc == Err(-libc::EBUSY));
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up del(52) link"
     );
     assert!(logs.contains(
-        "E wonder: wondermon0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): Device or resource busy (a connection or a roam of wlan0 in progress, or Wonder already up)\n"
+        "E wonder: wonder0 up (Wonder's start: the provider's init opens the PASSTHRU vdev): Device or resource busy (a connection or a roam of wlan0 in progress, or Wonder already up)\n"
     ));
     let mut f = fake_phone();
     f.open_rc = Some(-libc::EPERM);
@@ -582,19 +582,19 @@ fn wonder_session() {
     assert!(rc == Err(-libc::EPERM) && !r.opened);
     assert_eq!(
         f.calls(),
-        "link radios country(0) new(1,wondermon0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open down del(52) link"
+        "link radios country(0) new(1,wonder0) vendor(4) vendor(1) vendor(3) vendor(2) up vendor(5) radios open down del(52) link"
     );
     let mut f = fake_phone();
     f.recv_rc = Some(-libc::ENETDOWN); // the interface went away under the count
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc == Err(-libc::ENETDOWN) && r.count.frames == 4 && f.calls().contains("open close down del(52) link"));
-    assert!(logs.contains("E wonder: receive on wondermon0: Network is down\n"));
+    assert!(logs.contains("E wonder: receive on wonder0: Network is down\n"));
     let mut f = fake_phone();
     f.del_rc = Some(-libc::EBUSY); // removal refused: the session's error, said
     let (rc, logs) = session(&mut f, &p, &mut r);
     assert!(rc == Err(-libc::EBUSY));
     assert!(logs.contains(
-        "E wonder: wondermon0 removed (NL80211_CMD_DEL_INTERFACE): Device or resource busy (the next `wifictl wonder` removes it)\n"
+        "E wonder: wonder0 removed (NL80211_CMD_DEL_INTERFACE): Device or resource busy (the next `wifictl wonder` removes it)\n"
     ));
     // A Wonder without SET_FILTER and SET_FIXED_TX_RATE: those two are left out.
     let mut f = fake_phone();
