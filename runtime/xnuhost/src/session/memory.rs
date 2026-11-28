@@ -51,7 +51,7 @@ pub struct MemoryWatch {
     pressure: config::Pressure,
     pressure_last: Option<u64>,
     pressure_swap_ins: u64,
-    /// the trim's pressure mode (task.rs, "The trim"): on under the headroom and TRIM_PRESSURE_MARGIN
+    /// the trim's pressure mode (task.rs, "The trim"): on under the headroom (plus TRIM_PRESSURE_MARGIN)
     trim_pressed: bool,
     /// the host before the prefault (the hold line, held_tick): its memory by user, MemFree, MemAvailable, the THP
     /// counters; and whether the hold line was written
@@ -273,17 +273,17 @@ impl MemoryWatch {
         let Some(available) = v[9] else { return };
         let reserve = config.ram_session_reserve;
         self.low_watch(config, now, available);
-        // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom and its margin, every task
-        // idle 2 s is trimmed; off again 128 MiB above that (no flapping at the line).
-        let near = reserve + config::TRIM_PRESSURE_MARGIN;
-        let pressed = available < if self.trim_pressed { near + config::PRESSURE_CALM_MARGIN } else { near };
+        // The trim's pressure mode (task.rs, "The trim"): with MemAvailable under the headroom (plus
+        // TRIM_PRESSURE_MARGIN), tasks idle TASK_TRIM_IDLE_PRESSED s are trimmed; off again PRESSURE_CALM_MARGIN
+        // (128 MiB) above that (no flapping at the line).
+        let pressed = config::trim_pressure_step(self.trim_pressed, available, reserve);
         if pressed != self.trim_pressed && config.task_trim {
             self.trim_pressed = pressed;
             crate::task::trim_pressure(pressed);
             let what = if pressed {
                 format!(
-                    "under the headroom and {} MiB: tasks idle {} s are trimmed",
-                    config::TRIM_PRESSURE_MARGIN >> 20,
+                    "{}: tasks idle {} s are trimmed",
+                    config::trim_pressure_limit_text(Some(reserve)),
                     crate::task::trim_idle_s(config.task_trim_idle, true)
                 )
             } else {

@@ -134,15 +134,34 @@ pub fn health_line(now: &TaskCounts, before: &TaskCounts, seconds: u64) -> Optio
 
 // ---- the trim (docs/booter.md 2.6, "The trim"; portable: unit-tested) -------------------------------------------
 /// Whether a task is trimmed now: none of its threads is released (`running` 0), it has not been trimmed since its last
-/// release, and that release is `idle` counter ticks old or more.
-pub fn trim_due(now: u64, last_release: u64, running: u32, trimmed: bool, idle: u64) -> bool {
-    running == 0 && !trimmed && now.saturating_sub(last_release) >= idle
+/// release, that release is `idle` counter ticks old or more, and any earlier trim (`last_trim != 0`) is at least
+/// `cooldown` ticks old so a task that wakes and refaults is not hammered repeatedly in a tight loop.
+pub fn trim_due(
+    now: u64,
+    last_release: u64,
+    last_trim: u64,
+    running: u32,
+    trimmed: bool,
+    idle: u64,
+    cooldown: u64,
+) -> bool {
+    running == 0
+        && !trimmed
+        && now.saturating_sub(last_release) >= idle
+        && (last_trim == 0 || now.saturating_sub(last_trim) >= cooldown)
 }
 
 /// The idle time a task needs before it is trimmed, seconds: task-trim-idle, under the host's pressure (MemAvailable
-/// under the headroom and TRIM_PRESSURE_MARGIN) at most TASK_TRIM_IDLE_PRESSED; never under 1.
+/// under the headroom plus TRIM_PRESSURE_MARGIN) at most TASK_TRIM_IDLE_PRESSED; never under 1.
 pub fn trim_idle_s(idle: u32, pressed: bool) -> u32 {
     if pressed { idle.min(crate::config::TASK_TRIM_IDLE_PRESSED) } else { idle }.max(1)
+}
+
+/// Minimum seconds between two trims of the same task: `task-trim-idle` (at least 1 s). Under pressure (`idle_s`
+/// narrowed to TASK_TRIM_IDLE_PRESSED = 10 s), a task that has not been trimmed recently is still trimmed after 10 s
+/// idle, but if it wakes up and refaults it is not trimmed again until `task-trim-idle` (30 s) has elapsed.
+pub fn trim_cooldown_s(idle: u32) -> u32 {
+    idle.max(1)
 }
 
 /// What the trim did, summed from the session's start (the trim's 60 s line).
@@ -330,8 +349,10 @@ mod machine {
         /// only maps sets nothing: a map that comes late costs a fault, not a stale page.
         unmaps_out: AtomicBool,
         /// The trim (docs/booter.md 2.6, "The trim"): the counter at the last release of one of its threads (at its
-        /// creation before the first), written by every release; whether its host mappings were dropped since.
+        /// creation before the first), written by every release; the counter at its last trim (0 = never trimmed);
+        /// whether its host mappings were dropped since its last release.
         last_release: AtomicU64,
+        last_trim: AtomicU64,
         trimmed: AtomicBool,
     }
 
@@ -351,6 +372,7 @@ mod machine {
                 running: AtomicU32::new(0),
                 unmaps_out: AtomicBool::new(false),
                 last_release: AtomicU64::new(0),
+                last_trim: AtomicU64::new(0),
                 trimmed: AtomicBool::new(false),
             }
         }
@@ -882,10 +904,10 @@ mod machine {
                 logi!(
                     "tasks: trim: a task with no thread released for {} s has its host mappings dropped (task-trim=1): \
                      their page tables and VMAs go back to the host, and it faults in again what it touches; tasks idle \
-                     {} s when host MemAvailable is under the headroom and {} MiB",
+                     {} s when host MemAvailable is {}",
                     c.task_trim_idle.max(1),
                     trim_idle_s(c.task_trim_idle, true),
-                    crate::config::TRIM_PRESSURE_MARGIN >> 20
+                    crate::config::trim_pressure_limit_text(None)
                 );
             }
         }
@@ -934,7 +956,7 @@ mod machine {
     // of whose threads has been released for task-trim-idle seconds gets one unmap of its whole iOS range [0, the stub
     // region) from its service thread: Linux frees its VMAs and page tables there at once.
 
-    /// task-trim; its idle time (seconds); the host near its headroom (memory.rs's pressure look: then 2 s).
+    /// task-trim; its idle time (seconds); the host under its headroom (memory.rs's pressure look: then TASK_TRIM_IDLE_PRESSED s).
     static TRIM_ON: AtomicBool = AtomicBool::new(false);
     static TRIM_IDLE_S: AtomicU32 = AtomicU32::new(crate::config::TASK_TRIM_IDLE);
     static TRIM_PRESSED: AtomicBool = AtomicBool::new(false);
@@ -962,27 +984,30 @@ mod machine {
         TRIM.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The main loop's pressure look (session/memory.rs): the host is near its headroom, or no longer.
+    /// The main loop's pressure look (session/memory.rs): the host is under its headroom, or no longer.
     pub fn trim_pressure(pressed: bool) {
         TRIM_PRESSED.store(pressed, Relaxed);
     }
 
     /// The trim's thread, `xnuhost-trim`: nice 10 (below the vCPUs, never realtime), a look every 5 s (every second
-    /// when the idle time is shorter: pressure, or the test kernel's task-trim-idle=1). A look reads each live task's
+    /// when `task-trim-idle` is under 5 s, e.g. the test kernel's `task-trim-idle=1`). A look reads each live task's
     /// atomics; a trim costs a read of the task's /proc status before and after and one order.
     fn trim_main() {
         // SAFETY: gettid and setpriority of this thread.
         unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10) };
         let hz = cpu::counter_hz().max(1);
         loop {
-            let pressed = TRIM_PRESSED.load(Relaxed);
-            let idle_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), pressed);
-            std::thread::sleep(Duration::from_secs(u64::from(idle_s.min(5))));
+            let sleep_s = trim_idle_s(TRIM_IDLE_S.load(Relaxed), TRIM_PRESSED.load(Relaxed)).min(5);
+            std::thread::sleep(Duration::from_secs(u64::from(sleep_s)));
             if SOCK.load(Acquire) < 0 {
                 return; // the stop
             }
+            let pressed = TRIM_PRESSED.load(Relaxed);
+            let base_idle_s = TRIM_IDLE_S.load(Relaxed);
+            let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
-            let awake_for = u64::from(TRIM_IDLE_S.load(Relaxed)) * hz;
+            let cooldown = u64::from(trim_cooldown_s(base_idle_s)) * hz;
+            let awake_for = u64::from(base_idle_s) * hz;
             let mut look = TrimLook::default();
             for t in TASKS.iter() {
                 if !t.used.load(Acquire) || t.dead() || t.killing.load(Relaxed) || t.pid() <= 0 {
@@ -994,8 +1019,16 @@ mod machine {
                 if now.saturating_sub(last) < awake_for {
                     look.awake += 1;
                 }
-                if trim_due(now, last, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle) {
-                    trim_one(t, (now - last) / hz, pressed);
+                if trim_due(
+                    now,
+                    last,
+                    t.last_trim.load(Relaxed),
+                    t.running.load(SeqCst),
+                    t.trimmed.load(Relaxed),
+                    idle,
+                    cooldown,
+                ) {
+                    trim_one(t, last, (now - last) / hz, pressed);
                 }
                 look.trimmed += t.trimmed.load(Relaxed) as u32;
             }
@@ -1006,14 +1039,23 @@ mod machine {
     }
 
     /// One trim: the task's whole iOS range unmapped by its service thread (an order: the deferred maps and unmaps go
-    /// first, then this one undoes them too). A release that comes meanwhile runs into faults and fills, as after any
-    /// flush; `trimmed` is set before the order, so such a release clears it and the task counts as awake.
-    fn trim_one(t: &Task, idle_s: u64, pressed: bool) {
+    /// first, then this one undoes them too). Re-checks idle state after reading `/proc/{pid}/status` so a task woken
+    /// during that read is not unmapped out from under it; a release that arrives once the order begins runs into
+    /// faults and fills, as after any flush, and clears `trimmed` while `last_trim` enforces the re-trim cooldown.
+    fn trim_one(t: &Task, last: u64, idle_s: u64, pressed: bool) {
         let pid = t.pid();
         let status = format!("/proc/{pid}/status");
         let pte = || xh_core::fs::proc_values(&status, &["VmPTE"])[0].unwrap_or(0);
         let before = pte();
-        t.trimmed.store(true, Relaxed);
+        if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
+            return;
+        }
+        t.trimmed.store(true, SeqCst);
+        if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
+            t.trimmed.store(false, Relaxed);
+            return;
+        }
+        t.last_trim.store(cpu::counter().max(1), Relaxed);
         let began = Instant::now();
         let rc = order_as(t, &[XsOp { op: XS_OP_UNMAP, va: 0, size: BASE.load(Relaxed), ..ZERO_OP }], false);
         let ns = began.elapsed().as_nanos() as u64;
@@ -1319,6 +1361,7 @@ mod machine {
         t.running.store(0, Relaxed);
         t.unmaps_out.store(false, Relaxed);
         t.last_release.store(cpu::counter(), Relaxed);
+        t.last_trim.store(0, Relaxed);
         t.trimmed.store(false, Relaxed);
         tb.areas[ti] = [0; AREA_BYTES];
         tb.reply_ready = false;
@@ -2244,21 +2287,32 @@ mod tests {
     fn the_trim_takes_only_idle_tasks_once() {
         let hz = 19_200_000u64; // the phone's counter
         let idle = 30 * hz;
+        let pressed_idle = u64::from(crate::config::TASK_TRIM_IDLE_PRESSED) * hz;
+        let cooldown = u64::from(trim_cooldown_s(30)) * hz;
         let now = 1000 * hz;
         // idle 30 s or more, nothing released, not trimmed yet: due
-        assert!(trim_due(now, now - idle, 0, false, idle));
-        assert!(trim_due(now, 0, 0, false, idle));
+        assert!(trim_due(now, now - idle, 0, 0, false, idle, cooldown));
+        assert!(trim_due(now, 0, 0, 0, false, idle, cooldown));
         // a thread released now, a release 29 s ago, or trimmed since its last release: not due
-        assert!(!trim_due(now, now - idle, 1, false, idle));
-        assert!(!trim_due(now, now - idle + 1, 0, false, idle));
-        assert!(!trim_due(now, now - 2 * idle, 0, true, idle));
+        assert!(!trim_due(now, now - idle, 0, 1, false, idle, cooldown));
+        assert!(!trim_due(now, now - idle + 1, 0, 0, false, idle, cooldown));
+        assert!(!trim_due(now, now - 2 * idle, 0, 0, true, idle, cooldown));
         // a release stamped after the look (another vCPU): not due, no underflow
-        assert!(!trim_due(now, now + 5, 0, false, idle));
-        // under pressure 2 s; never under 1 s; task-trim-idle=1 stays 1
+        assert!(!trim_due(now, now + 5, 0, 0, false, idle, cooldown));
+        // re-trim cooldown: under pressure a task that was just trimmed, woke, refaulted, and went idle 10 s is not
+        // hammered again until cooldown (30 s) elapses since its last trim
+        assert!(!trim_due(now, now - pressed_idle, now - cooldown + 1, 0, false, pressed_idle, cooldown));
+        assert!(!trim_due(now, now - pressed_idle, now + 5, 0, false, pressed_idle, cooldown));
+        assert!(trim_due(now, now - pressed_idle, now - cooldown, 0, false, pressed_idle, cooldown));
+        // under pressure 10 s; never under 1 s; task-trim-idle=1 stays 1
         assert_eq!(trim_idle_s(30, false), 30);
-        assert_eq!(trim_idle_s(30, true), 2);
+        assert_eq!(trim_idle_s(30, true), 10);
+        assert_eq!(trim_idle_s(5, true), 5);
         assert_eq!(trim_idle_s(1, true), 1);
         assert_eq!(trim_idle_s(0, false), 1);
+        assert_eq!(trim_cooldown_s(30), 30);
+        assert_eq!(trim_cooldown_s(1), 1);
+        assert_eq!(trim_cooldown_s(0), 1);
     }
 
     #[test]

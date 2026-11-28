@@ -728,6 +728,28 @@ fn host_pressure() {
 }
 
 #[test]
+fn task_trim_pressure_hysteresis() {
+    let r = RAM_SESSION_RESERVE_LOCKED; // 1536 MiB
+    assert_eq!(TRIM_PRESSURE_MARGIN, 0);
+    assert_eq!(TASK_TRIM_IDLE_PRESSED, 10);
+    assert_eq!(PRESSURE_CALM_MARGIN, 128 * M);
+    // Steady-state S24 Ultra MemAvailable (1818-2237 MiB with 5632 MiB locked) never trips pressure trim.
+    for mib in [2237, 2048, 2000, 1818, 1664, 1536] {
+        assert!(!trim_pressure_step(false, mib * M, r), "should not trip at {mib} MiB");
+    }
+    // Dropping under the headroom engages pressure mode; hysteresis holds until reserve + 128 MiB (1664 MiB).
+    assert!(trim_pressure_step(false, 1535 * M, r));
+    assert!(trim_pressure_step(true, 1535 * M, r));
+    assert!(trim_pressure_step(true, 1536 * M, r));
+    assert!(trim_pressure_step(true, 1663 * M, r));
+    assert!(!trim_pressure_step(true, 1664 * M, r));
+    assert!(!trim_pressure_step(true, 1818 * M, r));
+    // Log phrasing omits any "and 0 MiB" suffix when TRIM_PRESSURE_MARGIN is 0.
+    assert_eq!(trim_pressure_limit_text(Some(r)), "under the headroom (1536 MiB)");
+    assert_eq!(trim_pressure_limit_text(None), "under the headroom");
+}
+
+#[test]
 fn proc_reads() {
     let dir = testdir("proc");
     let meminfo = dir.join("meminfo");

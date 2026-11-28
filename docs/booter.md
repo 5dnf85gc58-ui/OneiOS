@@ -91,7 +91,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set ram-tasks-awake=N` | 150 | with `task-trim=1`, what fits counts this many of `ram-tasks` at `ram-task-cost` and the rest at `ram-task-idle-cost`, 0 to 4096 (section 2.2, "The trim"; an estimate until a session's `tasks: trim:` lines measure it) |
 | `--set ram-task-idle-cost=SIZE` | 1M | the host's memory for one trimmed iOS task (its threads, its stub region, its mm; an estimate) |
 | `--set task-trim=0\|1` | 1 | 1: an iOS task with no thread released for `task-trim-idle` seconds has its host mappings dropped, its page tables and VMAs given back (section 2.6, "The trim"); 0: every task keeps them, and what fits counts every task at `ram-task-cost` |
-| `--set task-trim-idle=SECONDS` | 30 | the idle time before a task is trimmed, 1 to 86400; 2 s while host MemAvailable is under the headroom and 512 MiB |
+| `--set task-trim-idle=SECONDS` | 30 | the idle time before a task is trimmed, 1 to 86400; 10 s while host MemAvailable is under the headroom (`ram-session-reserve`) |
 | `--set ram-fit-terms=tasks\|old` | tasks | old: ram=auto with the terms before 3b8742a (headroom 768 MiB locked, 1 GiB unlocked; page tables 8 %; no task cost; no hold share); a key of those given still wins (docs/switches.md) |
 | `--set uclamp-rule=work\|all` \| `--set gpu-down=governor\|bottom` \| `--set gpu-blob-entries=N` | work, governor, 65532 | the switches of docs/switches.md for the vCPU clamps (section 2.6e), the GPU level's way down (docs/gpu.md), the 3D blob size limit; each value other than the default is the behaviour before that change |
 | `--set wifi-ring-wait=0\|1` \| `wifi-send-wait=0\|1` \| `wifi-buffers=0\|1` \| `wifi-joined-scan=cache\|low\|plain` | 1, 1, 1, cache | the Wi-Fi bridge's switches (docs/switches.md, docs/hardware.md 3) |
@@ -479,8 +479,13 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
     gets one unmap of its whole iOS range from its service thread, and Linux frees its VMAs and page tables there at
     once; what the task touches again it faults in (one fill each, as after any flush). An iOS session has a few busy
     tasks and hundreds of daemons that sleep for minutes, so most of the tasks' term goes back to the host. The trim
-    has a pressure mode: with host MemAvailable under the headroom and 512 MiB, tasks idle 2 s are trimmed (and 30 s
-    again 128 MiB above that). Section 2.6, "The trim", has the code's side.
+    has a pressure mode: with host MemAvailable under the headroom (`ram-session-reserve`, `TRIM_PRESSURE_MARGIN = 0`),
+    tasks idle 10 s (`TASK_TRIM_IDLE_PRESSED`) are trimmed — with a per-task re-trim cooldown of `task-trim-idle` (30 s)
+    so a task that wakes and refaults is not hammered repeatedly — and 30 s again 128 MiB above the headroom
+    (`PRESSURE_CALM_MARGIN`). Until 2026-11-29 the margin was 512 MiB (2048 MiB over the 1536 MiB locked headroom) and
+    the pressed idle time 2 s: on v0.1.49 Galaxy S24 Ultra (5632 MiB locked, steady-state MemAvailable 1818-2237 MiB)
+    pressure mode tripped immediately and re-trimmed active tasks in a tight loop (+857 to +1324 trims/min, 687k page
+    faults/30 s, SpringBoard hangs). Section 2.6, "The trim", has the code's side.
     - **What fits with it**: of `ram-tasks` (400), `ram-tasks-awake` (150) at `ram-task-cost` (4 MiB) and the rest at
       `ram-task-idle-cost` (1 MiB): 850 MiB instead of 1600. Both numbers are estimates: no log yet counts the tasks
       that ran in 30 s (the trim's own line does from now on), and 1 MiB for a trimmed task (its threads' kernel stacks,
@@ -497,7 +502,7 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
       failed), page tables M MiB given back (K KiB a task, k KiB left), the unmaps T ms (U us a task, most V ms); now L
       live: A awake (a release in the last 30 s; most B since the last line), R trimmed` (B is the figure
       `ram-tasks-awake` stands for); on each change of the pressure mode `tasks: trim: host MemAvailable N MiB: under
-      the headroom and 512 MiB: tasks idle 2 s are trimmed` or `... tasks idle 30 s are trimmed again`. The 30 s
+      the headroom (H MiB): tasks idle 10 s are trimmed` or `... tasks idle 30 s are trimmed again`. The 30 s
       `memory: the guest's RAM:` line now ends `page tables P MiB (xnuhost's own X MiB; K KiB a live task (L live)); 2
       MiB pages: ...; unreclaimable slab S MiB, kernel stacks K MiB`.
     - **What it costs**: a trimmed task's next run faults its working set in again: one fill per page (about 4 us on the
@@ -1055,12 +1060,15 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   TLB: dropping them is always allowed, and a page the task touches again faults and is filled from the tables, as
   after the kernel's own flush of a whole pmap (`hosted_tlb_flush_pmap`, which unmaps `[0, user_va_limit)` too). Each
   release stamps the task (`last_release`, one store); a thread `xnuhost-trim` (nice 10, never realtime) looks every 5 s
-  (every second when the idle time is under 5 s) and orders a task none of whose threads is released (`running` 0)
-  and whose last release is `task-trim-idle` s old (2 s in the pressure mode, 2.2) one `XS_OP_UNMAP` of `[0, the stub
+  (every second when `task-trim-idle` is under 5 s) and orders a task none of whose threads is released (`running` 0),
+  whose last release is `task-trim-idle` s old (10 s in the pressure mode, 2.2), and whose last trim is at least
+  `task-trim-idle` s old (per-task re-trim cooldown) one `XS_OP_UNMAP` of `[0, the stub
   region)` through its service thread, like any order: under the task's order lock, after the maps and unmaps queued
   before it (which it undoes). Linux frees the task's VMAs and page tables there; the stub region (threads' slots,
-  signal stacks, the service page) stays. `trimmed` is set before the order and cleared by the next release, so a task
-  is trimmed once per idle spell, and a release that comes while the unmap runs only faults, as after a flush. The
+  signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
+  `/proc/{pid}/status` so a task woken during that read is not unmapped; `trimmed` is set before the order and cleared
+  by the next release, so a task is trimmed once per idle spell, and a release that comes while the unmap runs only
+  faults, as after a flush. The
   kernel needs no change: it never assumes a host mapping is there (fills on every fault the tables allow; `task_read`
   and `task_write` fail and are filled on a missing page; `task_protect` is not called), and its own bookkeeping only
   gets more conservative (0045's nested-region bits stay set, so a flush still goes to the task; 0050's fault-around
