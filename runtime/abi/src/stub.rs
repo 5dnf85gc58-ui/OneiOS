@@ -154,8 +154,9 @@ impl XsOp {
     /// `xs_queue_join`: the deferred queue (task.rs, map-defer) joins `op` to `self`, the entry before it, where one
     /// host call does what the two did, in the same order (host-overhead, 2026-11-15). Returns true and rewrites
     /// `self` when they join:
-    /// - map + map: the next page of the same file range with the same protection: one longer map; the same range
-    ///   again: the later map (MAP_FIXED replaces);
+    /// - map + map: adjacent VA/file ranges with the same protection in either direction (ascending or descending): one
+    ///   longer map; the same range again: the later map (MAP_FIXED replaces); a contained subset with the same
+    ///   protection and backing offset: keep `self` unchanged;
     /// - unmap + unmap: adjacent or overlapping ranges: one unmap of both;
     /// - unmap + map of the same range: the map alone (MAP_FIXED replaces the old mapping in one step);
     /// - map + unmap of the same range: the unmap alone (nothing ran between them that could use the map).
@@ -170,8 +171,31 @@ impl XsOp {
                 if same {
                     *self = *op;
                     true
-                } else if self.prot == op.prot && end == op.va && self.offset.wrapping_add(self.size) == op.offset {
-                    self.size = self.size.wrapping_add(op.size);
+                } else if self.prot == op.prot && op.va >= self.va && {
+                    let delta = op.va - self.va;
+                    delta <= self.size
+                        && op.size <= self.size - delta
+                        && self.offset.checked_add(delta) == Some(op.offset)
+                } {
+                    // Redundant subset of the immediately preceding pending map: no new coverage,
+                    // no change to backing or protection; overlapping extensions stay separate.
+                    true
+                } else if self.prot == op.prot
+                    && self.va.checked_add(self.size) == Some(op.va)
+                    && self.offset.checked_add(self.size) == Some(op.offset)
+                    && self.size.checked_add(op.size).is_some()
+                {
+                    self.size += op.size;
+                    true
+                } else if self.prot == op.prot
+                    && op.va.checked_add(op.size) == Some(self.va)
+                    && op.offset.checked_add(op.size) == Some(self.offset)
+                    && self.size.checked_add(op.size).is_some()
+                {
+                    // Descending adjacent fills are contiguous too; never reorder across another entry.
+                    self.va = op.va;
+                    self.offset = op.offset;
+                    self.size += op.size;
                     true
                 } else {
                     false
@@ -286,6 +310,21 @@ mod tests {
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 2 * P, P, 1, 0x8000 + 2 * P)) && last.size == 2 * P);
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 2 * P, P, 3, 0x40000)));
         assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 + 3 * P, P, 3, 0x8000 + 3 * P)));
+        // descending adjacent ranges, including a third page; wrong prot/offset, gap, or overlap stays separate
+        last = qop(XS_OP_MAP, 0x100000 + 2 * P, P, 3, 0x8000 + 2 * P);
+        assert!(last.queue_join(&qop(XS_OP_MAP, 0x100000 + P, P, 3, 0x8000 + P)));
+        assert_eq!(last, qop(XS_OP_MAP, 0x100000 + P, 2 * P, 3, 0x8000 + P));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 1, 0x8000)) && last.size == 2 * P);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 3, 0x40000)));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000 - P, P, 3, 0x8000 - P)));
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0x100000, 2 * P, 3, 0x8000)));
+        assert!(last.queue_join(&qop(XS_OP_MAP, 0x100000, P, 3, 0x8000)));
+        assert_eq!(last, qop(XS_OP_MAP, 0x100000, 3 * P, 3, 0x8000));
+        // overflow boundaries never coalesce
+        last = qop(XS_OP_MAP, u64::MAX - P + 1, P, 3, u64::MAX - P + 1);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, 0, P, 3, 0)));
+        last = qop(XS_OP_MAP, 0, P, 3, 0);
+        assert!(!last.queue_join(&qop(XS_OP_MAP, u64::MAX - P + 1, P, 3, u64::MAX - P + 1)));
         // the same range mapped again: the later map
         last = qop(XS_OP_MAP, 0x200000, P, 1, 0x1000 * 4);
         assert!(last.queue_join(&qop(XS_OP_MAP, 0x200000, P, 3, 0x40000)));
@@ -315,6 +354,31 @@ mod tests {
         last = qop(XS_OP_PROTECT, 0x600000, P, 1, 0);
         assert!(!last.queue_join(&qop(XS_OP_PROTECT, 0x600000 + P, P, 1, 0)));
         assert!(!last.queue_join(&qop(XS_OP_UNMAP, 0x600000, P, 0, 0)));
+    }
+
+    #[test]
+    fn queue_join_contained_map_exhaustive() {
+        const PAGE: u64 = 4096;
+        for start in 0u64..8 {
+            for size in 1u64..=8 {
+                for offset in 0u64..16 {
+                    for prot in 1u32..=3 {
+                        let mut a = qop(XS_OP_MAP, 0x100000, 8 * PAGE, 3, 8 * PAGE);
+                        let b = qop(XS_OP_MAP, a.va + start * PAGE, size * PAGE, prot, offset * PAGE);
+                        let old = a;
+                        let same = start == 0 && size == 8;
+                        let contained = start + size <= 8 && offset == 8 + start && prot == 3;
+                        let merged = a.queue_join(&b);
+                        assert_eq!(merged, same || contained, "start={start} size={size} offset={offset} prot={prot}");
+                        if same {
+                            assert_eq!(a, b);
+                        } else {
+                            assert_eq!(a, old);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

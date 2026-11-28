@@ -383,7 +383,8 @@ struct Post {
 }
 
 /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X us
-/// max Y us (Z MiB)` (also display.rs's DRM copy thread's, the same line).
+/// max Y us (Z MiB)` (also display.rs's DRM copy thread's, the same line), plus `display-damage:` for guest blob
+/// flushes recorded via [`Self::note_damage`].
 #[derive(Default)]
 pub(crate) struct FlushNote {
     since: u64,
@@ -391,20 +392,48 @@ pub(crate) struct FlushNote {
     sum: u64,
     max: u64,
     total: u64,
+    full: u64,
+    partial: u64,
+    invalid: u64,
 }
 
 impl FlushNote {
     /// One copy of `bytes` that took `took` us.
     pub(crate) fn note(&mut self, took: u64, bytes: u64) {
         let now = time::monotonic_ns() / 1000;
+        self.record(now, now, took, bytes, None);
+    }
+
+    /// One guest-blob scanout copy over `[start_ns, end_ns]` (CLOCK_MONOTONIC ns), reusing those timestamps instead of
+    /// reading the clock again and recording full/partial/invalid guest damage rectangles.
+    pub(crate) fn note_damage(&mut self, start_ns: u64, end_ns: u64, bytes: u64, valid: bool, full: bool) {
+        if start_ns == 0 || end_ns < start_ns {
+            return;
+        }
+        let start_us = start_ns / 1000;
+        let now = end_ns / 1000;
+        let took = (end_ns - start_ns) / 1000;
+        self.record(start_us, now, took, bytes, Some((valid, full)));
+    }
+
+    fn record(&mut self, start_us: u64, now: u64, took: u64, bytes: u64, damage: Option<(bool, bool)>) {
         if self.since == 0 {
-            self.since = now;
+            self.since = start_us;
         }
         self.n += 1;
         self.sum += took;
         self.total += bytes;
         self.max = self.max.max(took);
-        if now - self.since >= 10_000_000 {
+        if let Some((valid, full)) = damage {
+            if !valid {
+                self.invalid += 1;
+            } else if full {
+                self.full += 1;
+            } else {
+                self.partial += 1;
+            }
+        }
+        if now >= self.since && now - self.since >= 10_000_000 {
             logi!(
                 "display: {} s: flushes {}, copy mean {} us max {} us ({} MiB)",
                 (now - self.since) / 1_000_000,
@@ -413,6 +442,16 @@ impl FlushNote {
                 self.max,
                 self.total >> 20
             );
+            if damage.is_some() || self.full != 0 || self.partial != 0 || self.invalid != 0 {
+                logi!(
+                    "display-damage: mono_ms={} window_ms={} blob_full={} blob_partial={} blob_invalid_or_empty={}",
+                    now / 1000,
+                    (now - self.since) / 1000,
+                    self.full,
+                    self.partial,
+                    self.invalid
+                );
+            }
             *self = FlushNote { since: now, ..FlushNote::default() };
         }
     }
@@ -581,10 +620,10 @@ impl Core {
     }
 
     /// The copy of each scanout flush, one log line per 10 s while frames come: `display: 10 s: flushes N, copy mean X
-    /// us max Y us (Z MiB)`. The device's one thread does it, so the guest's next commands (a frame's submissions, its
-    /// blobs) wait behind it.
-    fn flush_note(&mut self, took: u64, bytes: u64) {
-        self.flush_note.note(took, bytes);
+    /// us max Y us (Z MiB)` and `display-damage:` (full/partial/invalid guest damage counts). The device's one thread
+    /// does it, so the guest's next commands (a frame's submissions, its blobs) wait behind it.
+    fn flush_note_damage(&mut self, start_ns: u64, end_ns: u64, bytes: u64, valid: bool, full: bool) {
+        self.flush_note.note_damage(start_ns, end_ns, bytes, valid, full);
     }
 }
 
@@ -715,7 +754,8 @@ impl Gpu {
         w: u32,
         hgt: u32,
     ) -> u32 {
-        crate::frame_path::flush(time::monotonic_ns() / 1000);
+        let start_ns = time::monotonic_ns();
+        crate::frame_path::flush(start_ns / 1000);
         let clipped = Rect { x: rect.x, y: rect.y, w, h: hgt };
         if self.b.is_some() && (c.scan.format == FMT_BGRX || c.scan.format == FMT_BGRA) && self.board.direct() {
             c.display_seq += 1;
@@ -723,7 +763,7 @@ impl Gpu {
             self.frame_shown(c, entries, true);
             return RESP_OK_NODATA;
         }
-        let t0 = time::monotonic_ns() / 1000;
+        let full = rect.x == 0 && rect.y == 0 && w == d.width && hgt == d.height;
         let gbpp = format_bpp(c.scan.format) as u64;
         // The DRM back end: the rows go straight into the panel's next buffer (one copy a frame, not two: until
         // 2026-11-28 into xnuhost's frame, then from it into the buffer, and the flush waited for the flip before it).
@@ -742,14 +782,22 @@ impl Gpu {
             status == RESP_OK_NODATA
         });
         if drm.is_some() {
-            c.flush_note(time::monotonic_ns() / 1000 - t0, copied);
+            let end_ns = time::monotonic_ns();
+            c.flush_note_damage(start_ns, end_ns, copied, status == RESP_OK_NODATA && w != 0 && hgt != 0, full);
             if status == RESP_OK_NODATA {
                 self.frame_shown(c, entries, true); // xnuhost's frame was not written: the guest's pages say
             }
             return status;
         }
         let status = Gpu::rows_into(&c.scan, entries, &clipped, d, self.display_format());
-        c.flush_note(time::monotonic_ns() / 1000 - t0, w as u64 * hgt as u64 * gbpp);
+        let end_ns = time::monotonic_ns();
+        c.flush_note_damage(
+            start_ns,
+            end_ns,
+            w as u64 * hgt as u64 * gbpp,
+            status == RESP_OK_NODATA && w != 0 && hgt != 0,
+            full,
+        );
         if status == RESP_OK_NODATA {
             self.frame_shown(c, entries, false); // first: session/ready before the helper is told of the frame
             self.board.flush(rect.x, rect.y, w, hgt);

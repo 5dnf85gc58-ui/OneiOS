@@ -10,7 +10,7 @@
 //! (size_limit_mb, list_limit), several in a row where it does not.
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use xh_core::bytes::le;
 
 pub use drm2kgsl_sys::Errno;
@@ -140,6 +140,17 @@ const MAX_BYTES: u64 = 64 << 20; // the kernel's defaults; a host that allows mo
 const MAX_RUNS: u32 = 1024;
 static LIMIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIMIT_RUNS: AtomicU32 = AtomicU32::new(0);
+/// Persistent `/dev/udmabuf` device fd reused across blobs instead of open()+close() per blob.
+static UDMABUF_DEV: OnceLock<OwnedFd> = OnceLock::new();
+
+fn udmabuf_dev() -> Result<RawFd, Errno> {
+    if let Some(fd) = UDMABUF_DEV.get() {
+        return Ok(fd.as_raw_fd());
+    }
+    let fd = drm2kgsl_sys::sys::open(c"/dev/udmabuf", libc::O_RDWR | libc::O_CLOEXEC)
+        .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    Ok(UDMABUF_DEV.get_or_init(|| fd).as_raw_fd())
+}
 
 /// One udmabuf of a blob: its descriptor and size.
 #[derive(Debug)]
@@ -256,13 +267,14 @@ fn udmabufs_at(
             return Err(Errno(libc::EINVAL));
         }
     }
-    let mut list = UdmabufList::new(max_runs);
+    // Each input entry can contribute at most one run to any individual chunk.
+    let list_runs = entries.len().min(max_runs as usize) as u32;
+    let mut list = UdmabufList::new(list_runs);
     let mut chunks = Vec::new();
-    let dev = drm2kgsl_sys::sys::open(c"/dev/udmabuf", libc::O_RDWR | libc::O_CLOEXEC)
-        .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    let dev = udmabuf_dev()?;
     let mut bytes = 0u64;
     let mut done = |list: &mut UdmabufList, bytes: &mut u64| -> Result<(), Errno> {
-        let fd = create_list(dev.as_raw_fd(), list);
+        let fd = create_list(dev, list);
         if fd < 0 {
             return Err(Errno::last());
         }
@@ -340,4 +352,19 @@ pub fn udmabuf(ram_fd: RawFd, ram_phys: u64, ram_size: u64, entries: &[Entry]) -
 pub fn chunk_views(chunks: &[Chunk]) -> Vec<(BorrowedFd<'_>, u64)> {
     use std::os::fd::AsFd;
     chunks.iter().map(|c| (c.fd.as_fd(), c.size)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udmabuf_dev_is_reused_across_calls() {
+        if std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf").is_err() {
+            return;
+        }
+        let first = udmabuf_dev().expect("open /dev/udmabuf");
+        let second = udmabuf_dev().expect("reuse /dev/udmabuf");
+        assert_eq!(first, second, "persistent /dev/udmabuf fd must be reused");
+    }
 }

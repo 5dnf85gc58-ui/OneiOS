@@ -567,26 +567,35 @@ impl Req {
     }
 }
 
+/// Validates a shmem response window `[rsp_at, rsp_at + rsp_size)` inside `SHMEM_BYTES`.
+fn rsp_bounds_ok(rsp_at: u32, rsp_size: usize) -> bool {
+    rsp_at >= 8 && rsp_at <= SHMEM_BYTES && rsp_size >= 4 && rsp_size <= (SHMEM_BYTES - rsp_at) as usize
+}
+
 impl Gpu {
     fn shmem_u32(&self, i: usize) -> u32 {
         // SAFETY: the shmem lies in the pool, mapped for the process's life.
         unsafe { (self.shmem.add(i * 4) as *const u32).read_volatile() }
     }
 
-    fn rsp(&self) -> *mut u8 {
-        // SAFETY: rsp_mem_offset lies inside the shmem (checked when the context was opened).
-        unsafe { self.shmem.add(self.shmem_u32(1) as usize) }
-    }
-
     /// One request of the context; when `rsp` is given, its response (the guest says how long it may be, at rsp_off).
     fn ccmd(&mut self, ctx: u32, mut req: Req, rsp: Option<&mut [u8]>) -> Result<(), i32> {
+        let rsp_mem = if let Some(r) = rsp.as_ref() {
+            let rsp_at = self.shmem_u32(1);
+            if !rsp_bounds_ok(rsp_at, r.len()) {
+                return Err(-libc::EIO);
+            }
+            // SAFETY: rsp_bounds_ok checked 8 <= rsp_at <= SHMEM_BYTES and 4 <= r.len() <= SHMEM_BYTES - rsp_at.
+            Some(unsafe { self.shmem.add(rsp_at as usize) })
+        } else {
+            None
+        };
         self.seqno += 1;
         let len = req.0.len() as u32;
         req.0[4..8].copy_from_slice(&len.to_le_bytes());
         req.0[8..12].copy_from_slice(&self.seqno.to_le_bytes());
-        let rsp_mem = self.rsp();
-        if let Some(r) = rsp.as_ref() {
-            // SAFETY: inside the shmem's response area.
+        if let (Some(rsp_mem), Some(r)) = (rsp_mem, rsp.as_ref()) {
+            // SAFETY: rsp_bounds_ok checked r.len() >= 4 and rsp_at + r.len() <= SHMEM_BYTES.
             unsafe { (rsp_mem as *mut u32).write_unaligned(r.len() as u32) };
         }
         let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
@@ -596,8 +605,8 @@ impl Gpu {
         if self.shmem_u32(0) != self.seqno {
             return Err(-libc::EIO);
         }
-        if let Some(r) = rsp {
-            // SAFETY: inside the response area, r.len() bytes.
+        if let (Some(rsp_mem), Some(r)) = (rsp_mem, rsp) {
+            // SAFETY: rsp_bounds_ok checked rsp_at + r.len() <= SHMEM_BYTES.
             unsafe { std::ptr::copy_nonoverlapping(rsp_mem, r.as_mut_ptr(), r.len()) };
         }
         Ok(())
@@ -1001,4 +1010,22 @@ fn main() {
         std::process::exit(1);
     }
     println!("ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsp_bounds_reject_out_of_range() {
+        assert!(rsp_bounds_ok(16, 32));
+        assert!(rsp_bounds_ok(8, (SHMEM_BYTES - 8) as usize));
+        assert!(rsp_bounds_ok(SHMEM_BYTES - 4, 4));
+        assert!(!rsp_bounds_ok(7, 4));
+        assert!(!rsp_bounds_ok(16, 3));
+        assert!(!rsp_bounds_ok(16, (SHMEM_BYTES - 16) as usize + 1));
+        assert!(!rsp_bounds_ok(SHMEM_BYTES, 4));
+        assert!(!rsp_bounds_ok(SHMEM_BYTES + 4, 4));
+        assert!(!rsp_bounds_ok(16, usize::MAX));
+    }
 }

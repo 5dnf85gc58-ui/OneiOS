@@ -3742,8 +3742,11 @@ Details, the layout header's evidence and the log lines: `kernel/patches/oneios-
 ### The path
 
 1. xnuhost (`runtime/xnuhost/src/input.rs`) opens every event device that has multitouch positions or one of the
-   three side keys, **read only and without `EVIOCGRAB`**, and puts the events, unchanged, on one virtio-input
-   device (`/arm-io/input-0`) with the panel's own axis ranges in its configuration. The switch's Volume Up +
+   three side keys, **read only and without `EVIOCGRAB`**, and puts the events on one virtio-input
+   device (`/arm-io/input-0`) with the panel's own axis ranges in its configuration. Linux power-key autorepeat
+   (`KEY_POWER`, `value == 2`) is dropped rather than forwarded, and when the guest lags behind, consecutive complete
+   identical-shape multitouch motion reports in `virtio_input.rs` coalesce while keeping the first motion sample after
+   touch-down, key/contact lifecycles, partial reports, and S Pen events strict FIFO (`docs/booter.md` 2.8). The switch's Volume Up +
    Volume Down watcher reads the same key devices beside it. Each touch frame also carries its scan time (`EV_MSC` /
    `MSC_TIMESTAMP`, in counter ticks), and after `SYN_DROPPED` the device's state is read again so that no lift is
    lost (`docs/booter.md` 2.8).

@@ -611,8 +611,12 @@ impl<D: Device> Virtio<D> {
     }
 
     fn raise(&self, st: &mut State, bits: u32) {
+        let was_asserted = st.isr != 0;
         st.isr |= bits;
-        hooks::set_spi(self.spi, true);
+        // This is a level line. The guest's ACK lowers it only after all bits are cleared.
+        if !was_asserted && st.isr != 0 {
+            hooks::set_spi(self.spi, true);
+        }
     }
 
     /// Reads the chain starting at `head` into `iov`. Returns the count of parts, 0 for a bad chain.
