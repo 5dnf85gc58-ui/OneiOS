@@ -449,7 +449,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             "watchIdleMemory keeps its dispatch timer alive under ARC (idle trim runs instead of cancelling immediately)",
         ),
         (
-            "@implementation NBTexture\n",
+            "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n",
             concat!(
                 "// OneiOS (NativeMetal 0003, Droid-VM/macOS-DroidVM 4f77b11 / NativeMetal 43f78ae): two-plane YCbCr video/camera surfaces\n",
                 "// in backboardd are counted in use only while a command buffer reads them (commit -> finish) instead of for the texture's life.\n",
@@ -477,7 +477,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 " return (luma==1 || luma==2) && chroma==2*luma;\n",
                 "}\n",
                 "static std::atomic<uint64_t> gSurfacesByCommand;\n",
-                "@implementation NBTexture\n"
+                "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n"
             )
             .into(),
             "NBTexture commandUse helpers for two-plane YCbCr surfaces and dvmBlockFormat forward declaration",
