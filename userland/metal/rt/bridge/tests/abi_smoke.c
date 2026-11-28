@@ -42,8 +42,8 @@ int main(int argc, char **argv) {
         if (nmb_device_answer(device, sel, arg, &v)) answered++; else refused++;
     }
     uint64_t family = 0;
-    CHECK(nmb_device_answer(device, "supportsFamily:", 1003, &family) && family == 1, "supportsFamily:Apple3 (%u answered, %u without an answer)",
-          answered, refused);
+    CHECK(nmb_device_answer(device, "supportsFamily:", 1003, &family) && family == 1 && refused == 0,
+          "supportsFamily:Apple3 (%u answered, %u without an answer)", answered, refused);
     uint64_t lin_align = 0;
     CHECK(nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 80 /* BGRA8Unorm */, &lin_align) && lin_align == 16 &&
           nmb_device_linear_bytes_per_row(device, 80, 1440) == 5760 &&
@@ -310,9 +310,21 @@ int main(int argc, char **argv) {
               yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
         nmb_command_buffer_release(cb);
 
-        /* View of YCBCR8_420_2P as YCBCR8_420_2P_sRGB (520). */
-        NmbTexture *yview = ytex ? nmb_texture_new_view(ytex, 520, 2, levels, slices, true) : NULL;
-        CHECK(yview != NULL, "nmb_texture_new_view of YCBCR8_420_2P as YCBCR8_420_2P_sRGB");
+        /* View of YCBCR8_420_2P (mid-gray gsurf) as YCBCR8_420_2P_sRGB (520): exercises storage descriptor on YCbCr view
+         * and verifies sRGB conversion flags update on the view (rt 0011 fix). */
+        ytd.format = 500;
+        NmbTexture *gtex = nmb_texture_new_on_surface(gsurf, &ytd, 0, 16, 0x34323076u, 0, 4, 4, 64, 16);
+        NmbTexture *yview = gtex ? nmb_texture_new_view(gtex, 520, 2, levels, slices, true) : NULL;
+        cb = nmb_command_buffer_new(queue);
+        enc = nmb_blit_encoder_new(cb);
+        int yvok = yview && enc &&
+                   nmb_blit_texture_to_buffer(enc, yview, 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
+                   nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+        int yvgood = yvok && yh && yh[0] >= 0x3200 && yh[0] <= 0x3380 && yh[1] == yh[0] && yh[2] == yh[0] && yh[3] == 0x3c00;
+        CHECK(yvgood, "nmb_texture_new_view of YCBCR8_420_2P as YCBCR8_420_2P_sRGB GPU convert=(%#x,%#x,%#x,%#x)",
+              yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
+        nmb_command_buffer_release(cb);
+        nmb_texture_release(gtex);
 
         /* Intra-encoder memory barriers on render and compute encoders. */
         cb = nmb_command_buffer_new(queue);
@@ -394,6 +406,70 @@ int main(int argc, char **argv) {
                    nmb_texture_get_bytes(gtex, out, 32, 128, sizeof out, whole, 0, 0);
         CHECK(rgok && !memcmp(texels, out, sizeof out), "BGRA10_XR replaceRegion and getBytes in Apple's bytes (%s)",
               rgok ? "compared" : nmb_last_error());
+        /* View of BGR10_XR (554) as BGR10_XR_sRGB (555): code 639 (sRGB 0.5) decodes to linear ~0.214 (half ~0x32db). */
+        uint32_t mid_words[16];
+        for (int i = 0; i < 16; i++) mid_words[i] = (639u << 20) | (639u << 10) | 639u | 0xC0000000u;
+        NmbBuffer *xmsurf = nmb_buffer_new(device, sizeof mid_words, 0, mid_words);
+        xtd.format = 554; xtd.usage = 1 | 4;
+        NmbTexture *xmtex = xmsurf ? nmb_texture_new_on_buffer(xmsurf, &xtd, 0, 16, true) : NULL;
+        NmbTexture *xmview = xmtex ? nmb_texture_new_view(xmtex, 555 /* BGR10_XR_sRGB */, 2, levels, slices, true) : NULL;
+        cb = nmb_command_buffer_new(queue);
+        enc = nmb_blit_encoder_new(cb);
+        int xvok = xmview && xread && enc && nmb_blit_texture_to_buffer(enc, xmview, 0, 0, xo, xs, xread, 0, 32, 128, 0) &&
+                   nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+        CHECK(xvok && xh && xh[0] >= 0x3200 && xh[0] <= 0x3380 && xh[1] == xh[0] && xh[2] == xh[0] && xh[3] == 0x3c00,
+              "BGR10_XR view as BGR10_XR_sRGB decoded linear=(%#x,%#x,%#x,%#x)",
+              xh ? xh[0] : 0, xh ? xh[1] : 0, xh ? xh[2] : 0, xh ? xh[3] : 0);
+        nmb_command_buffer_release(cb);
+        nmb_texture_release(xmview);
+        nmb_texture_release(xmtex);
+        nmb_buffer_release(xmsurf);
+
+        /* Two-plane RGB10A8_2P_XR10 (550, 'b3a8'): plane 0 colour words + plane 1 alpha bytes. */
+        uint8_t b3a8[256];
+        memset(b3a8, 0, sizeof b3a8);
+        for (int y = 0; y < 4; y++) {
+            uint32_t *row0 = (uint32_t *)(b3a8 + y * 16);
+            for (int x = 0; x < 4; x++) row0[x] = (894u << 20) | (384u << 10) | 639u | 0xC0000000u; /* R=1, G=0, B=0.5 */
+            memset(b3a8 + 64 + y * 16, 128, 4); /* A=~0.502 */
+        }
+        NmbBuffer *b3surf = nmb_buffer_new(device, sizeof b3a8, 0, b3a8);
+        xtd.format = 550; xtd.usage = 1 | 4;
+        NmbTexture *b3tex = b3surf ? nmb_texture_new_on_surface(b3surf, &xtd, 0, 16, 0x62336138u, 0, 4, 4, 64, 16) : NULL;
+        cb = nmb_command_buffer_new(queue);
+        enc = nmb_blit_encoder_new(cb);
+        int b3ok = b3tex && xread && enc && nmb_blit_texture_to_buffer(enc, b3tex, 0, 0, xo, xs, xread, 0, 32, 128, 0) &&
+                   nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+        CHECK(b3ok && xh && xh[0] == 0x3c00 && xh[1] == 0 && xh[2] == 0x3800 && xh[3] >= 0x37f0 && xh[3] <= 0x3820,
+              "RGB10A8_2P_XR10 (b3a8) two-plane decode=(%#x,%#x,%#x,%#x)",
+              xh ? xh[0] : 0, xh ? xh[1] : 0, xh ? xh[2] : 0, xh ? xh[3] : 0);
+        nmb_command_buffer_release(cb);
+        nmb_texture_release(b3tex);
+        nmb_buffer_release(b3surf);
+
+        /* 1D render target attachment (rt 0016: cameracaptured RenderPassKind::TextureType fix). */
+        struct NmbTextureDescriptor t1d;
+        memset(&t1d, 0, sizeof t1d);
+        t1d.type = 0; /* Type1D */ t1d.format = 70; t1d.width = 8; t1d.height = 1; t1d.depth = 1; t1d.levels = 1; t1d.samples = 1; t1d.array_length = 1;
+        t1d.usage = 1 | 4;
+        NmbTexture *tex1d = nmb_texture_new(device, &t1d);
+        struct NmbRenderPassDescriptor pass1d;
+        memset(&pass1d, 0, sizeof pass1d);
+        pass1d.colors[0].texture = tex1d;
+        pass1d.colors[0].load = 2; pass1d.colors[0].store = 1;
+        pass1d.colors[0].clear[0] = 1.0; pass1d.colors[0].clear[3] = 1.0;
+        pass1d.width = 8; pass1d.height = 1; pass1d.array_length = 1; pass1d.samples = 1;
+        cb = nmb_command_buffer_new(queue);
+        enc = tex1d ? nmb_render_encoder_new(cb, &pass1d) : NULL;
+        int ok1d = enc && nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+        uint8_t row1d[8 * 4];
+        uint64_t r1d[6] = {0, 0, 0, 8, 1, 1};
+        ok1d = ok1d && nmb_texture_get_bytes(tex1d, row1d, 32, 32, sizeof row1d, r1d, 0, 0) &&
+               row1d[0] == 255 && row1d[1] == 0 && row1d[2] == 0 && row1d[3] == 255;
+        CHECK(ok1d, "1D render target pass clear + readback");
+        nmb_command_buffer_release(cb);
+        nmb_texture_release(tex1d);
+
         nmb_texture_release(gtex);
         nmb_buffer_release(xsrc);
         nmb_buffer_release(xread);

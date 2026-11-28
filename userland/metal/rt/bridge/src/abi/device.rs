@@ -431,8 +431,10 @@ pub extern "C" fn nmb_last_warning(out: *mut c_char, size: usize) -> usize {
 /// (dumped on the laptop over the noop DRM shim, 2026-11-24; userland/metal/rt/README.md); `None`: no answer of the device's
 /// (the selector is not installed). The limits the Vulkan device states are read from it.
 const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
-    ("gpuCoreCount", None),
-    ("maxVertexAmplificationCount", None),
+    // Adreno 750 shader processors (matches NativeBridgeMetalFrontend.mm's gpuCoreCount for MPSCore).
+    ("gpuCoreCount", Some(8)),
+    // Matches supportsVertexAmplificationCount: (1 | 2 | 4).
+    ("maxVertexAmplificationCount", Some(4)),
     ("deviceLinearTextureAlignmentBytes", Some(16)),
     ("linearTextureAlignmentBytes", Some(16)),
     ("iosurfaceTextureAlignmentBytes", Some(16)),
@@ -450,7 +452,8 @@ const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
     ("maxComputeSamplers", Some(16)),
     ("maxTileSamplers", Some(16)),
     ("maxComputeLocalMemorySizes", Some(31)),
-    ("maxComputeThreadgroupMemory", None),
+    // Filled dynamically from VkPhysicalDeviceLimits::max_compute_shared_memory_size below.
+    ("maxComputeThreadgroupMemory", Some(0)),
     ("maxComputeThreadgroupMemoryAlignmentBytes", Some(16)),
     ("maxPredicatedNestingDepth", Some(4294967295)),
     ("maxRasterizationRateLayerCount", Some(2)),
@@ -464,13 +467,14 @@ const PRIVATE_COUNTS: &[(&str, Option<u64>)] = &[
 /// Apple's private flags (BOOL), as above.
 const PRIVATE_FLAGS: &[(&str, Option<bool>)] = &[
     ("isFramebufferReadSupported", Some(true)),
-    ("isLargeMRTSupported", None),
+    // Filled dynamically from max_color_attachments > 4 below.
+    ("isLargeMRTSupported", Some(false)),
     ("isRGB10A2GammaSupported", Some(true)),
     ("supportsBufferWithAddressRanges", Some(false)),
     ("supportsBufferWithIOSurface", Some(false)),
     ("supportsCommandBufferJump", Some(true)),
-    ("supportsComputeCompressedTextureWrite", None),
-    ("supportsConditionalLoadStore", None),
+    ("supportsComputeCompressedTextureWrite", Some(false)),
+    ("supportsConditionalLoadStore", Some(false)),
     ("supportsDynamicAttributeStride", Some(true)),
     // true again (rt patch 0012, 2026-11-28): a texture of an extended-range form over a buffer or a surface keeps Apple's
     // bytes there (`Buffer::new_xr_texture`: its float image is decoded from them and encoded back by a compute pass at the
@@ -568,6 +572,7 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
     let none = || format!("the device has no answer for {selector}");
     if let Some((_, value)) = PRIVATE_COUNTS.iter().find(|(s, _)| *s == selector) {
         return Ok(match selector {
+            "maxComputeThreadgroupMemory" => l.max_compute_shared_memory_size as u64,
             "maxTextureWidth2D" | "maxTextureHeight2D" => l.max_image_dimension2_d as u64,
             "maxTextureLayers" => l.max_image_array_layers as u64,
             "maxTotalComputeThreadsPerThreadgroup" => l.max_compute_work_group_invocations.min(1024) as u64,
@@ -576,7 +581,10 @@ fn device_answer(d: &NmbDevice, selector: &str, arg: u64) -> Result<u64, String>
         });
     }
     if let Some((_, value)) = PRIVATE_FLAGS.iter().find(|(s, _)| *s == selector) {
-        return value.map(u64::from).ok_or_else(none);
+        return Ok(match selector {
+            "isLargeMRTSupported" => u64::from(l.max_color_attachments.min(l.max_fragment_output_attachments) > 4),
+            _ => u64::from(value.ok_or_else(none)?),
+        });
     }
     use ash::vk::{Format, FormatFeatureFlags as F};
     Ok(match selector {

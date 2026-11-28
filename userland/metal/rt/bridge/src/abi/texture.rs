@@ -49,6 +49,7 @@ pub struct NmbTexture {
 }
 
 /// Where an extended-range texture over a buffer keeps Apple's bytes: its colour plane.
+#[derive(Clone)]
 struct XrOver {
     buffer: rt::Buffer,
     offset: u64,
@@ -226,7 +227,9 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
     let parent = t.texture.descriptor();
     let asked = format;
     let raw_fmt = raw::<rt::PixelFormat>(format, "pixel format")?;
-    let format = if metal2vulkan::metal::format::ycbcr_format(raw_fmt).is_some() {
+    let is_ycbcr = metal2vulkan::metal::format::ycbcr_format(raw_fmt).is_some();
+    let is_xr = rt::XrEncoding::of(raw_fmt).is_some();
+    let format = if is_ycbcr {
         rt::PixelFormat::RGBA16Float
     } else {
         super::stored(raw_fmt)
@@ -246,12 +249,20 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
             (raw::<TextureType>(kind, "texture type")?, l, s)
         }
     };
-    let (v, index) = at_index(d, format, parent.usage, |i| match swizzle {
-        None => t.texture.new_texture_view(format, kind, l, s, i),
-        Some(w) => {
-            let channel = |shift: u32| raw::<TextureSwizzle>(((w >> shift) & 0xff) as u64, "texture swizzle").expect("a swizzle");
-            let channels = TextureSwizzleChannels { red: channel(0), green: channel(8), blue: channel(16), alpha: channel(24) };
-            t.texture.new_texture_view_with_swizzle(format, kind, l, s, channels, i)
+    let swizzle_channels = swizzle.map(|w| {
+        let channel = |shift: u32| raw::<TextureSwizzle>(((w >> shift) & 0xff) as u64, "texture swizzle").expect("a swizzle");
+        TextureSwizzleChannels { red: channel(0), green: channel(8), blue: channel(16), alpha: channel(24) }
+    });
+    let (v, index) = at_index(d, format, parent.usage, |i| {
+        if is_ycbcr {
+            t.texture.new_ycbcr_texture_view(raw_fmt, kind, l, s, swizzle_channels, i)
+        } else if is_xr {
+            t.texture.new_xr_texture_view(raw_fmt, kind, l, s, swizzle_channels, i)
+        } else {
+            match swizzle_channels {
+                None => t.texture.new_texture_view(format, kind, l, s, i),
+                Some(channels) => t.texture.new_texture_view_with_swizzle(format, kind, l, s, channels, i),
+            }
         }
     })
     .map_err(|w| format!("texture view: {w}"))?;
@@ -261,6 +272,9 @@ fn view(texture: *mut NmbTexture, format: u64, kind: Option<u64>, levels: *const
     });
     out.framebuffer_only = t.framebuffer_only;
     out.asked = asked;
+    if is_xr {
+        out.xr_over = t.xr_over.clone();
+    }
     Ok(boxed(out))
 }
 
@@ -324,6 +338,11 @@ fn region(r: *const u64) -> Result<rt::Region, String> {
         origin: [u32_of(r[0], "x")?, u32_of(r[1], "y")?, u32_of(r[2], "z")?],
         size: [u32_of(r[3], "width")?, u32_of(r[4], "height")?, u32_of(r[5], "depth")?],
     })
+}
+
+/// Whether a texture's asked pixel format is any extended-range form (including two-plane).
+fn is_xr_asked(t: &NmbTexture) -> bool {
+    raw::<rt::PixelFormat>(t.asked, "pixel format").ok().and_then(rt::XrEncoding::of).is_some()
 }
 
 /// The extended-range form a texture's CPU bytes are in, where rt holds them otherwise: Apple's `BGR10_XR` and
@@ -447,7 +466,7 @@ pub unsafe extern "C" fn nmb_texture_replace(texture: *mut NmbTexture, region_wo
             return Err("null bytes".into());
         }
         let t = get(texture)?;
-        if t.xr_over.is_some() || xr_form(t).is_some() {
+        if t.xr_over.is_some() || is_xr_asked(t) {
             // SAFETY: the caller's contract.
             let src = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
             xr_replace(t, region(region_words)?, level, slice, src, bytes_per_row, bytes_per_image)?;
@@ -474,7 +493,7 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(texture: *const NmbTexture, bytes
         // SAFETY: the caller's contract.
         let out = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
         let t = get(texture)?;
-        if t.xr_over.is_some() || xr_form(t).is_some() {
+        if t.xr_over.is_some() || is_xr_asked(t) {
             xr_get(t, region(region_words)?, level, slice, out, bytes_per_row, bytes_per_image)?;
             return Ok(true);
         }

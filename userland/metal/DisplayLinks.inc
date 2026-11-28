@@ -21,11 +21,15 @@
 // display-based path, a guess from the class name): each that exists is hooked, marking is the same in all three.
 //
 // Switch: boot argument oneios-dl-full=0 (boot-args-add=oneios-dl-full=0 in the image set's xnuhost.conf) keeps every
-// rate asked (docs/switches.md). A link made before the plug-in loaded is not marked.
+// rate asked (docs/switches.md). A link made before the plug-in loaded has no target class recorded; if it asks a
+// ProMotion animation range (min >= 10, max >= 120, 0 < preferred < 120 — SpringBoard's pre-existing animation links
+// ask 15..120, 15 / 10..120, 10 / 60..120, 60), it is raised to the panel's rate too while 1 Hz clock links (min < 10)
+// and fixed low-rate links (_UIMotionEffectEngine 32..32, max < 120) stay untouched.
 //
 // What it logs (iOS's log, each process that loads the plug-in; lasting, a handful of lines a process):
 //   "OneiOS display links: hooked (made M fps 1 range 1)"   M: the makers hooked, of 3
 //   "OneiOS display links: <process> in-process animation link at the panel's rate (asked MIN..MAX, PREF)"  the first one
+//   "OneiOS display links: <process> pre-existing animation link at the panel's rate (asked MIN..MAX, PREF)"  first unmarked one
 //   "OneiOS display links: <process> kept: <class> asks MIN..MAX, PREF"   the first 4 other links that ask under 120: the
 //                                                                         class to match if the animations stay slow
 // nothing with oneios-dl-full=0.
@@ -45,10 +49,25 @@ static id (*withDisplayOriginal)(id, SEL, id, id, SEL);
 static void (*fpsOriginal)(id, SEL, long);
 static void (*rangeOriginal)(id, SEL, Range);
 static char fullKey, classKey;
-static std::atomic<bool> said{false};
+static std::atomic<bool> said{false}, saidPre{false};
 static std::atomic<unsigned> kept{0};
 
 static bool full(id link) { return link && objc_getAssociatedObject(link, &fullKey) != nil; }
+
+// Links created before NativeAdrenoMetal loaded (SpringBoard's InProcessAnimationManager creates its CADisplayLink
+// early, then updates its range on every animation: 10..120/10, 15..120/15, 60..120/60) have no classKey. Raise
+// unmarked ProMotion animation ranges while leaving 1 Hz clocks (minimum < 10) and fixed low-rate links (maximum < 120)
+// untouched.
+static bool preExistingAnimation(id link, const Range &asked) {
+    if (!link || objc_getAssociatedObject(link, &classKey) != nil) return false;
+    return asked.maximum >= 120.0f && asked.minimum >= 10.0f && asked.preferred > 0.0f && asked.preferred < 120.0f;
+}
+
+static void sayPreExisting(const Range &asked) {
+    if (saidPre.exchange(true)) return;
+    os_log(OS_LOG_DEFAULT, "OneiOS display links: %{public}s pre-existing animation link at the panel's rate (asked %.0f..%.0f, %.0f)",
+           getprogname(), asked.minimum, asked.maximum, asked.preferred);
+}
 
 // Every link made after the plug-in loaded: the target's class (to name a kept link), and the mark when it is the manager's.
 static id mark(id link, id target) {
@@ -95,6 +114,9 @@ static void range(id self, SEL selector, Range asked) {
     if (full(self)) {
         sayFirst(asked);
         asked = Range{0, 0, 0};   // CAFrameRateRangeDefault: the display's own rate
+    } else if (preExistingAnimation(self, asked)) {
+        sayPreExisting(asked);
+        asked = Range{0, 0, 0};
     } else {
         sayKept(self, asked);
     }
