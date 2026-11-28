@@ -1868,7 +1868,9 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   always armed. On Samsung LTPO panels (`/sys/class/lcd/panel/{vrr,vrr_lfd}`), `drm_init` logs the panel's VRR mode
   and hardware LFD range (`display: panel VRR: ...`, silent no-op on non-Samsung panels) and, unless
   `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` is set, clears any stuck `client=disp` LFD cap and restores the
-  original state on `display::close` (strictly read-only on unknown formats; never touches `/sys/power`). Only a flip
+  original state on `display::close` (strictly read-only on unknown formats; never touches `/sys/power`). On
+  `display::close`, `Drm.closed` is set before `DROP_MASTER` and `xh-drm-flip` is woken to exit cleanly so neither the
+  flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
   command-mode panel needs [I]), then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N
   buffers: ...)` at the start, and `display: 10 s: KMS N frames by page flip|mode set|DIRTYFB, A flipped by the flip
@@ -2610,6 +2612,17 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    `/dev/kgsl-3d0` in-process, blob resources over the RAM memfd through `/dev/udmabuf` (several udmabufs for a
    blob past 64 MiB or 1024 runs of pages, the phone's limits; `docs/gpu.md` section 2), per-ring fences; each KGSL
    import's IO coherence read back and logged (`gpu: KGSL imports ...`, drm2kgsl patch 0007, `docs/gpu.md` 2.4);
+   host KGSL stability/coherency fixes (2026-11-28, host-tested, not yet booted on the phone): `virtio_gpu.rs` routes
+   ctx-0 `CMD_RESOURCE_UNREF` of slow-lane or slow-attached blobs onto the slow lane when slow work is pending so
+   unrefs cannot overtake queued `CMD_SUBMIT_3D` / `CMD_CTX_DETACH_RESOURCE` (while fast-only `backboardd` unrefs stay
+   on the fast lane), and `teardown()` destroys contexts before unreffing blobs; `gpu3d_kgsl.rs` rolls back
+   `fg_pending` and pending ring entries when `submit_fence` fails; drm2kgsl patch `0012` imports cross-context and
+   display dmabufs (`attach_resource` and `attach_chunks`) with `kgsl_guest_memflags(true, size)` (`KGSL_MEMFLAGS_IOCOHERENT`),
+   explicitly calls `IOCTL_KGSL_DRAWCTXT_DESTROY` for every live queue before unbinding the VBO slice and freeing GPU
+   objects in `kgsl_renderer_destroy` (and skips redundant per-object unbinds once the slice unbind succeeds), releases
+   the vCPU uclamp boost refcount (`kgsl_vcpu_animating(-1)`) when `oneios_lowest` clears `constraint_on`, clears the
+   cached `oneios_low_queue` slot on `DRM_MSM_SUBMITQUEUE_CLOSE` before KGSL reuses the drawctxt id, and drops parked
+   guest dma-buf fds immediately on early `get_blob` failures;
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.

@@ -368,6 +368,8 @@ struct Drm {
     stride: u32,
     /// Samsung LTPO panel VRR / LFD state (read-only on unknown panels, restored on close if touched).
     panel_vrr: Option<panel_vrr::PanelVrr>,
+    /// Set by `close()` before `DROP_MASTER` so background flip/copy threads never issue KMS ioctls after hand-back.
+    closed: bool,
     /// Frames put on the panel, flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
     /// the vblank after their copy, and the frames whose copy waited for a buffer (all for the 10 s line).
     shown: u64,
@@ -1429,6 +1431,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             h,
             stride: pitch,
             panel_vrr,
+            closed: false,
             shown: 0,
             late: 0,
             flipped_later: 0,
@@ -1462,6 +1465,9 @@ fn drm_wake_flip_thread(d: &Display) {
 /// good. With the drm lock held; never waits for a vblank (a flip's event is the flip thread's). When
 /// `wake_flip_thread` is true (called outside `drm_events_main`), wakes the flip thread so it arms its poll deadline.
 fn drm_show(d: &Display, drm: &mut Drm, b: usize, wake_flip_thread: bool) {
+    if drm.closed {
+        return;
+    }
     let raw = drm.fd.as_raw_fd();
     let fb = drm.bufs[b].fb;
     if drm.present == Present::Flip {
@@ -1549,6 +1555,9 @@ fn drm_frame_locked(
     write: &mut dyn FnMut(&Frame, Rect) -> bool,
 ) -> bool {
     let mut drm = lock_drm(m);
+    if drm.closed {
+        return false;
+    }
     drm.chain.damage(damage);
     if drm.present == Present::Dirty {
         let front = drm.chain.front;
@@ -1567,6 +1576,9 @@ fn drm_frame_locked(
     drm_take_overdue(&mut drm);
     let mut waited = false;
     let (b, r) = loop {
+        if drm.closed {
+            return false;
+        }
         if let Some(x) = drm.chain.begin() {
             break x;
         }
@@ -1593,6 +1605,9 @@ fn drm_frame_locked(
     // The copy runs without the drm lock (drm_write stays held): the flip thread flips the frame before this one meanwhile.
     let ok = write(&view, clip_to(&d.frame, r));
     let mut drm = lock_drm(m);
+    if drm.closed {
+        return false;
+    }
     if !ok {
         let full = drm.full(&d.frame);
         drm.chain.failed(b, full);
@@ -1658,6 +1673,10 @@ fn drm_events_main() {
     loop {
         let timeout = {
             let drm = lock_drm(m);
+            if drm.closed {
+                d.drm_flipped.notify_all();
+                return;
+            }
             if drm.chain.pending.is_some() && drm.present == Present::Flip {
                 let deadline_ms = drm.chain.pending_deadline_ms();
                 let left = deadline_ms as i64 * 1000 - (now_us() - drm.chain.pending_since_us);
@@ -1701,6 +1720,10 @@ fn drm_events_main() {
             }
         }
         let mut drm = lock_drm(m);
+        if drm.closed {
+            d.drm_flipped.notify_all();
+            return;
+        }
         let mut done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
         if !done && drm.chain.overdue(now_us()) {
             if !drm.chain.pending_busy {
@@ -2125,11 +2148,16 @@ pub fn close() {
         let _ = std::fs::remove_file(&d.socket_path);
     }
     if let Some(drm) = d.drm.as_ref() {
-        let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(vrr) = drm.panel_vrr.as_mut() {
-            vrr.restore();
+        {
+            let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
+            drm.closed = true;
+            if let Some(vrr) = drm.panel_vrr.as_mut() {
+                vrr.restore();
+            }
+            kms::call::<u8>(drm.fd.as_raw_fd(), kms::DROP_MASTER, std::ptr::null_mut());
         }
-        kms::call::<u8>(drm.fd.as_raw_fd(), kms::DROP_MASTER, std::ptr::null_mut());
+        d.drm_flipped.notify_all();
+        drm_wake_flip_thread(d);
     }
 }
 

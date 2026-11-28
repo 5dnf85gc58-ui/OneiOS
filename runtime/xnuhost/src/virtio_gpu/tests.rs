@@ -400,6 +400,7 @@ struct FakeGpu {
     hints: u32,
     hint_ctx: u32,
     hint: [u8; 3],
+    events: Vec<(&'static str, u32)>,
 }
 
 /// The lanes' test: blob 0x5105 (bit 0), 0x5106 (bit 1) made once their bit is 0.
@@ -454,6 +455,7 @@ impl Gpu3d for Arc<Fake> {
     }
     fn ctx_destroy(&self, ctx: u32) {
         let mut s = self.st();
+        s.events.push(("ctx_destroy", ctx));
         for i in 0..8 {
             if s.live[i] == ctx {
                 s.live[i] = 0;
@@ -461,11 +463,12 @@ impl Gpu3d for Arc<Fake> {
             }
         }
     }
-    fn submit(&self, _ctx: u32, commands: &[u8]) -> Result<(), Errno> {
+    fn submit(&self, ctx: u32, commands: &[u8]) -> Result<(), Errno> {
         if commands.len() >= 4 && commands[..4] == [0xad, 0xde, 0, 0] {
             return Err(Errno(libc::EINVAL));
         }
         let mut s = self.st();
+        s.events.push(("submit", ctx));
         s.submits += 1;
         s.last = commands[..commands.len().min(256)].to_vec();
         Ok(())
@@ -519,8 +522,9 @@ impl Gpu3d for Arc<Fake> {
         self.st().attaches += if on { 1 } else { 100 };
         Ok(())
     }
-    fn unref(&self, _res: u32) {
+    fn unref(&self, res: u32) {
         let mut s = self.st();
+        s.events.push(("unref", res));
         s.unrefs += 1;
         s.blobs -= 1;
     }
@@ -1405,4 +1409,125 @@ fn lanes(g: &mut Guest) {
     assert!(g.g(6, 0, 24) == 1 && g.resp(0) == 0x1100);
     g.cmd(4, 41);
     assert!(g.g(6, 0, 24) == 1 && g.resp(0) == 0x1100);
+}
+
+/// Slow-lane `CMD_RESOURCE_UNREF` ordering and reset teardown order:
+/// 1. When a slow context queues `[SUBMIT_3D, RESOURCE_UNREF(slow_res)]`, the ctx-0 `RESOURCE_UNREF` must NOT overtake
+///    the slow lane's `SUBMIT_3D` and unbind/free the BO mid-flight.
+/// 2. Meanwhile, `backboardd`'s own `RESOURCE_UNREF(fast_res)` stays on the fast lane without waiting for `l.slow`.
+/// 3. A fast-created blob that a slow context attaches (`CTX_ATTACH_RESOURCE`) also orders its `RESOURCE_UNREF` after
+///    the slow context's queued `SUBMIT_3D`.
+/// 4. On device reset (`teardown`), live contexts are destroyed BEFORE blobs are unreffed.
+#[test]
+fn slow_lane_unref_order_and_reset_teardown() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    let fake = Arc::new(Fake::default());
+    let dev = create_with(0, 44, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create slow ctx 50 ("test") and fast ctx 51 ("xnu:backboardd").
+    g.clear();
+    for (i, v) in [(0, 0x200), (4, 50), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert!(g.g(24, 0, 24) == 1 && g.resp(0) == 0x1100);
+    g.clear();
+    for (i, v) in [(0, 0x200), (4, 51), (6, 14), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"xnu:backboardd");
+    assert!(g.g(24, 0, 24) == 1 && g.resp(0) == 0x1100);
+
+    // Create slow blob 700 (ctx 50), fast blob 701 (ctx 51), and shared fast blob 702 (ctx 51).
+    for &(ctx, res, bid) in &[(50u32, 700u32, 1u32), (51, 701, 2), (51, 702, 3)] {
+        g.clear();
+        for (i, v) in [(0, 0x10c), (4, ctx), (6, res), (7, 2), (10, bid), (12, 4096)] {
+            g.cmd(i, v);
+        }
+        assert!(g.g(14, 0, 24) == 1 && g.resp(0) == 0x1100);
+    }
+
+    fake.st().events.clear();
+    // Queue in one kick while slow lane is held on blob 0x5105:
+    //  c0: slow CREATE_BLOB(ctx=50, res=703, blob_id=0x5105) [held]
+    //  c1: slow SUBMIT_3D(ctx=50)
+    //  c2: RESOURCE_UNREF(ctx=0, res=700) [slow blob -> must wait on slow lane behind c1]
+    //  c3: slow CTX_ATTACH_RESOURCE(ctx=50, res=702) [marks fast blob 702 slow_used]
+    //  c4: slow SUBMIT_3D(ctx=50)
+    //  c5: RESOURCE_UNREF(ctx=0, res=702) [must wait on slow lane behind c4]
+    //  c6: RESOURCE_UNREF(ctx=0, res=701) [fast-only blob -> must run immediately on fast lane]
+    let base_c = 0x40000usize;
+    let base_r = 0x50000usize;
+    let slot_c = |k: usize| base_c + k * 0x100;
+    let slot_r = |k: usize| base_r + k * 0x40;
+    for k in 0..7 {
+        g.ram.fill(slot_c(k), 0, 0x100);
+        g.ram.fill(slot_r(k), 0xee, 0x40);
+    }
+    let write_words = |ram: &GuestRam, off: usize, pairs: &[(usize, u32)]| {
+        for &(i, v) in pairs {
+            ram.set_u32(off + 4 * i, v);
+        }
+    };
+    write_words(&g.ram, slot_c(0), &[(0, 0x10c), (4, 50), (6, 703), (7, 2), (10, 0x5105), (12, 4096)]);
+    write_words(&g.ram, slot_c(1), &[(0, 0x207), (4, 50), (6, 4), (8, 0x1111_1111)]);
+    write_words(&g.ram, slot_c(2), &[(0, 0x102), (4, 0), (6, 700)]);
+    write_words(&g.ram, slot_c(3), &[(0, 0x202), (4, 50), (6, 702)]);
+    write_words(&g.ram, slot_c(4), &[(0, 0x207), (4, 50), (6, 4), (8, 0x2222_2222)]);
+    write_words(&g.ram, slot_c(5), &[(0, 0x102), (4, 0), (6, 702)]);
+    write_words(&g.ram, slot_c(6), &[(0, 0x102), (4, 0), (6, 701)]);
+
+    BLOB_HELD.store(1, Ordering::Release);
+    let lens = [14u32 * 4, 9 * 4, 8 * 4, 8 * 4, 9 * 4, 8 * 4, 8 * 4];
+    for (k, &len) in lens.iter().enumerate() {
+        let (pc, pr) = (g.ram.pa(slot_c(k)), g.ram.pa(slot_r(k)));
+        g.d.send_at(0, (k * 2) as u16, &[(pc, len, false), (pr, 24, true)], false);
+    }
+    g.d.kick(0);
+
+    // Fast-only blob 701 must unref immediately while slow lane is still blocked on 0x5105.
+    for _ in 0..5000 {
+        if g.ram.u32(slot_r(6)) == 0x1100 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(g.ram.u32(slot_r(6)), 0x1100, "fast-only RESOURCE_UNREF must not stall on slow lane");
+    assert_eq!(g.ram.u32(slot_r(2)), 0xeeee_eeee, "slow blob RESOURCE_UNREF must wait behind slow SUBMIT_3D");
+    assert_eq!(g.ram.u32(slot_r(5)), 0xeeee_eeee, "slow-attached blob RESOURCE_UNREF must wait behind slow SUBMIT_3D");
+
+    BLOB_HELD.store(0, Ordering::Release);
+    idle(&dev);
+    for k in 0..7 {
+        assert_eq!(g.ram.u32(slot_r(k)), 0x1100, "command {k} failed");
+    }
+    assert_eq!(g.returned(), 7);
+
+    let ev = fake.st().events.clone();
+    let submits: Vec<usize> =
+        ev.iter().enumerate().filter_map(|(i, &(k, c))| (k == "submit" && c == 50).then_some(i)).collect();
+    let unref_700 = ev.iter().position(|&e| e == ("unref", 700)).expect("unref 700");
+    let unref_702 = ev.iter().position(|&e| e == ("unref", 702)).expect("unref 702");
+    assert_eq!(submits.len(), 2, "two slow submits expected: {ev:?}");
+    assert!(submits[0] < unref_700, "slow SUBMIT_3D must precede UNREF(700): {ev:?}");
+    assert!(submits[1] < unref_702, "slow SUBMIT_3D must precede UNREF(702): {ev:?}");
+
+    // Reset teardown must destroy contexts BEFORE unreffing remaining blobs (703 is still live).
+    fake.st().events.clear();
+    dev.mmio_write(0x70, 4, 0); // VIRTIO_MMIO_STATUS = 0 (device reset)
+    idle(&dev);
+    let ev = fake.st().events.clone();
+    let first_unref = ev.iter().position(|&(k, _)| k == "unref").expect("reset unref");
+    let destroys: Vec<usize> =
+        ev.iter().enumerate().filter_map(|(i, &(k, _))| (k == "ctx_destroy").then_some(i)).collect();
+    assert_eq!(destroys.len(), 2, "both contexts destroyed on reset: {ev:?}");
+    assert!(
+        destroys.iter().all(|&i| i < first_unref),
+        "reset teardown must destroy contexts before unreffing blobs: {ev:?}"
+    );
 }

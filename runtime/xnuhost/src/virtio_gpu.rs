@@ -351,6 +351,9 @@ struct Blob {
     mem: u32,
     size: u64,
     entries: Vec<Entry>,
+    /// True when created by or attached to a non-fast (slow-lane) context, so RESOURCE_UNREF (ctx=0) must wait behind
+    /// pending slow-lane commands instead of unbinding/freeing the BO out from under a queued SUBMIT_3D.
+    slow_used: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -969,14 +972,22 @@ impl Gpu {
                 if left < 4 {
                     return Some(RESP_ERR_INVALID_PARAMETER);
                 }
-                if c.ctx_find(h.ctx).is_none() {
+                let Some(ctx_idx) = c.ctx_find(h.ctx) else {
                     return Some(RESP_ERR_INVALID_CONTEXT_ID);
-                }
+                };
                 if c.blob(a(0)).is_none() {
                     return Some(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                let slow_ctx = !c.ctx[ctx_idx].fast;
                 match b?.attach(h.ctx, a(0), h.kind == CMD_CTX_ATTACH_RESOURCE) {
-                    Ok(()) => RESP_OK_NODATA,
+                    Ok(()) => {
+                        if slow_ctx {
+                            if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&a(0))) {
+                                bl.slow_used = true;
+                            }
+                        }
+                        RESP_OK_NODATA
+                    }
                     Err(_) => RESP_ERR_UNSPEC,
                 }
             }
@@ -1134,8 +1145,9 @@ impl Gpu {
         if let (Err(e), true) = (made, host) {
             return if e.0 == libc::ENOMEM { RESP_ERR_OUT_OF_MEMORY } else { RESP_ERR_UNSPEC };
         }
+        let slow_used = host && c.ctx_find(h.ctx).is_some_and(|i| !c.ctx[i].fast);
         if let Some(t) = c.blobs.as_mut() {
-            t.insert(res, Blob { mem, size, entries });
+            t.insert(res, Blob { mem, size, entries, slow_used });
         }
         c.blob_bytes += size;
         c.blobs_made += 1;
@@ -1371,6 +1383,13 @@ impl Gpu {
         c.scanout_resource = 0;
         c.scan.width = 0;
         let Some(blobs) = c.blobs.as_mut() else { return };
+        // Destroy contexts first so KGSL draw contexts detach and drain any in-flight GPU work before guest blobs are
+        // unbound/freed on a device reset.
+        for ctx in c.ctx.drain(..) {
+            if let Some(b) = self.b.as_deref() {
+                b.ctx_destroy(ctx.id);
+            }
+        }
         if let Some(b) = self.b.as_deref() {
             for id in blobs.keys() {
                 b.unref(*id);
@@ -1378,11 +1397,6 @@ impl Gpu {
         }
         blobs.clear();
         c.blob_bytes = 0;
-        for ctx in c.ctx.drain(..) {
-            if let Some(b) = self.b.as_deref() {
-                b.ctx_destroy(ctx.id);
-            }
-        }
         lock(&self.lanes).fences.clear(); // their chains were the old queue's
     }
 
@@ -1485,14 +1499,36 @@ impl Gpu {
         }
     }
 
-    /// Whether a command is the slow lane's: a context's, and not the render server's. Context creation stays in the
-    /// fast lane (it decides the lane of what follows).
-    fn slow_lane(&self, h: &Hdr) -> bool {
-        if h.ctx == 0 || h.kind == CMD_CTX_CREATE {
+    /// Whether a command is the slow lane's: a non-render-server context's command, or a ctx-0 `CMD_RESOURCE_UNREF`
+    /// while slow-lane work is pending for a resource that a slow context created, attached, or may still be creating.
+    /// Routing those unrefs onto the slow lane preserves FIFO order after queued slow `SUBMIT_3D` / `DETACH` without
+    /// stalling the fast lane's own blobs (`backboardd`). Context creation stays in the fast lane (it decides the lane
+    /// of what follows).
+    fn slow_lane(&self, h: &Hdr, chain: &[Viov]) -> bool {
+        if h.kind == CMD_CTX_CREATE {
             return false;
         }
-        let c = lock(&self.core);
-        c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast)
+        if h.ctx == 0 {
+            if h.kind != CMD_RESOURCE_UNREF || !self.slow_pending() {
+                return false;
+            }
+            let Some(res_id) = peek_body_u32(chain) else { return false };
+            let c = lock(&self.core);
+            return match c.blob(res_id) {
+                Some(bl) => bl.slow_used,
+                None => c.find(res_id).is_none(), // not a 2D resource: may be a slow CREATE_BLOB still queued
+            };
+        }
+        let mut c = lock(&self.core);
+        let slow = c.ctx.iter().find(|x| x.id == h.ctx).is_some_and(|x| !x.fast);
+        if slow && (h.kind == CMD_CTX_ATTACH_RESOURCE || h.kind == CMD_CTX_DETACH_RESOURCE) {
+            if let Some(res_id) = peek_body_u32(chain) {
+                if let Some(bl) = c.blobs.as_mut().and_then(|t| t.get_mut(&res_id)) {
+                    bl.slow_used = true;
+                }
+            }
+        }
+        slow
     }
 }
 
@@ -1500,6 +1536,12 @@ impl Gpu {
 fn peek_hdr(iov: &[Viov]) -> Option<Hdr> {
     let mut h = [0u8; HDR];
     (virtio::read_chain(iov, 0, &mut h) == HDR).then(|| Hdr::decode(&h))
+}
+
+/// First 32-bit word of a command's body (resource_id for UNREF / ATTACH / DETACH), read without taking the chain.
+fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
 }
 
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
@@ -1562,7 +1604,7 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             };
             let Some((head, n)) = popped else { break };
             let chain = &iov[..n];
-            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h)) {
+            if peek_hdr(chain).is_some_and(|h| g.slow_lane(&h, chain)) {
                 let mut l = lock(&g.lanes);
                 l.slow.push_back(SlowJob { head, gen, iov: chain.to_vec() });
                 l.slow_queued += 1;

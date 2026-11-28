@@ -801,8 +801,9 @@ impl Gpu3d for Kgsl {
         if !d2k::context_exists(id) {
             return Err(Errno(libc::EINVAL));
         }
+        let mut pushed = false;
+        let mut fg = 0u32;
         if let Some(s) = st().as_mut() {
-            let mut fg = 0;
             if let Some(c) = s.find(id) {
                 let r = ring as usize;
                 if r < STAT_RINGS && c.count[r] < STAT_PENDING {
@@ -810,6 +811,7 @@ impl Gpu3d for Kgsl {
                     let frame = if c.has_next { c.next } else { Frame::default() };
                     c.pending[r][at] = Pending { fence, at: now_us(), frame, bg: c.cls == Class::Background };
                     c.count[r] += 1;
+                    pushed = true;
                     if c.render {
                         crate::frame_path::render_submit(now_us());
                     }
@@ -821,7 +823,24 @@ impl Gpu3d for Kgsl {
             }
             s.fg_pending += fg;
         }
-        d2k::submit_fence(id, ring, fence)
+        let res = d2k::submit_fence(id, ring, fence);
+        if res.is_err() && pushed {
+            // d2k::submit_fence refused the fence without retiring it: undo the accounting so fg_pending and the ring's
+            // pending queue never stay stuck.
+            if let Some(s) = st().as_mut() {
+                if let Some(c) = s.find(id) {
+                    let r = ring as usize;
+                    if r < STAT_RINGS && c.count[r] > 0 {
+                        let tail = (c.head[r] + c.count[r] - 1) % STAT_PENDING;
+                        if c.pending[r][tail].fence == fence {
+                            c.count[r] -= 1;
+                            s.fg_pending = s.fg_pending.saturating_sub(fg);
+                        }
+                    }
+                }
+            }
+        }
+        res
     }
 
     /// The cost of a blob on the host (udmabufs of its pages, drm2kgsl's import and bind): one per guest BO, and a

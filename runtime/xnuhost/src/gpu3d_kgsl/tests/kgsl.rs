@@ -277,6 +277,11 @@ pub struct Stand {
     /// Queues made (DRAWCTXT_CREATE's flags; queue i + 1 is id i + 1) and power constraints set (patch 0008).
     pub queue_flags: Vec<u32>,
     pub constraints: Vec<Constraint>,
+    /// Ordered lifecycle events (`drawctxt_destroy`, `unbind`, `free`) for teardown ordering tests (patch 0012).
+    pub events: Vec<(&'static str, u32)>,
+    /// When true, `DRAWCTXT_DESTROY` returns the id to `free_queues` for reuse (mimics KGSL's IDR reuse).
+    pub reuse_queues: bool,
+    pub free_queues: Vec<u32>,
     /// /dev/udmabuf's stand-in too
     pub fake_udmabuf: bool,
 }
@@ -294,6 +299,9 @@ static STAND: Mutex<Stand> = Mutex::new(Stand {
     fence_events: 0,
     queue_flags: Vec::new(),
     constraints: Vec::new(),
+    events: Vec::new(),
+    reuse_queues: false,
+    free_queues: Vec::new(),
     fake_udmabuf: false,
 });
 
@@ -416,6 +424,9 @@ impl Stand {
                     let Some(i) = self.objects.iter().position(|o| o.id == f.id) else { return fail(libc::ENOENT) };
                     self.objects.swap_remove(i);
                     self.frees += 1;
+                    if self.events.len() < 256 {
+                        self.events.push(("free", f.id));
+                    }
                     0
                 }
                 NR_GPUMEM_BIND_RANGES => {
@@ -438,6 +449,9 @@ impl Stand {
                         }
                     }
                     for b in ranges {
+                        if b.op == RANGE_OP_UNBIND && self.events.len() < 256 {
+                            self.events.push(("unbind", b.child_id));
+                        }
                         if self.binds.len() < 256 {
                             self.binds.push(Bound {
                                 vbo: r.id,
@@ -469,6 +483,13 @@ impl Stand {
                 // Queues (patch 0008): their flags as asked, a priority over 15 refused as KGSL does.
                 NR_DRAWCTXT_CREATE => {
                     let d = &mut *(arg as *mut DrawctxtCreate);
+                    if self.reuse_queues {
+                        if let Some(id) = self.free_queues.pop() {
+                            self.queue_flags[id as usize - 1] = d.flags;
+                            d.drawctxt_id = id;
+                            return 0;
+                        }
+                    }
                     if self.queue_flags.len() == 64 {
                         return fail(libc::ENOMEM);
                     }
@@ -476,7 +497,16 @@ impl Stand {
                     d.drawctxt_id = self.queue_flags.len() as u32;
                     0
                 }
-                NR_DRAWCTXT_DESTROY => 0,
+                NR_DRAWCTXT_DESTROY => {
+                    let id = *(arg as *const u32);
+                    if self.events.len() < 256 {
+                        self.events.push(("drawctxt_destroy", id));
+                    }
+                    if self.reuse_queues && id != 0 && (id as usize) <= self.queue_flags.len() {
+                        self.free_queues.push(id);
+                    }
+                    0
+                }
                 // The submit path (patch 0007): GPU_COMMAND always; the FENCE path then asks for a sync_file. The
                 // timestamp path asks for none, and its wait ioctl reports the timestamp passed.
                 NR_GPU_COMMAND => {
