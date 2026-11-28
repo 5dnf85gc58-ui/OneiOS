@@ -105,8 +105,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
             (TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY),
             (
                 "options += ['-Dtu-build-id=' + build_id]\n",
-                "options += ['-Dtu-build-id=' + build_id]\n(ROOT / 'drivers/AdrenoMetal/OneiOSTurnipBuild.h').write_text('#define ONEIOS_TURNIP_BUILD \"%s\"\\n' % build_id)\n".into(),
-                "write OneiOSTurnipBuild.h from Turnip's -Dtu-build-id so PrimeShaders.h keys shader priming by compiler source instead of dylib LC_UUID",
+                "options += ['-Dtu-build-id=' + build_id]\n(OUT / 'oneios-tu-build-id.txt').write_text(build_id + '\\n')\n(ROOT / 'drivers/AdrenoMetal/OneiOSTurnipBuild.h').write_text('#define ONEIOS_TURNIP_BUILD \"%s\"\\n' % build_id)\n".into(),
+                "write oneios-tu-build-id.txt and OneiOSTurnipBuild.h from Turnip's -Dtu-build-id so PrimeShaders.h and shader-cache telemetry key by compiler source instead of dylib LC_UUID",
             ),
         ],
     )?;
@@ -165,6 +165,7 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &frontend_camera_edits())?;
     edit(root, "drivers/AdrenoMetal/PrimeShaders.h", &prime_shaders_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &pool_row_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &client_cache_edits())?;
 
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
     let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
@@ -273,9 +274,11 @@ pub fn hook_options(text: &str, hooks: &serde_json::Value) -> Result<(String, Ve
 }
 
 /// The C defines of this target's QuartzCore constants that the OneiOS files appended to the plug-in use
-/// (userland/metal/DisplayWide.inc), from the hooks file: `ONEIOS_HOOKS_TARGET`, `ONEIOS_CA_RENDER_SERVER_START` (the
-/// anchor), `ONEIOS_CA_DEBUG_OPTIONS` (the `replace` value of `options.base`) and `ONEIOS_CA_OPTION_<NAME>` for each
-/// bool option. Without `options` only the first two.
+/// (userland/metal/DisplayWide.inc, userland/metal/ScreenRecord.inc), from the hooks file: `ONEIOS_HOOKS_TARGET`,
+/// `ONEIOS_CA_RENDER_SERVER_START` (the anchor), `ONEIOS_CA_DEBUG_OPTIONS` (the `replace` value of `options.base`),
+/// `ONEIOS_CA_OPTION_<NAME>` for each bool option, and `ONEIOS_CA_SCALER_TOKEN` / `ONEIOS_CA_SCALER_VALUE` /
+/// `ONEIOS_CA_SCALER_CHECKS` for `CA::ScalerUtil::get_io_service()` when `"scaler"` is present (0ull otherwise so
+/// `ScreenRecord.inc` skips cleanly).
 pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
     let anchor = hooks.get("anchor").ok_or_else(|| anyhow!("the hooks file has no anchor"))?;
     let mut out = format!(
@@ -299,6 +302,23 @@ pub fn hook_defines(hooks: &serde_json::Value) -> Result<String> {
             let value = o.get("value").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("the hooks file: option {name} has no number \"value\""))?;
             out.push_str(&format!("#define ONEIOS_CA_OPTION_{name} {value}\n"));
         }
+    }
+    if let Some(scaler) = hooks.get("scaler") {
+        let token = s(scaler, "token")?;
+        let value = s(scaler, "value")?;
+        let checks = scaler.get("checks").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("the hooks file: \"scaler\" has no list \"checks\""))?;
+        if checks.is_empty() {
+            bail!("the hooks file: \"scaler\" \"checks\" is empty");
+        }
+        let mut pairs = Vec::with_capacity(checks.len());
+        for c in checks {
+            pairs.push(format!("{{{}ull, {}u}}", s(c, "address")?, s(c, "word")?));
+        }
+        out.push_str(&format!("#define ONEIOS_CA_SCALER_TOKEN {token}ull\n"));
+        out.push_str(&format!("#define ONEIOS_CA_SCALER_VALUE {value}ull\n"));
+        out.push_str(&format!("#define ONEIOS_CA_SCALER_CHECKS {}\n", pairs.join(", ")));
+    } else {
+        out.push_str("#define ONEIOS_CA_SCALER_TOKEN 0ull\n#define ONEIOS_CA_SCALER_VALUE 0ull\n");
     }
     out.push('\n');
     Ok(out)
@@ -723,6 +743,473 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_texture_new_swizzle)?nmb_texture_new_swizzle(gDevice,&descriptor,sw):nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);\n"
                 .into(),
             "newTextureWithDescriptor forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            "static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)\n",
+            "static std::string gLoaderPath;   // the Turnip library the runtime loaded (its own handle is local to it)\nstatic std::string gCacheDir;     // the shader-cache directory the device opened in (prewarm2.log)\n"
+                .into(),
+            "record the opened shader-cache directory in gCacheDir for prewarm2.log",
+        ),
+        (
+            concat!(
+                "@property(nonatomic) size_t length;\n",
+                "- (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest\n",
+                "                                    error:(NSError **)error;\n",
+                "@end\n",
+                "@interface NBFunction : NBObject\n",
+                "@property(nonatomic) NmbFunction *handle;\n",
+                "@property(nonatomic,copy) NSString *name;\n"
+            ),
+            concat!(
+                "@property(nonatomic) size_t length;\n",
+                "@property(nonatomic) std::string contentPrint;\n",
+                "- (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest\n",
+                "                                    error:(NSError **)error;\n",
+                "@end\n",
+                "@interface NBFunction : NBObject\n",
+                "@property(nonatomic) NmbFunction *handle;\n",
+                "@property(nonatomic,copy) NSString *name;\n",
+                "@property(nonatomic,copy) NSString *sourceName;\n"
+            )
+            .into(),
+            "NBLibrary caches contentPrint and NBFunction keeps sourceName for SOURCE@SPECIALIZED prewarm keys",
+        ),
+        (
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;\n"
+            ),
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;\n"
+            )
+            .into(),
+            "nb_newFunctionWithName: sets NBFunction.sourceName",
+        ),
+        (
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " function.library=self;return (id<MTLFunction>)function;\n"
+            ),
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " function.library=self;return (id<MTLFunction>)function;\n"
+            )
+            .into(),
+            "newFunctionWithName: sets NBFunction.sourceName",
+        ),
+        (
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " return (id<MTLFunction>)function;\n"
+            ),
+            concat!(
+                " NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);\n",
+                " return (id<MTLFunction>)function;\n"
+            )
+            .into(),
+            "nb_newFunctionWithZeroConstants: sets NBFunction.sourceName",
+        ),
+        (
+            concat!(
+                "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options\n",
+                "                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {\n",
+                " if(reflection)*reflection=nil;\n",
+                " auto *p=new NBRenderDescriptor();\n"
+            ),
+            concat!(
+                "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options\n",
+                "                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error {\n",
+                " if(reflection)*reflection=nil;\n",
+                " // OneiOS: opt-in kept render pipeline states (oneios-prewarm=1) and async binary-archive compile (oneios-prewarm-archive=1).\n",
+                " id oneiosKeptState(MTLRenderPipelineDescriptor *,MTLPipelineOption);\n",
+                " if(!reflection)if(id kept=oneiosKeptState(d,options)){if(error)*error=nil;return (id<MTLRenderPipelineState>)kept;}\n",
+                " auto *p=new NBRenderDescriptor();\n"
+            )
+            .into(),
+            "newRenderPipelineStateWithDescriptor: checks opt-in oneiosKeptState before compiling",
+        ),
+        (
+            concat!(
+                " NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;gPipelines++;if(error)*error=nil;\n",
+                " if(dumpDescribes())state.dumpInfo=renderDumpInfo(d);\n",
+                " return (id<MTLRenderPipelineState>)state;\n"
+            ),
+            concat!(
+                " NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.stateFormat=(uint32_t)d.colorAttachments[0].pixelFormat;gPipelines++;if(error)*error=nil;\n",
+                " if(dumpDescribes())state.dumpInfo=renderDumpInfo(d);\n",
+                " void oneiosKeepState(MTLRenderPipelineDescriptor *,id,bool);\n",
+                " oneiosKeepState(d,state,!reflection);\n",
+                " return (id<MTLRenderPipelineState>)state;\n"
+            )
+            .into(),
+            "newRenderPipelineStateWithDescriptor: notifies oneiosKeepState (opt-in prewarm/archive + always-on shader cache proof line)",
+        ),
+        (
+            " if(cache && logGpuOn()){gJournalPath=std::string(cache)+\"/pipelines.log\";gJournalBegan=nowUs();}\n",
+            " if(cache && cache[0])gCacheDir=cache;\n if(cache && logGpuOn()){gJournalPath=std::string(cache)+\"/pipelines.log\";gJournalBegan=nowUs();}\n"
+                .into(),
+            "native_bridge_metal_open stores cache path in gCacheDir",
+        ),
+        (
+            concat!(
+                "#if defined(__arm64e__)\n",
+                " if(!base){NBLOG(@\"native-metal: no _MTLDevice\");return nil;}\n",
+                "#else\n",
+                " if(!base || class_getInstanceSize(base)!=536){NBLOG(@\"native-metal: unexpected _MTLDevice ABI\");return nil;}\n",
+                "#endif\n"
+            ),
+            concat!(
+                " // OneiOS (oneios-tool ios metal-stage-edit, NoNameBuilder 6f875ea6): the dynamic subclass adds no instance variables\n",
+                " // and reads none of the base's, so the guest's own _MTLDevice is the one to allocate with. 536 is iPadOS 17.7.11's;\n",
+                " // iOS 16.5 20F66's is 528, and != 536 refused every 20F66 device silently. As on arm64e (iOS 27), only a missing class is refused.\n",
+                " if(!base){NBLOG(@\"native-metal: no _MTLDevice\");return nil;}\n"
+            )
+            .into(),
+            "accept the guest's _MTLDevice size on non-arm64e too (iOS 16.5 20F66 is 528 vs 536; zero effect on arm64e iOS 27)",
+        ),
+        (
+            concat!(
+                "extern \"C\" size_t native_bridge_metal_formats(char *out,size_t size) {\n",
+                " std::lock_guard<std::mutex> lock(gProblemLock);\n",
+                " return native_bridge_metal_formats_locked(out,size);\n",
+                "}"
+            ),
+            concat!(
+                "extern \"C\" size_t native_bridge_metal_formats(char *out,size_t size) {\n",
+                " std::lock_guard<std::mutex> lock(gProblemLock);\n",
+                " return native_bridge_metal_formats_locked(out,size);\n",
+                "}\n",
+                "\n",
+                "// ---- OneiOS: opt-in render pipeline prewarm (oneios-prewarm=1), opt-in async binary-archive compile\n",
+                "// ---- (oneios-prewarm-archive=1), and always-on once-per-boot shader-cache telemetry line.\n",
+                "// Ported from YumikoHayamato/OneiOS 5da0d970 (0009), 6b8d8b4d (SOURCE@SPECIALIZED), d80d0198 + 72dc37cb (0011),\n",
+                "// and 3d3e37f2 (0012); BOTH prewarm and prewarm-archive stay strictly OPT-IN (default OFF on S24 Ultra).\n",
+                "#include <fstream>\n",
+                "#include <sstream>\n",
+                "#include <pwd.h>\n",
+                "#if __has_include(\"OneiOSTurnipBuild.h\")\n",
+                "#include \"OneiOSTurnipBuild.h\"\n",
+                "#endif\n",
+                "#ifndef ONEIOS_TURNIP_BUILD\n",
+                "#define ONEIOS_TURNIP_BUILD \"\"\n",
+                "#endif\n",
+                "static bool oneiosPrewarmOn(void) {\n",
+                " static const bool on=[](){const char *v=getenv(\"ONEIOS_PREWARM\");return v && !strcmp(v,\"1\") && isRenderServer();}();\n",
+                " return on;\n",
+                "}\n",
+                "static bool oneiosArchiveOn(void) {\n",
+                " static const bool on=[](){const char *v=getenv(\"ONEIOS_PREWARM_ARCHIVE\");return v && !strcmp(v,\"1\") && isRenderServer();}();\n",
+                " return on;\n",
+                "}\n",
+                "static std::mutex &gKeptLock=*new std::mutex;\n",
+                "static std::unordered_map<std::string,id> &gKept=*new std::unordered_map<std::string,id>;\n",
+                "static std::unordered_set<std::string> &gRecorded=*new std::unordered_set<std::string>;\n",
+                "static std::unordered_set<std::string> &gArchiveQueued=*new std::unordered_set<std::string>;\n",
+                "static std::atomic<uint64_t> gKeptHits{0},gKeptMade{0},gLastAsked{0};\n",
+                "static std::atomic<uint64_t> gArchiveAsks{0},gArchiveHits{0},gArchiveMade{0},gArchiveFailed{0},gArchiveFull{0};\n",
+                "static std::atomic<bool> gPrewarmStarted{false};\n",
+                "static thread_local bool tPrewarming;\n",
+                "static size_t oneiosKeptMost(void) {\n",
+                " static const size_t most=[](){const char *v=getenv(\"ONEIOS_PREWARM_MAX\");long n=v?atol(v):1024;return (size_t)(n>0 && n<16384?n:1024);}();\n",
+                " return most;\n",
+                "}\n",
+                "static std::string oneiosLibraryPrint(NBLibrary *library) {\n",
+                " if(!library || !library.bytes || !library.length)return std::string();\n",
+                " if(!library.contentPrint.empty())return library.contentPrint;\n",
+                " const uint8_t *b=library.bytes;const size_t n=library.length,edge=n<65536?n:65536;uint64_t h=1469598103934665603ull;\n",
+                " for(size_t i=0;i<edge;i++)h=(h^b[i])*1099511628211ull;\n",
+                " for(size_t i=n-edge;i<n;i++)h=(h^b[i])*1099511628211ull;\n",
+                " char text[48];snprintf(text,sizeof text,\"%zu.%016llx\",n,(unsigned long long)h);\n",
+                " library.contentPrint=text;\n",
+                " return library.contentPrint;\n",
+                "}\n",
+                "static std::string oneiosSortedWords(const std::string &text) {\n",
+                " std::istringstream in(text);std::vector<std::string> words;std::string word;while(in>>word)words.push_back(word);\n",
+                " std::sort(words.begin(),words.end());std::string out;for(const std::string &w:words){if(!out.empty())out+=\" \";out+=w;}\n",
+                " return out;\n",
+                "}\n",
+                "static std::string oneiosFnToken(NBFunction *f) {\n",
+                " const char *s=f.sourceName.UTF8String,*n=f.name.UTF8String;\n",
+                " if(!s || !*s)return n && *n?n:\"-\";\n",
+                " std::string t=s;\n",
+                " if(n && *n && strcmp(n,s)){t+=\"@\";t+=n;}\n",
+                " return t;\n",
+                "}\n",
+                "static id<MTLFunction> oneiosPrewarmFunction(id<MTLLibrary> library,const std::string &token,MTLFunctionConstantValues *values) {\n",
+                " NSError *e=nil;(void)e;\n",
+                " const size_t at=token.find('@');\n",
+                " if(at==std::string::npos)\n",
+                "  return values?[library newFunctionWithName:[NSString stringWithUTF8String:token.c_str()] constantValues:values error:&e]\n",
+                "               :[library newFunctionWithName:[NSString stringWithUTF8String:token.c_str()]];\n",
+                " MTLFunctionDescriptor *fd=[MTLFunctionDescriptor new];\n",
+                " fd.name=[NSString stringWithUTF8String:token.substr(0,at).c_str()];\n",
+                " fd.specializedName=[NSString stringWithUTF8String:token.substr(at+1).c_str()];\n",
+                " fd.constantValues=values;\n",
+                " return [library newFunctionWithDescriptor:fd error:&e];\n",
+                "}\n",
+                "static std::string oneiosPrewarmLine(MTLRenderPipelineDescriptor *d,NBFunction *vf,NBFunction *ff,bool sorted=false) {\n",
+                " char head[160];\n",
+                " snprintf(head,sizeof head,\"R t=0 us=0 ok=1 samples=%lu topo=%lu ds=%lu/%lu label=\",(unsigned long)d.rasterSampleCount,(unsigned long)d.inputPrimitiveTopology,\n",
+                "     (unsigned long)d.depthAttachmentPixelFormat,(unsigned long)d.stencilAttachmentPixelFormat);\n",
+                " std::string line=head;line+=d.label.length?d.label.UTF8String:\"-\";\n",
+                " for(unsigned i=0;i<8;i++) {\n",
+                "  MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];if(a.pixelFormat==MTLPixelFormatInvalid)continue;\n",
+                "  snprintf(head,sizeof head,\" c%u=%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu\",i,(unsigned long)a.pixelFormat,(unsigned long)a.writeMask,(int)a.blendingEnabled,\n",
+                "      (unsigned long)a.sourceRGBBlendFactor,(unsigned long)a.destinationRGBBlendFactor,(unsigned long)a.rgbBlendOperation,(unsigned long)a.sourceAlphaBlendFactor,\n",
+                "      (unsigned long)a.destinationAlphaBlendFactor,(unsigned long)a.alphaBlendOperation);\n",
+                "  line+=head;\n",
+                " }\n",
+                " if(MTLVertexDescriptor *v=d.vertexDescriptor)for(unsigned i=0;i<31;i++) {\n",
+                "  MTLVertexAttributeDescriptor *a=v.attributes[i];if(a.format==MTLVertexFormatInvalid)continue;\n",
+                "  MTLVertexBufferLayoutDescriptor *l=v.layouts[a.bufferIndex<31?a.bufferIndex:0];\n",
+                "  snprintf(head,sizeof head,\" a%u=%lu:%lu:%lu:%lu:%lu:%lu\",i,(unsigned long)a.format,(unsigned long)a.offset,(unsigned long)a.bufferIndex,(unsigned long)l.stride,\n",
+                "      (unsigned long)l.stepFunction,(unsigned long)l.stepRate);\n",
+                "  line+=head;\n",
+                " }\n",
+                " line+=\" | v \";line+=oneiosFnToken(vf);line+=\" \";line+=sorted?oneiosSortedWords(vf.constantsText):vf.constantsText;\n",
+                " line+=\" | f \";line+=ff?oneiosFnToken(ff):std::string(\"-\");line+=\" \";line+=ff?(sorted?oneiosSortedWords(ff.constantsText):ff.constantsText):std::string();\n",
+                " for(char &c:line)if(c=='\\n')c=' ';\n",
+                " return line;\n",
+                "}\n",
+                "static std::string oneiosKeptKey(MTLRenderPipelineDescriptor *d,std::string *line) {\n",
+                " NBFunction *vf=[(id)d.vertexFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.vertexFunction:nil;\n",
+                " NBFunction *ff=[(id)d.fragmentFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.fragmentFunction:nil;\n",
+                " if(!vf || (d.fragmentFunction && !ff))return std::string();\n",
+                " if(d.vertexLinkedFunctions.functions.count || d.vertexLinkedFunctions.privateFunctions.count || d.fragmentLinkedFunctions.functions.count ||\n",
+                "    d.fragmentLinkedFunctions.privateFunctions.count || d.vertexPreloadedLibraries.count || d.fragmentPreloadedLibraries.count)return std::string();\n",
+                " if(d.maxTessellationFactor!=16 || d.tessellationPartitionMode!=MTLTessellationPartitionModePow2 || d.maxVertexAmplificationCount>1)return std::string();\n",
+                " const std::string vp=oneiosLibraryPrint(vf.library),fp=ff?oneiosLibraryPrint(ff.library):std::string(\"-\");\n",
+                " if(vp.empty() || fp.empty())return std::string();\n",
+                " *line=oneiosPrewarmLine(d,vf,ff);\n",
+                " const std::string key=oneiosPrewarmLine(d,vf,ff,true);\n",
+                " char raster[96];\n",
+                " snprintf(raster,sizeof raster,\" @%s/%s a2c=%d a2o=%d rast=%d icb=%d\",vp.c_str(),fp.c_str(),(int)d.alphaToCoverageEnabled,(int)d.alphaToOneEnabled,\n",
+                "     (int)d.rasterizationEnabled,(int)d.supportIndirectCommandBuffers);\n",
+                " return key+raster;\n",
+                "}\n",
+                "static std::string oneiosPrewarmPath(void) {\n",
+                " static const std::string path=[](){\n",
+                "  if(!gCacheDir.empty())return gCacheDir+\"/prewarm2.log\";\n",
+                "  if(!gJournalPath.empty())return gJournalPath.substr(0,gJournalPath.rfind('/'))+\"/prewarm2.log\";\n",
+                "  const passwd *user=getpwuid(getuid());\n",
+                "  const std::string home=user && user->pw_dir && user->pw_dir[0]?user->pw_dir:\"/var/mobile\";\n",
+                "  return home+\"/Library/Caches/com.apple.backboardd/m2v/prewarm2.log\";\n",
+                " }();\n",
+                " return path;\n",
+                "}\n",
+                "static void oneiosPrewarmRecord(const std::string &line) {\n",
+                " static dispatch_queue_t queue=dispatch_queue_create(\"oneios.prewarm.record\",DISPATCH_QUEUE_SERIAL);\n",
+                " const std::string copy=line,path=oneiosPrewarmPath();\n",
+                " dispatch_async(queue,^{if(FILE *f=fopen(path.c_str(),\"a\")){fwrite(copy.data(),1,copy.size(),f);fputc('\\n',f);fclose(f);}});\n",
+                "}\n",
+                "static void oneiosCacheSay(const char *when) {\n",
+                " uint64_t work[10]={};\n",
+                " if(!gDevice || !nmb_device_work_stats(gDevice,work))return;\n",
+                " const char *turnip=ONEIOS_TURNIP_BUILD;\n",
+                " NBLOG(@\"native-metal: shader cache (%s): %llu found, %llu not found, %llu written; kept by translator %.12s, Turnip %.12s\",when,\n",
+                "       (unsigned long long)work[7],(unsigned long long)work[8],(unsigned long long)work[9],nmb_runtime_build(),turnip[0]?turnip:\"(its LC_UUID)\");\n",
+                "}\n",
+                "static void oneiosArchiveSay(const char *when) {\n",
+                " NBLOG(@\"native-metal: archive asks (%s): %llu asked, %llu answered from the kept states, %llu made in the background (%llu failed), %llu not queued (the %zu kept states' limit)\",\n",
+                "       when,(unsigned long long)gArchiveAsks.load(),(unsigned long long)gArchiveHits.load(),(unsigned long long)gArchiveMade.load(),\n",
+                "       (unsigned long long)gArchiveFailed.load(),(unsigned long long)gArchiveFull.load(),oneiosKeptMost());\n",
+                "}\n",
+                "static void oneiosArchiveMake(MTLRenderPipelineDescriptor *d,const std::string &queuedKey) {\n",
+                " static dispatch_queue_t queue=dispatch_queue_create(\"oneios.prewarm.archive\",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));\n",
+                " MTLRenderPipelineDescriptor *copy=[d copy];\n",
+                " if(!copy)return;\n",
+                " copy.binaryArchives=nil;\n",
+                " const std::string key=queuedKey;\n",
+                " dispatch_async(queue,^{\n",
+                "  struct Flag {Flag(){tPrewarming=true;} ~Flag(){tPrewarming=false;}} flag;\n",
+                "  while(nowUs()-gLastAsked.load()<100000)usleep(20000);\n",
+                "  id<MTLDevice> device=gDeviceObject;if(!device)return;\n",
+                "  @autoreleasepool {\n",
+                "   NSError *e=nil;(void)e;\n",
+                "   id<MTLRenderPipelineState> state=[device newRenderPipelineStateWithDescriptor:copy error:&e];\n",
+                "   if(state)gArchiveMade++;else gArchiveFailed++;\n",
+                "   if(state){std::lock_guard<std::mutex> lock(gKeptLock);gArchiveQueued.erase(key);}\n",
+                "  }\n",
+                "  const uint64_t done=gArchiveMade.load()+gArchiveFailed.load();\n",
+                "  if(done==1 || done%64==0)oneiosArchiveSay(\"so far\");\n",
+                "  usleep(4000);\n",
+                " });\n",
+                "}\n",
+                "static void oneiosPrewarmStart(void);\n",
+                "id oneiosKeptState(MTLRenderPipelineDescriptor *d,MTLPipelineOption options) {\n",
+                " const bool wantPrewarm=oneiosPrewarmOn(),wantArchive=oneiosArchiveOn();\n",
+                " if(!wantPrewarm && !wantArchive)return nil;\n",
+                " const bool archiveAsk=(options & MTLPipelineOptionFailOnBinaryArchiveMiss)!=0;\n",
+                " if(archiveAsk && !wantArchive)return nil;\n",
+                " if(!tPrewarming)gLastAsked=nowUs();\n",
+                " if(wantPrewarm && !gPrewarmStarted.exchange(true))oneiosPrewarmStart();\n",
+                " std::string queued;\n",
+                " {std::string line;std::lock_guard<std::mutex> lock(gKeptLock);\n",
+                "  const std::string key=oneiosKeptKey(d,&line);if(key.empty())return nil;\n",
+                "  if(archiveAsk)gArchiveAsks++;\n",
+                "  auto it=gKept.find(key);\n",
+                "  if(it!=gKept.end()) {\n",
+                "   const uint64_t hits=++gKeptHits;\n",
+                "   if(archiveAsk)gArchiveHits++;\n",
+                "   if(hits%1000==0)NBLOG(@\"native-metal: kept states: %llu returned, %llu made\",(unsigned long long)hits,(unsigned long long)gKeptMade.load());\n",
+                "   return it->second;\n",
+                "  }\n",
+                "  if(!archiveAsk)return nil;\n",
+                "  if(gKept.size()+gArchiveQueued.size()>=oneiosKeptMost()){gArchiveFull++;return nil;}\n",
+                "  if(!gArchiveQueued.insert(key).second)return nil;\n",
+                "  queued=key;\n",
+                " }\n",
+                " oneiosArchiveMake(d,queued);\n",
+                " return nil;\n",
+                "}\n",
+                "void oneiosKeepState(MTLRenderPipelineDescriptor *d,id state,bool keep) {\n",
+                " if(isRenderServer()) {\n",
+                "  static std::atomic<bool> asked{false};\n",
+                "  if(!asked.exchange(true))\n",
+                "   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(60*NSEC_PER_SEC)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{\n",
+                "    oneiosCacheSay(\"60 s after the first render pipeline\");});\n",
+                " }\n",
+                " if(!keep || !state)return;\n",
+                " const bool wantPrewarm=oneiosPrewarmOn(),wantArchive=oneiosArchiveOn();\n",
+                " if(!wantPrewarm && !wantArchive)return;\n",
+                " std::string line;bool record=false;\n",
+                " {std::lock_guard<std::mutex> lock(gKeptLock);\n",
+                "  const std::string key=oneiosKeptKey(d,&line);if(key.empty() || gKept.size()>=oneiosKeptMost())return;\n",
+                "  if(!gKept.emplace(key,state).second)return;\n",
+                "  gKeptMade++;if(wantPrewarm)record=gRecorded.insert(line).second;}\n",
+                " if(record)oneiosPrewarmRecord(line);\n",
+                "}\n",
+                "struct OneiOSPrewarmLine {std::string vertex,vertexConstants,fragment,fragmentConstants;};\n",
+                "static bool oneiosPrewarmParse(const std::string &text,MTLRenderPipelineDescriptor *d,OneiOSPrewarmLine *out) {\n",
+                " const size_t v=text.find(\" | v \"),f=text.find(\" | f \");if(v==std::string::npos || f==std::string::npos || f<v)return false;\n",
+                " if(text.find(\" ok=1 \")==std::string::npos)return false;\n",
+                " const std::string fields=text.substr(0,v);\n",
+                " auto stage=[](const std::string &part,std::string *name,std::string *constants) {\n",
+                "  const size_t space=part.find(' ');*name=part.substr(0,space);*constants=space==std::string::npos?std::string():part.substr(space+1);\n",
+                "  const size_t bar=constants->find(\" | \");if(bar!=std::string::npos)constants->resize(bar);\n",
+                "  while(!constants->empty() && constants->back()==' ')constants->pop_back();\n",
+                " };\n",
+                " stage(text.substr(v+5,f-v-5),&out->vertex,&out->vertexConstants);\n",
+                " stage(text.substr(f+5),&out->fragment,&out->fragmentConstants);\n",
+                " if(out->vertex.empty() || out->vertex==\"-\")return false;\n",
+                " std::istringstream words(fields);std::string word;\n",
+                " while(words>>word) {\n",
+                "  const size_t eq=word.find('=');if(eq==std::string::npos)continue;\n",
+                "  const std::string k=word.substr(0,eq),value=word.substr(eq+1);\n",
+                "  unsigned long n[9]={};\n",
+                "  if(k==\"samples\")d.rasterSampleCount=strtoul(value.c_str(),nullptr,10);\n",
+                "  else if(k==\"topo\")d.inputPrimitiveTopology=(MTLPrimitiveTopologyClass)strtoul(value.c_str(),nullptr,10);\n",
+                "  else if(k==\"ds\"){if(sscanf(value.c_str(),\"%lu/%lu\",&n[0],&n[1])==2){d.depthAttachmentPixelFormat=(MTLPixelFormat)n[0];d.stencilAttachmentPixelFormat=(MTLPixelFormat)n[1];}}\n",
+                "  else if(k==\"label\"){if(value!=\"-\")d.label=[NSString stringWithUTF8String:value.c_str()];}\n",
+                "  else if(k.size()==2 && k[0]=='c' && k[1]>='0' && k[1]<='7') {\n",
+                "   if(sscanf(value.c_str(),\"%lu:%lu:%lu:%lu:%lu:%lu:%lu:%lu:%lu\",&n[0],&n[1],&n[2],&n[3],&n[4],&n[5],&n[6],&n[7],&n[8])!=9)return false;\n",
+                "   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[k[1]-'0'];\n",
+                "   a.pixelFormat=(MTLPixelFormat)n[0];a.writeMask=(MTLColorWriteMask)n[1];a.blendingEnabled=n[2]!=0;a.sourceRGBBlendFactor=(MTLBlendFactor)n[3];\n",
+                "   a.destinationRGBBlendFactor=(MTLBlendFactor)n[4];a.rgbBlendOperation=(MTLBlendOperation)n[5];a.sourceAlphaBlendFactor=(MTLBlendFactor)n[6];\n",
+                "   a.destinationAlphaBlendFactor=(MTLBlendFactor)n[7];a.alphaBlendOperation=(MTLBlendOperation)n[8];\n",
+                "  } else if(k.size()>=2 && k[0]=='a' && isdigit((unsigned char)k[1])) {\n",
+                "   const unsigned i=(unsigned)atoi(k.c_str()+1);if(i>=31)return false;\n",
+                "   if(sscanf(value.c_str(),\"%lu:%lu:%lu:%lu:%lu:%lu\",&n[0],&n[1],&n[2],&n[3],&n[4],&n[5])!=6 || n[2]>=31)return false;\n",
+                "   if(!d.vertexDescriptor)d.vertexDescriptor=[MTLVertexDescriptor vertexDescriptor];\n",
+                "   MTLVertexAttributeDescriptor *a=d.vertexDescriptor.attributes[i];a.format=(MTLVertexFormat)n[0];a.offset=n[1];a.bufferIndex=n[2];\n",
+                "   MTLVertexBufferLayoutDescriptor *l=d.vertexDescriptor.layouts[n[2]];l.stride=n[3];l.stepFunction=(MTLVertexStepFunction)n[4];l.stepRate=n[5];\n",
+                "  }\n",
+                " }\n",
+                " return true;\n",
+                "}\n",
+                "static bool oneiosPrewarmConstants(const std::string &text,MTLFunctionConstantValues **out) {\n",
+                " *out=nil;if(text.empty())return true;\n",
+                " MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];\n",
+                " std::istringstream words(text);std::string word;\n",
+                " while(words>>word) {\n",
+                "  const size_t c1=word.find(':'),c2=c1==std::string::npos?std::string::npos:word.find(':',c1+1);if(c2==std::string::npos)return false;\n",
+                "  const std::string name=word.substr(0,c1),hex=word.substr(c2+1);const unsigned long type=strtoul(word.c_str()+c1+1,nullptr,10);\n",
+                "  if(hex.size()%2 || hex.size()>128)return false;\n",
+                "  uint8_t bytes[64]={};for(size_t i=0;i<hex.size()/2;i++)bytes[i]=(uint8_t)strtoul(hex.substr(i*2,2).c_str(),nullptr,16);\n",
+                "  if(!name.empty() && name[0]=='#')[values setConstantValue:bytes type:(MTLDataType)type atIndex:(NSUInteger)strtoul(name.c_str()+1,nullptr,10)];\n",
+                "  else [values setConstantValue:bytes type:(MTLDataType)type withName:[NSString stringWithUTF8String:name.c_str()]];\n",
+                " }\n",
+                " *out=values;return true;\n",
+                "}\n",
+                "static std::string oneiosPrewarmLineKey(const std::string &text) {\n",
+                " const size_t at=text.find(\" samples=\"),f=text.find(\" | f \");\n",
+                " if(at==std::string::npos || f==std::string::npos || f<at)return std::string();\n",
+                " std::string key=text.substr(at);const size_t callers=key.rfind(\" | \");\n",
+                " if(callers!=std::string::npos && callers>key.find(\" | f \"))key.resize(callers);\n",
+                " return key;\n",
+                "}\n",
+                "static void oneiosPrewarmStart(void) {\n",
+                " const std::string path=oneiosPrewarmPath(),dir=path.substr(0,path.rfind('/'));\n",
+                " std::vector<std::string> own;\n",
+                " {std::ifstream in(path);std::string text;std::unordered_set<std::string> keys;\n",
+                "  while(std::getline(in,text))if(!text.compare(0,2,\"R \")){const std::string key=oneiosPrewarmLineKey(text);if(!key.empty() && keys.insert(key).second)own.push_back(text);}\n",
+                "  std::lock_guard<std::mutex> lock(gKeptLock);for(const std::string &l:own)gRecorded.insert(l);}\n",
+                " dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{\n",
+                "  struct Flag {Flag(){tPrewarming=true;} ~Flag(){tPrewarming=false;}} flag;\n",
+                "  struct stat st={};\n",
+                "  if(stat(path.c_str(),&st)==0 && st.st_size>(1<<20)){\n",
+                "   const std::string fresh=path+\".new\";\n",
+                "   if(FILE *f=fopen(fresh.c_str(),\"w\")){for(const std::string &l:own){fwrite(l.data(),1,l.size(),f);fputc('\\n',f);}fclose(f);rename(fresh.c_str(),path.c_str());}\n",
+                "  }\n",
+                "  sleep(20);\n",
+                "  const uint64_t began=nowUs();\n",
+                "  std::vector<std::string> lines=own;std::vector<std::string> libraries={\"/System/Library/Frameworks/QuartzCore.framework/default.metallib\"};\n",
+                "  std::unordered_set<std::string> seen;for(const std::string &l:own)seen.insert(oneiosPrewarmLineKey(l));\n",
+                "  {std::ifstream in(dir+\"/pipelines.log\");std::string text;\n",
+                "   while(std::getline(in,text)) {\n",
+                "    if(!text.compare(0,2,\"R \")) {\n",
+                "     const std::string key=oneiosPrewarmLineKey(text);\n",
+                "     if(!key.empty() && seen.insert(key).second)lines.push_back(text);\n",
+                "    } else if(!text.compare(0,2,\"L \")) {\n",
+                "     const size_t at=text.find(\" src=file:\"),end=text.find(\" fns=\");\n",
+                "     if(at!=std::string::npos && end!=std::string::npos && end>at+10) {\n",
+                "      const std::string library=text.substr(at+10,end-at-10);\n",
+                "      if(std::find(libraries.begin(),libraries.end(),library)==libraries.end())libraries.push_back(library);\n",
+                "     }\n",
+                "    }\n",
+                "   }}\n",
+                "  id<MTLDevice> device=gDeviceObject;if(!device)return;\n",
+                "  std::vector<id<MTLLibrary>> loaded;\n",
+                "  for(const std::string &file:libraries){NSError *e=nil;id<MTLLibrary> l=[device newLibraryWithFile:[NSString stringWithUTF8String:file.c_str()] error:&e];if(l)loaded.push_back(l);}\n",
+                "  unsigned made=0,refused=0,kept=0;size_t done=0;\n",
+                "  for(const std::string &text:lines) {\n",
+                "   if(++done>oneiosKeptMost())break;\n",
+                "   while(nowUs()-gLastAsked.load()<100000)usleep(20000);\n",
+                "   @autoreleasepool {\n",
+                "    MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];OneiOSPrewarmLine p;\n",
+                "    if(!oneiosPrewarmParse(text,d,&p)){refused++;continue;}\n",
+                "    MTLFunctionConstantValues *vc=nil,*fc=nil;\n",
+                "    if(!oneiosPrewarmConstants(p.vertexConstants,&vc) || !oneiosPrewarmConstants(p.fragmentConstants,&fc)){refused++;continue;}\n",
+                "    bool found=false;\n",
+                "    for(id<MTLLibrary> library:loaded) {\n",
+                "     id<MTLFunction> vf=oneiosPrewarmFunction(library,p.vertex,vc);\n",
+                "     if(!vf)continue;\n",
+                "     id<MTLFunction> ff=nil;\n",
+                "     if(p.fragment!=\"-\" && !p.fragment.empty()) {\n",
+                "      ff=oneiosPrewarmFunction(library,p.fragment,fc);\n",
+                "      if(!ff)continue;\n",
+                "     }\n",
+                "     d.vertexFunction=vf;d.fragmentFunction=ff;found=true;break;\n",
+                "    }\n",
+                "    if(!found){refused++;continue;}\n",
+                "    {std::string line;std::lock_guard<std::mutex> lock(gKeptLock);const std::string key=oneiosKeptKey(d,&line);if(key.empty()){refused++;continue;}\n",
+                "     if(gKept.count(key)){kept++;continue;}}\n",
+                "    NSError *e=nil;(void)e;\n",
+                "    id<MTLRenderPipelineState> state=[device newRenderPipelineStateWithDescriptor:d error:&e];\n",
+                "    if(state)made++;else refused++;\n",
+                "   }\n",
+                "   usleep(4000);\n",
+                "  }\n",
+                "  NBLOG(@\"native-metal: prewarm: %u of %zu descriptors made in %llu ms (%u refused, %u already kept)\",made,lines.size(),\n",
+                "        (unsigned long long)((nowUs()-began)/1000),refused,kept);\n",
+                "  if(oneiosArchiveOn())oneiosArchiveSay(\"at the boot pass's end\");\n",
+                "  oneiosCacheSay(\"at the boot pass's end\");\n",
+                " });\n",
+                "}"
+            )
+            .into(),
+            "append opt-in render pipeline prewarm (SOURCE@SPECIALIZED), opt-in async binary-archive compile, and always-on shader-cache proof line",
         ),
     ]
 }
@@ -1197,18 +1684,45 @@ mod tests {
     #[test]
     fn the_defines_are_the_targets() {
         let a = hook_defines(&hooks_file("iPhone18,2 24A446")).unwrap();
-        for line in ["#define ONEIOS_HOOKS_TARGET \"iPhone18,2 24A446\"", "#define ONEIOS_CA_RENDER_SERVER_START 0x1846dce88ull", "#define ONEIOS_CA_DEBUG_OPTIONS 0x1e702516cull", "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 128"] {
-            assert!(a.contains(&format!("{line}\n")), "{a}");
+        for line in [
+            "#define ONEIOS_HOOKS_TARGET \"iPhone18,2 24A446\"",
+            "#define ONEIOS_CA_RENDER_SERVER_START 0x1846dce88ull",
+            "#define ONEIOS_CA_DEBUG_OPTIONS 0x1e702516cull",
+            "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 128",
+            "#define ONEIOS_CA_SCALER_TOKEN 0x1e7020ae0ull",
+            "#define ONEIOS_CA_SCALER_VALUE 0x1e7020ae8ull",
+            "#define ONEIOS_CA_SCALER_CHECKS {0x184548980ull, 0x903156d4u}",
+        ] {
+            assert!(a.contains(line), "{a}");
         }
         let b = hook_defines(&hooks_file("iPhone18,2 24B156")).unwrap();
-        for line in ["#define ONEIOS_HOOKS_TARGET \"iPhone18,2 24B156\"", "#define ONEIOS_CA_RENDER_SERVER_START 0x1845ce544ull", "#define ONEIOS_CA_DEBUG_OPTIONS 0x1edf3e5ccull", "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 129", "#define ONEIOS_CA_OPTION_CA_ALLOW_EDR_MIRRORING 159"] {
-            assert!(b.contains(&format!("{line}\n")), "{b}");
+        for line in [
+            "#define ONEIOS_HOOKS_TARGET \"iPhone18,2 24B156\"",
+            "#define ONEIOS_CA_RENDER_SERVER_START 0x1845ce544ull",
+            "#define ONEIOS_CA_DEBUG_OPTIONS 0x1edf3e5ccull",
+            "#define ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER 129",
+            "#define ONEIOS_CA_OPTION_CA_ALLOW_EDR_MIRRORING 159",
+            "#define ONEIOS_CA_SCALER_TOKEN 0x1edf39ea0ull",
+            "#define ONEIOS_CA_SCALER_VALUE 0x1edf39ea8ull",
+            "#define ONEIOS_CA_SCALER_CHECKS {0x184434d14ull, 0xb034d834u}",
+        ] {
+            assert!(b.contains(line), "{b}");
         }
-        // DisplayWide.inc uses the defines, and no build's numbers of its own
+        // A hooks file without "scaler" defines 0ull so ScreenRecord.inc skips cleanly
+        let minimal = serde_json::json!({"target": "test", "anchor": {"value": "0x180000000"}});
+        let m = hook_defines(&minimal).unwrap();
+        assert!(m.contains("#define ONEIOS_CA_SCALER_TOKEN 0ull\n") && m.contains("#define ONEIOS_CA_SCALER_VALUE 0ull\n") && !m.contains("ONEIOS_CA_SCALER_CHECKS"), "{m}");
+        // DisplayWide.inc and ScreenRecord.inc use the defines, and no build's addresses of their own
+        let addr_re = regex::Regex::new(r"0x1[0-9a-f]{8}").unwrap();
         let inc = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/DisplayWide.inc")).unwrap();
         let code: String = inc.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         assert!(code.contains("ONEIOS_CA_DEBUG_OPTIONS + ONEIOS_CA_OPTION_CA_FORCE_FP16_FRAMEBUFFER + slide") && code.contains("- ONEIOS_CA_RENDER_SERVER_START;"));
-        assert!(regex::Regex::new(r"0x1[0-9a-f]{8}").unwrap().find(&code).is_none(), "an address in DisplayWide.inc's code");
+        assert!(addr_re.find(&code).is_none(), "an address in DisplayWide.inc's code");
+        let sr = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/ScreenRecord.inc")).unwrap();
+        let sr_code: String = sr.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(sr_code.contains("ONEIOS_CA_SCALER_TOKEN") && sr_code.contains("ONEIOS_CA_SCALER_VALUE") && sr_code.contains("ONEIOS_CA_SCALER_CHECKS"));
+        assert!(sr_code.contains("(token & 3) != 2"), "ScreenRecord.inc must treat arm64 libdispatch generation tokens as done");
+        assert!(addr_re.find(&sr_code).is_none(), "an address in ScreenRecord.inc's code");
     }
 
     /// Both hooks files against the plug-in of the pinned NativeMetal (when external/ has it): every address and option
@@ -1388,6 +1902,16 @@ mod tests {
         std::fs::write(dir.join("d/F.mm"), format!("{}{}", &text[..b], &text[e..])).unwrap();
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        // Also verify client_cache_edits and pool_row_edits against the pinned NativeAdrenoMetalPlugin.mm.
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        if let Ok(ptext) = std::fs::read_to_string(&plugin) {
+            std::fs::write(dir.join("d/P.mm"), &ptext).unwrap();
+            edit(&dir, "d/P.mm", &pool_row_edits()).unwrap();
+            edit(&dir, "d/P.mm", &client_cache_edits()).unwrap();
+            let patched = std::fs::read_to_string(dir.join("d/P.mm")).unwrap();
+            assert!(patched.contains("clientPersistentCache(candidates[1], candidates[2]"));
+            assert!(patched.contains("if (!device && !usable) {"));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1437,6 +1961,21 @@ mod tests {
         assert!(text.contains("nmb_texture_new_on_buffer_swizzle("));
         assert!(text.contains("nmb_texture_new_on_surface_swizzle("));
         assert!(text.contains("nmb_heap_new_texture_swizzle("));
+        assert!(text.contains("@property(nonatomic,copy) NSString *sourceName;"));
+        assert!(text.contains("prewarm2.log"));
+        assert!(text.contains("getenv(\"ONEIOS_PREWARM\");return v && !strcmp(v,\"1\")"));
+        assert!(text.contains("getenv(\"ONEIOS_PREWARM_ARCHIVE\");return v && !strcmp(v,\"1\")"));
+        assert!(text.contains("native-metal: shader cache (%s):"));
+        assert!(!text.contains("class_getInstanceSize(base)!=536"));
+        // client_cache_edits apply cleanly to a stand-in plugin
+        let c_edits = client_cache_edits();
+        let c_stand_in: String = c_edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
+        std::fs::write(dir.join("d/P.mm"), &c_stand_in).unwrap();
+        edit(&dir, "d/P.mm", &c_edits).unwrap();
+        let c_text = std::fs::read_to_string(dir.join("d/P.mm")).unwrap();
+        assert!(c_text.contains("clientPersistentCache(candidates[1], candidates[2]"));
+        assert!(c_text.contains("static const unsigned order[] = {2, 0, 1};"));
+        assert!(c_text.contains("ONEIOS_CLIENT_CACHE"));
         // PrimeShaders.h edits apply once cleanly.
         let prime_edits = prime_shaders_edits();
         let prime_stand_in: String = prime_edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
@@ -1509,6 +2048,129 @@ fn pool_row_edits() -> Vec<(&'static str, String, &'static str)> {
             "        startPassReporter(port);\n        startMemoryWriter();\n",
             "        startPassReporter(port);\n        startMemoryWriter();\n        oneios_gpu_pool_row_start(port);\n".into(),
             "a client's command pool row",
+        ),
+    ]
+}
+
+/// Persistent shader-cache directory fallback for clients whose confstr temp directory is emptied at boot
+/// (`/var/mobile/tmp`, `/var/tmp`, `/tmp`) or empty/unwritable in a sandbox (`$HOME/Library/Caches/<app>/m2v`;
+/// ported from YumikoHayamato/OneiOS 5da0d970 `0008`). `ONEIOS_CLIENT_CACHE=temp` (`oneios-client-cache=temp`)
+/// disables it. Keeps `candidates[0]` (user cache) and `candidates[1]` (user temp) intact so upstream's
+/// `build-adreno-metal-plugin.py` fallback check stays unchanged.
+fn client_cache_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static id clientDevice(unsigned port) {\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): persistent $HOME/Library/Caches/<app>/m2v fallback for\n",
+                "// clients whose confstr temp dir is emptied at boot by dirs_cleaner or empty/unwritable in a sandbox.\n",
+                "static size_t clientTempEmptiedAtBoot(const char *dir) {\n",
+                "    static const char *const emptied[] = {\"/private/var/mobile/tmp/\", \"/var/mobile/tmp/\", \"/private/var/tmp/\", \"/var/tmp/\", \"/private/tmp/\", \"/tmp/\"};\n",
+                "    for (const char *prefix : emptied)\n",
+                "        if (!strncmp(dir, prefix, strlen(prefix))) return strlen(prefix);\n",
+                "    return 0;\n",
+                "}\n",
+                "static bool clientCacheName(const char *name) {\n",
+                "    if (!name[0] || !strcmp(name, \".\") || !strcmp(name, \"..\")) return false;\n",
+                "    for (const char *c = name; *c; ++c)\n",
+                "        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '.' || *c == '_' || *c == '-')) return false;\n",
+                "    return true;\n",
+                "}\n",
+                "static void clientPersistentCache(const char *temp, char *out, size_t size) {\n",
+                "    out[0] = 0;\n",
+                "    if (const char *mode = getenv(\"ONEIOS_CLIENT_CACHE\"); mode && !strcmp(mode, \"temp\")) return;\n",
+                "    const size_t prefix = temp[0] ? clientTempEmptiedAtBoot(temp) : 0;\n",
+                "    if (temp[0] && !prefix && access(temp, W_OK) == 0) return;\n",
+                "    const char *home = getenv(\"HOME\");\n",
+                "    if (!home || home[0] != '/')\n",
+                "        if (const passwd *user = getpwuid(getuid()); user && user->pw_dir) home = user->pw_dir;\n",
+                "    if (!home || home[0] != '/' || clientTempEmptiedAtBoot(home) || !strncmp(home, \"/var/empty\", 10) || !strncmp(home, \"/private/var/empty\", 18)) return;\n",
+                "    char name[128] = {};\n",
+                "    if (prefix) {\n",
+                "        strlcpy(name, temp + prefix, sizeof name);\n",
+                "        name[strcspn(name, \"/\")] = 0;\n",
+                "    }\n",
+                "    if (!clientCacheName(name)) {\n",
+                "        name[0] = 0;\n",
+                "        if (CFBundleRef bundle = CFBundleGetMainBundle())\n",
+                "            if (CFStringRef identifier = CFBundleGetIdentifier(bundle)) CFStringGetCString(identifier, name, sizeof name, kCFStringEncodingUTF8);\n",
+                "        if (!clientCacheName(name)) strlcpy(name, getprogname(), sizeof name);\n",
+                "        if (!clientCacheName(name)) return;\n",
+                "    }\n",
+                "    char caches[512];\n",
+                "    snprintf(caches, sizeof caches, \"%s/Library/Caches\", home);\n",
+                "    struct stat st = {};\n",
+                "    if (stat(caches, &st) != 0 || !S_ISDIR(st.st_mode)) return;\n",
+                "    char folder[512];\n",
+                "    if ((size_t)snprintf(folder, sizeof folder, \"%s/%s\", caches, name) >= sizeof folder - 8) return;\n",
+                "    mkdir(folder, 0700);\n",
+                "    if (access(folder, W_OK) != 0) return;\n",
+                "    if (strlcpy(out, folder, size) >= size - 1) {out[0] = 0; return;}\n",
+                "    strlcat(out, \"/\", size);\n",
+                "}\n",
+                "static id clientDevice(unsigned port) {\n"
+            )
+            .into(),
+            "add clientPersistentCache helper for $HOME/Library/Caches/<app>/m2v",
+        ),
+        (
+            concat!(
+                "    char candidates[2][512] = {};\n",
+                "    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;\n",
+                "    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;\n",
+                "    id device = nil;\n",
+                "    const char *lastError = \"\";\n",
+                "    unsigned usable = 0;\n",
+                "    for (unsigned i = 0; i < 2 && !device; ++i) {\n",
+                "        if (!candidates[i][0]) continue;\n",
+                "        strlcat(candidates[i], \"m2v\", sizeof candidates[i]);\n",
+                "        mkdir(candidates[i], 0700);\n",
+                "        if (access(candidates[i], W_OK) != 0) continue;\n",
+                "        ++usable;\n",
+                "        @try {\n",
+                "            device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);\n",
+                "        } @catch (NSException *exception) {\n",
+                "            device = nil;\n",
+                "            lastError = \"exception\";\n",
+                "        }\n",
+                "        if (!device && !lastError[0]) lastError = nmb_last_error();\n",
+                "    }\n"
+            ),
+            concat!(
+                "    char candidates[3][512] = {};\n",
+                "    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;\n",
+                "    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;\n",
+                "    clientPersistentCache(candidates[1], candidates[2], sizeof candidates[2] - 16);\n",
+                "    id device = nil;\n",
+                "    const char *lastError = \"\";\n",
+                "    unsigned usable = 0;\n",
+                "    static const unsigned order[] = {2, 0, 1};\n",
+                "    for (unsigned i : order) {\n",
+                "        if (device) break;\n",
+                "        if (!candidates[i][0]) continue;\n",
+                "        strlcat(candidates[i], \"m2v\", sizeof candidates[i]);\n",
+                "        mkdir(candidates[i], 0700);\n",
+                "        if (access(candidates[i], W_OK) != 0) continue;\n",
+                "        ++usable;\n",
+                "        @try {\n",
+                "            device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);\n",
+                "        } @catch (NSException *exception) {\n",
+                "            device = nil;\n",
+                "            lastError = \"exception\";\n",
+                "        }\n",
+                "        if (!device && !lastError[0]) lastError = nmb_last_error();\n",
+                "        if (device && i == 2)\n",
+                "            if (Gpu *gpu = makeGpu(port)) {\n",
+                "                char text[64];\n",
+                "                const char *shown = strstr(candidates[i], \"/Library/Caches/\");\n",
+                "                snprintf(text, sizeof text, \"cache %.56s\", shown ? shown + 1 : candidates[i]);\n",
+                "                streamText(*gpu, text);\n",
+                "                delete gpu;\n",
+                "            }\n",
+                "    }\n"
+            )
+            .into(),
+            "clientDevice tries persistent $HOME/Library/Caches/<app>/m2v before emptied/unwritable temp dirs",
         ),
     ]
 }

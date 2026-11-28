@@ -1787,14 +1787,61 @@ class `NativeAdrenoMetalDevice`, MinimumOSVersion 27.0), `NativeAdrenoMetal`, `l
 path by the plug-in), `oneios-target`. Both binaries are signed by `oneios-tool ios sign` (through the `codesign` shim);
 `NativeAdrenoMetal.build.json` beside the bundle records the SDK, the stubs' cache, the source pins, sizes and CDHashes.
 
-**Appended for backboardd** (`stage`, after the address check): `drivers/brightness/BacklightMode.inc` (BLControl,
-`docs/hardware.md` 7a) and, since 2026-11-13, `userland/metal/DisplayWide.inc`: when the kernel's boot arguments have
-`oneios-display-wide=1` (xnuhost's `display-format=rgba16f`), a constructor sets `CA_FORCE_FP16_FRAMEBUFFER=1` and
-writes that option's stored byte (`_ca_debug_options` + 128, `0x1e702516c` + the slide), so the render server's
-framebuffer is `RGhA` half floats and the display path keeps them whole
-(`kernel/patches/oneios-hosted/display/README.md`, "Colour, depth and the panel"). iOS's log then has `OneiOS display:
-half-float framebuffer asked (...)`. The headroom, threshold and virtualized overrides below stay as they are. Not
-built or compiled yet (the plug-in builds on the Mac).
+**Appended for backboardd and clients** (`stage`, after the address check): `drivers/brightness/BacklightMode.inc` (BLControl,
+`docs/hardware.md` 7a), `userland/metal/DisplayWide.inc` (`oneios-display-wide=1`: sets `CA_FORCE_FP16_FRAMEBUFFER=1` and
+writes `_ca_debug_options` + option offset for `RGhA` half-float framebuffers, logging `OneiOS display: half-float framebuffer asked (...)`),
+`userland/metal/ScreenRecord.inc` (opt-in CPU scaler for screen recording, below), and `userland/metal/PrewarmSwitches.inc`
+(opt-in boot arguments for pipeline prewarm and async archive compilation, below).
+
+**Opt-in screen recording CPU scaler (`userland/metal/ScreenRecord.inc`, `oneios-screenrec=1`, default OFF; 2026-11-29).**
+Ported from `YumikoHayamato/OneiOS` (`5da0d970`, `64cf85c3`, `d80d0198`) and generalized for both `24A446` and `24B156`.
+When `replayd` creates a virtual clone display, `backboardd`'s `IOMFBDisplay::copy_surface` falls back to a GPU copy path
+that fails on this guest (`failed to copy main layer`; `replayd` times out at `-5833`) because no `AppleM2Scaler*` IOKit
+service exists. With `boot-args-add=oneios-screenrec=1` (default OFF on S24 Ultra; completely inert without the boot
+argument), `ScreenRecord.inc` redirects `IOSurfaceAccelerator{Create,GetRunLoopSource,TransformSurface}` in `backboardd`
+to a 4-band CPU scaler (`BGRA`/`RGhA` -> `BGRA`/`420v`/`420f`/`x420`/`xf20`, BT.709, 2×2 box filter on exact halving,
+honouring shared events and asynchronous run-loop completions) and opens QuartzCore's `CA::ScalerUtil::get_io_service()`
+gate only while a display has a `cloneMaster`. It includes `64cf85c3`'s arm64 `libdispatch` quiescent-counter check
+(`(token & 3) == 2` already means done) and `d80d0198`'s per-600-copy timing breakdown (`waits`, `locks`, `copy`, and
+copies/s per recording). The target's `CA::ScalerUtil::get_io_service()` token, value, and three `adrp`+`ldr`/`str`
+verification pairs live in `userland/metal/hooks/iPhone18,2-{24A446,24B156}.json` (`"scaler"`) and are emitted as
+`ONEIOS_CA_SCALER_*` defines by `oneios-tool ios metal-stage-edit`; on any target without `"scaler"` (or non-arm64e),
+`ScreenRecord.inc` skips installation cleanly without patching `IOSurfaceAccelerator`. Host unit test:
+`userland/metal/tests/screenrec-core-test.cc`. Phone proof lines (with `oneios-screenrec=1`):
+`OneiOS screenrec: CPU scaler installed (...)`, `OneiOS screenrec: scaler path on (1 clone display)`,
+`OneiOS screenrec: first copy ...`, and every 600 copies `OneiOS screenrec: N copies, ... of the average: waits W us, locks L us, copy C us; ...`.
+
+**Opt-in render pipeline prewarm, opt-in async binary-archive compile, shader-cache proof line, and persistent client
+cache fallback (`PrewarmSwitches.inc`, `tools/oneios-tool/crates/oneios-ios/src/metal.rs`; 2026-11-29).**
+Ported onto `NativeMetal b0d6a07` and `metal2vulkan-rt` from `YumikoHayamato/OneiOS` (`5da0d970`, `6b8d8b4d`, `d80d0198`,
+`72dc37cb`, `3d3e37f2`) plus `NoNameBuilder` `6f875ea6`:
+- **Opt-in render pipeline prewarm (`oneios-prewarm=1`, default OFF; `oneios-prewarm-max=N`, default `1024`)**: in
+  `backboardd`, caches compiled `MTLRenderPipelineState` objects by full descriptor key (`SOURCE@SPECIALIZED` via
+  `NBFunction.sourceName` so specialized Core Animation functions like `VfxU10Xh` reconstruct cleanly via
+  `newFunctionWithDescriptor:`), journals descriptors to `<cache>/prewarm2.log`, and 20 s after the first render pipeline
+  replays them on a `QOS_CLASS_UTILITY` queue (pausing while the render server creates pipelines of its own, 4 ms spacing,
+  compacting `prewarm2.log` past 1 MiB). Phone proof line (with `oneios-prewarm=1`):
+  `native-metal: prewarm: N of M descriptors made in S ms (K refused, D already kept)`.
+- **Opt-in async binary-archive compile (`oneios-prewarm-archive=1`, default OFF)**: in `backboardd`, answers
+  `MTLPipelineOptionFailOnBinaryArchiveMiss` from kept states when present, or refuses as before and compiles a copy
+  (with `binaryArchives = nil`) asynchronously on a serial `QOS_CLASS_UTILITY` queue (`oneios.prewarm.archive`), removing
+  succeeded keys from the queued set so they are not double-counted against `ONEIOS_PREWARM_MAX`. Phone proof line (with
+  `oneios-prewarm-archive=1`): `native-metal: archive asks (...): A asked, H answered from the kept states, M made in the background (F failed), ...`.
+- **Always-on shader-cache proof line**: 60 s after `backboardd`'s first render pipeline (and again at the end of a boot
+  prewarm pass), logs `native-metal: shader cache (<when>): F found, N not found, W written; kept by translator T, Turnip U`
+  from `nmb_device_work_stats`, `nmb_runtime_build()`, and `OneiOSTurnipBuild.h` (`-Dtu-build-id`, persisted in
+  `build/mesa-tu-ios27/oneios-tu-build-id.txt` and restored in `build.sh plugin()` across re-stages).
+- **Always-on persistent client shader-cache fallback (`$HOME/Library/Caches/<app>/m2v`, escape hatch
+  `oneios-client-cache=temp`)**: `clientDevice()` in `NativeAdrenoMetalPlugin.mm` tries `$HOME/Library/Caches/<folder>/m2v`
+  before `confstr` cache/temp when the temp directory is emptied at boot (`/private/var/mobile/tmp/`, `/var/tmp/`, `/tmp/`)
+  or empty/unwritable under a sandbox, leaving writable app-container temp directories untouched. Clients that open this
+  persistent path report `oneios-gpu-text: <proc>[pid] cache Library/Caches/<folder>/m2v`.
+- **Non-arm64e `_MTLDevice` ABI size (`NoNameBuilder 6f875ea6`)**: `native_bridge_metal_open` accepts any non-null
+  `_MTLDevice` class on non-`__arm64e__` builds as it already did on `__arm64e__`, unblocking iOS 16.5 (`20F66`,
+  528-byte `_MTLDevice` vs iPadOS 17.7.11's 536 bytes) with zero effect on arm64e iOS 27.
+
+All new prewarm/archive/screenrec switches stay OFF by default on S24 Ultra (`RtSwitches.inc` and `abi/device.rs` defaults
+unchanged). Host-tested and cross-compiled on Linux for `METAL_RUNTIME=rt` (`24A446` and `24B156`); **not yet booted on a phone**.
 
 **Lasting debug tooling, off by default** (`stage`): `userland/metal/trace-turnip-init.patch` (into
 `patches/mesa/` and the staged mesa-work tree, and appended to `adreno-compiler-inputs.json`),
@@ -1840,6 +1887,7 @@ Built and checked on the build laptop 2026-11-25 (the Turnip and plug-in checks 
 | `CADeviceIsVirtualized::is_virtualized` | `0x1e701fdd9` | `0x1edf390c1` |
 | `CADeviceIsVirtualized::once` | `0x1e7024780` | `0x1edf3a908` |
 | the constant CFString of that query | `0x1e9025680` | `0x1e2280290` |
+| `CA::ScalerUtil::get_io_service` (`once`; `scaler_service`) | `0x1e7020ae0`; `0x1e7020ae8` | `0x1edf39ea0`; `0x1edf39ea8` |
 
 QuartzCore's code is at the same addresses in both caches; its `__DATA_DIRTY` and the CFString are 0x4000 higher in
 the iPhone's. Placed as upstream builds it, the plug-in would have written the headroom, the threshold, the option
