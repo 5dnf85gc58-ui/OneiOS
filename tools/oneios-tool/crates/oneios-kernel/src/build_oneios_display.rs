@@ -175,6 +175,22 @@ pub fn header(abi: &Abi) -> Result<String> {
     Ok(text)
 }
 
+/// Clang emits weak linker-local authenticated-call slots beside the real undefined parent methods. They name
+/// pointer aliases (for example `l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth`), not additional
+/// methods that need original-kernel bindings; their corresponding global imports are bound below.
+fn is_ptrauth_alias(name: &str) -> bool {
+    name.starts_with("l_") && name.ends_with(".ptrauth")
+}
+
+fn unbound_parent_imports<'a>(undefined: impl Iterator<Item = &'a str>, bindings: &BTreeMap<String, u64>) -> Vec<&'a str> {
+    undefined
+        .filter(|name| !is_ptrauth_alias(name))
+        .filter(|name| name.contains(CLASS) && !bindings.contains_key(*name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// What `bind` finds: the original functions' linked addresses by name, the slots the backend owns, the slots that
 /// are the kernel's own, and the name each slot of the compiled table holds.
 pub struct Bound {
@@ -222,8 +238,7 @@ pub fn bind(data: &[u8], abi: &Abi) -> Result<Bound> {
         }
     }
     require(pure.iter().all(|slot| owned.contains(slot)), || "an original abstract slot is not implemented by the owned backend".to_string())?;
-    let unbound: Vec<&str> = object.undefined().filter(|name| name.contains(CLASS) && !bindings.contains_key(*name)).collect::<BTreeSet<_>>()
-        .into_iter().collect();
+    let unbound = unbound_parent_imports(object.undefined(), &bindings);
     require(unbound.is_empty(), || format!("original-class imports without a binding: {}", unbound.join(", ")))?;
     Ok(Bound { bindings, owned, native, compiled: compiled.iter().map(|entry| entry.symbol.clone()).collect() })
 }
@@ -421,6 +436,31 @@ mod class_check {
         super::check_class(&record("0x1de0"), &classes).unwrap();
         let error = super::check_class(&record("0x1dd8"), &classes).unwrap_err().to_string();
         assert!(error.contains("instance_size"), "{error}");
+    }
+
+    #[test]
+    fn ptrauth_linker_aliases_are_ignored_in_unbound_imports() {
+        let mut bindings = std::collections::BTreeMap::new();
+        bindings.insert("__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary".to_string(), 0xfffffe000a000000);
+        let undefined = [
+            "__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary",
+            "l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth",
+            "_unrelated_symbol",
+        ];
+        assert!(super::unbound_parent_imports(undefined.into_iter(), &bindings).is_empty());
+
+        let with_missing = [
+            "l__ZN25IOMobileFramebufferLegacy4initEP12OSDictionary.ptrauth",
+            "__ZN25IOMobileFramebufferLegacy5startEP9IOService",
+            "__ZN25IOMobileFramebufferLegacy5startEP9IOService.ptrauth",
+        ];
+        assert_eq!(
+            super::unbound_parent_imports(with_missing.into_iter(), &bindings),
+            vec![
+                "__ZN25IOMobileFramebufferLegacy5startEP9IOService",
+                "__ZN25IOMobileFramebufferLegacy5startEP9IOService.ptrauth",
+            ]
+        );
     }
 }
 

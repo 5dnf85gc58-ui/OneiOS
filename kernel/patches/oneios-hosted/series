@@ -582,3 +582,16 @@
 # VideoToolbox paravirtualization's queue, with encoder=auto). The size is now read only when oneios-hid16 or
 # oneios-dq-head is on, and from IOSharedDataQueue::getQueueSize for a shared queue. README.md, "0110".
 0110-data-queue-shared-size.patch
+# 0111 (2026-11-29, opt-in, off by default): RunningBoard opens AGXAccelerator with IOGPU type 1 and gets 0xe00002c7,
+# logging "setGPURole:pid: failed due to nil IOGPU device ref" on app transitions. With oneios-gpu-role=1, an open of
+# AGXAccelerator with IOGPU type 1 (options < 0x100) by a task carrying com.apple.private.set-gpu-role receives
+# OneiOSGPURoleUserClient (chain adopts IOGPUDeviceUserClient), answering selectors 0/2/4 empty and selector 33
+# (IOGPUDeviceSetAppGPURole) with success; no GPU scheduling changes. Boot-arg gate runs before any dereference or
+# getMetaClass() call. README.md, "0111".
+0111-iogpu-role-client.patch
+# 0112 (2026-11-29, opt-in, off by default): QuartzCore calls swap_set_layer(1/2, NULL) on single-layer displays while
+# a Metal layer or video is on screen; IOMobileFramebufferLegacy::swap_submit looks up surface ID 0 and IOSurface logs
+# "SID: 0x0 ... not found" twice per swap. With oneios-display-trim-layers=1, empty disabled layers at or past
+# MaxNumLayers that never carried a surface are cleared from the swap's updated/disabled masks before callExternalMethod.
+# Boot-arg gate runs before any dereference, getMetaClass(), or OSDynamicCast call. README.md, "0112".
+0112-display-trim-layers.patch
