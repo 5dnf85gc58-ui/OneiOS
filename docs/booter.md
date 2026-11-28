@@ -1832,7 +1832,7 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   | `/chosen display-scale` (and `display-rotation` 0) | MobileGestalt's `main-screen-scale`; the display driver checks it |
   | `/product artwork-scale-factor` | the artwork scale (the identity tree's 3 is replaced) |
   | `/chosen/xnuhost display-width`, `display-height`, `display-scale`, `display-hz` | the mode as xnuhost has it, for the hosted kernel |
-  | boot arguments `offline-legacy-unit-scale=N`, `sheng-vsync=HZ` | the display driver: its scale policy; the vsync tick and the refresh properties. Added unless the command line has them |
+  | boot arguments `offline-legacy-unit-scale=N`, `sheng-vsync=HZ`, `sheng-vsync-fixed=1` (when `hz > 60`) | the display driver: its scale policy; the vsync tick and the refresh properties. Added unless the command line has them (`sheng-vsync-fixed=0` explicitly opts into `sheng-vsync-min..HZ`) |
   | `/chosen text-fixups` | for 3 only, and only for builds 24A446 and 24B156 (`config::SCALE_FIXUPS_3X`, the same function at each build's offset): two fixups of QuartzCore's `-[CADisplayMode preferredScale]`, which answers 2 on its own (`kernel/patches/oneios-hosted/display/README.md` "Scale"). `--set scale-fixup=0` leaves them out; `--text-fixup FILE,OFFSET,ORIGINAL,REPLACEMENT` (repeatable) adds others |
 
   `/product artwork-device-subtype` stays the identity's (2868). The Data seed's `identity.expect` holds the
@@ -1848,15 +1848,30 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   copy thread (`xh-drm-copy`; `display::post`, as a direct display helper is handed one): the GPU device's command
   lane holds the flush's answer and goes on with the next commands (the render server's submissions) while the thread
   copies the rows from the guest's pages straight into the buffer and answers. A half-float scanout and the 2D device
-  are copied on the lane, also straight into the buffer (`display::scanout_write`). One copy a frame either way, and
-  the flush never waits for a vblank. The copy's line is the one the lane printed: `display: 10 s: flushes N, copy
-  mean X us max Y us (Z MiB)`. With two buffers a frame waits for the flip before it, as before. A flip with
-  no event within 34 ms is counted as late and taken as done; an EBUSY (a commit of the driver's own, which sends no
-  event) leaves the frame ready and the flip thread flips it after those 34 ms. Only a flip the driver refuses for
-  good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a command-mode panel needs [I]),
-  then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N buffers: ...)` at the start, and
-  `display: 10 s: KMS N frames by page flip|mode set|DIRTYFB, A flipped by the flip thread at a later vblank, R
-  replaced before their flip, W copies waited for a buffer, M flips later than 34 ms` every 10 s while frames come.
+  are copied on the lane, also straight into the buffer (`display::scanout_write`). Synchronous DRM writes
+  (`scanout_write` and `display::flush`) serialize on `drm_write` and bump a monotonic queue generation in `DrmQueue`,
+  superseding any untaken or in-flight-popped older `DrmJob` (keeping its damage rect and retiring its flush) so an
+  older BGRA UI frame can never flash over a newer half-float (Camera/HDR) or 2D frame. One copy a frame either way,
+  and the flush never waits for a vblank. On the guest side (`OneiOSDisplay.cpp`), `droidvm_virtio_complete_on_post`
+  now defaults to `0` (`oneios-complete-on-post=1` opts back in) because live S24 Ultra logs showed `backboardd`
+  rotates 2 framebuffer surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 while `xh-drm-copy` was
+  mid-copy; `droidvm_virtio_present_pipeline` stays on, so Surface 1 still renders in parallel at 120 Hz. The copy's
+  line is `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`, and `drm_copy_main` reports its copy+flip
+  answer time into `frame: 10 s:` (`the helper's answer`). With two buffers a frame waits for the flip before it, as
+  before. Each `PAGE_FLIP` tags `user_data` with a monotonic sequence number and `xh-drm-flip` ignores stale
+  `DRM_EVENT_FLIP_COMPLETE` events with an older `user_data` (so a late event from an overdue flip never frees a
+  buffer still scanning out). A flip with no matching event within 50 ms is counted as late and taken as done; an
+  EBUSY (a commit of the driver's own, which sends no event) leaves the frame ready and retries after 4 ms (or sooner
+  if a prior flip event arrives), and `drm_show` wakes `xh-drm-flip` whenever a flip is queued so its deadline is
+  always armed. On Samsung LTPO panels (`/sys/class/lcd/panel/{vrr,vrr_lfd}`), `drm_init` logs the panel's VRR mode
+  and hardware LFD range (`display: panel VRR: ...`, silent no-op on non-Samsung panels) and, unless
+  `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` is set, clears any stuck `client=disp` LFD cap and restores the
+  original state on `display::close` (strictly read-only on unknown formats; never touches `/sys/power`). Only a flip
+  the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
+  command-mode panel needs [I]), then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N
+  buffers: ...)` at the start, and `display: 10 s: KMS N frames by page flip|mode set|DIRTYFB, A flipped by the flip
+  thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms`
+  every 10 s while frames come.
   Until 2026-11-28 the flush copied the guest's rows into xnuhost's frame, then the frame into the back buffer, and
   first waited for the flip before it, all on the GPU device's command lane under its lock: the render server's
   next submissions, queued behind the flush, waited for two 17.9 MB copies and up to a vblank (v0.1.40 session of

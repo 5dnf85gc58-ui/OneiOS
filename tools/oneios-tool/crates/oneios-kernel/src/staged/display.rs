@@ -82,13 +82,12 @@ pub const SCANOUT: &[(&str, &str)] = &[
              "                   format == 2 ? OneiOSHalf : 0};\n")),
 ];
 
-/// NativeMobileDisplay's NativeLegacyDisplay.cpp (2026-11-25, fix/s24-fps-heat-camera): the slowest rate the panel
-/// reports to the render server. Above 60 Hz the family's longest refresh interval stays 1/24 s, a 24-120 Hz range,
-/// and Core Animation then ran light animations at 60, 40 or 30 Hz (UniXNU-zizhan's reading of its own frames,
-/// `docs/progress/2026-11-01-120hz-and-cadence.md`). `sheng-vsync-min=HZ` (OneiOSDisplay.cpp's default 60; 24 or 0:
-/// the family's 1/24 s, as before) makes the longest interval 1/HZ s. `sheng-vsync-fixed=1` forces the panel's
-/// `1/hz` interval at both ends, preventing CoreAnimation from selecting a lower animation rate. The kernel's log says
-/// the range once: `oneios-display: refresh range MIN..MAX Hz`.
+/// NativeMobileDisplay's NativeLegacyDisplay.cpp (2026-11-25, fix/s24-fps-heat-camera; default fixed restored
+/// 2026-11-28): refresh range reported to the render server. `sheng-vsync-fixed=1` (default in OneiOSDisplay.cpp and
+/// xnuhost's `display_boot_args` above 60 Hz) forces the panel's `1/hz` interval at both ends so CoreAnimation's VRR
+/// scheduler does not hold frames 100+ ms waiting for unsupported completion reports. With `sheng-vsync-fixed=0`
+/// (explicit opt-in), `sheng-vsync-min=HZ` (OneiOSDisplay.cpp's default 60; 24 or 0: the family's 1/24 s) sets the
+/// longest interval to 1/HZ s. The kernel's log says the range once: `oneios-display: refresh range MIN..MAX Hz`.
 pub const LEGACY: &[(&str, &str)] = &[
     ("        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n",
      concat!("        unsigned oneiosFixed=0;PE_parse_boot_argn(\"sheng-vsync-fixed\",&oneiosFixed,sizeof(oneiosFixed));\n",

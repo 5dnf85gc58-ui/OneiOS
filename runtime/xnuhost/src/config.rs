@@ -2268,11 +2268,16 @@ pub fn display_boot_args(
     if !has_switch(args, "sheng-vsync") {
         append_arg(args, size, &format!("sheng-vsync={hz}"))?;
     }
-    // No sheng-vsync-fixed by default (2026-11-28): the guest's display then reports sheng-vsync-min..HZ (60..120), so
-    // Core Animation runs touch, scrolling and transitions at 120 Hz and light or idle animations at 60, as ProMotion
-    // does. Until then xnuhost added sheng-vsync-fixed=1 above 60 Hz, one fixed rate that kept every animation at 120
-    // Hz (the S24 Ultra at 95 C with all its cores at the top, v0.1.40). The 30 Hz it once guarded against is under
-    // sheng-vsync-min=60. A given sheng-vsync-fixed=1 stays.
+    // Fixed 1/hz refresh range above 60 Hz by default (restored 2026-11-28): S24 Ultra A/B (v0.1.44 fixed 120..120 Hz
+    // vs v0.1.46 range 60..120 Hz on the same kernel) showed 60..120 Hz regressed retired -> guest flush from 0.3 ms
+    // p50 (idle) / 1.6-5.2 ms (active) to 100.7 ms p50 (1.5-4.1 s max) and touch -> next flush from 7.3-10.5 ms to
+    // 100.7 ms p50 (545 ms max): NativeLegacyDisplay's vsyncTick is a fixed timer and collectCompletionReports returns
+    // kIOReturnUnsupported, so CoreAnimation's VRR deadline scheduler holds finished frames 100+ ms. On Samsung command-
+    // mode LTPO panels (`display=drm`), DDIC hardware LFD still drops idle refresh (1-120 Hz) automatically when iOS
+    // stops submitting frames. Explicit `sheng-vsync-fixed=0` stays opt-in.
+    if hz > 60 && !has_switch(args, "sheng-vsync-fixed") {
+        append_arg(args, size, "sheng-vsync-fixed=1")?;
+    }
     Ok(())
 }
 

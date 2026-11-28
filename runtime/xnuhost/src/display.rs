@@ -226,6 +226,12 @@ struct Chain {
     front: usize,
     /// the buffer a flip in flight shows (front itself: a commit of the driver's own, whose EBUSY gave no event)
     pending: Option<usize>,
+    /// sequence number tagged in PageFlip.user_data for the flip in flight (0 when idle or EBUSY backoff)
+    pending_seq: u64,
+    /// true when pending is an EBUSY backoff (retried after BUSY_RETRY_MS) rather than a queued PAGE_FLIP
+    pending_busy: bool,
+    /// monotonic sequence counter for PAGE_FLIP.user_data (starts at 1 on first flip)
+    flip_seq: u64,
     pending_since_us: i64,
     ready: Option<usize>,
     stale: [Rect; DRM_BUFFERS],
@@ -240,6 +246,9 @@ impl Chain {
             n,
             front: 0,
             pending: None,
+            pending_seq: 0,
+            pending_busy: false,
+            flip_seq: 0,
             pending_since_us: 0,
             ready: None,
             stale: [(0, 0, w, h); DRM_BUFFERS],
@@ -285,32 +294,63 @@ impl Chain {
         None
     }
 
-    /// A PAGE_FLIP to b was queued.
-    fn flipped(&mut self, b: usize, now_us: i64) {
+    /// Next monotonic sequence number (always non-zero) for `kms::PageFlip::user_data`.
+    fn next_flip_seq(&mut self) -> u64 {
+        self.flip_seq = self.flip_seq.wrapping_add(1).max(1);
+        self.flip_seq
+    }
+
+    /// A PAGE_FLIP to b was queued with sequence `seq`.
+    fn flipped(&mut self, b: usize, seq: u64, now_us: i64) {
         self.pending = Some(b);
+        self.pending_seq = seq;
+        self.pending_busy = false;
         self.pending_since_us = now_us;
     }
 
     /// The flip to b was refused with EBUSY (a commit of the driver's own still in flight, which sends no event): b
-    /// waits as ready, and the flip thread takes the commit as done after FLIP_WAIT_MS.
+    /// waits as ready, and the flip thread retries after BUSY_RETRY_MS (or immediately if a prior flip event arrives).
     fn busy(&mut self, b: usize, now_us: i64) {
+        if self.ready.is_some_and(|r| r != b) {
+            self.replaced += 1;
+        }
         self.pending = Some(self.front);
+        self.pending_seq = 0;
+        self.pending_busy = true;
         self.pending_since_us = now_us;
         self.ready = Some(b);
     }
 
-    /// The flip in flight completed (its event, or FLIP_WAIT_MS passed): its buffer is on the panel. Returns the ready
-    /// buffer to flip next.
+    /// Whether a `DRM_EVENT_FLIP_COMPLETE` carrying `seq` (`user_data`) completes the current pending state.
+    /// A stale event from an earlier overdue flip (`seq < pending_seq`) is ignored so it never frees a buffer that
+    /// is still being scanned out. During EBUSY backoff, any flip event indicates the blocking commit just finished.
+    fn accept_flip_event(&self, seq: u64) -> bool {
+        self.pending.is_some() && (self.pending_busy || seq >= self.pending_seq)
+    }
+
+    /// The flip in flight completed (its matching event, or its deadline passed): its buffer is on the panel. Returns
+    /// the ready buffer to flip next.
     fn flip_done(&mut self) -> Option<usize> {
         if let Some(p) = self.pending.take() {
             self.front = p;
         }
+        self.pending_seq = 0;
+        self.pending_busy = false;
         self.ready.take()
     }
 
-    /// Whether the flip in flight has waited FLIP_WAIT_MS or more.
+    /// Timeout in ms for the current pending state: short retry for EBUSY, full FLIP_WAIT_MS for a queued PAGE_FLIP.
+    fn pending_deadline_ms(&self) -> i32 {
+        if self.pending_busy {
+            BUSY_RETRY_MS
+        } else {
+            FLIP_WAIT_MS
+        }
+    }
+
+    /// Whether the flip in flight (or EBUSY backoff) has waited its deadline or more.
     fn overdue(&self, now_us: i64) -> bool {
-        self.pending.is_some() && now_us - self.pending_since_us >= FLIP_WAIT_MS as i64 * 1000
+        self.pending.is_some() && now_us - self.pending_since_us >= self.pending_deadline_ms() as i64 * 1000
     }
 }
 
@@ -326,6 +366,8 @@ struct Drm {
     w: u32,
     h: u32,
     stride: u32,
+    /// Samsung LTPO panel VRR / LFD state (read-only on unknown panels, restored on close if touched).
+    panel_vrr: Option<panel_vrr::PanelVrr>,
     /// Frames put on the panel, flips that were not done within FLIP_WAIT_MS, frames flipped by the flip thread at
     /// the vblank after their copy, and the frames whose copy waited for a buffer (all for the 10 s line).
     shown: u64,
@@ -380,8 +422,8 @@ struct Display {
     drm_write: Mutex<()>,
     /// wakes the flip thread to arm its FLIP_WAIT_MS deadline for a commit that sends no event (EBUSY)
     drm_wake: Option<OwnedFd>,
-    /// the frame posted for the DRM copy thread (drm_post), and its wake-up
-    drm_job: Mutex<Option<DrmJob>>,
+    /// the frame posted for the DRM copy thread (drm_post), its monotonic generation, and its wake-up
+    drm_job: Mutex<DrmQueue>,
     drm_job_posted: Condvar,
     client: Mutex<Client>,
 }
@@ -805,22 +847,34 @@ mod kms {
     /// drm.h's DRM_EVENT_FLIP_COMPLETE.
     pub const EVENT_FLIP_COMPLETE: u32 = 0x02;
 
-    /// Whether the events read from the descriptor (`buf`: whole struct drm_event records, { u32 type, u32 length,
-    /// ... }) hold a flip's completion.
-    pub fn flip_completed(buf: &[u8]) -> bool {
+    /// Returns the highest `user_data` among `DRM_EVENT_FLIP_COMPLETE` records in `buf` (whole `struct drm_event` /
+    /// `struct drm_event_vblank` records: `{ u32 type, u32 length, u64 user_data, ... }`), or `None` if there is none.
+    pub fn flip_completed_seq(buf: &[u8]) -> Option<u64> {
         let mut at = 0usize;
+        let mut best: Option<u64> = None;
         while at + 8 <= buf.len() {
             let kind = u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap());
             let length = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap()) as usize;
             if kind == EVENT_FLIP_COMPLETE {
-                return true;
+                let seq = if length >= 16 && at + 16 <= buf.len() {
+                    u64::from_ne_bytes(buf[at + 8..at + 16].try_into().unwrap())
+                } else {
+                    0
+                };
+                best = Some(best.map_or(seq, |prev| prev.max(seq)));
             }
             if length < 8 {
                 break;
             }
-            at += length;
+            at = at.saturating_add(length);
         }
-        false
+        best
+    }
+
+    /// Whether the events read from the descriptor hold a flip's completion.
+    #[cfg(test)]
+    pub fn flip_completed(buf: &[u8]) -> bool {
+        flip_completed_seq(buf).is_some()
     }
 
     /// Refresh rate of a DRM mode in Hz: `vrefresh`, else derived from `clock / (htotal * vtotal)`.
@@ -1035,7 +1089,184 @@ fn panel_native() -> Option<PanelMode> {
     None
 }
 
-fn drm_init() -> Result<Drm, ()> {
+/// Samsung LTPO panel VRR / LFD integration (`/sys/class/lcd/panel/{vrr,vrr_lfd}`).
+///
+/// On Samsung Galaxy S24 Ultra (`display=drm` in `1440x3120x120xcmdHS` command mode), the DDIC runs hardware LTPO LFD
+/// (`1.0hz ~ 120.0hz`) automatically whenever the host stops submitting frames while iOS runs fixed 120 Hz
+/// (`sheng-vsync-fixed=1`, instant ~8 ms touch-to-frame response). On DRM init this reads and logs `vrr` and `vrr_lfd`
+/// (silent no-op on non-Samsung devices). In `auto` mode (`ONEIOS_DISPLAY_VRR=auto`, the default; `off` disables
+/// writes), if `client=disp` in `vrr_lfd` was left stuck capped by One UI (`fix`, `min_div`, or `max_div` non-zero),
+/// it clears that cap so DDIC hardware LFD scales 1..120 Hz freely and restores the exact prior state on exit.
+/// Strictly read-only on unknown formats or non-Samsung panels; never touches `/sys/power`.
+mod panel_vrr {
+    use std::path::{Path, PathBuf};
+    use xh_core::{loge, logi};
+
+    use crate::config::Config;
+
+    const DEFAULT_DIR: &str = "/sys/class/lcd/panel";
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct LfdClient {
+        pub scope: String,
+        pub fix: u32,
+        pub min_div: u32,
+        pub max_div: u32,
+    }
+
+    pub(super) struct PanelVrr {
+        lfd_path: PathBuf,
+        restore: Option<String>,
+    }
+
+    /// Whether host-side Samsung LTPO LFD uncap is enabled (`ONEIOS_DISPLAY_VRR=auto|off`, default `auto`; also
+    /// respects `display-vrr=off` or `oneios-display-vrr=0` in `boot-args`).
+    pub(super) fn vrr_auto(c: &Config) -> bool {
+        if let Ok(val) = std::env::var("ONEIOS_DISPLAY_VRR") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "off" | "0" | "false" | "no" => return false,
+                "auto" | "1" | "true" | "yes" => return true,
+                _ => {}
+            }
+        }
+        for w in c.boot_args.split_whitespace() {
+            if w == "display-vrr=off" || w == "oneios-display-vrr=0" {
+                return false;
+            }
+            if w == "display-vrr=auto" || w == "oneios-display-vrr=1" {
+                return true;
+            }
+        }
+        true
+    }
+
+    /// Parses `/sys/class/lcd/panel/vrr` (e.g. `"120 1"` -> `(120, 1)`).
+    pub(super) fn parse_vrr(text: &str) -> Option<(u32, u32)> {
+        let mut it = text.split_whitespace();
+        let hz = it.next()?.parse::<u32>().ok()?;
+        let mode = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        (hz > 0).then_some((hz, mode))
+    }
+
+    /// Extracts the summary line (e.g. `scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2`) from `vrr_lfd`.
+    pub(super) fn parse_lfd_summary(text: &str) -> Option<String> {
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.contains("LFD freq:") || l.starts_with("scope=normal"))
+            .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))?;
+        Some(line.to_owned())
+    }
+
+    /// Parses the `client=disp` row in Samsung `mcd_panel` `vrr_lfd` output, if present and well-formed.
+    pub(super) fn parse_lfd_disp_client(text: &str) -> Option<LfdClient> {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let tokens: Vec<&str> =
+                line.split(|c: char| c.is_whitespace() || c == ',' || c == ':').filter(|t| !t.is_empty()).collect();
+            let is_disp = tokens.contains(&"client=disp") || tokens.first() == Some(&"disp");
+            if !is_disp {
+                continue;
+            }
+            let mut scope = "normal";
+            let mut fix = None;
+            let mut min_div = None;
+            let mut max_div = None;
+            for tok in tokens {
+                if let Some((k, v)) = tok.split_once('=') {
+                    match k {
+                        "scope" if v == "normal" || v == "all" => scope = v,
+                        "fix" => fix = v.parse::<u32>().ok(),
+                        "min_div" => min_div = v.parse::<u32>().ok(),
+                        "max_div" => max_div = v.parse::<u32>().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(fix), Some(min_div), Some(max_div)) = (fix, min_div, max_div) {
+                return Some(LfdClient { scope: scope.to_owned(), fix, min_div, max_div });
+            }
+        }
+        None
+    }
+
+    impl PanelVrr {
+        pub(super) fn init(auto: bool) -> Option<PanelVrr> {
+            Self::init_at(Path::new(DEFAULT_DIR), auto)
+        }
+
+        pub(super) fn init_at(dir: &Path, auto: bool) -> Option<PanelVrr> {
+            let vrr_raw = std::fs::read_to_string(dir.join("vrr")).ok();
+            let lfd_path = dir.join("vrr_lfd");
+            let lfd_raw = std::fs::read_to_string(&lfd_path).ok();
+            if vrr_raw.is_none() && lfd_raw.is_none() {
+                return None; // non-Samsung panel: silent no-op
+            }
+            let vrr_desc = match vrr_raw.as_deref().and_then(parse_vrr) {
+                Some((hz, mode)) => format!("{} Hz (mode {})", hz, mode),
+                None => vrr_raw.as_deref().map_or_else(|| "none".into(), |s| s.trim().to_owned()),
+            };
+            let lfd_desc = lfd_raw.as_deref().and_then(parse_lfd_summary).unwrap_or_else(|| "none".into());
+            let mode_str = if auto { "auto" } else { "off" };
+            let mut restore = None;
+            if auto {
+                if let Some(disp) = lfd_raw.as_deref().and_then(parse_lfd_disp_client) {
+                    if disp.fix != 0 || disp.min_div != 0 || disp.max_div != 0 {
+                        let unlock = format!("client=disp scope={} fix=0 min_div=0 max_div=0\n", disp.scope);
+                        let orig = format!(
+                            "client=disp scope={} fix={} min_div={} max_div={}\n",
+                            disp.scope, disp.fix, disp.min_div, disp.max_div
+                        );
+                        match std::fs::write(&lfd_path, unlock.as_bytes()) {
+                            Ok(()) => {
+                                logi!(
+                                    "display: panel VRR: {}; {}; display-vrr=auto (cleared client=disp cap fix={} min_div={} max_div={}; will restore on exit)",
+                                    vrr_desc,
+                                    lfd_desc,
+                                    disp.fix,
+                                    disp.min_div,
+                                    disp.max_div
+                                );
+                                restore = Some(orig);
+                            }
+                            Err(e) => {
+                                loge!(
+                                    "display: panel VRR: {}; {}; display-vrr=auto (client=disp uncap refused: {}; read-only)",
+                                    vrr_desc,
+                                    lfd_desc,
+                                    e
+                                );
+                            }
+                        }
+                        return Some(PanelVrr { lfd_path, restore });
+                    }
+                }
+            }
+            logi!(
+                "display: panel VRR: {}; {} (display-vrr={}, hardware LTPO LFD active)",
+                vrr_desc,
+                lfd_desc,
+                mode_str
+            );
+            Some(PanelVrr { lfd_path, restore })
+        }
+
+        pub(super) fn restore(&mut self) {
+            if let Some(cmd) = self.restore.take() {
+                if let Err(e) = std::fs::write(&self.lfd_path, cmd.as_bytes()) {
+                    loge!("display: panel VRR restore failed ({}): {}", self.lfd_path.display(), e);
+                } else {
+                    logi!("display: panel VRR: restored {}", cmd.trim());
+                }
+            }
+        }
+    }
+}
+
+fn drm_init(c: &Config) -> Result<Drm, ()> {
     let Some(fd) = kms::open() else {
         loge!("display: /dev/dri/card0: {}", std::io::Error::last_os_error());
         return Err(());
@@ -1184,6 +1415,7 @@ fn drm_init() -> Result<Drm, ()> {
                 "a frame waits for the flip before it"
             }
         );
+        let panel_vrr = panel_vrr::PanelVrr::init(panel_vrr::vrr_auto(c));
         let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
         return Ok(Drm {
             fd,
@@ -1196,6 +1428,7 @@ fn drm_init() -> Result<Drm, ()> {
             w,
             h,
             stride: pitch,
+            panel_vrr,
             shown: 0,
             late: 0,
             flipped_later: 0,
@@ -1207,34 +1440,53 @@ fn drm_init() -> Result<Drm, ()> {
     Err(())
 }
 
-/// How long a flip may take before it is taken as done (two frames at 60 Hz; such a flip is counted as late).
-const FLIP_WAIT_MS: i32 = 34;
+/// How long a queued PAGE_FLIP may take before it is taken as done (counted as late). 50 ms avoids false overdues
+/// when an LTPO command-mode panel wakes from low idle refresh.
+const FLIP_WAIT_MS: i32 = 50;
+/// How long an EBUSY backoff waits before retrying PAGE_FLIP (half a 120 Hz frame, instead of stalling FLIP_WAIT_MS).
+const BUSY_RETRY_MS: i32 = 4;
 
 fn lock_drm(m: &Mutex<Drm>) -> MutexGuard<'_, Drm> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn drm_wake_flip_thread(d: &Display) {
+    if let Some(w) = d.drm_wake.as_ref() {
+        let one = 1u64;
+        // SAFETY: writes 8 bytes of ours to our eventfd.
+        unsafe { libc::write(w.as_raw_fd(), (&one as *const u64).cast(), 8) };
+    }
+}
+
 /// Puts buffer `b` on the panel the way `drm.present` says; steps down (once, logged) when the driver refuses it for
-/// good. With the drm lock held; never waits for a vblank (a flip's event is the flip thread's).
-fn drm_show(d: &Display, drm: &mut Drm, b: usize) {
+/// good. With the drm lock held; never waits for a vblank (a flip's event is the flip thread's). When
+/// `wake_flip_thread` is true (called outside `drm_events_main`), wakes the flip thread so it arms its poll deadline.
+fn drm_show(d: &Display, drm: &mut Drm, b: usize, wake_flip_thread: bool) {
     let raw = drm.fd.as_raw_fd();
     let fb = drm.bufs[b].fb;
     if drm.present == Present::Flip {
-        let mut flip =
-            kms::PageFlip { crtc_id: drm.crtc, fb_id: fb, flags: kms::PAGE_FLIP_EVENT, ..Default::default() };
+        let seq = drm.chain.next_flip_seq();
+        let mut flip = kms::PageFlip {
+            crtc_id: drm.crtc,
+            fb_id: fb,
+            flags: kms::PAGE_FLIP_EVENT,
+            user_data: seq,
+            ..Default::default()
+        };
         if kms::call(raw, kms::PAGE_FLIP, &mut flip) {
-            drm.chain.flipped(b, now_us());
+            drm.chain.flipped(b, seq, now_us());
+            if wake_flip_thread {
+                drm_wake_flip_thread(d);
+            }
             return;
         }
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EBUSY) {
-            // A commit in flight that sends this descriptor no event (the mode set's own): b waits as ready, and the
-            // flip thread, woken to arm its deadline, takes the commit as done after FLIP_WAIT_MS and flips b.
+            // A commit in flight that sends this descriptor no event (or a prior overdue flip still landing): b waits
+            // as ready, and the flip thread retries after BUSY_RETRY_MS (or sooner if a flip event arrives).
             drm.chain.busy(b, now_us());
-            if let Some(w) = d.drm_wake.as_ref() {
-                let one = 1u64;
-                // SAFETY: writes 8 bytes of ours to our eventfd.
-                unsafe { libc::write(w.as_raw_fd(), (&one as *const u64).cast(), 8) };
+            if wake_flip_thread {
+                drm_wake_flip_thread(d);
             }
             return;
         }
@@ -1266,11 +1518,13 @@ fn drm_show(d: &Display, drm: &mut Drm, b: usize) {
     }
 }
 
-/// A flip in flight past FLIP_WAIT_MS (its event lost) is taken as done; the frame that waited for it is dropped (a
-/// newer one is being written). With the drm lock held.
+/// A flip in flight past its deadline (its event lost, or an EBUSY backoff) is taken as done; the frame that waited
+/// for it is dropped (a newer one is being written). With the drm lock held.
 fn drm_take_overdue(drm: &mut Drm) {
     if drm.chain.overdue(now_us()) {
-        drm.late += 1;
+        if !drm.chain.pending_busy {
+            drm.late += 1;
+        }
         if drm.chain.flip_done().is_some() {
             drm.chain.replaced += 1;
         }
@@ -1283,11 +1537,17 @@ fn clip_to(f: &Frame, (x, y, w, h): Rect) -> Rect {
     (x, y, w.min(f.width - x), h.min(f.height - y))
 }
 
-/// Writes a frame into the panel's next buffer with `write(view, rect)` and puts it on the panel. `rect` is what of that
-/// buffer is older than the frame (this frame's `damage` and whatever it missed while the other buffers were written),
-/// in the frame's coordinates; `view` is the buffer as a frame of the guest frame's size. False: the copy failed.
-fn drm_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) -> bool {
-    let _writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
+/// Writes a frame into the panel's next buffer with `write(view, rect)` and puts it on the panel. Caller holds
+/// `d.drm_write` so writers are serialized in strict FIFO order. `rect` is what of that buffer is older than the frame
+/// (this frame's `damage` and whatever it missed while the other buffers were written), in the frame's coordinates;
+/// `view` is the buffer as a frame of the guest frame's size. False: the copy failed.
+fn drm_frame_locked(
+    d: &Display,
+    m: &Mutex<Drm>,
+    _writer: &MutexGuard<'_, ()>,
+    damage: Rect,
+    write: &mut dyn FnMut(&Frame, Rect) -> bool,
+) -> bool {
     let mut drm = lock_drm(m);
     drm.chain.damage(damage);
     if drm.present == Present::Dirty {
@@ -1312,9 +1572,12 @@ fn drm_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&F
         }
         // Two buffers: one on the panel, the other the target of the flip in flight; its event frees one.
         waited = true;
-        let left = FLIP_WAIT_MS as i64 * 1000 - (now_us() - drm.chain.pending_since_us);
+        let deadline_us = drm.chain.pending_deadline_ms() as i64 * 1000;
+        let left = deadline_us - (now_us() - drm.chain.pending_since_us);
         if left <= 0 || drm.chain.pending.is_none() {
-            drm.late += 1;
+            if !drm.chain.pending_busy {
+                drm.late += 1;
+            }
             drm.chain.flip_done();
             continue;
         }
@@ -1327,7 +1590,7 @@ fn drm_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&F
     drm.waited += waited as u64;
     let Some(view) = drm.view(&d.frame, b) else { return false };
     drop(drm);
-    // The copy runs without the lock: the flip thread flips the frame before this one meanwhile.
+    // The copy runs without the drm lock (drm_write stays held): the flip thread flips the frame before this one meanwhile.
     let ok = write(&view, clip_to(&d.frame, r));
     let mut drm = lock_drm(m);
     if !ok {
@@ -1337,10 +1600,27 @@ fn drm_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&F
     }
     drm_take_overdue(&mut drm);
     if let Some(b) = drm.chain.written(b) {
-        drm_show(d, &mut drm, b);
+        drm_show(d, &mut drm, b, true);
     }
     drm_note(&mut drm);
     true
+}
+
+/// Synchronous DRM write (`scanout_write` for half-float/Camera or `flush` for 2D/console): takes `drm_write` first,
+/// supersedes any older untaken async `DrmJob` (preserving its damage rect and retiring its fence after the newer
+/// frame is shown), and writes the newer frame. Prevents an older queued BGRA frame from flashing over a newer sync
+/// frame (e.g. Camera / HDR / 2D transition).
+fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) -> bool {
+    let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
+    let superseded = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).supersede();
+    let damage = superseded.as_ref().map_or(damage, |old| rect_union(old.rect, damage));
+    let ok = drm_frame_locked(d, m, &writer, damage, write);
+    drop(writer);
+    if let Some(old) = superseded {
+        crate::frame_path::answered((now_us() - old.posted_us).max(0) as u64);
+        (old.done)(old.seq);
+    }
+    ok
 }
 
 /// A frame shown; the 10 s line.
@@ -1379,8 +1659,9 @@ fn drm_events_main() {
         let timeout = {
             let drm = lock_drm(m);
             if drm.chain.pending.is_some() && drm.present == Present::Flip {
-                let left = FLIP_WAIT_MS as i64 * 1000 - (now_us() - drm.chain.pending_since_us);
-                ((left + 999) / 1000).clamp(0, FLIP_WAIT_MS as i64) as i32
+                let deadline_ms = drm.chain.pending_deadline_ms();
+                let left = deadline_ms as i64 * 1000 - (now_us() - drm.chain.pending_since_us);
+                ((left + 999) / 1000).clamp(0, deadline_ms as i64) as i32
             } else {
                 -1
             }
@@ -1410,22 +1691,27 @@ fn drm_events_main() {
             // SAFETY: reads 8 bytes into ours from our eventfd.
             unsafe { libc::read(wake, (&mut v as *mut u64).cast(), 8) };
         }
-        let mut done = false;
+        let mut event_seq = None;
         if p[0].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 1024];
             // SAFETY: reads into the buffer, at most its length.
             let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            done = got > 0 && kms::flip_completed(&buf[..got as usize]);
+            if got > 0 {
+                event_seq = kms::flip_completed_seq(&buf[..got as usize]);
+            }
         }
         let mut drm = lock_drm(m);
+        let mut done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
         if !done && drm.chain.overdue(now_us()) {
-            drm.late += 1;
+            if !drm.chain.pending_busy {
+                drm.late += 1;
+            }
             done = true;
         }
         if done && drm.chain.pending.is_some() {
             if let Some(next) = drm.chain.flip_done() {
                 drm.flipped_later += 1;
-                drm_show(d, &mut drm, next);
+                drm_show(d, &mut drm, next, false);
             }
             d.drm_flipped.notify_all();
         }
@@ -1463,7 +1749,7 @@ pub fn scanout_write(damage: Rect, write: &mut dyn FnMut(&Frame, Rect) -> bool) 
     let m = d.drm.as_ref()?;
     lock_drm(m).view(&d.frame, 0)?;
     crate::input::frame_shown(); // input.rs's touch-to-frame measurement
-    Some(drm_frame(d, m, damage, write))
+    Some(drm_sync_frame(d, m, damage, write))
 }
 
 /// A blob scanout's frame for the DRM copy thread: the guest's segments (rows of `stride` bytes from byte `offset`, the
@@ -1475,7 +1761,43 @@ struct DrmJob {
     size: (u32, u32),
     rect: Rect,
     seq: u64,
+    posted_us: i64,
     done: Done,
+}
+
+/// Single-slot mailbox with monotonic generation for `drm_post` vs synchronous DRM writers (`scanout_write`, `flush`).
+/// A newer sync frame bumps `next_gen` and supersedes any untaken job; if `drm_copy_main` had already popped an older
+/// job before acquiring `drm_write`, `is_current(gen)` returns false so the stale BGRA frame is never drawn over a
+/// newer Camera / HDR / 2D frame.
+#[derive(Default)]
+struct DrmQueue {
+    next_gen: u64,
+    job: Option<(u64, DrmJob)>,
+}
+
+impl DrmQueue {
+    fn post(&mut self, mut job: DrmJob) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if let Some((_, old)) = self.job.as_ref() {
+            job.rect = rect_union(old.rect, job.rect);
+        }
+        let gen = self.next_gen;
+        self.job = Some((gen, job));
+        gen
+    }
+
+    fn take(&mut self) -> Option<(u64, DrmJob)> {
+        self.job.take()
+    }
+
+    fn supersede(&mut self) -> Option<DrmJob> {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.job.take().map(|(_, j)| j)
+    }
+
+    fn is_current(&self, gen: u64) -> bool {
+        self.next_gen == gen
+    }
 }
 
 /// drm: hands a B,G,R,X/A blob scanout's frame to the copy thread (2026-11-28), as a direct display helper is handed
@@ -1498,22 +1820,30 @@ fn drm_post(
     if entries.iter().any(|e| xh_core::hooks::ram(e.addr, e.length as u64).is_none()) {
         return false;
     }
-    let mut job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
-    let rect = job.as_ref().map_or((x, y, w, h), |old| rect_union(old.rect, (x, y, w, h)));
-    *job = Some(DrmJob { entries: entries.to_vec(), offset, stride, size, rect, seq, done: done.clone() });
+    let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
+    q.post(DrmJob {
+        entries: entries.to_vec(),
+        offset,
+        stride,
+        size,
+        rect: (x, y, w, h),
+        seq,
+        posted_us: now_us(),
+        done: done.clone(),
+    });
     d.drm_job_posted.notify_one();
     true
 }
 
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
-/// panel's next buffer and puts that on the panel (drm_frame), answers the guest's flush. The copy's 10 s line is the
-/// GPU device's own (`display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`).
+/// panel's next buffer and puts that on the panel (drm_frame_locked), answers the guest's flush. The copy's 10 s line
+/// is the GPU device's own (`display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`).
 fn drm_copy_main() {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
     let mut note = crate::virtio_gpu::FlushNote::default();
     loop {
-        let job = {
+        let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(j) = q.take() {
@@ -1523,12 +1853,26 @@ fn drm_copy_main() {
             }
         };
         let t0 = now_us();
+        let writer = d.drm_write.lock().unwrap_or_else(|e| e.into_inner());
+        let current = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).is_current(gen);
+        if !current {
+            // A newer frame superseded this popped job before we acquired drm_write: keep its damage for subsequent
+            // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
+            lock_drm(m).chain.damage(job.rect);
+            drop(writer);
+            crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
+            (job.done)(job.seq);
+            continue;
+        }
         let mut bytes = 0u64;
-        drm_frame(d, m, job.rect, &mut |view, (x, y, w, h)| {
+        drm_frame_locked(d, m, &writer, job.rect, &mut |view, (x, y, w, h)| {
             bytes = w as u64 * h as u64 * 4;
             crate::virtio_gpu::blob_rows_bgrx(&job.entries, job.offset, job.stride, job.size, [x, y, w, h], view)
         });
-        note.note((now_us() - t0) as u64, bytes);
+        drop(writer);
+        let done_us = now_us();
+        note.note((done_us - t0).max(0) as u64, bytes);
+        crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
         (job.done)(job.seq);
     }
 }
@@ -1579,7 +1923,7 @@ fn shm_listen(c: &Config) -> Result<(Option<OwnedFd>, String), ()> {
 /// set. Returns the guest's frame: width, height, refresh rate.
 pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let backend = c.display;
-    let drm = if backend == DisplayBackend::Drm { Some(drm_init().map_err(|_| Failed)?) } else { None };
+    let drm = if backend == DisplayBackend::Drm { Some(drm_init(c).map_err(|_| Failed)?) } else { None };
     let (listen, socket_path) =
         if backend == DisplayBackend::Shm { shm_listen(c).map_err(|_| Failed)? } else { (None, String::new()) };
     // Only a session reads the host's panel: a bench run's host display is somebody's monitor.
@@ -1651,7 +1995,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         drm: drm.map(Mutex::new),
         drm_flipped: Condvar::new(),
         drm_write: Mutex::new(()),
-        drm_job: Mutex::new(None),
+        drm_job: Mutex::new(DrmQueue::default()),
         drm_job_posted: Condvar::new(),
         client: Mutex::new(Client {
             fd: None,
@@ -1744,7 +2088,7 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
     let Some(d) = DISPLAY.get() else { return };
     if let Some(m) = d.drm.as_ref() {
         let frame = d.frame;
-        drm_frame(d, m, (x, y, w, h), &mut |view, r| copy_frame(&frame, view, r));
+        drm_sync_frame(d, m, (x, y, w, h), &mut |view, r| copy_frame(&frame, view, r));
     }
     if d.backend != DisplayBackend::Shm {
         return;
@@ -1781,7 +2125,10 @@ pub fn close() {
         let _ = std::fs::remove_file(&d.socket_path);
     }
     if let Some(drm) = d.drm.as_ref() {
-        let drm = drm.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(vrr) = drm.panel_vrr.as_mut() {
+            vrr.restore();
+        }
         kms::call::<u8>(drm.fd.as_raw_fd(), kms::DROP_MASTER, std::ptr::null_mut());
     }
 }

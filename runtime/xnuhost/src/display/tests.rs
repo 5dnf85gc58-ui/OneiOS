@@ -357,7 +357,8 @@ fn kms_chain_never_waits_with_three_buffers() {
     assert_ne!(b1, 0);
     assert_eq!(r, full);
     assert_eq!(c.written(b1), Some(b1));
-    c.flipped(b1, 0);
+    let s1 = c.next_flip_seq();
+    c.flipped(b1, s1, 0);
     // frame 2 while that flip is in flight: the third buffer, kept as ready
     c.damage((0, 100, 1440, 50));
     let (b2, r) = c.begin().unwrap();
@@ -373,9 +374,11 @@ fn kms_chain_never_waits_with_three_buffers() {
     assert_eq!(c.replaced, 1);
     assert_eq!(c.written(b3), None);
     // the flip's event: b1 is on the panel, b3 is flipped next
+    assert!(c.accept_flip_event(s1));
     assert_eq!(c.flip_done(), Some(b3));
     assert_eq!(c.front, b1);
-    c.flipped(b3, 10);
+    let s2 = c.next_flip_seq();
+    c.flipped(b3, s2, 10);
     // frame 4: the only free buffer is 0, which missed everything since the start
     c.damage((10, 10, 20, 20));
     let (b4, r) = c.begin().unwrap();
@@ -386,8 +389,8 @@ fn kms_chain_never_waits_with_three_buffers() {
 }
 
 /// With two buffers a frame waits while the flip is in flight (begin gives none) and gets the other buffer once it
-/// completed; an EBUSY (a commit of the driver's own, no event) keeps the panel's buffer and the frame waits as ready;
-/// a flip past FLIP_WAIT_MS is overdue.
+/// completed; an EBUSY (a commit of the driver's own, no event) keeps the panel's buffer and retries after
+/// BUSY_RETRY_MS (not FLIP_WAIT_MS); a flip past FLIP_WAIT_MS is overdue.
 #[test]
 fn kms_chain_two_buffers_and_busy() {
     let mut c = Chain::new(2, 100, 100);
@@ -395,7 +398,8 @@ fn kms_chain_two_buffers_and_busy() {
     let (b, _) = c.begin().unwrap();
     assert_eq!(b, 1);
     assert_eq!(c.written(b), Some(1));
-    c.flipped(1, 1_000);
+    let s1 = c.next_flip_seq();
+    c.flipped(1, s1, 1_000);
     c.damage((0, 0, 5, 5));
     assert!(c.begin().is_none());
     assert!(!c.overdue(1_000 + FLIP_WAIT_MS as i64 * 1000 - 1));
@@ -404,14 +408,172 @@ fn kms_chain_two_buffers_and_busy() {
     assert_eq!(c.front, 1);
     let (b, r) = c.begin().unwrap();
     assert_eq!((b, r), (0, (0, 0, 100, 100)));
-    // EBUSY: the panel keeps 1, 0 waits as ready, and is the one flipped once the commit is taken as done
+    // EBUSY: the panel keeps 1, 0 waits as ready, retries at BUSY_RETRY_MS (4 ms, not 50 ms)
     c.busy(0, 5_000);
     assert_eq!(c.pending, Some(1));
+    assert!(c.pending_busy);
+    assert_eq!(c.pending_deadline_ms(), BUSY_RETRY_MS);
+    assert!(!c.overdue(5_000 + BUSY_RETRY_MS as i64 * 1000 - 1));
+    assert!(c.overdue(5_000 + BUSY_RETRY_MS as i64 * 1000));
+    // A late flip event during EBUSY backoff indicates the blocking commit finished -> retry immediately
+    assert!(c.accept_flip_event(s1));
     assert_eq!(c.flip_done(), Some(0));
     assert_eq!(c.front, 1);
+    assert!(!c.pending_busy);
     // a copy that failed leaves its buffer holding nothing of the frame
     c.failed(0, (0, 0, 100, 100));
     assert_eq!(c.stale[0], (0, 0, 100, 100));
+}
+
+/// Stale `DRM_EVENT_FLIP_COMPLETE` from an earlier overdue flip carries an older `user_data` sequence and must NOT
+/// prematurely complete the next flip (which would free a buffer still being scanned out).
+#[test]
+fn kms_flip_event_seq_ignores_stale_completion() {
+    let flip_ev = |seq: u64| {
+        let mut e = vec![0u8; 32];
+        e[..4].copy_from_slice(&kms::EVENT_FLIP_COMPLETE.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e[8..16].copy_from_slice(&seq.to_ne_bytes());
+        e
+    };
+    assert_eq!(kms::flip_completed_seq(&flip_ev(7)), Some(7));
+    // Multiple events in one read(): highest user_data wins
+    let mut batch = flip_ev(4);
+    batch.extend(flip_ev(6));
+    assert_eq!(kms::flip_completed_seq(&batch), Some(6));
+
+    let mut c = Chain::new(3, 1440, 3120);
+    c.damage((0, 0, 1440, 3120));
+    let (b1, _) = c.begin().unwrap();
+    let s1 = c.next_flip_seq();
+    c.flipped(b1, s1, 0);
+    // Flip 1 times out and is taken as done; Flip 2 is queued with s2 > s1
+    assert!(c.overdue(FLIP_WAIT_MS as i64 * 1000));
+    assert_eq!(c.flip_done(), None);
+    let (b2, _) = c.begin().unwrap();
+    let s2 = c.next_flip_seq();
+    assert!(s2 > s1);
+    c.flipped(b2, s2, 60_000);
+    // Stale event from Flip 1 arrives: MUST be ignored so Flip 2 stays pending and front (b1) is not overwritten
+    assert!(!c.accept_flip_event(s1));
+    assert!(!c.accept_flip_event(0));
+    // Matching event for Flip 2 completes it
+    assert!(c.accept_flip_event(s2));
+    assert_eq!(c.flip_done(), None);
+    assert_eq!(c.front, b2);
+}
+
+/// A newer synchronous DRM write (e.g. Camera RGBA16F `scanout_write` or 2D `flush`) supersedes any older queued
+/// `DrmJob` (both untaken jobs in the queue and a job already popped by `xh-drm-copy` while waiting for `drm_write`),
+/// so stale BGRA UI states can never flash over a newer frame.
+#[test]
+fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
+    let dummy_done: Done = std::sync::Arc::new(|_| {});
+    let make_job = |seq: u64, rect: super::Rect| DrmJob {
+        entries: Vec::new(),
+        offset: 0,
+        stride: 1440 * 4,
+        size: (1440, 3120),
+        rect,
+        seq,
+        posted_us: 1_000,
+        done: dummy_done.clone(),
+    };
+    let mut q = DrmQueue::default();
+    // Case A: untaken BGRA job superseded by a newer sync frame -> popped for damage union & fence retirement
+    let g1 = q.post(make_job(10, (0, 0, 100, 100)));
+    assert!(q.is_current(g1));
+    let old = q.supersede().expect("untaken job returned");
+    assert_eq!(old.seq, 10);
+    assert_eq!(old.rect, (0, 0, 100, 100));
+    assert!(q.take().is_none());
+    assert!(!q.is_current(g1));
+
+    // Case B: xh-drm-copy already popped job 11, then sync frame supersedes before copy acquires drm_write
+    let g2 = q.post(make_job(11, (10, 20, 30, 40)));
+    let (popped_gen, popped_job) = q.take().unwrap();
+    assert_eq!((popped_gen, popped_job.seq), (g2, 11));
+    assert!(q.is_current(popped_gen));
+    assert!(q.supersede().is_none()); // queue already empty, but generation bumped
+    assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
+
+    // Case C: two rapid async posts union their damage rects
+    let g3 = q.post(make_job(12, (0, 0, 50, 50)));
+    let g4 = q.post(make_job(13, (50, 50, 50, 50)));
+    assert!(!q.is_current(g3) && q.is_current(g4));
+    let (_, merged) = q.take().unwrap();
+    assert_eq!(merged.seq, 13);
+    assert_eq!(merged.rect, (0, 0, 100, 100));
+}
+
+/// Samsung LTPO panel VRR / LFD sysfs helper: silent no-op on non-Samsung devices, read-only when already
+/// unrestricted or `display-vrr=off` or unknown format, and clears + cleanly restores a stuck `client=disp` cap.
+#[test]
+fn samsung_panel_vrr_parse_uncap_and_restore() {
+    let dir = std::env::temp_dir().join(format!("xnuhost-panel-vrr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Non-Samsung (no vrr / vrr_lfd files): silent no-op
+    assert!(panel_vrr::PanelVrr::init_at(&dir, true).is_none());
+
+    // 2. Live S24 Ultra unrestricted output: parsed and left untouched (zero writes)
+    let vrr_path = dir.join("vrr");
+    let lfd_path = dir.join("vrr_lfd");
+    std::fs::write(&vrr_path, "120 1\n").unwrap();
+    let unrestricted = "\
+scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2
+client=fac, scope=normal: fix=0, scalability=0, min_div=0, max_div=0
+client=disp, scope=normal: fix=0, scalability=0, min_div=0, max_div=0
+client=input, scope=normal: fix=0, scalability=0, min_div=0, max_div=0
+";
+    std::fs::write(&lfd_path, unrestricted).unwrap();
+    assert_eq!(panel_vrr::parse_vrr("120 1\n"), Some((120, 1)));
+    assert_eq!(
+        panel_vrr::parse_lfd_summary(unrestricted).as_deref(),
+        Some("scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2")
+    );
+    let mut pv = panel_vrr::PanelVrr::init_at(&dir, true).expect("Samsung panel detected");
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), unrestricted);
+    pv.restore();
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), unrestricted);
+
+    // 3. Capped client=disp with auto=false: strictly read-only
+    let capped = "\
+scope=normal: LFD freq: 60.0hz ~ 60.0hz, div: 4 ~ 4
+client=disp, scope=normal: fix=3, scalability=0, min_div=2, max_div=4
+";
+    std::fs::write(&lfd_path, capped).unwrap();
+    let mut pv_off = panel_vrr::PanelVrr::init_at(&dir, false).expect("Samsung panel detected");
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), capped);
+    pv_off.restore();
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), capped);
+
+    // 4. Capped client=disp with auto=true: clears cap and restores original on close
+    let mut pv_auto = panel_vrr::PanelVrr::init_at(&dir, true).expect("Samsung panel detected");
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), "client=disp scope=normal fix=0 min_div=0 max_div=0\n");
+    pv_auto.restore();
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), "client=disp scope=normal fix=3 min_div=2 max_div=4\n");
+
+    // 5. Unknown vrr_lfd format: strictly read-only
+    let unknown = "custom-panel-driver v1\n";
+    std::fs::write(&lfd_path, unknown).unwrap();
+    let mut pv_unk = panel_vrr::PanelVrr::init_at(&dir, true).expect("detected");
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), unknown);
+    pv_unk.restore();
+    assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), unknown);
+
+    // 6. Boot-arg toggle parsing (when env var is not set)
+    let mut cfg = Config::default();
+    assert!(panel_vrr::vrr_auto(&cfg));
+    cfg.boot_args = "-v display-vrr=off".into();
+    assert!(!panel_vrr::vrr_auto(&cfg));
+    cfg.boot_args = "-v oneios-display-vrr=0".into();
+    assert!(!panel_vrr::vrr_auto(&cfg));
+    cfg.boot_args = "-v display-vrr=auto".into();
+    assert!(panel_vrr::vrr_auto(&cfg));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// xnuhost's frame into a buffer's view: B,G,R,X rows as they are, only the rectangle, clipped to the frame.
