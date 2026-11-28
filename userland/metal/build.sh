@@ -108,6 +108,7 @@ stage() {
   cp "$HERE/trace-turnip-init.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-idle-bo-cache.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-clear-unused-sp-xs-bases.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -150,6 +151,10 @@ stage() {
   # backboardd's starts), after the idle one, applied once as well.
   if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-submit-split.patch" 2>/dev/null; then
     git -C "$R/.cache/mesa-work" apply "$HERE/turnip-submit-split.patch"
+  fi
+  # Mesa 78fd465c (CHIP >= A8XX): clear unused SP_xS_BASE registers so gen8 GPUs do not fetch stale shader bases.
+  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-clear-unused-sp-xs-bases.patch" 2>/dev/null; then
+    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-clear-unused-sp-xs-bases.patch"
   fi
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
   # The staged scripts and sources: what differs from upstream, each said.

@@ -81,6 +81,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 // userland/metal/turnip-submit-split.patch (Droid-VM/UniXNU fb9fb47): a kernel submission ends only where a
                 // command buffer begins, after the idle one.
                 a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
+                // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
+                a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
@@ -99,6 +101,11 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
             ),
             ("'-j6'", format!("'-j{jobs}'"), "ninja jobs"),
             (TURNIP_CROSS_ARGS, TURNIP_CROSS_ARGS_DARWIN.into(), TURNIP_CROSS_ARGS_WHY),
+            (
+                "options += ['-Dtu-build-id=' + build_id]\n",
+                "options += ['-Dtu-build-id=' + build_id]\n(ROOT / 'drivers/AdrenoMetal/OneiOSTurnipBuild.h').write_text('#define ONEIOS_TURNIP_BUILD \"%s\"\\n' % build_id)\n".into(),
+                "write OneiOSTurnipBuild.h from Turnip's -Dtu-build-id so PrimeShaders.h keys shader priming by compiler source instead of dylib LC_UUID",
+            ),
         ],
     )?;
     edit(
@@ -154,6 +161,7 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     std::fs::write(&frontend, format!("{}{}", &text[..b], &text[e..]))?;
     println!("metal: staged NativeBridgeMetalFrontend.mm: its supportsFamily: caller block removed; build-adreno-metal-plugin.py inserts the base's (RenderBox, WebGPU, ANGLE)");
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &frontend_camera_edits())?;
+    edit(root, "drivers/AdrenoMetal/PrimeShaders.h", &prime_shaders_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &pool_row_edits())?;
 
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
@@ -416,10 +424,11 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "extern \"C\" bool nmb_encoder_memory_barrier(NmbEncoder *) __attribute__((weak));\n",
                 "- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"memoryBarrier\"]);}\n",
                 "- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n {(void)r;(void)n;if(nmb_encoder_memory_barrier)ENCODE([self check:nmb_encoder_memory_barrier(self.handle) what:\"memoryBarrierWithResources\"]);}\n",
+                "- (uint64_t)globalTraceObjectID {return (uint64_t)(uintptr_t)self;}\n",
                 "@end\n"
             )
             .into(),
-            "NBComputeEncoder forwards memoryBarrierWithScope: and memoryBarrierWithResources:count: to rt",
+            "NBComputeEncoder forwards memoryBarrierWithScope:/memoryBarrierWithResources:count: to rt and answers globalTraceObjectID",
         ),
         (
             "- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}\n- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}\n@end\n",
@@ -434,7 +443,186 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             .into(),
             "NBRenderEncoder forwards memoryBarrierWithScope:, memoryBarrierWithResources:count:, and textureBarrier to rt",
         ),
+        (
+            "  dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));\n",
+            "  // OneiOS (NativeMetal 0002): retain the idle memory trim timer statically so ARC does not cancel it when dispatch_once returns.\n  static dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));\n".into(),
+            "watchIdleMemory keeps its dispatch timer alive under ARC (idle trim runs instead of cancelling immediately)",
+        ),
+        (
+            "@implementation NBTexture\n",
+            concat!(
+                "// OneiOS (NativeMetal 0003, Droid-VM/macOS-DroidVM 4f77b11 / NativeMetal 43f78ae): two-plane YCbCr video/camera surfaces\n",
+                "// in backboardd are counted in use only while a command buffer reads them (commit -> finish) instead of for the texture's life.\n",
+                "static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);\n",
+                "@interface NBTexture ()\n",
+                "@property(nonatomic) BOOL commandUse;\n",
+                "@end\n",
+                "static int surfaceUseMode() {\n",
+                " static const int mode=[]{\n",
+                "  const char *v=getenv(\"ONEIOS_SURFACE_USE\");\n",
+                "  if(v && !strcmp(v,\"life\"))return 0;\n",
+                "  if(v && !strcmp(v,\"all\"))return 2;\n",
+                "  return 1;\n",
+                " }();\n",
+                " return mode;\n",
+                "}\n",
+                "static bool surfaceUseByCommand(IOSurfaceRef surface) {\n",
+                " if(!surface || !gCountsSurfaceUse)return false;\n",
+                " switch(surfaceUseMode()) {\n",
+                "  case 0:return false;\n",
+                "  case 2:return true;\n",
+                " }\n",
+                " if(IOSurfaceGetPlaneCount(surface)!=2)return false;\n",
+                " const size_t luma=IOSurfaceGetBytesPerElementOfPlane(surface,0),chroma=IOSurfaceGetBytesPerElementOfPlane(surface,1);\n",
+                " return (luma==1 || luma==2) && chroma==2*luma;\n",
+                "}\n",
+                "static std::atomic<uint64_t> gSurfacesByCommand;\n",
+                "@implementation NBTexture\n"
+            )
+            .into(),
+            "NBTexture commandUse helpers for two-plane YCbCr surfaces and dvmBlockFormat forward declaration",
+        ),
+        (
+            "- (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}\n",
+            concat!(
+                "- (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}\n",
+                "- (BOOL)isCompressed {NSUInteger b=0,w=0,h=0;return _pvrtc!=0 || dvmBlockFormat((MTLPixelFormat)_descriptor.format,b,w,h);}\n"
+            )
+            .into(),
+            "NBTexture answers isCompressed (cameracaptured)",
+        ),
+        (
+            " if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}\n",
+            " if(_surface && _commandUse){view.surface=(IOSurfaceRef)CFRetain(_surface);view.commandUse=YES;}\n else if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}\n".into(),
+            "NBTexture views inherit commandUse for two-plane YCbCr surfaces",
+        ),
+        (
+            "- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n",
+            concat!(
+                "- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n",
+                "- (id)returnType {return nil;}\n",
+                "- (NSArray *)arguments {return @[];}\n"
+            )
+            .into(),
+            "NBFunction answers returnType and arguments (cameracaptured)",
+        ),
+        (
+            "@property(nonatomic,strong) NSMutableSet *surfaces;\n",
+            concat!(
+                "@property(nonatomic,strong) NSMutableArray *completionWaiters;\n",
+                "@property(nonatomic) BOOL completionDelivered;\n",
+                "@property(nonatomic,strong) NSMutableSet *surfaces;\n",
+                "@property(nonatomic,strong) NSMutableArray *surfacesInUse;\n"
+            )
+            .into(),
+            "NBCommandBuffer completionWaiters (async waits) and surfacesInUse (commandUse surfaces)",
+        ),
+        (
+            "- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}\n",
+            concat!(
+                "- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}\n",
+                "// OneiOS (NativeMetal 689d937): Swift async `await commandBuffer.completed()` resumes after completion handlers.\n",
+                "- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {\n",
+                " if(!block)return;\n",
+                " @synchronized(self){\n",
+                "  if(!_completionDelivered){\n",
+                "   if(!_completionWaiters)_completionWaiters=[NSMutableArray array];\n",
+                "   [_completionWaiters addObject:[block copy]];return;\n",
+                "  }\n",
+                " }\n",
+                " block((id<MTLCommandBuffer>)self);\n",
+                "}\n"
+            )
+            .into(),
+            "NBCommandBuffer implements __waitUntilCompletedAsync: (NativeMetal 689d937)",
+        ),
+        (
+            " flushSurfaces(_surfaces);\n // Actual GPU completion (or a local refusal that never submitted) is the\n // release point. A retained completed command must not pin every old frame.\n [_surfaces removeAllObjects];",
+            concat!(
+                " flushSurfaces(_surfaces);\n",
+                " // Actual GPU completion (or a local refusal that never submitted) is the\n",
+                " // release point. A retained completed command must not pin every old frame.\n",
+                " for(NBTexture *texture in _surfacesInUse)IOSurfaceDecrementUseCount(texture.surface);\n",
+                " _surfacesInUse=nil;\n",
+                " [_surfaces removeAllObjects];"
+            )
+            .into(),
+            "NBCommandBuffer finish decrements IOSurface use count of commandUse surfaces",
+        ),
+        (
+            "  for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);\n",
+            concat!(
+                "  for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);\n",
+                "  NSArray *waiters;\n",
+                "  @synchronized(self){self->_completionDelivered=YES;waiters=self->_completionWaiters;self->_completionWaiters=nil;}\n",
+                "  for(MTLCommandBufferHandler block in waiters)block((id<MTLCommandBuffer>)self);\n"
+            )
+            .into(),
+            "NBCommandBuffer finish resumes __waitUntilCompletedAsync: waiters",
+        ),
+        (
+            " self.committedUs=nowUs();\n",
+            concat!(
+                " self.committedUs=nowUs();\n",
+                " for(NBTexture *texture in _surfaces)\n",
+                "  if(texture.commandUse && texture.surface) {\n",
+                "   if(!_surfacesInUse)_surfacesInUse=[NSMutableArray array];\n",
+                "   IOSurfaceIncrementUseCount(texture.surface);[_surfacesInUse addObject:texture];\n",
+                "  }\n"
+            )
+            .into(),
+            "NBCommandBuffer commit increments IOSurface use count of commandUse surfaces",
+        ),
+        (
+            "- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {\n return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName(\"minimumLinearTextureAlignmentForPixelFormat:\"),MTLPixelFormatRGBA16Float);\n}\n",
+            concat!(
+                "// OneiOS (NativeMetal c35508d): match iosurfaceTextureAlignmentBytes (16) instead of RGBA16Float's linear alignment (128),\n",
+                "// so Core Animation accepts 64-byte-aligned IOSurface layers.\n",
+                "- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {\n",
+                " return ((NSUInteger (*)(id,SEL))objc_msgSend)(self,sel_registerName(\"iosurfaceTextureAlignmentBytes\"));\n",
+                "}\n"
+            )
+            .into(),
+            "iosurfaceReadOnlyTextureAlignmentBytes answers iosurfaceTextureAlignmentBytes (16, NativeMetal c35508d)",
+        ),
+        (
+            " gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;\n",
+            concat!(
+                " if(surfaceUseByCommand(surface)) {\n",
+                "  if(gSurfacesByCommand++<4)NBLOG(@\"native-metal: surface texture %lux%lu format %lu over a %c%c%c%c surface: in use while a command buffer reads it\",\n",
+                "   (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(char)(IOSurfaceGetPixelFormat(surface)>>24),\n",
+                "   (char)(IOSurfaceGetPixelFormat(surface)>>16),(char)(IOSurfaceGetPixelFormat(surface)>>8),(char)IOSurfaceGetPixelFormat(surface));\n",
+                "  gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.commandUse=YES;return (id<MTLTexture>)texture;\n",
+                " }\n",
+                " gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;\n"
+            )
+            .into(),
+            "two-plane YCbCr IOSurface textures in backboardd use commandUse instead of lifetime IOSurfaceIncrementUseCount",
+        ),
     ]
+}
+
+/// Key shader priming (`PrimeShaders.h::buildId`) by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`, written by
+/// `build-turnip-darwin.py`) rather than the dylib's per-link `LC_UUID`, so rebuilds whose Mesa/Turnip sources did not
+/// change keep primed caches instead of re-priming every metallib on first boot.
+fn prime_shaders_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![(
+        "static std::string buildId() {\n    return std::string(nmb_runtime_build()) + \"-\" + imageUuid(\"/libvulkan_freedreno.dylib\");\n}\n",
+        concat!(
+            "#if __has_include(\"OneiOSTurnipBuild.h\")\n",
+            "#include \"OneiOSTurnipBuild.h\"\n",
+            "#endif\n",
+            "#ifndef ONEIOS_TURNIP_BUILD\n",
+            "#define ONEIOS_TURNIP_BUILD \"\"\n",
+            "#endif\n",
+            "static std::string buildId() {\n",
+            "    const std::string turnip = ONEIOS_TURNIP_BUILD;\n",
+            "    return std::string(nmb_runtime_build()) + \"-\" + (turnip.empty() ? imageUuid(\"/libvulkan_freedreno.dylib\") : turnip);\n",
+            "}\n"
+        )
+        .into(),
+        "PrimeShaders.h keys buildId() by ONEIOS_TURNIP_BUILD (falling back to libvulkan_freedreno.dylib LC_UUID)",
+    )]
 }
 
 fn first_line(cmd: &[&str], stderr: bool) -> String {
@@ -1027,6 +1215,21 @@ mod tests {
         // NativeMetal 3c46b5e: the rebuilt function is declared before the retry's block, not inside it
         assert!(text.contains(" NBFunction *rebuilt=nil;\n if(!handle) {\n  rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);\n"));
         assert!(!text.contains("  NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);"));
+        assert!(text.contains("static dispatch_source_t timer=dispatch_source_create("));
+        assert!(text.contains("- (BOOL)isCompressed {"));
+        assert!(text.contains("- (id)returnType {return nil;}"));
+        assert!(text.contains("- (NSArray *)arguments {return @[];}"));
+        assert!(text.contains("- (uint64_t)globalTraceObjectID {"));
+        assert!(text.contains("- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {"));
+        assert!(text.contains("sel_registerName(\"iosurfaceTextureAlignmentBytes\")"));
+        assert!(text.contains("if(surfaceUseByCommand(surface))"));
+        // PrimeShaders.h buildId() edit applies once cleanly.
+        let prime_edits = prime_shaders_edits();
+        std::fs::write(dir.join("d/P.h"), prime_edits[0].0).unwrap();
+        edit(&dir, "d/P.h", &prime_edits).unwrap();
+        let prime_text = std::fs::read_to_string(dir.join("d/P.h")).unwrap();
+        assert!(prime_text.contains("#include \"OneiOSTurnipBuild.h\""));
+        assert!(prime_text.contains("ONEIOS_TURNIP_BUILD"));
         // a frontend that no longer has an anchor is refused, not built without the fix
         std::fs::write(dir.join("d/F.mm"), "nothing").unwrap();
         assert!(edit(&dir, "d/F.mm", &edits).is_err());

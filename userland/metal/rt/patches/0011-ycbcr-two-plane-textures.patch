@@ -3,7 +3,7 @@
 # submission (over::record_side), matching Apple Silicon's 4:2:0 (9/3/3/1), 4:2:2 (3/1),
 # and 4:4:4 (1/1) chroma filtering and fixed-point BT.601/BT.709/BT.2020 matrices.
 diff --git a/crates/metal2vulkan-runtime/src/capture.rs b/crates/metal2vulkan-runtime/src/capture.rs
-index 9cadb849a..9885a7c53 100644
+index 9cadb84..9885a7c 100644
 --- a/crates/metal2vulkan-runtime/src/capture.rs
 +++ b/crates/metal2vulkan-runtime/src/capture.rs
 @@ -326,14 +326,9 @@ pub(crate) fn copy_in(core: &Core, named: &[Modified], number: u64) -> Result<Co
@@ -25,7 +25,7 @@ index 9cadb849a..9885a7c53 100644
      }
      times::end_own(device, command, stamps);
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index e3f501cf9..901790df5 100644
+index e3f501c..901790d 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -1128,14 +1128,7 @@ impl Building {
@@ -76,7 +76,7 @@ index e3f501cf9..901790df5 100644
              .images
              .extend(backs.into_iter().map(|(_, _, image)| image));
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 07f1ffc29..ea1430b7b 100644
+index 07f1ffc..ea1430b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -393,6 +393,8 @@ pub(crate) struct Core {
@@ -109,7 +109,7 @@ index 07f1ffc29..ea1430b7b 100644
          let ring_blocks = unsafe { self.ring.destroy(&self.device) };
          let filler = self.filler.take();
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index a2d59cc6f..567f3f2d0 100644
+index a2d59cc..567f3f2 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -70,6 +70,8 @@ mod tests;
@@ -128,7 +128,7 @@ index a2d59cc6f..567f3f2d0 100644
 +pub use ycbcr::YcbcrSpec;
  pub use times::{host_time, HOST_DOMAIN};
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index b60a55b65..f5f482ef5 100644
+index b60a55b..f5f482e 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
 @@ -49,13 +49,14 @@
@@ -422,7 +422,7 @@ index b60a55b65..f5f482ef5 100644
  
  /// A copy back a reader of a Managed buffer's device copy takes ([`ManagedOvers::backs`]): the
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index f1685fa13..45f95ceb2 100644
+index f1685fa..45f95ce 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -2753,9 +2753,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
@@ -439,7 +439,7 @@ index f1685fa13..45f95ceb2 100644
          (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
          record::barrier(device, last.command, Reach::Host);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 176345c24..e1d5d105d 100644
+index 176345c..b21567c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -368,6 +368,8 @@ struct Named {
@@ -467,15 +467,85 @@ index 176345c24..e1d5d105d 100644
                  };
                  (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
              }
-@@ -4626,6 +4630,7 @@ impl Texture {
+@@ -4391,6 +4395,29 @@ impl Texture {
+         self.view(pixel_format, texture_type, levels, slices, swizzle, index)
+     }
+ 
++    /// A view of a two-plane YCbCr/RGB texture as another YCbCr/RGB pixel format (for example
++    /// `YCBCR8_420_2P` viewed as `YCBCR8_420_2P_sRGB` or `RGB8_420_2P`), backed by the parent's
++    /// `RGBA16Float` image with `named.ycbcr`'s conversion flags updated for `ycbcr_format`.
++    pub fn new_ycbcr_texture_view(
++        &self,
++        ycbcr_format: PixelFormat,
++        texture_type: TextureType,
++        levels: Range<u32>,
++        slices: Range<u32>,
++        swizzle: Option<TextureSwizzleChannels>,
++        index: Option<u32>,
++    ) -> Result<Texture, Error> {
++        self.view_inner(
++            PixelFormat::RGBA16Float,
++            texture_type,
++            levels,
++            slices,
++            swizzle,
++            index,
++            Some(ycbcr_format),
++        )
++    }
++
+     /// The view [`Texture::new_texture_view_with_swizzle`] makes, of `swizzle` where the call
+     /// states one, else reading as this texture does ([`Texture::new_texture_view`]).
+     fn view(
+@@ -4401,6 +4428,27 @@ impl Texture {
+         slices: Range<u32>,
+         swizzle: Option<TextureSwizzleChannels>,
+         index: Option<u32>,
++    ) -> Result<Texture, Error> {
++        self.view_inner(
++            pixel_format,
++            texture_type,
++            levels,
++            slices,
++            swizzle,
++            index,
++            None,
++        )
++    }
++
++    fn view_inner(
++        &self,
++        pixel_format: PixelFormat,
++        texture_type: TextureType,
++        levels: Range<u32>,
++        slices: Range<u32>,
++        swizzle: Option<TextureSwizzleChannels>,
++        index: Option<u32>,
++        ycbcr_view: Option<PixelFormat>,
+     ) -> Result<Texture, Error> {
+         use TextureType as T;
+         let inner = &self.inner;
+@@ -4622,10 +4670,19 @@ impl Texture {
+         let named = (inner.named.as_ref()).map(|named| {
+             let at = |level, slice| named.places[(level * per_level + slice) as usize];
+             let level_places = |level| slices.clone().map(move |slice| at(level, slice));
++            let ycbcr = named.ycbcr.map(|(spec, flags)| {
++                let flags = ycbcr_view
++                    .and_then(formats::ycbcr_format)
++                    .and_then(metal2vulkan::bind::YCbCrCodes::of)
++                    .map(|codes| crate::ycbcr::encode_flags(codes, spec.fourcc))
++                    .unwrap_or(flags);
++                (spec, flags)
++            });
+             Named {
                  buffer: named.buffer.clone(),
                  places: levels.clone().flat_map(level_places).collect(),
                  form: named.form,
-+                ycbcr: named.ycbcr,
++                ycbcr,
              }
          });
          let view = TextureInner {
-@@ -5938,15 +5943,68 @@ pub(crate) trait TextureObject {
+@@ -5938,15 +5995,68 @@ pub(crate) trait TextureObject {
              return None;
          };
          let unit = inner.unit?;
@@ -488,7 +558,7 @@ index 176345c24..e1d5d105d 100644
 +        if let Some((spec, flags)) = named.ycbcr {
 +            let (buffer, _) = named.buffer.device_range();
 +            let base_addr = named.buffer.gpu_address();
-+            let storage_idx = inner.index.map(|(i, _)| i)?;
++            let storage_idx = inner.index.filter(|_| inner.stores()).map(|(i, _)| i)?;
 +            let ch_h = if (flags & 3) == 0 {
 +                d.height.div_ceil(2)
 +            } else {
@@ -548,7 +618,7 @@ index 176345c24..e1d5d105d 100644
          let copy = OverCopy {
              image: image.image,
              home: image.home,
-@@ -5972,6 +6030,7 @@ pub(crate) trait TextureObject {
+@@ -5972,6 +6082,7 @@ pub(crate) trait TextureObject {
                  height: d.height,
                  usage: d.usage,
              },
@@ -556,7 +626,7 @@ index 176345c24..e1d5d105d 100644
          };
          Some((&named.buffer, copy))
      }
-@@ -6104,6 +6163,199 @@ impl Buffer {
+@@ -6104,6 +6215,202 @@ impl Buffer {
          self.texture_over(descriptor, Reach::Index(index), offset, bytes_per_row)
      }
  
@@ -710,6 +780,9 @@ index 176345c24..e1d5d105d 100644
 +        };
 +        let mut stored_desc = d;
 +        stored_desc.pixel_format = PixelFormat::RGBA16Float;
++        // Keep SHADER_WRITE so every view of this YCbCr texture also gets a storage descriptor in
++        // Set 1 binding 1 for `over::record_side` (`ycbcr.dispatch` writes through `storage_idx`).
++        stored_desc.usage = d.usage | TextureUsage::SHADER_WRITE;
 +        let inner = TextureInner {
 +            core: Arc::clone(core),
 +            descriptor: stored_desc,
@@ -756,7 +829,7 @@ index 176345c24..e1d5d105d 100644
      /// A surface plane's texture over this buffer, as [`Buffer::new_texture`] makes it, but that
      /// with no index a plane shaders read or write is reached through its views alone
      /// ([`Device::new_texture_for_views`]).
-@@ -6393,6 +6645,7 @@ impl Device {
+@@ -6393,6 +6700,7 @@ impl Device {
                  bytes_per_image: 0,
              }],
              form: Form::InPlace,
@@ -764,7 +837,7 @@ index 176345c24..e1d5d105d 100644
          };
          let inner = TextureInner {
              core: Arc::clone(core),
-@@ -6464,6 +6717,8 @@ pub(crate) struct OverCopy {
+@@ -6464,6 +6772,8 @@ pub(crate) struct OverCopy {
      /// in too), and its pixel format, size and usage: the kind its copies name
      /// ([`Counters::over_copy_kinds`]).
      pub(crate) kind: OverCopyKind,
@@ -775,7 +848,7 @@ index 176345c24..e1d5d105d 100644
  impl crate::kept::Handle for Texture {
 diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
 new file mode 100644
-index 000000000..0b6b9f406
+index 0000000..0b6b9f4
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
 @@ -0,0 +1,195 @@
@@ -976,7 +1049,7 @@ index 000000000..0b6b9f406
 +}
 diff --git a/crates/metal2vulkan-runtime/src/ycbcr_spv.rs b/crates/metal2vulkan-runtime/src/ycbcr_spv.rs
 new file mode 100644
-index 000000000..d00b8fc88
+index 0000000..d00b8fc
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/ycbcr_spv.rs
 @@ -0,0 +1,554 @@
@@ -1535,7 +1608,7 @@ index 000000000..d00b8fc88
 +    0x00000118, 0x000200fe, 0x00000119, 0x00010038,
 +];
 diff --git a/crates/metal2vulkan/src/bind/mod.rs b/crates/metal2vulkan/src/bind/mod.rs
-index 7be6f3cb0..c80c44556 100644
+index 7be6f3c..c80c445 100644
 --- a/crates/metal2vulkan/src/bind/mod.rs
 +++ b/crates/metal2vulkan/src/bind/mod.rs
 @@ -69,4 +69,4 @@ pub use state::{SamplerDescriptor, StageInRegion};

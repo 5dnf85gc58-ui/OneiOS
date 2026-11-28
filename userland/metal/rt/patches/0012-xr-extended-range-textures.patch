@@ -10,7 +10,7 @@
 # back dispatches too: over::record and command.rs's copy-back sites forget the bound compute
 # pipeline after it. (OneiOS userland/metal/rt/README.md, "Apple's extended-range bytes".)
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 901790df5..81327b7b1 100644
+index 901790d..81327b7 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -1127,9 +1127,12 @@ impl Building {
@@ -43,7 +43,7 @@ index 901790df5..81327b7b1 100644
              .images
              .extend(backs.into_iter().map(|(_, _, image)| image));
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index ea1430b7b..0c1330a2c 100644
+index ea1430b..0c1330a 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -395,6 +395,8 @@ pub(crate) struct Core {
@@ -72,7 +72,7 @@ index ea1430b7b..0c1330a2c 100644
          // SAFETY: the device is idle; nothing reads the ring.
          let ring_blocks = unsafe { self.ring.destroy(&self.device) };
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 567f3f2d0..f6b309d31 100644
+index 567f3f2..f6b309d 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -70,6 +70,8 @@ mod tests;
@@ -92,7 +92,7 @@ index 567f3f2d0..f6b309d31 100644
  pub use ycbcr::YcbcrSpec;
  pub use times::{host_time, HOST_DOMAIN};
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index f5f482ef5..be685a712 100644
+index f5f482e..be685a7 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
 @@ -56,6 +56,7 @@ use crate::kept::AddressHasher;
@@ -200,7 +200,7 @@ index f5f482ef5..be685a712 100644
  
  /// A copy back a reader of a Managed buffer's device copy takes ([`ManagedOvers::backs`]): the
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index e1d5d105d..849d45441 100644
+index b21567c..3bfc4fb 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -370,6 +370,9 @@ struct Named {
@@ -265,15 +265,76 @@ index e1d5d105d..849d45441 100644
  }
  
  /// Where [`make`] binds the image.
-@@ -4631,6 +4656,7 @@ impl Texture {
+@@ -4415,6 +4440,31 @@ impl Texture {
+             swizzle,
+             index,
+             Some(ycbcr_format),
++            None,
++        )
++    }
++
++    /// A view of an extended-range texture as its `_sRGB` or linear twin (for example `BGR10_XR`
++    /// viewed as `BGR10_XR_sRGB` or `RGB10A8_2P_XR10` viewed as `RGB10A8_2P_XR10_sRGB`), backed by
++    /// the parent's `RGBA16Float` image with `named.xr`'s `encoding.srgb` updated for `xr_format`.
++    pub fn new_xr_texture_view(
++        &self,
++        xr_format: PixelFormat,
++        texture_type: TextureType,
++        levels: Range<u32>,
++        slices: Range<u32>,
++        swizzle: Option<TextureSwizzleChannels>,
++        index: Option<u32>,
++    ) -> Result<Texture, Error> {
++        self.view_inner(
++            PixelFormat::RGBA16Float,
++            texture_type,
++            levels,
++            slices,
++            swizzle,
++            index,
++            None,
++            Some(xr_format),
+         )
+     }
+ 
+@@ -4437,6 +4487,7 @@ impl Texture {
+             swizzle,
+             index,
+             None,
++            None,
+         )
+     }
+ 
+@@ -4449,6 +4500,7 @@ impl Texture {
+         swizzle: Option<TextureSwizzleChannels>,
+         index: Option<u32>,
+         ycbcr_view: Option<PixelFormat>,
++        xr_view: Option<PixelFormat>,
+     ) -> Result<Texture, Error> {
+         use TextureType as T;
+         let inner = &self.inner;
+@@ -4678,11 +4730,20 @@ impl Texture {
+                     .unwrap_or(flags);
+                 (spec, flags)
+             });
++            let xr = named.xr.map(|mut place| {
++                if let Some(enc) = xr_view.and_then(crate::xr::XrEncoding::of) {
++                    if enc.form == place.encoding.form {
++                        place.encoding.srgb = enc.srgb;
++                    }
++                }
++                place
++            });
+             Named {
+                 buffer: named.buffer.clone(),
                  places: levels.clone().flat_map(level_places).collect(),
                  form: named.form,
-                 ycbcr: named.ycbcr,
-+                xr: named.xr,
+                 ycbcr,
++                xr,
              }
          });
          let view = TextureInner {
-@@ -5997,6 +6023,54 @@ pub(crate) trait TextureObject {
+@@ -6049,6 +6110,54 @@ pub(crate) trait TextureObject {
                      storage_idx,
                      flags,
                  }),
@@ -328,7 +389,7 @@ index e1d5d105d..849d45441 100644
              };
              return Some((&named.buffer, copy));
          }
-@@ -6031,6 +6105,7 @@ pub(crate) trait TextureObject {
+@@ -6083,6 +6192,7 @@ pub(crate) trait TextureObject {
                  usage: d.usage,
              },
              ycbcr: None,
@@ -336,7 +397,7 @@ index e1d5d105d..849d45441 100644
          };
          Some((&named.buffer, copy))
      }
-@@ -6309,6 +6384,7 @@ impl Buffer {
+@@ -6362,6 +6472,7 @@ impl Buffer {
              ],
              form: Form::Copied(OverCause::Linear),
              ycbcr: Some((spec, flags)),
@@ -344,7 +405,7 @@ index e1d5d105d..849d45441 100644
          };
          let mut stored_desc = d;
          stored_desc.pixel_format = PixelFormat::RGBA16Float;
-@@ -6352,6 +6428,90 @@ impl Buffer {
+@@ -6411,6 +6522,90 @@ impl Buffer {
          Ok(texture)
      }
  
@@ -435,7 +496,7 @@ index e1d5d105d..849d45441 100644
      /// A surface plane's texture over this buffer, as [`Buffer::new_texture`] makes it, but that
      /// with no index a plane shaders read or write is reached through its views alone
      /// ([`Device::new_texture_for_views`]).
-@@ -6642,6 +6802,7 @@ impl Device {
+@@ -6701,6 +6896,7 @@ impl Device {
              }],
              form: Form::InPlace,
              ycbcr: None,
@@ -443,7 +504,7 @@ index e1d5d105d..849d45441 100644
          };
          let inner = TextureInner {
              core: Arc::clone(core),
-@@ -6715,6 +6876,9 @@ pub(crate) struct OverCopy {
+@@ -6774,6 +6970,9 @@ pub(crate) struct OverCopy {
      pub(crate) kind: OverCopyKind,
      /// Two-plane YCbCr/RGB compute conversion parameters (`None` for plain buffer-to-image copies).
      pub(crate) ycbcr: Option<crate::ycbcr::YcbcrCopy>,
@@ -455,7 +516,7 @@ index e1d5d105d..849d45441 100644
  impl crate::kept::Handle for Texture {
 diff --git a/crates/metal2vulkan-runtime/src/xr.rs b/crates/metal2vulkan-runtime/src/xr.rs
 new file mode 100644
-index 000000000..7e9dbcfbb
+index 0000000..7e9dbcf
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/xr.rs
 @@ -0,0 +1,508 @@
@@ -969,7 +1030,7 @@ index 000000000..7e9dbcfbb
 +}
 diff --git a/crates/metal2vulkan-runtime/src/xr_convert.comp b/crates/metal2vulkan-runtime/src/xr_convert.comp
 new file mode 100644
-index 000000000..52000eda2
+index 0000000..52000ed
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/xr_convert.comp
 @@ -0,0 +1,135 @@
@@ -1110,7 +1171,7 @@ index 000000000..52000eda2
 +}
 diff --git a/crates/metal2vulkan-runtime/src/xr_spv.rs b/crates/metal2vulkan-runtime/src/xr_spv.rs
 new file mode 100644
-index 000000000..1e435646c
+index 0000000..1e43564
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/xr_spv.rs
 @@ -0,0 +1,348 @@

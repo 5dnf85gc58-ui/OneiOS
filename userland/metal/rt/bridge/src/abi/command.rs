@@ -524,7 +524,7 @@ fn u32_of(v: u64, what: &str) -> Result<u32, String> {
     u32::try_from(v).map_err(|_| format!("{what} {v} is past 32 bits"))
 }
 
-/// A 3D attachment's depth plane is its slice in rt (the descriptor has no depth plane of its own).
+/// Depth/stencil descriptors in rt have no `depth_plane` field of their own; color attachments pass `slice` and `depth_plane` directly.
 fn slice_of(a: &NmbPassAttachment) -> Result<u32, String> {
     u32_of(a.slice.max(a.depth_plane), "slice")
 }
@@ -543,7 +543,8 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             slot.resolve_slice = u32_of(a.resolve_slice, "slice")?;
             slot.resolve_depth_plane = u32_of(a.resolve_depth_plane, "depth plane")?;
             slot.level = u32_of(a.level, "level")?;
-            slot.slice = slice_of(a)?;
+            slot.slice = u32_of(a.slice, "slice")?;
+            slot.depth_plane = u32_of(a.depth_plane, "depth plane")?;
             slot.load_action = load(a.load)?;
             slot.store_action = store(a.store)?;
             slot.clear_color = rt::ClearColor { red: a.clear[0], green: a.clear[1], blue: a.clear[2], alpha: a.clear[3] };
