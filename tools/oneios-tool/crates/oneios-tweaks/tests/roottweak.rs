@@ -530,7 +530,23 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
     assert!(matches!(sb.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0));
     assert!(matches!(sb.get("BKNoWatchdogs"), Some(P::Bool(true))));
     assert!(matches!(sb.get("SBMinimumLockscreenIdleTime"), Some(P::Int(2147483647))));
-    assert!(plist::py_eq(sb.get("FBLaunchWatchdogExceptions").unwrap(), &d(vec![("com.apple.purplebuddy", P::Real(100.0))])));
+    assert!(plist::py_eq(
+        sb.get("FBLaunchWatchdogExceptions").unwrap(),
+        &d(vec![
+            ("com.apple.MercuryPoster", P::Real(100.0)),
+            ("com.apple.WallpaperKit.CollectionsPoster", P::Real(100.0)),
+            ("com.apple.purplebuddy", P::Real(100.0)),
+        ]),
+    ));
+    for domain in ["com.apple.frontboard.plist", "com.apple.PosterBoard.plist"] {
+        let p = read_plist(&c.data, &format!("{prefs}{domain}"));
+        assert!(matches!(p.get("BKNoWatchdogs"), Some(P::Bool(true))), "{domain}");
+        assert!(matches!(p.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0), "{domain}");
+        assert!(
+            matches!(p.get("FBLaunchWatchdogExceptions").and_then(|e| e.get("com.apple.WallpaperKit.CollectionsPoster")), Some(P::Real(f)) if *f == 100.0),
+            "{domain}"
+        );
+    }
     for path in [format!("{prefs}com.apple.backboardd.plist"), format!("{prefs}.GlobalPreferences.plist"), "root/Library/Preferences/com.apple.backboardd.plist".into(), "preferences/.GlobalPreferences.plist".into()] {
         assert!(matches!(read_plist(&c.data, &path).get("CAEnableDeepFramebuffer"), Some(P::Bool(false))), "{path}");
     }
@@ -565,6 +581,58 @@ fn sealed_keys_of_somebody_else_stay_and_a_broken_file_is_not_written_over() {
     c.apply_fails(&[]);
     assert!(c.log.contains("not a property list"), "{}", c.log);
     assert_eq!(fs::read(path.join("com.apple.purplebuddy.plist")).unwrap(), b"not a plist");
+}
+
+#[test]
+fn sealed_and_rw_jetsam_limits_are_raised() {
+    let mut c = Case::new("jetsam-sealed");
+    c.apply(&[]);
+    assert_eq!(c.states()["jetsam limits"], "applied");
+    let overlay = read_plist(&c.data, launchd::SUPPLEMENTAL_JETSAM);
+    let d_over = overlay.get("Version4").unwrap().get("Daemon").unwrap().get("Override").unwrap();
+    let x_over = overlay.get("Version4").unwrap().get("XPCService").unwrap().get("Override").unwrap();
+    assert!(plist::py_eq(
+        d_over.get("com.apple.iconservices.iconservicesagent").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    assert!(plist::py_eq(
+        d_over.get("com.apple.MapKit.SnapshotService").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    assert!(plist::py_eq(
+        x_over.get("com.apple.MapKit.SnapshotService").unwrap(),
+        &d(vec![("ActiveSoftMemoryLimit", P::Int(128)), ("InactiveHardMemoryLimit", P::Int(128))]),
+    ));
+    let e = c.entry("data", launchd::SUPPLEMENTAL_JETSAM);
+    assert_eq!((int_of(&e, "uid"), int_of(&e, "gid"), str_of(&e, "mode")), (0, 0, "0644".into()));
+    let jo = c.contract().get("launch_policy").unwrap().get("jetsam_overrides").cloned().unwrap();
+    assert_eq!(str_of(&jo, "path"), launchd::SUPPLEMENTAL_JETSAM_GUEST);
+    assert!(strs(jo.get("labels").unwrap()).contains(&"com.apple.iconservices.iconservicesagent".to_string()));
+    // Second run is idempotent ("kept").
+    c.apply(&[]);
+    assert_eq!(c.states()["jetsam limits"], "kept");
+
+    // In rw layout, limits are raised in com.apple.jetsamproperties.*.plist without lowering higher stock values.
+    let mut rw = Case::new("jetsam-rw");
+    let v54_path = rw.root.join("System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    let mut v54 = read_plist(&rw.root, "System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    v54.get_mut("Version4")
+        .unwrap()
+        .get_mut("Daemon")
+        .unwrap()
+        .get_mut("Override")
+        .unwrap()
+        .set("com.apple.iconservices.iconservicesagent", d(vec![("ActiveSoftMemoryLimit", P::Int(15)), ("InactiveHardMemoryLimit", P::Int(256))]));
+    fs::write(&v54_path, plist::dumps_binary(&v54).unwrap()).unwrap();
+    assert_eq!(rw.apply_in("rw", &[]), 0, "{}", rw.log);
+    let after = read_plist(&rw.root, "System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist");
+    let after_over = after.get("Version4").unwrap().get("Daemon").unwrap().get("Override").unwrap();
+    let icon = after_over.get("com.apple.iconservices.iconservicesagent").unwrap();
+    assert!(matches!(icon.get("ActiveSoftMemoryLimit"), Some(P::Int(128))));
+    assert!(matches!(icon.get("InactiveHardMemoryLimit"), Some(P::Int(256)))); // never lowered
+    let mapkit = after_over.get("com.apple.MapKit.SnapshotService").unwrap();
+    assert!(matches!(mapkit.get("ActiveSoftMemoryLimit"), Some(P::Int(128))));
+    assert!(matches!(mapkit.get("InactiveHardMemoryLimit"), Some(P::Int(128))));
 }
 
 #[test]

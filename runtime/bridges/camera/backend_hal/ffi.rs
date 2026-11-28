@@ -326,6 +326,8 @@ struct Stream {
     height: usize,
     max_inflight: usize,
     inflight: usize,
+    /// binder callback threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
+    copying: usize,
     buffers: Vec<Buffer>,
     /// the preview template with our frame rate, sent with frame 0
     settings: Vec<u8>,
@@ -348,6 +350,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     height: 0,
     max_inflight: 0,
     inflight: 0,
+    copying: 0,
     buffers: Vec::new(),
     settings: Vec::new(),
     next_frame: 0,
@@ -381,23 +384,34 @@ fn handle_of(buffer: *mut AHardwareBuffer) -> Option<NativeHandle> {
 }
 
 /// A buffer came back: in a result (the request it belonged to is done) or unused (`buffer_done`).
-fn buffer_done(st: &mut Stream, r: Returned) {
+/// Releases the STREAM lock while locking/converting/unlocking the AHardwareBuffer so binder callbacks
+/// (shutter timestamps, buffer requests) are not blocked during frame conversion.
+fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     if r.result && st.inflight > 0 {
         st.inflight -= 1;
     }
     let Some(index) = usize::try_from(r.id).ok().filter(|&i| i >= 1 && i <= st.buffers.len()).map(|i| i - 1) else {
+        WAKE.notify_all();
         return;
     };
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
         let stamp = st.stamps[(r.frame % 64) as usize];
-        let time = if stamp.0 == r.frame { stamp.1 } else { 0 };
+        let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
+        let buffer = b.buffer;
+        let (width, height) = (st.width, st.height);
+        let sink = st.sink.clone();
+        // Keep `held = true` and bump `copying` so neither submit()/CALLBACK_REQUEST_BUFFERS nor teardown()
+        // reuses or releases this AHardwareBuffer until the copy finishes.
+        st.copying += 1;
+        drop(st);
+
         // SAFETY: an all-zero planes record to fill.
         let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
         // SAFETY: our buffer, locked for reading and unlocked below.
         if unsafe {
             AHardwareBuffer_lockPlanes(
-                b.buffer,
+                buffer,
                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
                 -1,
                 std::ptr::null(),
@@ -406,29 +420,37 @@ fn buffer_done(st: &mut Stream, r: Returned) {
         } == 0
         {
             let p = planes.planes;
-            if planes.count >= 3 && !p[0].data.is_null() && !p[1].data.is_null() && !p[2].data.is_null() {
+            let y_stride = p[0].row_stride as usize;
+            let uv_stride = p[1].row_stride as usize;
+            let uv_step = p[1].pixel_stride as usize;
+            let valid_strides = y_stride >= width && uv_step >= 1 && uv_stride >= (width / 2) * uv_step;
+            if planes.count >= 3
+                && !p[0].data.is_null()
+                && !p[1].data.is_null()
+                && !p[2].data.is_null()
+                && valid_strides
+            {
                 // SAFETY: the locked buffer's planes, as gralloc describes them, valid until the unlock.
                 let picture = unsafe {
-                    Yuv::from_raw(
-                        p[0].data,
-                        p[1].data,
-                        p[2].data,
-                        p[0].row_stride as usize,
-                        p[1].row_stride as usize,
-                        p[1].pixel_stride as usize,
-                        st.width,
-                        st.height,
-                    )
+                    Yuv::from_raw(p[0].data, p[1].data, p[2].data, y_stride, uv_stride, uv_step, width, height)
                 };
-                if let Some(sink) = &st.sink {
+                if let Some(sink) = &sink {
                     sink.frame(&picture, time);
                 }
             }
             // SAFETY: as above.
-            unsafe { AHardwareBuffer_unlock(b.buffer, null_mut()) };
+            unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
         }
+        let mut st = stream();
+        st.copying -= 1;
+        if index < st.buffers.len() && st.buffers[index].buffer == buffer {
+            st.buffers[index].state.held = false;
+        }
+        WAKE.notify_all();
+        return;
     }
     st.buffers[index].state.held = false;
+    WAKE.notify_all();
 }
 
 use crate::backend_ndk::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
@@ -471,9 +493,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         }
         CALLBACK_RESULT => {
             read_results(&mut p, &mut |r| {
-                let mut st = stream();
-                buffer_done(&mut st, r);
-                WAKE.notify_all();
+                buffer_done(stream(), r);
             });
             reply_ok(out);
         }
@@ -493,9 +513,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
         }
         CALLBACK_RETURN_BUFFERS => {
             read_returned(&mut p, &mut |r| {
-                let mut st = stream();
-                buffer_done(&mut st, r);
-                WAKE.notify_all();
+                buffer_done(stream(), r);
             });
             reply_ok(out);
         }
@@ -561,6 +579,9 @@ fn submit() {
             st.buffers[b].state.sent = true;
         }
         if reply.is_none() {
+            if st.inflight > 0 {
+                st.inflight -= 1;
+            }
             if let Some(b) = buffer {
                 st.buffers[b].state.held = false;
             }
@@ -654,6 +675,9 @@ impl HalBackend {
             unsafe { AIBinder_decStrong(session) };
         }
         let mut st = stream();
+        while st.copying > 0 {
+            st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
         for b in st.buffers.drain(..) {
             // SAFETY: our buffer, released once.
             unsafe { AHardwareBuffer_release(b.buffer) };

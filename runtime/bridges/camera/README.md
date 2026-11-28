@@ -301,5 +301,9 @@ are at the top of this file.
   NDK back end's names and its `stopped at:` diagnosis are plain functions, tested too. The binder and camera calls
   themselves have not run on the phone in Rust.
 - Changes from the C, on purpose: the helper sleeps in poll(2) until a message, a stream error (an eventfd) or a
-  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence; `Camera::close` is explicit
-  (the device holds the bridge); the HAL's stream lock is never held across a binder call.
+  signal (the C woke every 200 ms); the ring's seqlock has the reader's acquire fence (including retrying on torn
+  `header.bytes` before reporting `TooBig`) and `has_new_for_role`/`read_for_role` so camera switches discard stale
+  frames from a prior role without consuming a guest buffer; `Camera::close` is explicit (the device holds the bridge);
+  the HAL's stream lock is never held across a binder call or across `AHardwareBuffer_lockPlanes`/NV12 conversion/unlock
+  (with plane stride checks, a `monotonic_ns()` fallback when a result arrives before its shutter notify, and teardown
+  waiting on in-flight copies).
