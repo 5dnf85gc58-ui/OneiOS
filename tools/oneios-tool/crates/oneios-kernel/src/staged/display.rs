@@ -80,6 +80,12 @@ pub const SCANOUT: &[(&str, &str)] = &[
     ("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid};\n",
      concat!("        pending = {service, memory, stride, width, height, droidvm_virtgpu_submitted(), droidvm_virtgpu_holds(), pid,\n",
              "                   format == 2 ? OneiOSHalf : 0};\n")),
+    // OneiOS (2026-11-28, v0.1.47 S24 Ultra live boot): with droidvm_virtio_complete_on_post=0 and
+    // droidvm_virtio_present_pipeline=1, sleeping here while a posted swap is still inFlight deadlocks IOMFB's
+    // swap_wait_gated for 5 s ("CommandWake didn't happen even after 5 seconds") because land() at the top of the
+    // loop never runs to retire the swap until another frame is offered. Loop back immediately to land() when inFlight.
+    ("        if (!pending.memory && !bootDirty) {\n",
+     "        if (!pending.memory && !bootDirty && !inFlight) {\n"),
 ];
 
 /// NativeMobileDisplay's NativeLegacyDisplay.cpp (2026-11-25, fix/s24-fps-heat-camera; default fixed restored

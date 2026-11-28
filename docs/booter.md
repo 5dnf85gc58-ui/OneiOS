@@ -1855,7 +1855,9 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   and the flush never waits for a vblank. On the guest side (`OneiOSDisplay.cpp`), `droidvm_virtio_complete_on_post`
   now defaults to `0` (`oneios-complete-on-post=1` opts back in) because live S24 Ultra logs showed `backboardd`
   rotates 2 framebuffer surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 while `xh-drm-copy` was
-  mid-copy; `droidvm_virtio_present_pipeline` stays on, so Surface 1 still renders in parallel at 120 Hz. The copy's
+  mid-copy; `droidvm_virtio_present_pipeline` stays on, so Surface 1 still renders in parallel at 120 Hz, and
+  `staged/display.rs` guards the scanout worker's idle `IOLockSleep` with `&& !inFlight` so an un-retired posted frame
+  immediately loops back to `land()` (~2 ms) instead of deadlocking `IOMFB::swap_wait_gated` for 5 s. The copy's
   line is `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`, and `drm_copy_main` reports its copy+flip
   answer time into `frame: 10 s:` (`the helper's answer`). With two buffers a frame waits for the flip before it, as
   before. Each `PAGE_FLIP` tags `user_data` with a monotonic sequence number and `xh-drm-flip` ignores stale

@@ -718,6 +718,17 @@ impl Bridges {
                     net.guest_mac = mac; // the Wi-Fi's is wlan0's
                     if net_device(slots, &net, open) {
                         self.wifi_up = true;
+                        // iOS 27's wifip2pd rejects AirDrop/AWDL XPC clients with "virtual machine does not support
+                        // Wi-Fi" when kern.hv_vmm_present is 1 (observed live on SM-S928B v0.1.47, 2026-11-28).
+                        match cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, "wifip2pd") {
+                            Ok(added) => logi!(
+                                "wifi: wifip2pd is not told of the VM (owner-hide-vmm{}): AirDrop/AWDL XPC stays enabled",
+                                if added { " gets it" } else { " has it" }
+                            ),
+                            Err(_) => loge!(
+                                "wifi: no room in the boot arguments for owner-hide-vmm=wifip2pd: wifip2pd refuses XPC in a VM"
+                            ),
+                        }
                     } else {
                         onebridges::wifi::wlan::close();
                     }

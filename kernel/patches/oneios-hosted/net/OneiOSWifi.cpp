@@ -1097,6 +1097,7 @@ public:
         if (interface) {
             oneios_net_set_subtype(interface, IFNET_SUBFAMILY_WIFI);
             interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+            interface->setProperty("NativeSandboxGrantProcess", "wifid,wifip2pd");
         }
         return interface;
     }
