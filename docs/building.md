@@ -718,6 +718,10 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+**A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands
+that ran end to end for v0.1.49 (download and check, `phone stage runtime`, the on-phone 24B156 prelink and `finish
+kernel`, the `kernel.kc.hashes` manifest sync, the checks, the switch, the logs, the return and `restore kernel`).
+
 **Switches.** Each change since v0.1.19 can be turned back by one key of the image's `overlay/userland/xnuhost.conf`
 (or a boot-arg through `boot-args-add=`): [switches.md](switches.md) has the table, the sample fragment and the
 `switches:` line xnuhost logs at the start. Stage the changed conf with `oneios-tool phone manifest DIR --stage`.
