@@ -90,8 +90,11 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
         void (*cacheStats)(uint64_t *) = nullptr;
         uint64_t (*cacheTrim)(uint64_t) = nullptr;
         uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0;
-        for (unsigned minute = 1;; ++minute) {
-            sleep(60);
+        // Trim idle Turnip BOs every 20 s (15 s idle age) so post-boot bursts (backboardd, SpringBoard,
+        // iconservicesagent, MercuryPosterExtension) return freed udmabufs promptly; log CP/GM rows every 60 s
+        // and RP rows every 5 minutes.
+        for (unsigned tick = 1;; ++tick) {
+            sleep(20);
             if (!cacheStats) {
                 char path[1024];
                 if (turnip::libraryPath(path, sizeof path))
@@ -100,20 +103,23 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
                         cacheTrim = (uint64_t (*)(uint64_t))dlsym(library, "tu_darwin_bo_cache_trim_idle");
                     }
             }
-            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(30000);
+            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(15000);
+            if (tick % 3 != 0) continue;
+            const unsigned minute = tick / 3;
             uint64_t now[6] = {};
-            if (m2v_command_pool_census(now, 6) != 6) continue;
-            const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];
-            if (moved >= 32 || now[2] != shown[2] || now[4] != shown[4]) {
-                uint64_t cache[8] = {};
-                if (cacheStats) cacheStats(cache);
-                char row[64];
-                snprintf(row, sizeof row, "CP %llu/%llu cut +%llu/%llu idle +%llu/%llu tuc %lluM", (unsigned long long)now[0],
-                         (unsigned long long)now[1], (unsigned long long)(now[2] - shown[2]), (unsigned long long)(now[3] - shown[3]),
-                         (unsigned long long)(now[4] - shown[4]), (unsigned long long)(now[5] - shown[5]),
-                         (unsigned long long)(cache[5] >> 20));
-                streamText(*gpu, row);
-                memcpy(shown, now, sizeof shown);
+            if (m2v_command_pool_census(now, 6) == 6) {
+                const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];
+                if (moved >= 32 || now[2] != shown[2] || now[4] != shown[4]) {
+                    uint64_t cache[8] = {};
+                    if (cacheStats) cacheStats(cache);
+                    char row[64];
+                    snprintf(row, sizeof row, "CP %llu/%llu cut +%llu/%llu idle +%llu/%llu tuc %lluM", (unsigned long long)now[0],
+                             (unsigned long long)now[1], (unsigned long long)(now[2] - shown[2]), (unsigned long long)(now[3] - shown[3]),
+                             (unsigned long long)(now[4] - shown[4]), (unsigned long long)(now[5] - shown[5]),
+                             (unsigned long long)(cache[5] >> 20));
+                    streamText(*gpu, row);
+                    memcpy(shown, now, sizeof shown);
+                }
             }
             uint64_t memory[16] = {};
             if (!&m2v_memory_census || m2v_memory_census(memory, 16) != 16) continue;

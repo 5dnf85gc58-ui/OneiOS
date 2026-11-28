@@ -11,8 +11,9 @@
 #
 # What is built (docs/gpu.md section 7, docs/userland.md 7.1):
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
-#                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch and
-#                               turnip-idle-bo-cache.patch and turnip-submit-split.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch,
+#                               turnip-idle-bo-cache.patch, turnip-submit-split.patch,
+#                               turnip-clear-unused-sp-xs-bases.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
@@ -109,6 +110,7 @@ stage() {
   cp "$HERE/turnip-idle-bo-cache.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-clear-unused-sp-xs-bases.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-gmem-mutable-swap.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -155,6 +157,10 @@ stage() {
   # Mesa 78fd465c (CHIP >= A8XX): clear unused SP_xS_BASE registers so gen8 GPUs do not fetch stale shader bases.
   if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-clear-unused-sp-xs-bases.patch" 2>/dev/null; then
     git -C "$R/.cache/mesa-work" apply "$HERE/turnip-clear-unused-sp-xs-bases.patch"
+  fi
+  # GMEM mutable-view swap fixup, unpadded linear attachment load/store, and lazy-BO GMEM preference (required for TU_DEBUG=nocb).
+  if ! git -C "$R/.cache/mesa-work" apply --reverse --check "$HERE/turnip-gmem-mutable-swap.patch" 2>/dev/null; then
+    git -C "$R/.cache/mesa-work" apply "$HERE/turnip-gmem-mutable-swap.patch"
   fi
   [ -d "$R/.cache/gpu-reference/metal2vulkan/.git" ] || git clone -q "$EXT/metal2vulkan" "$R/.cache/gpu-reference/metal2vulkan"
   # The staged scripts and sources: what differs from upstream, each said.

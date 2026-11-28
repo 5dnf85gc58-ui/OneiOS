@@ -12,6 +12,10 @@
 static int failures;
 size_t m2v_memory_census(uint64_t *out, size_t count);
 bool nmb_encoder_memory_barrier(NmbEncoder *encoder);
+NmbTexture *nmb_texture_new_swizzle(NmbDevice *, const struct NmbTextureDescriptor *, uint32_t swizzle);
+NmbTexture *nmb_texture_new_on_buffer_swizzle(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row,
+                                              bool iosurface, uint32_t swizzle);
+NmbTexture *nmb_heap_new_texture_swizzle(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset, uint32_t swizzle);
 #define CHECK(cond, ...) do { int ok_ = (cond); printf(ok_ ? "ok   " : "FAIL "); failures += !ok_; printf(__VA_ARGS__); \
     if (!ok_) { printf(" (%s)", nmb_last_error()); } printf("\n"); } while (0)
 
@@ -49,12 +53,15 @@ int main(int argc, char **argv) {
           nmb_device_linear_bytes_per_row(device, 80, 1440) == 5760 &&
           !nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 260 /* Depth32Float_Stencil8 */, &lin_align),
           "minimumLinearTextureAlignmentForPixelFormat: BGRA8Unorm=%llu (1440->5760), depth refused", (unsigned long long)lin_align);
-    uint64_t ycbcr = 0, ycbcr_packed = 0, ycbcr12 = 1, cubic_flag = 1;
+    uint64_t ycbcr = 0, ycbcr_packed = 0, ycbcr12 = 1, cubic_flag = 1, fb_bits = 0, lossy = 1;
     CHECK(nmb_device_answer(device, "supportsYCBCRFormats", 0, &ycbcr) && ycbcr == 1 &&
           nmb_device_answer(device, "supportsYCBCRPackedFormats", 0, &ycbcr_packed) && ycbcr_packed == 1 &&
           nmb_device_answer(device, "supportsYCBCRFormats12", 0, &ycbcr12) && ycbcr12 == 0 &&
-          nmb_device_answer(device, "supportsFloat16BCubicFiltering", 0, &cubic_flag) && cubic_flag == 0,
-          "supportsYCBCRFormats=1, supportsYCBCRPackedFormats=1, supportsYCBCRFormats12=0, supportsFloat16BCubicFiltering=0");
+          nmb_device_answer(device, "supportsFloat16BCubicFiltering", 0, &cubic_flag) && cubic_flag == 0 &&
+          nmb_device_answer(device, "maxFramebufferStorageBits", 0, &fb_bits) && fb_bits >= 256 &&
+          nmb_device_answer(device, "supportsLossyCompression", 0, &lossy) && lossy == 0,
+          "device answers: YCBCR/cubic/maxFramebufferStorageBits=%llu/supportsLossyCompression=%llu",
+          (unsigned long long)fb_bits, (unsigned long long)lossy);
 
     /* Buffers: a small one (a slab slot), a large one (a block), one with bytes. */
     NmbBuffer *small = nmb_buffer_new(device, 100, 0, NULL);
@@ -406,21 +413,29 @@ int main(int argc, char **argv) {
                    nmb_texture_get_bytes(gtex, out, 32, 128, sizeof out, whole, 0, 0);
         CHECK(rgok && !memcmp(texels, out, sizeof out), "BGRA10_XR replaceRegion and getBytes in Apple's bytes (%s)",
               rgok ? "compared" : nmb_last_error());
-        /* View of BGR10_XR (554) as BGR10_XR_sRGB (555): code 639 (sRGB 0.5) decodes to linear ~0.214 (half ~0x32db). */
+        /* View of BGR10_XR (554) as BGR10_XR_sRGB (555): code 639 (sRGB 0.5) decodes to linear ~0.214 (half ~0x32db).
+         * Read BOTH parent (linear 0.5 -> 0x3800) and sRGB view (~0.214 -> 0x32db) in the SAME command buffer to prove
+         * rt patch 0017 re-decodes the shared image when conversion mode changes instead of aliasing by texture id. */
         uint32_t mid_words[16];
         for (int i = 0; i < 16; i++) mid_words[i] = (639u << 20) | (639u << 10) | 639u | 0xC0000000u;
         NmbBuffer *xmsurf = nmb_buffer_new(device, sizeof mid_words, 0, mid_words);
+        NmbBuffer *xread_lin = nmb_buffer_new(device, 4 * 4 * 8, 0, NULL);
         xtd.format = 554; xtd.usage = 1 | 4;
         NmbTexture *xmtex = xmsurf ? nmb_texture_new_on_buffer(xmsurf, &xtd, 0, 16, true) : NULL;
         NmbTexture *xmview = xmtex ? nmb_texture_new_view(xmtex, 555 /* BGR10_XR_sRGB */, 2, levels, slices, true) : NULL;
         cb = nmb_command_buffer_new(queue);
         enc = nmb_blit_encoder_new(cb);
-        int xvok = xmview && xread && enc && nmb_blit_texture_to_buffer(enc, xmview, 0, 0, xo, xs, xread, 0, 32, 128, 0) &&
+        int xvok = xmtex && xmview && xread_lin && xread && enc &&
+                   nmb_blit_texture_to_buffer(enc, xmtex, 0, 0, xo, xs, xread_lin, 0, 32, 128, 0) &&
+                   nmb_blit_texture_to_buffer(enc, xmview, 0, 0, xo, xs, xread, 0, 32, 128, 0) &&
                    nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
-        CHECK(xvok && xh && xh[0] >= 0x3200 && xh[0] <= 0x3380 && xh[1] == xh[0] && xh[2] == xh[0] && xh[3] == 0x3c00,
-              "BGR10_XR view as BGR10_XR_sRGB decoded linear=(%#x,%#x,%#x,%#x)",
-              xh ? xh[0] : 0, xh ? xh[1] : 0, xh ? xh[2] : 0, xh ? xh[3] : 0);
+        const uint16_t *xlin = xread_lin ? (const uint16_t *)nmb_buffer_contents(xread_lin) : NULL;
+        CHECK(xvok && xlin && xlin[0] >= 0x37f0 && xlin[0] <= 0x3810 &&
+              xh && xh[0] >= 0x3200 && xh[0] <= 0x3380 && xh[1] == xh[0] && xh[2] == xh[0] && xh[3] == 0x3c00,
+              "BGR10_XR + BGR10_XR_sRGB view in same CB: linear=%#x srgb=%#x",
+              xlin ? xlin[0] : 0, xh ? xh[0] : 0);
         nmb_command_buffer_release(cb);
+        nmb_buffer_release(xread_lin);
         nmb_texture_release(xmview);
         nmb_texture_release(xmtex);
         nmb_buffer_release(xmsurf);
@@ -467,8 +482,70 @@ int main(int argc, char **argv) {
         ok1d = ok1d && nmb_texture_get_bytes(tex1d, row1d, 32, 32, sizeof row1d, r1d, 0, 0) &&
                row1d[0] == 255 && row1d[1] == 0 && row1d[2] == 0 && row1d[3] == 255;
         CHECK(ok1d, "1D render target pass clear + readback");
+        /* 1D replaceRegion/getBytes with bytesPerRow == 0 (Metal 1D rule). */
+        uint8_t in1d[8 * 4], out1d[8 * 4];
+        for (size_t i = 0; i < sizeof in1d; i++) in1d[i] = (uint8_t)(0xa0 + i);
+        memset(out1d, 0, sizeof out1d);
+        int ok1d_zero = tex1d &&
+                        nmb_texture_replace(tex1d, r1d, 0, 0, in1d, 0, 0, 0) &&
+                        nmb_texture_get_bytes(tex1d, out1d, 0, 0, 0, r1d, 0, 0) &&
+                        !memcmp(in1d, out1d, sizeof in1d);
+        CHECK(ok1d_zero, "1D texture replaceRegion + getBytes with bytesPerRow=0");
         nmb_command_buffer_release(cb);
         nmb_texture_release(tex1d);
+
+        /* MTLTextureDescriptor.swizzle forwarding: RenderBox uses {R,R,R,R} (masks/glyphs) and {R,G,B,1} (opaque icons). */
+        const uint32_t sw_rrrr = 2u | (2u << 8) | (2u << 16) | (2u << 24); /* MTLTextureSwizzleRed = 2 */
+        const uint32_t sw_rgb1 = 2u | (3u << 8) | (4u << 16) | (1u << 24); /* Red=2, Green=3, Blue=4, One=1 */
+        struct NmbTextureDescriptor std_td = td;
+        std_td.format = 10; /* R8Unorm */
+        std_td.usage = 1;
+        NmbTexture *sw_tex = nmb_texture_new_swizzle(device, &std_td, sw_rrrr);
+        NmbBuffer *sw_buf = nmb_buffer_new(device, 8 * 64, 0, NULL);
+        NmbTexture *sw_btex = sw_buf ? nmb_texture_new_on_buffer_swizzle(sw_buf, &std_td, 0, 64, false, sw_rgb1) : NULL;
+        NmbTexture *sw_htex = heap ? nmb_heap_new_texture_swizzle(heap, &std_td, UINT64_MAX, sw_rrrr) : NULL;
+        CHECK(sw_tex && nmb_texture_resource_id(sw_tex) != 0 && sw_btex && sw_htex,
+              "nmb_texture_new*_swizzle ({R,R,R,R} and {R,G,B,1})");
+        nmb_texture_release(sw_htex);
+        nmb_texture_release(sw_btex);
+        nmb_buffer_release(sw_buf);
+        nmb_texture_release(sw_tex);
+
+        /* Block-compressed 4x4 texture (180x180 = 45x45 blocks = 32,400 bytes, exact block-row length, no 4x OOB). */
+        struct NmbTextureDescriptor btd = td;
+        btd.format = 152; /* BC7_RGBAUnorm (4x4, 16 B/block; universally supported on ANV and Turnip) */
+        btd.width = 180; btd.height = 180; btd.usage = 1;
+        NmbTexture *btex = nmb_texture_new(device, &btd);
+        if (btex) {
+            const uint64_t row = 45 * 16; /* 720 bytes/block-row */
+            const uint64_t exact_len = row * 45; /* 32,400 bytes (NOT 720 * 180 = 129,600) */
+            uint8_t *blocks = calloc(1, exact_len);
+            uint8_t *blocks_back = calloc(1, exact_len);
+            for (size_t i = 0; i < exact_len; i++) blocks[i] = (uint8_t)((i * 13) & 0xff);
+            uint64_t br[6] = {0, 0, 0, 180, 180, 1};
+            int bok = blocks && blocks_back &&
+                      nmb_texture_replace(btex, br, 0, 0, blocks, row, exact_len, exact_len) &&
+                      nmb_texture_get_bytes(btex, blocks_back, row, exact_len, exact_len, br, 0, 0) &&
+                      !memcmp(blocks, blocks_back, exact_len);
+            CHECK(bok, "4x4 block-compressed 180x180 replaceRegion + getBytes with exact %llu-byte block-row buffer",
+                  (unsigned long long)exact_len);
+            free(blocks_back);
+            free(blocks);
+            nmb_texture_release(btex);
+        }
+
+        /* Dynamic vertex stride (MTLBufferLayoutStrideDynamic = UINT64_MAX -> None, not truncated to u32::MAX). */
+        struct NmbRenderPipelineDescriptor drd = rd;
+        drd.vertex_inputs = 1;
+        drd.attributes[0].format = 29; /* Float2 */
+        drd.attributes[0].offset = 0;
+        drd.attributes[0].buffer = 0;
+        drd.layouts[0].stride = UINT64_MAX;
+        drd.layouts[0].step_function = 1; /* PerVertex */
+        drd.layouts[0].step_rate = 1;
+        NmbRenderPipeline *drp = nmb_render_pipeline_new(device, &drd);
+        CHECK(drp != NULL, "nmb_render_pipeline_new with MTLBufferLayoutStrideDynamic (UINT64_MAX)");
+        nmb_render_pipeline_release(drp);
 
         nmb_texture_release(gtex);
         nmb_buffer_release(xsrc);

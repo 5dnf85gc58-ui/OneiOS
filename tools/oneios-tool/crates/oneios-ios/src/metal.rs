@@ -83,6 +83,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-submit-split.patch".into()));
                 // userland/metal/turnip-clear-unused-sp-xs-bases.patch (Mesa 78fd465c, CHIP >= A8XX): clear unused SP_xS_BASEs.
                 a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
+                // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
+                a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
@@ -454,6 +456,24 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "// OneiOS (NativeMetal 0003, Droid-VM/macOS-DroidVM 4f77b11 / NativeMetal 43f78ae): two-plane YCbCr video/camera surfaces\n",
                 "// in backboardd are counted in use only while a command buffer reads them (commit -> finish) instead of for the texture's life.\n",
                 "static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);\n",
+                "// OneiOS: weak rt bridge entry points forwarding MTLTextureDescriptor.swizzle (RenderBox sets swizzle on icons, masks,\n",
+                "// glyphs, and ASTC assets). Weak so the legacy 624bab3 bridge still links unchanged.\n",
+                "extern \"C\" NmbTexture *nmb_texture_new_swizzle(NmbDevice *,const struct NmbTextureDescriptor *,uint32_t) __attribute__((weak));\n",
+                "extern \"C\" NmbTexture *nmb_texture_new_on_buffer_swizzle(NmbBuffer *,const struct NmbTextureDescriptor *,uint64_t,uint64_t,bool,uint32_t) __attribute__((weak));\n",
+                "extern \"C\" NmbTexture *nmb_texture_new_on_surface_swizzle(NmbBuffer *,const struct NmbTextureDescriptor *,uint64_t,uint64_t,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint32_t) __attribute__((weak));\n",
+                "extern \"C\" NmbTexture *nmb_texture_new_linear_swizzle(NmbBuffer *,const struct NmbTextureDescriptor *,uint64_t,uint64_t,uint64_t,uint32_t) __attribute__((weak));\n",
+                "extern \"C\" NmbTexture *nmb_heap_new_texture_swizzle(const NmbHeap *,const struct NmbTextureDescriptor *,uint64_t,uint32_t) __attribute__((weak));\n",
+                "static uint32_t nbSwizzleWord(MTLTextureDescriptor *d) {\n",
+                " if(!d)return 0;\n",
+                " const MTLTextureSwizzleChannels s=d.swizzle;\n",
+                " if(s.red==MTLTextureSwizzleRed && s.green==MTLTextureSwizzleGreen && s.blue==MTLTextureSwizzleBlue && s.alpha==MTLTextureSwizzleAlpha)return 0;\n",
+                " return (uint32_t)s.red|((uint32_t)s.green<<8)|((uint32_t)s.blue<<16)|((uint32_t)s.alpha<<24);\n",
+                "}\n",
+                "static uint64_t nbRegionRows(uint64_t format,NSUInteger height) {\n",
+                " NSUInteger b=0,bw=1,bh=1;\n",
+                " if(dvmBlockFormat((MTLPixelFormat)format,b,bw,bh) && bh>1)return ((uint64_t)height+bh-1)/bh;\n",
+                " return (uint64_t)height;\n",
+                "}\n",
                 "@interface NBTexture ()\n",
                 "@property(nonatomic) BOOL commandUse;\n",
                 "@end\n",
@@ -480,7 +500,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n"
             )
             .into(),
-            "NBTexture commandUse helpers for two-plane YCbCr surfaces and dvmBlockFormat forward declaration",
+            "NBTexture commandUse helpers, MTLTextureDescriptor.swizzle weak forwarding, and block-row region helper",
         ),
         (
             "- (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}\n",
@@ -599,6 +619,72 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             .into(),
             "two-plane YCbCr IOSurface textures in backboardd use commandUse instead of lifetime IOSurfaceIncrementUseCount",
         ),
+        (
+            "#define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];os_log(OS_LOG_DEFAULT,\"%{public}s\",nbText.UTF8String?:\"?\");\\\n noteProblem(nbText);\\\n if(logToStderr())fprintf(stderr,\"%s: %.140s\\n\",getprogname(),nbText.UTF8String?:\"?\");}while(0)\n",
+            "#define NBLOG(...) do{if(!tQuietProblems){NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];os_log(OS_LOG_DEFAULT,\"%{public}s\",nbText.UTF8String?:\"?\");\\\n noteProblem(nbText);\\\n if(logToStderr())fprintf(stderr,\"%s: %.140s\\n\",getprogname(),nbText.UTF8String?:\"?\");}else{gProblems++;}}while(0)\n"
+                .into(),
+            "NBLOG honors tQuietProblems so background shader priming does not flood ioslog with expected refusals",
+        ),
+        (
+            " const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;\n if(gLogTextures && textureLogTurn())",
+            " const uint64_t length=(r.size.depth>1?(uint64_t)image*(r.size.depth-1):0)+(uint64_t)row*nbRegionRows(_descriptor.format,r.size.height);\n if(gLogTextures && textureLogTurn())"
+                .into(),
+            "replaceRegion computes block-row length for ASTC/compressed textures instead of 4x oversized texel height",
+        ),
+        (
+            "- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {\n [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];\n}\n",
+            "- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {\n [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:(NSUInteger)((uint64_t)row*nbRegionRows(_descriptor.format,r.size.height))];\n}\n"
+                .into(),
+            "2D replaceRegion computes block-row bytesPerImage for ASTC/compressed textures",
+        ),
+        (
+            " const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;\n if(!nmb_texture_get_bytes(",
+            " const uint64_t length=(r.size.depth>1?(uint64_t)image*(r.size.depth-1):0)+(uint64_t)row*nbRegionRows(_descriptor.format,r.size.height);\n if(!nmb_texture_get_bytes("
+                .into(),
+            "getBytes computes block-row length for ASTC/compressed textures instead of 4x oversized texel height",
+        ),
+        (
+            "- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {\n [self getBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height fromRegion:r mipmapLevel:level slice:0];\n}\n",
+            "- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {\n [self getBytes:bytes bytesPerRow:row bytesPerImage:(NSUInteger)((uint64_t)row*nbRegionRows(_descriptor.format,r.size.height)) fromRegion:r mipmapLevel:level slice:0];\n}\n"
+                .into(),
+            "2D getBytes computes block-row bytesPerImage for ASTC/compressed textures",
+        ),
+        (
+            " NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);\n",
+            " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_texture_new_on_buffer_swizzle)?nmb_texture_new_on_buffer_swizzle(buffer.handle,&descriptor,offset,row,surface,sw):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);\n"
+                .into(),
+            "textureOnBuffer forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            " NmbTexture *handle=nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,\n  IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);\n",
+            " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_texture_new_on_surface_swizzle)?nmb_texture_new_on_surface_swizzle(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,sw):nmb_texture_new_on_surface(buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow);\n"
+                .into(),
+            "textureOnSurface forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            " NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);\n",
+            " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_texture_new_linear_swizzle)?nmb_texture_new_linear_swizzle(self.handle,&descriptor,offset,row,image,sw):nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);\n"
+                .into(),
+            "newLinearTextureWithDescriptor forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            " NmbTexture *handle=nmb_heap_new_texture(_handle,&descriptor,offset);\n",
+            " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_heap_new_texture_swizzle)?nmb_heap_new_texture_swizzle(_handle,&descriptor,offset,sw):nmb_heap_new_texture(_handle,&descriptor,offset);\n"
+                .into(),
+            "NBHeap textureWithDescriptor forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            "  handle=nmb_texture_new(gDevice,&descriptor);\n",
+            "  handle=(sw && nmb_texture_new_swizzle)?nmb_texture_new_swizzle(gDevice,&descriptor,sw):nmb_texture_new(gDevice,&descriptor);\n"
+                .into(),
+            "NBHeap fallback texture creation forwards MTLTextureDescriptor.swizzle to rt",
+        ),
+        (
+            " NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);\n",
+            " const uint32_t sw=nbSwizzleWord(d);\n NmbTexture *handle=(sw && nmb_texture_new_swizzle)?nmb_texture_new_swizzle(gDevice,&descriptor,sw):nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);\n"
+                .into(),
+            "newTextureWithDescriptor forwards MTLTextureDescriptor.swizzle to rt",
+        ),
     ]
 }
 
@@ -606,23 +692,53 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
 /// `build-turnip-darwin.py`) rather than the dylib's per-link `LC_UUID`, so rebuilds whose Mesa/Turnip sources did not
 /// change keep primed caches instead of re-priming every metallib on first boot.
 fn prime_shaders_edits() -> Vec<(&'static str, String, &'static str)> {
-    vec![(
-        "static std::string buildId() {\n    return std::string(nmb_runtime_build()) + \"-\" + imageUuid(\"/libvulkan_freedreno.dylib\");\n}\n",
-        concat!(
-            "#if __has_include(\"OneiOSTurnipBuild.h\")\n",
-            "#include \"OneiOSTurnipBuild.h\"\n",
-            "#endif\n",
-            "#ifndef ONEIOS_TURNIP_BUILD\n",
-            "#define ONEIOS_TURNIP_BUILD \"\"\n",
-            "#endif\n",
-            "static std::string buildId() {\n",
-            "    const std::string turnip = ONEIOS_TURNIP_BUILD;\n",
-            "    return std::string(nmb_runtime_build()) + \"-\" + (turnip.empty() ? imageUuid(\"/libvulkan_freedreno.dylib\") : turnip);\n",
-            "}\n"
-        )
-        .into(),
-        "PrimeShaders.h keys buildId() by ONEIOS_TURNIP_BUILD (falling back to libvulkan_freedreno.dylib LC_UUID)",
-    )]
+    vec![
+        (
+            "static std::string buildId() {\n    return std::string(nmb_runtime_build()) + \"-\" + imageUuid(\"/libvulkan_freedreno.dylib\");\n}\n",
+            concat!(
+                "#if __has_include(\"OneiOSTurnipBuild.h\")\n",
+                "#include \"OneiOSTurnipBuild.h\"\n",
+                "#endif\n",
+                "#ifndef ONEIOS_TURNIP_BUILD\n",
+                "#define ONEIOS_TURNIP_BUILD \"\"\n",
+                "#endif\n",
+                "static std::string buildId() {\n",
+                "    const std::string turnip = ONEIOS_TURNIP_BUILD;\n",
+                "    return std::string(nmb_runtime_build()) + \"-\" + (turnip.empty() ? imageUuid(\"/libvulkan_freedreno.dylib\") : turnip);\n",
+                "}\n"
+            )
+            .into(),
+            "PrimeShaders.h keys buildId() by ONEIOS_TURNIP_BUILD (falling back to libvulkan_freedreno.dylib LC_UUID)",
+        ),
+        (
+            "        waited += waitForQuiet();\n        native_prime_compiling = 3;\n        id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&error];\n",
+            concat!(
+                "        // OneiOS: skip Apple-GPU Mach-O binary archives (MH_MAGIC_64 0xfeedfacf, e.g. *_bin.metallib),\n",
+                "        // which carry AGX machine code instead of AIR bitcode and are not MTLB libraries.\n",
+                "        if (FILE *fp = fopen(path.c_str(), \"rb\")) {\n",
+                "            uint32_t magic = 0;\n",
+                "            const bool got = fread(&magic, sizeof magic, 1, fp) == 1;\n",
+                "            fclose(fp);\n",
+                "            if (got && (magic == MH_MAGIC_64 || magic == MH_CIGAM_64)) return path + \" skipped=binary-archive\";\n",
+                "        }\n",
+                "        waited += waitForQuiet();\n",
+                "        native_prime_compiling = 3;\n",
+                "        id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&error];\n"
+            )
+            .into(),
+            "PrimeShaders.h skips MH_MAGIC_64 Apple-GPU binary archives (*_bin.metallib) before opening them as MTLB",
+        ),
+        (
+            "                if (type != MTLFunctionTypeKernel && type != MTLFunctionTypeVertex) continue;\n",
+            concat!(
+                "                if (type != MTLFunctionTypeKernel && type != MTLFunctionTypeVertex) continue;\n",
+                "                // OneiOS: tile shaders need TileAttachments and are unused when supportsTileShaders is false.\n",
+                "                if (type == MTLFunctionTypeKernel && [name hasPrefix:@\"tile_\"]) {++skipped; continue;}\n"
+            )
+            .into(),
+            "PrimeShaders.h skips tile_* kernels that require TileAttachments when tile shaders are unsupported",
+        ),
+    ]
 }
 
 fn first_line(cmd: &[&str], stderr: bool) -> String {
@@ -1223,13 +1339,22 @@ mod tests {
         assert!(text.contains("- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {"));
         assert!(text.contains("sel_registerName(\"iosurfaceTextureAlignmentBytes\")"));
         assert!(text.contains("if(surfaceUseByCommand(surface))"));
-        // PrimeShaders.h buildId() edit applies once cleanly.
+        assert!(text.contains("if(!tQuietProblems)"));
+        assert!(text.contains("nbRegionRows(_descriptor.format,r.size.height)"));
+        assert!(text.contains("nmb_texture_new_swizzle("));
+        assert!(text.contains("nmb_texture_new_on_buffer_swizzle("));
+        assert!(text.contains("nmb_texture_new_on_surface_swizzle("));
+        assert!(text.contains("nmb_heap_new_texture_swizzle("));
+        // PrimeShaders.h edits apply once cleanly.
         let prime_edits = prime_shaders_edits();
-        std::fs::write(dir.join("d/P.h"), prime_edits[0].0).unwrap();
+        let prime_stand_in: String = prime_edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
+        std::fs::write(dir.join("d/P.h"), &prime_stand_in).unwrap();
         edit(&dir, "d/P.h", &prime_edits).unwrap();
         let prime_text = std::fs::read_to_string(dir.join("d/P.h")).unwrap();
         assert!(prime_text.contains("#include \"OneiOSTurnipBuild.h\""));
         assert!(prime_text.contains("ONEIOS_TURNIP_BUILD"));
+        assert!(prime_text.contains("MH_MAGIC_64"));
+        assert!(prime_text.contains("hasPrefix:@\"tile_\""));
         // a frontend that no longer has an anchor is refused, not built without the fix
         std::fs::write(dir.join("d/F.mm"), "nothing").unwrap();
         assert!(edit(&dir, "d/F.mm", &edits).is_err());
