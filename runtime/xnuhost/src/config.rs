@@ -92,8 +92,8 @@ pub const GPU_BLOB_ENTRIES: u32 = ((1 << 20) - 56) / 16;
 /// ram-tasks-awake: with task-trim (task.rs, "The trim"; docs/booter.md 2.6), the tasks counted at ram-task-cost; the
 /// rest of ram-tasks are trimmed (no thread released for task-trim-idle seconds: their host mappings, page tables and
 /// VMAs dropped) and counted at ram-task-idle-cost. An estimate (2026-11-23): no phone log yet counts the tasks that
-/// ran in 30 s; the `tasks: trim:` line counts them from the next session on, and the trim's pressure mode
-/// (TRIM_PRESSURE_MARGIN) takes every task idle 2 s when the host gets near the headroom.
+/// ran in 30 s; the `tasks: trim:` line counts them from the next session on, and the trim's pressure mode takes every
+/// task idle TASK_TRIM_IDLE_PRESSED (10) s when host MemAvailable falls under the headroom.
 pub const RAM_TASKS_AWAKE: u32 = 150;
 /// ram-task-idle-cost: a trimmed task's host memory: its threads' kernel stacks and task structures, its stub region's
 /// maps and tables, its mm. An estimate (2026-11-23) that also keeps room in case part of the 900 MiB no line named on
@@ -101,10 +101,12 @@ pub const RAM_TASKS_AWAKE: u32 = 150;
 pub const RAM_TASK_IDLE_COST: u64 = 1 << 20;
 /// task-trim-idle: seconds without a release before a task's host mappings are dropped (task.rs, "The trim").
 pub const TASK_TRIM_IDLE: u32 = 30;
-/// Under pressure (MemAvailable under ram-session-reserve and this much) the trim takes every task idle
-/// TASK_TRIM_IDLE_PRESSED seconds.
-pub const TRIM_PRESSURE_MARGIN: u64 = 512 << 20;
-pub const TASK_TRIM_IDLE_PRESSED: u32 = 2;
+/// Under pressure (MemAvailable under ram-session-reserve plus this margin) the trim takes every task idle
+/// TASK_TRIM_IDLE_PRESSED seconds. Margin is 0 and pressed idle is 10 s (2026-11-29): on v0.1.49 Galaxy S24 Ultra
+/// with 5632 MiB locked, normal steady-state MemAvailable sits at 1818-2237 MiB, so the old 512 MiB margin
+/// (1536 + 512 = 2048 MiB) engaged pressure mode immediately and the 2 s idle timeout caused a trim/refault storm.
+pub const TRIM_PRESSURE_MARGIN: u64 = 0;
+pub const TASK_TRIM_IDLE_PRESSED: u32 = 10;
 /// The host's pressure line (docs/booter.md 2.2, "The host's pressure"): swap-ins at or over this many bytes a second
 /// over 5 s start an event (the phone, 2026-11-23: 31-42 MB/s at the end, 0.1-2.5 MB/s before).
 pub const PRESSURE_SWAP_IN: u64 = 4 << 20;
@@ -2666,6 +2668,23 @@ impl Pressure {
 
     pub fn active(&self) -> bool {
         self.since.is_some()
+    }
+}
+
+/// Next state of the task-trim pressure mode (docs/booter.md 2.2, "The trim"): turns on when host MemAvailable falls
+/// under `reserve + TRIM_PRESSURE_MARGIN`, and stays on until MemAvailable recovers to at least `PRESSURE_CALM_MARGIN`
+/// (128 MiB) above that threshold so it does not flap at the boundary.
+pub fn trim_pressure_step(was_pressed: bool, available: u64, reserve: u64) -> bool {
+    let near = reserve + TRIM_PRESSURE_MARGIN;
+    available < if was_pressed { near + PRESSURE_CALM_MARGIN } else { near }
+}
+
+/// Log phrasing for the task-trim pressure threshold (`reserve` included when known at runtime).
+pub fn trim_pressure_limit_text(reserve: Option<u64>) -> String {
+    match (TRIM_PRESSURE_MARGIN, reserve) {
+        (0, Some(r)) => format!("under the headroom ({} MiB)", r >> 20),
+        (0, None) => "under the headroom".to_owned(),
+        (m, _) => format!("under the headroom and {} MiB", m >> 20),
     }
 }
 
