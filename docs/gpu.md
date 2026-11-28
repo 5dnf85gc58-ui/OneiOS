@@ -89,6 +89,11 @@ Without `external/virglrenderer` the crate still builds (`drm2kgsl_sys::AVAILABL
   udmabufs of at most 32 MiB from now on`. Every phone (the S24 Ultra's 6.1 too); nothing changes until a refusal.
   Host test (`src/virtio_gpu/tests.rs`, `test_xnuhost` in the C): a stand-in kernel that refuses lists over 16 MiB gets 72 MiB as 16 + 16 + 16 + 16 + 8, the limit
   stays 16 MiB, and another error (EINVAL) is returned as it is with the limit kept.
+  Since 2026-11-29 (ported from `Clysmic590/OneIOS-s25plus` `ac99845f`/`11064837`; host-tested, not yet booted):
+  `gpu3d.rs` keeps a persistent `/dev/udmabuf` `OwnedFd` (`OnceLock<OwnedFd>`) across blobs instead of opening and
+  closing `/dev/udmabuf` per blob and sizes `UdmabufList` to `entries.len().min(max_runs)`; `gpu3d_kgsl.rs` moves a
+  single-chunk blob's `OwnedFd` directly into `resource_dmabuf` / `set_guest_blob_chunks` instead of cloning and closing
+  the original; and `tools/gpuctl.rs` checks `rsp_size <= SHMEM_BYTES - rsp_at` before copying shmem responses.
 - A resource made of several udmabufs: virglrenderer's resource holds one fd (the first chunk's); the whole list is
   kept by `gpu3d_kgsl.rs` under the resource id until the resource is gone, and a second context that attaches the
   resource (`CTX_ATTACH_RESOURCE`: an IOSurface shared between processes, the display's surface) imports every chunk
@@ -531,7 +536,10 @@ once per flush; before, each of the 3120 rows went through a row buffer and sear
 after (a stand-alone copy of both loops; not measured on the phone). Since 2026-11-28 a scanout whose layout is the display's
 (B,G,R,X/A onto B,G,R,X, half floats onto half floats) is copied byte for byte per segment, without the per-segment
 conversion call and the split-pixel carry (YMGPwcca/OneiOS `8be9ec18`; host-tested, not measured on the phone). xnuhost logs the copy every 10 s while frames
-come: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`. The fast lane's thread does the copy, so the render server's
+come: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`, together with `display-damage: mono_ms=M window_ms=W
+blob_full=F blob_partial=P blob_invalid_or_empty=I` reusing the copy's monotonic start/end timestamps (ported 2026-11-29
+from `YMGPwcca/OneiOS` `45e51953`; host-tested in `virtio_gpu::tests::flush_note_reuses_timestamps_and_logs_display_damage`,
+not yet booted). The fast lane's thread does the copy, so the render server's
 next commands wait behind it. The guest's `oneios-display-report` `done=` of a swap (128-211 ms on the phone,
 2026-11-12) runs from the swap's validation to its transfer: the frame's GPU work, then this flush, each behind
 whatever the device thread is doing (blob creations: 0.8 ms each, up to 45 ms in a storm).

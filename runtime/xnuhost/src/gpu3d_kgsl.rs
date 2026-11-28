@@ -510,8 +510,15 @@ impl Kgsl {
         let dup = |c: &Chunk| c.fd.try_clone().map_err(|_| Errno(libc::EMFILE));
         if blob_mem == gpu3d::BLOB_GUEST {
             // The display's surface: known as a dma-buf (its first, when it is chunked), for a context that attaches it.
-            let Some(first) = chunks.first() else { return Err(Errno(libc::ENOMEM)) };
-            d2k::resource_dmabuf(res, dup(first)?, size).map_err(|_| Errno(libc::ENOMEM))?;
+            // Move the single-chunk fd directly instead of cloning + closing the original.
+            let first = if chunks.len() == 1 {
+                chunks.pop().unwrap().fd
+            } else if let Some(first) = chunks.first() {
+                dup(first)?
+            } else {
+                return Err(Errno(libc::ENOMEM));
+            };
+            d2k::resource_dmabuf(res, first, size).map_err(|_| Errno(libc::ENOMEM))?;
             if chunks.len() > 1 {
                 self.chunked().insert(res, chunks);
             }
@@ -520,9 +527,13 @@ impl Kgsl {
         if !d2k::context_exists(id) {
             return Err(Errno(libc::EINVAL));
         }
-        // The pages of a guest-allocated BO are parked in the context for the get_blob that follows. It takes the fds
-        // it is given: copies of them, so that the chunk list above stays whole.
-        if !chunks.is_empty() {
+        // The pages of a guest-allocated BO are parked in the context for the get_blob that follows. The renderer
+        // takes these fds (including on failure); only multi-chunk blobs need cloned copies so `chunks` stays whole
+        // for future cross-context attachments.
+        if chunks.len() == 1 {
+            let c = chunks.pop().unwrap();
+            d2k::set_guest_blob_chunks(id, blob_id, vec![(c.fd, c.size)]).map_err(|_| Errno(libc::EINVAL))?;
+        } else if chunks.len() > 1 {
             let copies: Result<Vec<_>, Errno> = chunks.iter().map(|c| Ok((dup(c)?, c.size))).collect();
             let copies = copies.map_err(|_| Errno(libc::EINVAL))?;
             d2k::set_guest_blob_chunks(id, blob_id, copies).map_err(|_| Errno(libc::EINVAL))?;

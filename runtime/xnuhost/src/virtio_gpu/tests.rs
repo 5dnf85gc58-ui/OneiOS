@@ -1531,3 +1531,41 @@ fn slow_lane_unref_order_and_reset_teardown() {
         "reset teardown must destroy contexts before unreffing blobs: {ev:?}"
     );
 }
+
+#[test]
+fn flush_note_reuses_timestamps_and_logs_display_damage() {
+    let mut note = FlushNote::default();
+    let base = 100_000_000_000u64; // 100 s in ns
+    let ((), lines) = xh_core::log::capture(|| {
+        // Invalid timestamps are ignored without poisoning the window.
+        note.note_damage(0, 1000, 4096, true, true);
+        note.note_damage(base + 5000, base + 1000, 4096, true, true);
+        // One full, one partial, one invalid flush spanning 10 s.
+        note.note_damage(base, base + 200_000, 2 << 20, true, true);
+        note.note_damage(base + 5_000_000_000, base + 5_000_400_000, 1 << 20, true, false);
+        note.note_damage(base + 9_999_400_000, base + 10_000_000_000, 0, false, false);
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|(_, l)| l == "display: 10 s: flushes 3, copy mean 400 us max 600 us (3 MiB)"),
+        "expected display flush line: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(_, l)| {
+            l == "display-damage: mono_ms=110000 window_ms=10000 blob_full=1 blob_partial=1 blob_invalid_or_empty=1"
+        }),
+        "expected display-damage telemetry line: {lines:?}"
+    );
+    // Counters reset cleanly for the next 10 s window.
+    let ((), next_lines) = xh_core::log::capture(|| {
+        note.note_damage(base + 15_000_000_000, base + 15_000_100_000, 1 << 20, true, false);
+        note.note_damage(base + 19_999_900_000, base + 20_000_000_000, 1 << 20, true, false);
+    });
+    assert!(
+        next_lines.iter().any(|(_, l)| {
+            l == "display-damage: mono_ms=120000 window_ms=10000 blob_full=0 blob_partial=2 blob_invalid_or_empty=0"
+        }),
+        "expected reset display-damage counts: {next_lines:?}"
+    );
+}

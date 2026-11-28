@@ -43,6 +43,10 @@ pub trait EventSink {
     fn backlog(&self) -> u32 {
         0
     }
+    /// Motion reports coalesced in the sink's backlog since the boot.
+    fn merged(&self) -> u64 {
+        0
+    }
 }
 
 impl<T: EventSink + ?Sized> EventSink for &T {
@@ -52,6 +56,9 @@ impl<T: EventSink + ?Sized> EventSink for &T {
     fn backlog(&self) -> u32 {
         (**self).backlog()
     }
+    fn merged(&self) -> u64 {
+        (**self).merged()
+    }
 }
 
 impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
@@ -60,6 +67,9 @@ impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
     }
     fn backlog(&self) -> u32 {
         (**self).backlog()
+    }
+    fn merged(&self) -> u64 {
+        (**self).merged()
     }
 }
 
@@ -102,10 +112,11 @@ impl Default for State {
 /// What one gesture (first finger down to last finger up) looked like: logged when it ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    /// touch frames; contacts begun; frames the guest had no buffers for
+    /// touch frames; contacts begun; frames the guest had no buffers for; motion reports merged in the backlog
     pub frames: u32,
     pub began: u32,
     pub held: u32,
+    pub merged: u32,
     /// the guest showed no frame for 100 ms before the touch-down
     pub still: bool,
     pub first_scan_ns: i64,
@@ -136,6 +147,7 @@ pub struct Source<S> {
     pub drops: u32,
     /// the tracking id the guest was last sent per slot
     pub sent_id: [i32; SLOTS],
+    merged_at: u64,
     pub timing: Timing,
 }
 
@@ -250,6 +262,7 @@ impl<S: EventSink> Source<S> {
             frame_began: 0,
             drops: 0,
             sent_id: [-1; SLOTS],
+            merged_at: 0,
             timing: Timing::default(),
         }
     }
@@ -301,7 +314,7 @@ impl<S: EventSink> Source<S> {
         let span = t.last_scan_ns - t.first_scan_ns;
         logi!(
             "input: touch: {} frame{} in {} ms, {} contact{}, a frame every {}..{} ms; read {}/{}/{} us after the scan \
-             (min/avg/max){}{}",
+             (min/avg/max){}; merged {}{}",
             t.frames,
             plural(t.frames),
             span / 1_000_000,
@@ -313,6 +326,7 @@ impl<S: EventSink> Source<S> {
             t.read_sum_ns / t.frames as i64 / 1000,
             t.read_max_ns / 1000,
             held,
+            t.merged,
             shown
         );
         self.timing = Timing::default();
@@ -326,6 +340,11 @@ impl<S: EventSink> Source<S> {
         }
         crate::frame_path::touch(scan_ns.max(0) as u64 / 1000); // the frame line's touch -> next flush
         let read = if now_ns > scan_ns { now_ns - scan_ns } else { 0 };
+        let merged_now = self.sink.merged();
+        if self.timing.frames == 0 {
+            self.merged_at = merged_now;
+        }
+        let merged_delta = merged_now.saturating_sub(self.merged_at) as u32;
         let t = &mut self.timing;
         if t.frames == 0 {
             t.first_scan_ns = scan_ns;
@@ -350,6 +369,7 @@ impl<S: EventSink> Source<S> {
         t.read_sum_ns += read;
         t.read_min_ns = t.read_min_ns.min(read);
         t.read_max_ns = t.read_max_ns.max(read);
+        t.merged = merged_delta;
         if self.sink.backlog() != 0 {
             self.timing.held += 1;
         }
@@ -444,6 +464,10 @@ impl<S: EventSink> Source<S> {
                     _ => {}
                 },
                 EV_KEY => {
+                    // Drop Linux power-key autorepeat (value == 2) rather than forwarding synthetic repeats to iOS.
+                    if v.code == KEY_POWER && v.value == 2 {
+                        continue;
+                    }
                     // The side keys, and the two the guest also takes from a host that has them (OneiOSSideKeys.inc):
                     // Home, the ringer.
                     let side = matches!(v.code, KEY_VOLUMEDOWN | KEY_VOLUMEUP | KEY_POWER | KEY_MUTE | KEY_HOMEPAGE);

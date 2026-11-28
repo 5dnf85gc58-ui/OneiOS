@@ -1255,8 +1255,7 @@ The kernel's side of the same trips (which system calls, the fills, the TLB lock
 stays, 684,514 system calls, 330,746 faults, 331,008 user maps and 414,758 user unmaps (each an mmap or munmap of one
 page in the task's process), and the host at 482 % of 800 with 212 % in Linux's own code. What changed in xnuhost:
 
-- **The deferred queue joins entries** (`queue_join` of `runtime/abi/src/stub.rs`, `stub_abi.h`'s `xs_queue_join` in the C; unit-tested there, `queue_joins`): a map of the
-  next page of the same file range with the same protection extends the last map; adjacent or overlapping unmaps become
+- **The deferred queue joins entries** (`queue_join` of `runtime/abi/src/stub.rs`, `stub_abi.h`'s `xs_queue_join` in the C; unit-tested there, `queue_joins` and `queue_join_contained_map_exhaustive`): adjacent VA/file maps with the same protection extend the last map in either direction (ascending or descending, overflow-checked; descending and contained-subset dedup ported 2026-11-29 from `YMGPwcca/OneiOS` `72a54f6b`/`45e51953`, host-tested, not yet booted); a contained subset map with identical protection and backing offset is dropped without changing the larger pending map; adjacent or overlapping unmaps become
   one; an unmap followed by a map of the same range is the map alone (`MAP_FIXED` replaces the old page in one step: the
   pattern of a fault that changes an entry, the flush then the refill); a map followed by an unmap of the same range is
   the unmap alone; the same range mapped twice keeps the later map. Only the last entry is looked at (one compare per
@@ -1288,7 +1287,11 @@ page in the task's process), and the host at 482 % of 800 with 212 % in Linux's 
   thread's floor at each release, 0 at the guest's idle, the guest's request at its `SET_PERF`.
 - **The same timer deadline again is not a host call** (`cpu.rs` `timer_set`): a future deadline equal to the
   armed one leaves the host timer as it is (`perf: ... timer_set N (M to the host timer)`: N - M saved; the PC's baseline
-  boot made 4.8 million timer sets in 2,400 s, every one a `timer_settime`).
+  boot made 4.8 million timer sets in 2,400 s, every one a `timer_settime`). Since 2026-11-29 `ticks_to_ns` (`cpu.rs`,
+  ported from `YMGPwcca/OneiOS` `45e51953`) also uses an exact `ticks * 625 / 12` fast path at 19.2 MHz (bit-identical
+  to the fallback; host-tested in `cpu::tests::ticks`), and `Virtio::raise` (`runtime/core/src/virtio.rs`, ported from
+  `Clysmic590/OneIOS-s25plus` `6103eb5a`) asserts the SPI line only when `isr` transitions `0 -> non-zero` (host-tested
+  in `virtio::tests::raise_calls_set_spi_only_on_isr_zero_to_nonzero`).
 - **Each vCPU is described as the core it runs on** (`runtime/bridges/cpu`, section 2.6b).
 - **The `perf: cpuN:` line ends with `last on host CPU N`** (`/proc/self/task/TID/stat`, a named file per vCPU).
 
@@ -1909,12 +1912,25 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
     the device's state is read again (`EVIOCGMTSLOTS`, `EVIOCGKEY`, the current slot), and the difference from what the
     guest was sent goes to it: first a frame of the lifts, then a frame with the contacts that are down. Before this a
     lift lost in the drop left a finger down in iOS. Log line: `input: touch: events dropped by the kernel ...`.
+  - **Backlog motion coalescing and swipe-start preservation** (`src/virtio_input.rs`, ported 2026-11-29 from
+    `Clysmic590/OneIOS-s25plus` `b927befa`/`58d61195`; host-tested in `test_input_coalescing`, not yet booted): when the
+    guest falls behind and >1 complete report is queued, two consecutive complete multitouch motion reports coalesce
+    (keeping the newer) only when both have identical event codes in the same order, identical `ABS_MT_SLOT` values, and
+    exclusively motion fields (`ABS_MT_POSITION_X/Y`, `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR`, `MSC_TIMESTAMP`). Key
+    events (`BTN_TOUCH`, side keys), contact down/lift lifecycles, partially drained reports, S Pen / motion-sensor
+    reports, and the first motion report after touch-down (`first_motion_end`, so edge-swipe start is never lost) stay
+    strict FIFO.
+  - **Power-key autorepeat dropped** (`src/input.rs`, ported 2026-11-29 from `Clysmic590/OneIOS-s25plus` `e5b1ccdc`;
+    host-tested in `power_key_autorepeat_dropped`, not yet booted): Linux `KEY_POWER` autorepeat events (`value == 2`)
+    are dropped rather than forwarded to iOS; press (`1`) and release (`0`) pass unchanged.
   - **Timing log**, one line when the last finger lifts: `input: touch: N frames in T ms, C contacts, a frame every
     a..b ms; read x/y/z us after the scan (min/avg/max)`, then `; K frames waited for the guest's buffers` when the guest
-    had posted no buffers at a frame's end, and, for a touch-down after 100 ms without a guest frame, `; the guest's next
-    frame F ms after the touch-down` (the end is `input::frame_shown`, called by `display::flush`).
-  - The filter (`feed`, `src/input.rs`) is portable and has its own host test (`test_input_filter` in the C, `filter` in `src/input/tests.rs`): the events that pass, the
-    scan time, the resync of slots and keys after `SYN_DROPPED`, the still-screen timing.
+    had posted no buffers at a frame's end, `; merged M` for queued motion reports coalesced during the gesture, and,
+    for a touch-down after 100 ms without a guest frame, `; the guest's next frame F ms after the touch-down` (the end is
+    `input::frame_shown`, called by `display::flush`).
+  - The filter (`feed`, `src/input.rs`) is portable and has its own host tests (`filter`, `power_key_autorepeat_dropped`,
+    `touch_log_reports_merged_counter` in `src/input/tests.rs`): the events that pass, power-key autorepeat filtering,
+    scan time, the resync of slots and keys after `SYN_DROPPED`, the still-screen timing, and the `merged` counter.
 - **The touch IC's power state** is the brightness bridge's (`runtime/bridges/brightness/README.md`, "The touch IC
   follows the display"): Samsung's IC is off while the panel is blank and One UI's input HAL, which wakes it, is
   not there in a session. The bridge writes `/sys/class/sec/tsp*/enabled` (`sec_touchscreen` only): `2,0`, `2,1`
@@ -2395,7 +2411,7 @@ before this change.
 | iOS processes as Linux processes | `tasks: pid N (tid T): trap kind ...` (the first 64 fatal traps) | per event | partial: no counts, nothing for a task process that died by itself | `tasks: 60 s: +N made, +N ended by the kernel, +N died on their own, +N fatal traps, +N refused; live N (most N)` (60 s, when moved); `tasks: pid N died on its own (wait status 0x..: signal N), not asked by the kernel` (per event, the first 32) |
 | backboardd, SpringBoard | the first guest line that names them | - | indirect | indirect ("first seen") |
 | the first frame, ready | `display: the guest's first frame of its own: ...`, `guest ready: ...` | once | present, **wrong with direct frames** (below) | fixed |
-| display | `display: 10 s: N frames copied by the helper ... N not answered within 100 ms` | 10 s | present | present |
+| display | `display: 10 s: N frames copied by the helper ... N not answered within 100 ms`; host copy: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)` and `display-damage: mono_ms=M window_ms=W blob_full=F blob_partial=P blob_invalid_or_empty=I` | 10 s | present | present (+ `display-damage:`) |
 | one frame end to end (2026-11-24) | `frame: 10 s: N guest frames ...; ms p50/p95/max: interval ...; flush -> the next frame's first GPU submission ...; first submission -> flush ..., of it GPU ... and retired -> the guest's flush ...; the helper's answer ...; touch -> next flush ...` (`src/frame_path.rs`, docs/gpu.md 2.5a) | 10 s while the guest draws | **missing** | present |
 | GPU | `gpu: 10 s ...`, guest `oneios-gpu-report: 10 s` and the other `oneios-gpu-*` lines | 10 s | present; drm2kgsl's facts were `xnuhost E` lines (below) | `xnuhost I` |
 | CPU, the trap path | `perf:`, `cpuN:`, guest `oneios-cpu: 10 s`, `oneios-top:` | periodic | present | present |
@@ -2403,7 +2419,7 @@ before this change.
 | disks, the Data store | `disk N: PATH, SIZE, role ROLE` (once), `disk NAME: 30 s: ...`, `disk N: 61 s: ...`, `disk NAME: a flush took N ms` | once; 30/60 s; per event | present | present |
 | the Data store's file system in iOS | Apple's own `nx_mount`, `apfs_*` console lines; `oneios-tool ioslog health` afterwards | per event | indirect | indirect |
 | virtio queues (stuck or full) | none | - | **missing** | `virtio: 60 s: gpu#0 q0 +N q1 +N, input#0 q0 +N, blk#3 q0 +N (in flight N)` (60 s, when moved: chains returned in the span); `virtio NAME: queue Q: N chain(s) in flight and none returned in 60 s (...)`, `virtio NAME: queue Q: N chain(s) posted by the guest and not taken in 60 s`, `virtio NAME: queue Q returns chains again (after N s)` (once per episode); `virtio NAME: the guest's driver is up (features 0x.., N queue(s) ready)`, `... set FAILED`, `... reset by the guest's driver (it was up)` (per event) |
-| input: the host's evdev | `input: /dev/input/eventN "NAME" ...` (once), `input: touch: N frames ... the guest's next frame N ms after the touch-down` (per gesture), `input: NAME: events dropped by the kernel` | per gesture | present, **wrong with direct frames** (below) | fixed |
+| input: the host's evdev | `input: /dev/input/eventN "NAME" ...` (once), `input: touch: N frames ...; merged M ... the guest's next frame N ms after the touch-down` (per gesture), `input: NAME: events dropped by the kernel` | per gesture | present, **wrong with direct frames** (below) | fixed (+ `merged`) |
 | input: the side keys | none | - | **missing** | `input: power key down: to the guest (N event(s) waiting for its buffers)` (each press and release, no autorepeat) |
 | input: the virtio-input backlog | none: the oldest event was dropped without a word | - | **missing** | `input: NAME: the guest posted no event buffers for 1024 events: the oldest are dropped until it does`, `input: NAME: the guest takes events again (N lost since the boot)` (once per episode) |
 | input: the guest's HID to backboardd | guest `oneios-hid: touch screen: N virtio-input events, N frames, ... N HID reports`, `... queued for the service's client(s), N dropped`, `oneios-hid: buttons: N user client(s) ... (pid 53, backboardd)` | periodic, per event | present | present |

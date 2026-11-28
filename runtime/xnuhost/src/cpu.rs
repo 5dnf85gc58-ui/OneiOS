@@ -479,9 +479,18 @@ pub fn timer_due(index: usize) -> bool {
     }
 }
 
-/// Counter ticks to nanoseconds without overflow for any realistic count.
+/// Exact `floor(ticks * 1e9 / hz)` without overflow for any realistic count.
+/// Fast paths avoid general 64-bit division by `hz` at 19.2 MHz (`ticks * 625 / 12`, bit-identical
+/// since `1e9 / 19.2e6 == 625 / 12`) and for counts within `u64::MAX / 1e9`.
+#[inline]
 pub fn ticks_to_ns(ticks: u64, hz: u64) -> u64 {
-    ticks / hz * 1_000_000_000 + ticks % hz * 1_000_000_000 / hz
+    if hz == 19_200_000 && ticks <= u64::MAX / 625 {
+        return ticks * 625 / 12;
+    }
+    if ticks <= u64::MAX / 1_000_000_000 {
+        return ticks * 1_000_000_000 / hz;
+    }
+    (ticks / hz).wrapping_mul(1_000_000_000).wrapping_add((ticks % hz).wrapping_mul(1_000_000_000) / hz)
 }
 
 pub use machine::*;
@@ -777,7 +786,7 @@ mod machine {
                 } else if (deadline - now) / hz == 0 {
                     step = libc::timespec {
                         tv_sec: 0,
-                        tv_nsec: ((deadline - now) * 1_000_000_000 / hz) as libc::c_long + 1000,
+                        tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000,
                     };
                 }
             }
@@ -1559,10 +1568,51 @@ pub(crate) mod tests {
 
     #[test]
     fn ticks() {
+        let reference = |ticks: u64, hz: u64| {
+            (ticks / hz).wrapping_mul(1_000_000_000).wrapping_add((ticks % hz).wrapping_mul(1_000_000_000) / hz)
+        };
         assert_eq!(super::ticks_to_ns(24_000_000, 24_000_000), 1_000_000_000);
-        // ten years of a 24 MHz counter
-        let ticks = 24_000_000u64 * 86_400 * 3650;
-        assert_eq!(super::ticks_to_ns(ticks + 12, 24_000_000), ticks / 24 * 1000 + 500);
+        assert_eq!(super::ticks_to_ns(19_200_000, 19_200_000), 1_000_000_000);
+        // ten years of 19.2 MHz and 24 MHz counters
+        let ticks24 = 24_000_000u64 * 86_400 * 3650;
+        assert_eq!(super::ticks_to_ns(ticks24 + 12, 24_000_000), ticks24 / 24 * 1000 + 500);
+        let ticks19 = 19_200_000u64 * 86_400 * 3650;
+        assert_eq!(
+            super::ticks_to_ns(ticks19 + 12, 19_200_000),
+            ((u128::from(ticks19 + 12) * 1_000_000_000) / 19_200_000) as u64
+        );
+        // Bit-identical across common frequencies, randomized inputs, and fast-path boundaries.
+        let mut rng = 0x13a4_2fcd_f1124u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let edges = [
+            0,
+            1,
+            11,
+            12,
+            13,
+            u64::MAX / 625,
+            u64::MAX / 625 + 1,
+            u64::MAX / 1_000_000_000,
+            u64::MAX / 1_000_000_000 + 1,
+            u64::MAX,
+        ];
+        for hz in [19_200_000u64, 24_000_000, 1_000_000_000, 32_768] {
+            for n in 0..25_000u32 {
+                let mut t = next();
+                if n & 1 != 0 {
+                    t %= 20_000_000_000;
+                }
+                assert_eq!(super::ticks_to_ns(t, hz), reference(t, hz), "ticks={t} hz={hz}");
+            }
+            for &t in &edges {
+                assert_eq!(super::ticks_to_ns(t, hz), reference(t, hz), "edge ticks={t} hz={hz}");
+            }
+        }
     }
 
     /// test_xnuhost.c's test_cpu_window: the oneios-cpu window's arithmetic (host-overhead 2026-11-15) is the kernel's
