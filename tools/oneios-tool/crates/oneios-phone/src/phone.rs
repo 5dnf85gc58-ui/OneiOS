@@ -310,14 +310,18 @@ pub fn image_script(dir: &str) -> Result<String> {
     let mut script = format!("set -e; cd {STAGE}\n");
     for p in local_files(dir)? {
         plain(&p, "the file name")?;
-        if SIDECARS.contains(&p.as_str()) {
-            // a sidecar may be new: it is made, and its lines are added to the lists when they have none
-            script += &format!("f=image/{p}\n");
+        if SIDECARS.contains(&p.as_str()) || is_session_config(&p) {
+            // a sidecar or session config may be new: make its folder, and add its lines to the lists when missing
+            script += &format!("f=image/{p}\nmkdir -p \"$(dirname \"$f\")\"\n");
             script += &format!("cp {TMP}/{p} \"$f.part\" && chown root:root \"$f.part\" && chmod 0644 \"$f.part\" && mv -f \"$f.part\" \"$f\"\n");
             script += "s=$(sha256sum \"$f\" | cut -d' ' -f1); i=$(stat -c '%d:%i:%s:%Y' \"$f\")\n";
             script += &format!("awk -v p='{p}' -v s=\"$s\" '$2 == p {{ print s \"  \" p; d = 1; next }} {{ print }} END {{ if (!d) print s \"  \" p }}' image.sha256 > image.sha256.new && mv -f image.sha256.new image.sha256\n");
             script += &format!("awk -v p='{p}' -v i=\"$i\" '$2 == p {{ print i \" \" p; d = 1; next }} {{ print }} END {{ if (!d) print i \" \" p }}' image.ids > image.ids.new && mv -f image.ids.new image.ids\n");
-            script += "echo \"staged $s  $f (a sidecar of the kernel collection)\"\n";
+            if SIDECARS.contains(&p.as_str()) {
+                script += "echo \"staged $s  $f (a sidecar of the kernel collection)\"\n";
+            } else {
+                script += "echo \"staged $s  $f\"\n";
+            }
             continue;
         }
         script += &format!("f=image/{p}; [ -f \"$f\" ] || {{ echo \"not staged: $f\"; exit 1; }}\n");
@@ -331,7 +335,7 @@ pub fn image_script(dir: &str) -> Result<String> {
     Ok(script)
 }
 
-pub const SUMS_SCRIPT: &str = "cd /data/local/tmp/oneios && sha256sum image/kernel.kc image/kernel.kc.hashes image/manifest.json image/overlay/userland/xnuhost.conf && grep ' data.seed$' image.sha256 && cat runtime.conf && cat runtime.sha256\n";
+pub const SUMS_SCRIPT: &str = "cd /data/local/tmp/oneios && sha256sum image/kernel.kc image/kernel.kc.hashes image/manifest.json && { [ ! -f image/overlay/userland/xnuhost.conf ] || sha256sum image/overlay/userland/xnuhost.conf; } && { [ ! -f config/xnuhost.conf ] || sha256sum config/xnuhost.conf; } && grep ' data.seed$' image.sha256 && cat runtime.conf && cat runtime.sha256\n";
 
 pub fn stage(adb: &Adb, kind: &str, dir: &str) -> Result<()> {
     let dir = dir.trim_end_matches('/');
@@ -404,14 +408,27 @@ pub fn manifest_entries(manifest: &json::Value) -> Result<Vec<(String, String, u
         .collect()
 }
 
+/// Mutable session config paths inside `image/` that are never verified against `manifest.json` (both new manifests
+/// that omit them and legacy manifests that still list `overlay/userland/xnuhost.conf`).
+pub fn is_session_config(rel: &str) -> bool {
+    matches!(rel, "xnuhost.conf" | "overlay/userland/xnuhost.conf")
+}
+
+/// The separate user/session config file in the phone's stage, outside `image/` and `manifest.json`
+/// (`/data/local/tmp/oneios/config/xnuhost.conf`, visible to xnuhost as `/data/config/xnuhost.conf`).
+pub const USER_CONF: &str = "config/xnuhost.conf";
+/// Maximum size of a user `xnuhost.conf` written by `phone conf` (same 64 KiB cap as `oneios_root.sh`).
+pub const USER_CONF_MAX: usize = 65536;
+
 /// Where manifest.json and the staged files (image.sha256) disagree, one line each; `skip`: paths not to look at.
 /// xnuhost refuses a set whose files are not the ones its manifest lists ("trust caches of /data/image: a file of
 /// the image set is not the one manifest.json lists", phone 2026-11-12 23:04: a manifest of another set was staged,
-/// and the session ended 2 s after One UI was stopped).
+/// and the session ended 2 s after One UI was stopped). Session config files (`xnuhost.conf`) are always skipped so
+/// editing them never blocks a boot even on legacy manifests that still list `overlay/userland/xnuhost.conf`.
 pub fn manifest_problems(manifest: &json::Value, sums: &BTreeMap<String, String>, skip: &[String]) -> Result<Vec<String>> {
     let mut problems = Vec::new();
     for (path, sha, _) in manifest_entries(manifest)? {
-        if skip.contains(&path) {
+        if skip.contains(&path) || is_session_config(&path) {
             continue;
         }
         match sums.get(&path) {
@@ -435,7 +452,7 @@ pub fn image_check(adb: &Adb) -> Result<usize> {
             problems.join("\n  ")
         );
     }
-    Ok(manifest_entries(&manifest)?.len())
+    Ok(manifest_entries(&manifest)?.into_iter().filter(|(p, _, _)| !is_session_config(p)).count())
 }
 
 /// The phone's manifest.json with the entries of DIR's files (at their paths in the set) set to those files'
@@ -447,7 +464,7 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
         bail!("{dir} has no file of the image set (kernel.kc, kernel.kc.hashes, ... at their paths)");
     }
     let listed: Vec<String> = manifest_entries(&manifest)?.into_iter().map(|e| e.0).collect();
-    if let Some(p) = local.iter().find(|p| !listed.contains(p) && !SIDECARS.contains(&p.as_str())) {
+    if let Some(p) = local.iter().find(|p| !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p)) {
         bail!("{p} is not a file of the phone's image set (its manifest.json does not list it)");
     }
     let problems = manifest_problems(&manifest, &sums, &local)?;
@@ -458,7 +475,7 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
     if let Some(json::Value::List(files)) = manifest.get_mut("files") {
         for f in files.iter_mut() {
             let Some(path) = f.get("path").and_then(|p| p.as_str()).map(str::to_string) else { continue };
-            if !local.contains(&path) {
+            if !local.contains(&path) || is_session_config(&path) {
                 continue;
             }
             let bytes = fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
@@ -598,6 +615,134 @@ pub fn addon_remove(adb: &Adb) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- separate user config (STAGE/config/xnuhost.conf)
+
+/// The root script that installs `TMP/xnuhost.conf` as `STAGE/config/xnuhost.conf` without touching `image/`,
+/// `manifest.json`, `image.sha256`, or `image.ids`.
+pub fn user_conf_install_script() -> String {
+    format!(
+        "set -e; cd {STAGE}\n\
+         mkdir -p config && chown root:root config && chmod 0700 config\n\
+         cp {TMP}/xnuhost.conf {USER_CONF}.part && chown root:root {USER_CONF}.part && chmod 0644 {USER_CONF}.part\n\
+         mv -f {USER_CONF}.part {USER_CONF}\n\
+         s=$(sha256sum {USER_CONF} | cut -d' ' -f1)\n\
+         sync; rm -rf {TMP}\n\
+         echo \"staged $s  {USER_CONF}\"\n"
+    )
+}
+
+/// Validates user `xnuhost.conf` text against the built-in switch catalog. Returns warnings; fails on errors unless
+/// `force` is true (or if the text exceeds `USER_CONF_MAX`).
+pub fn validate_user_conf(text: &str, force: bool) -> Result<Vec<String>> {
+    if text.len() > USER_CONF_MAX {
+        bail!("xnuhost.conf is {} bytes (limit: {USER_CONF_MAX} bytes)", text.len());
+    }
+    let cat = oneios_conf::catalog::Catalog::builtin();
+    let parsed = oneios_conf::conf::parse(&cat, text);
+    let warnings: Vec<String> = parsed.warnings.iter().map(|w| format!("line {}: {}", w.line, w.message)).collect();
+    if !parsed.errors.is_empty() && !force {
+        let errs: Vec<String> = parsed.errors.iter().map(|e| format!("  line {}: {}", e.line, e.message)).collect();
+        bail!("xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}", parsed.errors.len(), errs.join("\n"));
+    }
+    Ok(warnings)
+}
+
+fn push_user_conf_text(adb: &Adb, text: &str) -> Result<()> {
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let part = std::env::temp_dir().join(format!("oneios-phone-conf-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&part);
+    fs::create_dir_all(&part)?;
+    fs::write(part.join("xnuhost.conf"), text.as_bytes())?;
+    let r = adb.shell(&format!("rm -rf {TMP}"))?;
+    if !r.ok() {
+        let _ = fs::remove_dir_all(&part);
+        bail!("cannot clear {TMP} on the phone: {}", last_lines(&r.err, 2));
+    }
+    let pushed = adb.push(&part.display().to_string(), TMP);
+    let _ = fs::remove_dir_all(&part);
+    pushed?;
+    let r = adb.root(&user_conf_install_script())?;
+    print!("{}", r.out);
+    eprint!("{}", r.err);
+    if !r.ok() {
+        bail!("staging {USER_CONF} stopped on the phone with status {}", r.status);
+    }
+    Ok(())
+}
+
+fn read_user_conf_text(adb: &Adb) -> Result<Option<String>> {
+    let r = adb.root(&format!("if [ -f {STAGE}/{USER_CONF} ]; then cat {STAGE}/{USER_CONF}; else exit 42; fi\n"))?;
+    if r.ok() {
+        Ok(Some(r.out))
+    } else if r.status == 42 {
+        Ok(None)
+    } else {
+        bail!("reading {USER_CONF}: {}", last_lines(&r.err, 2));
+    }
+}
+
+/// `phone conf show`: prints `STAGE/config/xnuhost.conf` (read-only, works beside an open session) and notes any
+/// legacy image-bundled `xnuhost.conf` files that act as lower-precedence defaults.
+pub fn conf_show(adb: &Adb) -> Result<()> {
+    adb.need_root()?;
+    match read_user_conf_text(adb)? {
+        Some(text) => {
+            println!("# {STAGE}/{USER_CONF}");
+            print!("{text}");
+            if !text.is_empty() && !text.ends_with('\n') {
+                println!();
+            }
+        }
+        None => println!("# {STAGE}/{USER_CONF} (not set; using image/host defaults)"),
+    }
+    let legacy = adb.root(&format!(
+        "for f in image/xnuhost.conf image/overlay/userland/xnuhost.conf; do [ -f {STAGE}/$f ] && echo \"$f\"; done\n"
+    ))?;
+    let present: Vec<&str> = legacy.out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if !present.is_empty() {
+        eprintln!("image defaults present (lower precedence than {USER_CONF}): {}", present.join(", "));
+    }
+    Ok(())
+}
+
+/// `phone conf push FILE [--force]`: validates and stages `FILE` to `STAGE/config/xnuhost.conf` without touching
+/// `manifest.json` or `image/`.
+pub fn conf_push(adb: &Adb, file: &str, force: bool) -> Result<()> {
+    let text = fs::read_to_string(file).with_context(|| file.to_string())?;
+    for w in validate_user_conf(&text, force)? {
+        eprintln!("warning: {w}");
+    }
+    push_user_conf_text(adb, &text)
+}
+
+/// `phone conf set NAME=VALUE...` / `phone conf unset NAME...`: updates `STAGE/config/xnuhost.conf` in place without
+/// touching `manifest.json` or `image/`.
+pub fn conf_edit(adb: &Adb, changes: &[oneios_conf::conf::Change]) -> Result<()> {
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let current = read_user_conf_text(adb)?.unwrap_or_default();
+    let cat = oneios_conf::catalog::Catalog::builtin();
+    let next = oneios_conf::conf::edit(&cat, &current, changes).map_err(|e| anyhow!("{e}"))?;
+    if next == current && !current.is_empty() {
+        println!("{USER_CONF}: unchanged");
+        return Ok(());
+    }
+    push_user_conf_text(adb, &next)
+}
+
+/// `phone conf clear`: removes `STAGE/config/xnuhost.conf` so defaults apply on the next boot.
+pub fn conf_clear(adb: &Adb) -> Result<()> {
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let script = format!(
+        "set -e; cd {STAGE}\n\
+         if [ -f {USER_CONF} ]; then rm -f {USER_CONF}; sync; echo \"removed {USER_CONF}\"; else echo \"no {USER_CONF}\"; fi\n"
+    );
+    print!("{}", adb.root_ok(&script, "clearing config/xnuhost.conf")?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------- sparse-write (pull-data: pull.rs)
 
 fn progress_line(start: Instant, last: &mut Instant, size: u64, data: u64, total: Option<u64>) {
@@ -655,5 +800,55 @@ mod addon_tests {
         assert!(s.contains("END { if (!d) print s \"  \" p }"));
         assert!(s.contains("f=image/overlay/userland/owner-trust.json; [ -f \"$f\" ] || { echo \"not staged: $f\"; exit 1; }"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_problems_ignores_session_config_on_legacy_manifests() {
+        use super::{is_session_config, manifest_problems, user_conf_install_script, validate_user_conf};
+        use oneios_common::json;
+        use std::collections::BTreeMap;
+
+        assert!(is_session_config("xnuhost.conf"));
+        assert!(is_session_config("overlay/userland/xnuhost.conf"));
+        assert!(!is_session_config("overlay/userland/owner-trust.json"));
+
+        let kc_sha = "a".repeat(64);
+        let old_conf_sha = "b".repeat(64);
+        let new_conf_sha = "c".repeat(64);
+        let legacy = json::parse(&format!(
+            "{{\"format\":1,\"files\":[\
+              {{\"path\":\"kernel.kc\",\"size\":10,\"sha256\":\"{kc_sha}\"}},\
+              {{\"path\":\"overlay/userland/xnuhost.conf\",\"size\":8,\"sha256\":\"{old_conf_sha}\"}}\
+            ]}}"
+        ))
+        .unwrap();
+
+        // Editing overlay/userland/xnuhost.conf produces no manifest problem on a legacy manifest.
+        let mut sums = BTreeMap::new();
+        sums.insert("kernel.kc".to_string(), kc_sha.clone());
+        sums.insert("overlay/userland/xnuhost.conf".to_string(), new_conf_sha);
+        assert!(manifest_problems(&legacy, &sums, &[]).unwrap().is_empty());
+
+        // Removing overlay/userland/xnuhost.conf also produces no manifest problem.
+        sums.remove("overlay/userland/xnuhost.conf");
+        assert!(manifest_problems(&legacy, &sums, &[]).unwrap().is_empty());
+
+        // Non-config tampering (kernel.kc) is still caught.
+        sums.insert("kernel.kc".to_string(), "d".repeat(64));
+        let probs = manifest_problems(&legacy, &sums, &[]).unwrap();
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0].starts_with("kernel.kc:"), "{}", probs[0]);
+
+        // Separate user config install script writes to STAGE/config/xnuhost.conf without touching manifest.json or image/.
+        let script = user_conf_install_script();
+        assert!(script.contains("config/xnuhost.conf"));
+        assert!(!script.contains("manifest.json"));
+        assert!(!script.contains("image.sha256"));
+        assert!(!script.contains("image/"));
+
+        // Validation accepts valid config, refuses bad values unless --force.
+        assert!(validate_user_conf("pen=auto\nencoder=auto\n", false).is_ok());
+        assert!(validate_user_conf("gpu-down=top\n", false).is_err());
+        assert!(validate_user_conf("gpu-down=top\n", true).is_ok());
     }
 }

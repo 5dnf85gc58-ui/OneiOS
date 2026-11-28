@@ -179,6 +179,12 @@ pub enum Command {
         #[arg(long)]
         stage: bool,
     },
+    /// Read or edit the separate mutable session config on the phone (STAGE/config/xnuhost.conf), outside `image/`
+    /// and `manifest.json`: never touches image verification or requires `phone manifest --stage`
+    Conf {
+        #[command(subcommand)]
+        command: ConfCommand,
+    },
     /// Stage a boot addon (`ios addon`'s: the Metal plug-in, the capture plug-in) as image/kernel.kc.gpuaddon with the
     /// phone's owner-trust.json plus its CDHashes and a manifest for both: the kernel writes it into the Data store at the
     /// next boot (hosted 0031, 0090), no new seed. --remove: no addon at the next boot
@@ -243,6 +249,32 @@ pub enum Command {
         #[arg(long)]
         expect_size: Option<u64>,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub enum ConfCommand {
+    /// Print STAGE/config/xnuhost.conf (read-only; works beside an open session)
+    Show,
+    /// Validate and stage a local xnuhost.conf file to STAGE/config/xnuhost.conf
+    Push {
+        /// Local xnuhost.conf file
+        file: String,
+        /// Push even if the switch catalog reports errors
+        #[arg(long)]
+        force: bool,
+    },
+    /// Set one or more NAME=VALUE settings in STAGE/config/xnuhost.conf
+    Set {
+        #[arg(required = true, value_name = "NAME=VALUE")]
+        pairs: Vec<String>,
+    },
+    /// Remove one or more settings from STAGE/config/xnuhost.conf
+    Unset {
+        #[arg(required = true, value_name = "NAME")]
+        names: Vec<String>,
+    },
+    /// Remove STAGE/config/xnuhost.conf so image/host defaults apply
+    Clear,
 }
 
 #[derive(clap::Subcommand)]
@@ -408,6 +440,25 @@ pub fn main(cli: Cli) -> i32 {
             phone::image_check(&adb).map(|n| println!("image: manifest.json and the {n} files it lists agree"))
         }),
         Command::Manifest { dir, out, stage } => Adb::connect(serial).and_then(|adb| phone::manifest_cmd(&adb, &dir, out.as_deref(), stage)),
+        Command::Conf { command } => Adb::connect(serial).and_then(|adb| match command {
+            ConfCommand::Show => phone::conf_show(&adb),
+            ConfCommand::Push { file, force } => phone::conf_push(&adb, &file, force),
+            ConfCommand::Set { pairs } => {
+                let mut changes = Vec::with_capacity(pairs.len());
+                for pair in pairs {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        anyhow::bail!("{pair:?} is not NAME=VALUE");
+                    };
+                    changes.push((k.to_string(), Some(v.to_string())));
+                }
+                phone::conf_edit(&adb, &changes)
+            }
+            ConfCommand::Unset { names } => {
+                let changes: Vec<_> = names.into_iter().map(|n| (n, None)).collect();
+                phone::conf_edit(&adb, &changes)
+            }
+            ConfCommand::Clear => phone::conf_clear(&adb),
+        }),
         Command::Addon { file, cdhashes, remove } => Adb::connect(serial).and_then(|adb| match (remove, file) {
             (true, _) => phone::addon_remove(&adb),
             (false, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),

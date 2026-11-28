@@ -368,6 +368,39 @@ impl TextFixups {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadSetting;
 
+/// Internal distinction for [`Config::file_lenient`]: an unknown key logs a warning and is skipped so a newer or
+/// mistyped key in `xnuhost.conf` never makes an image unbootable, whereas a known key with an invalid value fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetError {
+    UnknownKey,
+    BadValue,
+}
+
+impl From<BadSetting> for SetError {
+    fn from(_: BadSetting) -> Self {
+        SetError::BadValue
+    }
+}
+
+/// Separate mutable user/session config file beside the read-only verified image payload: `<stage>/config/xnuhost.conf`
+/// (on the phone `/data/config/xnuhost.conf`, host `/data/local/tmp/oneios/config/xnuhost.conf`).
+///
+/// Only resolves when `image` is in a stage layout (`.../image`, or paired with `data` under the same parent folder)
+/// and never directly under `/tmp` or `/var/tmp` so standalone test directories stay isolated.
+pub fn separate_config_path(image: &str, data: &str) -> Option<String> {
+    let img = Path::new(image.trim_end_matches('/'));
+    let parent = img.parent()?;
+    if parent.as_os_str().is_empty() || parent == Path::new("/tmp") || parent == Path::new("/var/tmp") {
+        return None;
+    }
+    let stage_by_name = img.file_name().is_some_and(|n| n == "image");
+    let stage_by_data = !data.is_empty() && Path::new(data.trim_end_matches('/')).parent() == Some(parent);
+    if !stage_by_name && !stage_by_data {
+        return None;
+    }
+    Some(parent.join("config/xnuhost.conf").to_string_lossy().into_owned())
+}
+
 /// Why the command line or the finish failed: the lines xnuhost prints to stderr (each after "xnuhost: "), and
 /// whether the usage text follows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -778,6 +811,9 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
+    /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
+    /// instead of refusing to boot the image.
+    pub conf_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -1014,6 +1050,7 @@ impl Config {
             host_root: String::new(),
             host: None,
             host_line: String::new(),
+            conf_warnings: Vec::new(),
         }
     }
 
@@ -1024,6 +1061,11 @@ impl Config {
 
     /// xh_config_set: one KEY=VALUE. A refused value changes nothing.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), BadSetting> {
+        self.set_checked(key, value).map_err(|_| BadSetting)
+    }
+
+    /// Like [`Config::set`], distinguishing an unknown key from a known key with an invalid value.
+    fn set_checked(&mut self, key: &str, value: &str) -> Result<(), SetError> {
         let mut next = self.clone();
         next.apply(key, value)?;
         if let Some(k) = GIVEN_KEYS.iter().find(|k| **k == key) {
@@ -1033,8 +1075,8 @@ impl Config {
         Ok(())
     }
 
-    fn apply(&mut self, key: &str, value: &str) -> Result<(), BadSetting> {
-        let fmt_ok = |ok: bool| if ok { Ok(()) } else { Err(BadSetting) };
+    fn apply(&mut self, key: &str, value: &str) -> Result<(), SetError> {
+        let fmt_ok = |ok: bool| if ok { Ok(()) } else { Err(SetError::BadValue) };
         match key {
             "session-abi" => self.session_abi = parse::atoi(value),
             "mode" => {
@@ -1081,7 +1123,7 @@ impl Config {
                 } else {
                     match parse_size(value) {
                         Some(v) if v != 0 => v,
-                        _ => return Err(BadSetting),
+                        _ => return Err(SetError::BadValue),
                     }
                 };
             }
@@ -1113,7 +1155,7 @@ impl Config {
                 self.ram_fit_terms_old = match value {
                     "tasks" => false,
                     "old" => true,
-                    _ => return Err(BadSetting),
+                    _ => return Err(SetError::BadValue),
                 }
             }
             "ram-unlock-below" => self.ram_unlock_below = size_below_tib(value)?,
@@ -1158,7 +1200,7 @@ impl Config {
             "session-mode" => self.session_mode = named(SessionMode::parse(value))?,
             // the switch's stop list in session-mode=takeover: checked here, done by the switch
             "takeover-stops" if takeover_stops_ok(value) => self.takeover_stops = value.to_owned(),
-            "takeover-stops" => return Err(BadSetting),
+            "takeover-stops" => return Err(SetError::BadValue),
             "takeover-reclaim" => self.takeover_reclaim = flag(value)?,
             "takeover-swappiness" if value == "keep" => self.takeover_swappiness = None,
             "takeover-swappiness" => self.takeover_swappiness = Some(number(value, 0, 200)?),
@@ -1239,7 +1281,20 @@ impl Config {
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
             // hw-backend, hw-backend-<bridge>, hw-backend-fallback (onebridges::hw)
-            _ if key.starts_with("hw-backend") => self.hw.setting(key, value).map_err(|_| BadSetting)?,
+            _ if key.starts_with("hw-backend") => match self.hw.setting(key, value) {
+                Ok(()) => {}
+                Err(bhw::HwSettingError::NotOurs) => return Err(SetError::UnknownKey),
+                Err(bhw::HwSettingError::BadValue) => {
+                    // hw-backend-<unknown bridge>: treat an unrecognized bridge name as an unknown key when lenient,
+                    // while still failing `Config::set` / `--set` / `--config`.
+                    if let Some(name) = key.strip_prefix("hw-backend-") {
+                        if name != "fallback" && Bridge::from_name(name).is_none() {
+                            return Err(SetError::UnknownKey);
+                        }
+                    }
+                    return Err(SetError::BadValue);
+                }
+            },
             "host-device" => {
                 // auto, none or a name of the host table
                 let known = value.eq_ignore_ascii_case("auto")
@@ -1266,12 +1321,13 @@ impl Config {
                 };
                 self.disks.push(DiskConfig { path: path.to_owned(), writable, data_store: key == "data-store", seed });
             }
-            _ => return Err(BadSetting),
+            _ => return Err(SetError::UnknownKey),
         }
         Ok(())
     }
 
     /// xh_config_file: the "key=value" lines of a file (a missing file is fine; blank lines and # comments skipped).
+    /// Strict: used for explicit `--config FILE` arguments.
     pub fn file(&mut self, path: &str) -> Result<(), ConfigError> {
         let file = match fs::File::open(path) {
             Ok(f) => f,
@@ -1288,6 +1344,44 @@ impl Config {
             let (key, value) = line.split_once('=').ok_or_else(ConfigError::silent)?;
             if self.set(key, value).is_err() {
                 return Err(ConfigError::new(format!("{path}:{}: bad setting {key}", index + 1)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads an optional session `xnuhost.conf` file without letting an unknown key or malformed line refuse a boot:
+    /// unknown keys and malformed lines (missing `=`, empty key, or whitespace in key) record a clear warning in
+    /// [`Config::conf_warnings`] and are skipped, while known keys with invalid values still fail fast.
+    pub fn file_lenient(&mut self, path: &str) -> Result<(), ConfigError> {
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(ConfigError::new(format!("cannot read {path}: {e}"))),
+        };
+        for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+            let line = line.map_err(|e| ConfigError::new(format!("cannot read {path}: {e}")))?;
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8));
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                self.conf_warnings
+                    .push(format!("{path}:{}: ignoring malformed line (expected KEY=VALUE): {line}", index + 1));
+                continue;
+            };
+            if key.is_empty() || key.bytes().any(is_c_space) {
+                self.conf_warnings.push(format!("{path}:{}: ignoring malformed key {key:?}", index + 1));
+                continue;
+            }
+            match self.set_checked(key, value) {
+                Ok(()) => {}
+                Err(SetError::UnknownKey) => {
+                    self.conf_warnings.push(format!("{path}:{}: ignoring unknown key {key}", index + 1));
+                }
+                Err(SetError::BadValue) => {
+                    return Err(ConfigError::new(format!("{path}:{}: bad setting {key}", index + 1)));
+                }
             }
         }
         Ok(())
@@ -1314,6 +1408,9 @@ impl Config {
                     return Err(ConfigError::new(format!("bad {name}")));
                 }
             }
+        }
+        if let Some(v) = env("ONEIOS_CONFIG").filter(|v| !v.is_empty()) {
+            self.file_lenient(&v)?;
         }
         let mut i = 1;
         while i < argv.len() {
@@ -1365,16 +1462,24 @@ impl Config {
         if let Some(display) = &self.unsupported_display {
             return Err(ConfigError::new(format!("display {display} is not supported")));
         }
-        // The image set may carry settings of its own; the command line was applied first and a setting there wins for
-        // single values (disks add up). Not read for a selftest, which needs no image.
+        // The image set may carry defaults of its own, and the stage carries a separate mutable user config beside
+        // `image/` (`<stage>/config/xnuhost.conf`, outside the verified image payload and `manifest.json`). Precedence
+        // (lowest to highest): host device table < image/xnuhost.conf < image/overlay/userland/xnuhost.conf <
+        // <stage>/config/xnuhost.conf < ONEIOS_CONFIG / CLI (--config, --set, flags). Not read for a selftest.
         let mut image = Config::new();
         if !self.selftest {
             if self.image.is_empty() {
                 return Err(ConfigError::new("--image DIR is required"));
             }
-            image.file(&format!("{}/xnuhost.conf", self.image))?;
-            // The userland hook's settings of this image (the UI scale its Data seed was made for), under the same rule.
-            image.file(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
+            image.file_lenient(&format!("{}/xnuhost.conf", self.image))?;
+            // The userland hook's defaults of this image (legacy fallback and image-specific defaults such as scale= or 20F66 fixups).
+            image.file_lenient(&format!("{}/overlay/userland/xnuhost.conf", self.image))?;
+            // Separate mutable user/session config outside `image/` (on the phone: `/data/config/xnuhost.conf`,
+            // host `/data/local/tmp/oneios/config/xnuhost.conf`), overriding image-bundled defaults.
+            if let Some(user_conf) = separate_config_path(&self.image, &self.data) {
+                image.file_lenient(&user_conf)?;
+            }
+            self.conf_warnings.append(&mut image.conf_warnings);
         }
         // The host bridges change the phone's state (a tap, routing rules, the motor): on in a session. bridges=,
         // wifi=, bluetooth= and haptics= of the image set apply when the command line has none (until 2026-11-21 they

@@ -915,8 +915,17 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     if let Some(sha) = a56_addon {
         sums.push((a56gpu::ADDON.into(), sha));
     }
-    sums.sort();
     let on_disk = set_files(&set)?;
+    // Un-manifested session config files written by root tweaks (e.g. overlay/userland/xnuhost.conf) stay out of
+    // manifest.json, but current `oneios_switch.sh`'s `check_list` checks every file physically inside `image/`
+    // against `image.sha256` and `image.ids`, so record them in the stage lists just like the un-manifested sidecar.
+    for (rel, _) in &on_disk {
+        if oneios_image::is_session_config(rel) && !sums.iter().any(|(p, _)| p == rel) {
+            let sha = oneios_image::sha256_of(&set.join(rel).to_string_lossy()).map_err(image)?;
+            sums.push((rel.clone(), sha));
+        }
+    }
+    sums.sort();
     if on_disk.len() != sums.len() {
         return Err(failed(format!("the set holds {} files, its manifest lists {} (and itself)", on_disk.len(), sums.len() - 1)));
     }

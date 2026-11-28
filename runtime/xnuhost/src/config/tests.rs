@@ -2082,3 +2082,122 @@ fn timebase_boot_arg_and_scale() {
     // Non-coprime rates exceeding u16 after GCD fall back to identity (matches XNU's droidvm_virtual_timebase).
     assert_eq!(timebase_scale("droidvm-timebase-hz=24000000", 19_200_001), (1, 1, 19_200_001));
 }
+
+#[test]
+fn separate_user_config_precedence_and_fallback() {
+    let dir = testdir("separate-conf");
+    let image = image_set(&dir, "image");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let overlay = Path::new(&image).join("overlay/userland");
+    fs::create_dir_all(&overlay).unwrap();
+    let user_dir = dir.join("config");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_conf = user_dir.join("xnuhost.conf");
+    let overlay_conf = overlay.join("xnuhost.conf");
+    let image_conf = Path::new(&image).join("xnuhost.conf");
+
+    // Stage layout resolves `<stage>/config/xnuhost.conf`; non-stage or `/tmp` does not.
+    assert_eq!(separate_config_path(&image, data.to_str().unwrap()), Some(user_conf.to_string_lossy().into_owned()));
+    assert_eq!(separate_config_path("/data/image", "/data/data").as_deref(), Some("/data/config/xnuhost.conf"));
+    assert_eq!(separate_config_path("/tmp/image", "/tmp/data"), None);
+    assert_eq!(separate_config_path("/var/tmp/image", ""), None);
+    assert_eq!(separate_config_path("/tmp/xh-standalone-dir", ""), None);
+
+    // Fallback: without `<stage>/config/xnuhost.conf`, legacy `overlay/userland/xnuhost.conf` overrides `image/xnuhost.conf`.
+    write(&image_conf, "scale=2\npen=off\nencoder=off\n");
+    write(&overlay_conf, "scale=3\npen=auto\n");
+    let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
+    assert_eq!(c.scale, 3);
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Off);
+    assert!(c.conf_warnings.is_empty());
+
+    // Separate `<stage>/config/xnuhost.conf` overrides BOTH `image/xnuhost.conf` and `overlay/userland/xnuhost.conf`,
+    // while keeping untouched keys (like `scale=3`) from image defaults.
+    write(&user_conf, "pen=off\nencoder=auto\ngpu-down=bottom\n");
+    let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
+    assert_eq!(c.scale, 3);
+    assert_eq!(c.pen, Pen::Off);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert_eq!(c.gpu_down, GpuDown::Bottom);
+
+    // CLI `--set` still wins over `<stage>/config/xnuhost.conf`.
+    let c = run(&[
+        "--image",
+        &image,
+        "--data",
+        data.to_str().unwrap(),
+        "--ram",
+        "4G",
+        "--set",
+        "pen=auto",
+        "--set",
+        "gpu-down=governor",
+    ])
+    .unwrap();
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert_eq!(c.gpu_down, GpuDown::Governor);
+
+    // `ONEIOS_CONFIG` environment variable overrides `<stage>/config/xnuhost.conf`, and CLI wins over `ONEIOS_CONFIG`.
+    let env_conf = dir.join("env.conf");
+    write(&env_conf, "pen=auto\ngpu-down=governor\n");
+    let mut c = Config::new();
+    let env_path = env_conf.to_string_lossy().into_owned();
+    let env = |name: &str| (name == "ONEIOS_CONFIG").then(|| env_path.clone());
+    c.args_with_env(&argv(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]), env).unwrap();
+    c.finish_with(&|| true).unwrap();
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.gpu_down, GpuDown::Governor);
+    assert_eq!(c.encoder, Encoder::Auto);
+
+    // Separate config works even when the image has NO `overlay/userland/xnuhost.conf` at all.
+    fs::remove_file(&image_conf).unwrap();
+    fs::remove_file(&overlay_conf).unwrap();
+    let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
+    assert_eq!(c.pen, Pen::Off);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert_eq!(c.gpu_down, GpuDown::Bottom);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_hardening_warns_on_unknown_and_malformed_lines() {
+    let dir = testdir("conf-harden");
+    let image = image_set(&dir, "image");
+    let user_dir = dir.join("config");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_conf = user_dir.join("xnuhost.conf");
+
+    // Unknown keys, unknown hw-backend bridges, lines without '=', empty keys, and keys with spaces log clear
+    // warnings instead of refusing to boot; valid keys around them still apply.
+    write(
+        &user_conf,
+        "# comment\n\
+         pen=auto\n\
+         future-switch=1\n\
+         hw-backend-toaster=treble\n\
+         not a key value line\n\
+         =empty-key\n\
+         bad key=1\n\
+         encoder=auto\n",
+    );
+    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert_eq!(c.conf_warnings.len(), 5, "{:?}", c.conf_warnings);
+    assert!(c.conf_warnings[0].contains(":3: ignoring unknown key future-switch"), "{}", c.conf_warnings[0]);
+    assert!(c.conf_warnings[1].contains(":4: ignoring unknown key hw-backend-toaster"), "{}", c.conf_warnings[1]);
+    assert!(c.conf_warnings[2].contains(":5: ignoring malformed line"), "{}", c.conf_warnings[2]);
+    assert!(c.conf_warnings[3].contains(":6: ignoring malformed key"), "{}", c.conf_warnings[3]);
+    assert!(c.conf_warnings[4].contains(":7: ignoring malformed key"), "{}", c.conf_warnings[4]);
+
+    // Known keys with invalid values still fail fast (safety-critical settings are not silently dropped).
+    write(&user_conf, "pen=auto\ncpus=99\n");
+    let e = run(&["--image", &image, "--ram", "4G"]).unwrap_err();
+    assert_eq!(e.lines, [format!("{}:2: bad setting cpus", user_conf.display())]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
