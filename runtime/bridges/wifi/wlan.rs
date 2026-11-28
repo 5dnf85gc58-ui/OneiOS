@@ -13,6 +13,7 @@
 //! And every radio and Wonder's session for `wifictl p2p` and `wifictl wonder` ([`radios`], [`PhoneWonder`]).
 //! C: wifi/wlan.c.
 
+use super::awdl::{self, AwdlBridge};
 use super::frames::{self, DhcpWho};
 use super::nl;
 use super::p2p::{Radios, OUI_GOOGLE};
@@ -532,6 +533,7 @@ struct Wlan {
     joined_scan_flags: AtomicUsize, // the index in JOINED_SCAN_FLAGS of the flags the driver took last
     dhcp_said: AtomicU32,           // iOS's DHCP messages logged since the last join (the first of them)
     dhcp_others: AtomicU32,         // other stations' DHCP messages seen since the last join (the first is logged)
+    awdl: Option<AwdlBridge>,       // Wonder 1.5 AirDrop/AWDL bridge (opened lazily on OW_AWDL_ENABLE)
 }
 
 impl Wlan {
@@ -658,7 +660,13 @@ impl Wlan {
             match m {
                 Some(Ct::Quit) => break,
                 Some(Ct::Guest(mut frame)) => {
+                    let is_hello = awdl::parse_guest_control(&frame).is_some_and(|(t, _)| t == OW_HELLO);
                     self.station.message(&frame);
+                    if is_hello {
+                        if let Some(a) = &self.awdl {
+                            a.probe();
+                        }
+                    }
                     frame.fill(0); // a join's message carried the key
                 }
                 Some(Ct::ScanReady) => self.finish_scan(0),
@@ -881,6 +889,15 @@ impl Wlan {
     /// A frame that finds the send buffer full waits in [`Wlan::uplink`] (Ok): the vCPU does not wait.
     fn send(&self, frame: &[u8]) -> Result<(), i32> {
         if frames::ethertype(frame) == CONTROL_TYPE {
+            if frame.len() > FRAME {
+                return Err(libc::EMSGSIZE);
+            }
+            if awdl::parse_guest_control(frame).is_some_and(|(t, _)| awdl::is_awdl_msg(t)) {
+                if let Some(a) = &self.awdl {
+                    a.guest_message(frame);
+                }
+                return Ok(());
+            }
             if frame.len() > 256 {
                 return Err(libc::EMSGSIZE);
             }
@@ -1301,6 +1318,13 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
     host_take(&ifname, state_path.as_deref());
     let wlan = Arc::new_cyclic(|me: &Weak<Wlan>| {
         let deliver = me.clone();
+        let awdl_deliver = me.clone();
+        let awdl = AwdlBridge::spawn(
+            ifname.clone(),
+            mac,
+            Arc::new(move |f: &[u8]| awdl_deliver.upgrade().is_some_and(|w| w.deliver(f))),
+            PhoneWonder::open,
+        );
         Wlan {
             station: Station::new(
                 Box::new(WlanRadio(me.clone())),
@@ -1333,6 +1357,7 @@ fn prepare_wlan(ifname: &str, session_dir: Option<&str>) -> Option<(NetOpen, [u8
             joined_scan_flags: AtomicUsize::new(0),
             dhcp_said: AtomicU32::new(0),
             dhcp_others: AtomicU32::new(0),
+            awdl,
         }
     });
     *lock(&THE_WLAN) = Some(Session { wlan: wlan.clone(), threads: Vec::new() });
@@ -1375,6 +1400,10 @@ pub fn close() {
 
 fn close_session(s: Session) {
     let w = &s.wlan;
+    // Tear down Wonder (wondermon0 / wondertap0) before restoring wlan0 so One UI's Wi-Fi and Quick Share stay clean.
+    if let Some(a) = &w.awdl {
+        a.close();
+    }
     if !s.threads.is_empty() {
         w.running.store(false, Ordering::Release);
         // SAFETY: one byte to our wake pipe.
@@ -1565,10 +1594,18 @@ impl WonderOps for PhoneWonder {
     }
 
     fn receive(&mut self, handle: i32, buffer: &mut [u8], wait_ms: u32) -> Result<usize, i32> {
-        if poll(&[handle], wait_ms as i32)?[0] == 0 {
+        if wait_ms > 0 && poll(&[handle], wait_ms as i32)?[0] == 0 {
             return Ok(0);
         }
         recv(handle, buffer, libc::MSG_DONTWAIT)
+    }
+
+    fn send_frame(&mut self, handle: i32, frame: &[u8]) -> Result<(), i32> {
+        // SAFETY: our AF_PACKET socket and frame slice.
+        if unsafe { libc::send(handle, frame.as_ptr().cast(), frame.len(), libc::MSG_DONTWAIT) } < 0 {
+            return Err(last_errno());
+        }
+        Ok(())
     }
 
     fn close_frames(&mut self, handle: i32) {
