@@ -821,6 +821,25 @@ impl Gpu {
         // segment; YMGPwcca/OneiOS 8be9ec18). Every other pair goes through convert_to.
         let raw = (scan.format == FMT_RGBA16F && dformat == RGBA16F)
             || ((scan.format == FMT_BGRX || scan.format == FMT_BGRA) && dformat == BGRX8);
+        // Full-width rect with matching layout and stride: copy all rows in one contiguous pass per guest segment,
+        // including intermediate row padding and omitting the last row's trailing stride padding (which the guest blob
+        // may omit; Clysmic590/OneIOS-s25plus e5b1ccdc).
+        if raw
+            && rect.x == 0
+            && w == d.width
+            && w != 0
+            && hgt != 0
+            && scan.stride == d.stride
+            && (d.stride as u64) >= w as u64 * gbpp
+        {
+            let start = scan.offset as u64 + rect.y as u64 * scan.stride as u64;
+            let bytes = (hgt as u64 - 1) * scan.stride as u64 + w as u64 * gbpp;
+            let to = rect.y as usize * d.stride as usize;
+            let Some(dst) = to.checked_add(bytes as usize).and_then(|end| px.get_mut(to..end)) else {
+                return RESP_ERR_INVALID_PARAMETER;
+            };
+            return if segments_read(entries, start, dst) { RESP_OK_NODATA } else { RESP_ERR_INVALID_PARAMETER };
+        }
         let (mut seg, mut seg_start) = (0usize, 0u64); // the blob offset at which entries[seg] begins
         for y in 0..hgt {
             let mut at = scan.offset as u64 + (rect.y + y) as u64 * scan.stride as u64 + rect.x as u64 * gbpp;

@@ -18,7 +18,7 @@
 #![no_main]
 
 use core::arch::{asm, global_asm};
-use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use xnuhost_abi::*;
 
@@ -95,28 +95,6 @@ macro_rules! sys {
         let r = unsafe { sys6($nr, args[0], args[1], args[2], args[3], args[4], args[5]) };
         r
     }};
-}
-
-/// A copy the compiler does not turn into a memcpy call (the blob has none): by 8-byte words when both ends and the
-/// length allow it (every register block of a trap: x0-x30 and V0-V31 of the signal frame and the trap page, the esr),
-/// else by bytes. Each trap copies about 1.5 KiB in and out; byte by byte (stub.c's copy, the Rust port's first
-/// version) that was some 9000 instructions per trap, about 60% of the handler's (2026-11-23).
-///
-/// # Safety
-/// `from` and `to` are valid for `n` bytes.
-unsafe fn copy(to: *mut u8, from: *const u8, n: usize) {
-    if (to as usize | from as usize | n) & 7 == 0 {
-        let (to, from) = (to as *mut u64, from as *const u64);
-        for i in 0..n / 8 {
-            // SAFETY: the caller's ranges, 8-byte aligned (checked above).
-            unsafe { write_volatile(to.add(i), read_volatile(from.add(i))) };
-        }
-        return;
-    }
-    for i in 0..n {
-        // SAFETY: the caller's ranges.
-        unsafe { write_volatile(to.add(i), read_volatile(from.add(i))) };
-    }
 }
 
 /// The futex word at `p` as an atomic.
@@ -313,22 +291,22 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         let trap = addr_of_mut!((*tp).trap);
 
         (*tp).t_enter = counter();
-        copy(addr_of_mut!((*st).x) as *mut u8, addr_of!((*mc).regs) as *const u8, 31 * 8);
+        copy_state(addr_of_mut!((*st).x) as *mut u8, addr_of!((*mc).regs) as *const u8, 31 * 8);
         (*st).sp = (*mc).sp;
         (*st).pc = (*mc).pc;
         (*st).pstate = (*mc).pstate;
         asm!("mrs {}, tpidr_el0", out(reg)(*st).tsd, options(nomem, nostack, preserves_flags));
         let fp = find_record(mc, FPSIMD_MAGIC);
         if !fp.is_null() {
-            copy(addr_of_mut!((*st).fpsr) as *mut u8, fp.add(8), 4);
-            copy(addr_of_mut!((*st).fpcr) as *mut u8, fp.add(12), 4);
-            copy(addr_of_mut!((*st).v) as *mut u8, fp.add(16), 32 * 16);
+            copy_state(addr_of_mut!((*st).fpsr) as *mut u8, fp.add(8), 4);
+            copy_state(addr_of_mut!((*st).fpcr) as *mut u8, fp.add(12), 4);
+            copy_state(addr_of_mut!((*st).v) as *mut u8, fp.add(16), 32 * 16);
         }
         let esr = find_record(mc, ESR_MAGIC);
         (*trap).signo = signo as u32;
         (*trap).esr = 0;
         if !esr.is_null() {
-            copy(addr_of_mut!((*trap).esr) as *mut u8, esr.add(8), 8);
+            copy_state(addr_of_mut!((*trap).esr) as *mut u8, esr.add(8), 8);
         }
         (*trap).far = 0;
         (*trap).svc = 0;
@@ -420,14 +398,14 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             (*tp).pac_set = 0;
             sys!(NR_PRCTL, PR_PAC_SET_ENABLED_KEYS, 0xf, (*tp).pac_enabled & 0xf, 0, 0);
         }
-        copy(addr_of_mut!((*mc).regs) as *mut u8, addr_of!((*st).x) as *const u8, 31 * 8);
+        copy_state(addr_of_mut!((*mc).regs) as *mut u8, addr_of!((*st).x) as *const u8, 31 * 8);
         (*mc).sp = (*st).sp;
         (*mc).pc = (*st).pc;
         (*mc).pstate = (*st).pstate & 0xf000_0000; // NZCV; EL0t, interrupts unmasked
         if !fp.is_null() {
-            copy(fp.add(8), addr_of!((*st).fpsr) as *const u8, 4);
-            copy(fp.add(12), addr_of!((*st).fpcr) as *const u8, 4);
-            copy(fp.add(16), addr_of!((*st).v) as *const u8, 32 * 16);
+            copy_state(fp.add(8), addr_of!((*st).fpsr) as *const u8, 4);
+            copy_state(fp.add(12), addr_of!((*st).fpcr) as *const u8, 4);
+            copy_state(fp.add(16), addr_of!((*st).v) as *const u8, 32 * 16);
         }
         // A thread with live SVE state (none of iOS's code has any, but the host's may) is restored from the SVE
         // record instead: V[n] is the low 128 bits of Z[n]. Record: head, u16 vl, ..., then Z0..Z31.
@@ -437,7 +415,7 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
             let vl = (sve.add(8) as *const u16).read() as usize;
             if vl >= 16 && size >= 16 + 32 * vl {
                 for n in 0..32 {
-                    copy(sve.add(16 + n * vl), (addr_of!((*st).v) as *const u8).add(n * 16), 16);
+                    copy_state(sve.add(16 + n * vl), (addr_of!((*st).v) as *const u8).add(n * 16), 16);
                 }
             }
         }

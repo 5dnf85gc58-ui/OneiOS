@@ -1567,3 +1567,89 @@ fn flush_note_reuses_timestamps_and_logs_display_damage() {
         "expected reset display-damage counts: {next_lines:?}"
     );
 }
+
+/// Full-width matching-layout, matching-stride `rows_into` copies all rows in one contiguous pass per guest segment,
+/// preserving intermediate row padding and leaving the last row's trailing stride padding untouched
+/// (`Clysmic590/OneIOS-s25plus` `e5b1ccdc`).
+#[test]
+fn full_width_contiguous_rows_into() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+
+    // 1. Padded-stride BGRX 8x4 (stride 40 = 32 px bytes + 8 pad bytes), flush (0, 1) 8x3 -> 112 contiguous bytes.
+    let mut guest_buf = [0u8; 4 * 40];
+    for (i, b) in guest_buf.iter_mut().enumerate() {
+        *b = (0x10u8).wrapping_add(i as u8);
+    }
+    ram.write(0x40000, &guest_buf);
+    let mut dst_buf = vec![0u8; 4 * 40];
+    // SAFETY: `dst_buf` stays alive for the duration of the test.
+    let dst = unsafe { Frame::new(NonNull::new(dst_buf.as_mut_ptr()).unwrap(), dst_buf.len(), 8, 4, 40, BGRX8) };
+    let scan = Scan { width: 8, height: 4, format: FMT_BGRX, stride: 40, offset: 0 };
+    // Exact-end guest backing omitting the final row's 8 trailing padding bytes (152 bytes total).
+    let exact_seg = [Entry::new(ram.pa(0x40000), 152)];
+    assert_eq!(Gpu::rows_into(&scan, &exact_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &dst, BGRX8), RESP_OK_NODATA);
+    assert_eq!(&dst_buf[..40], &[0u8; 40], "row 0 outside rect must stay untouched");
+    assert_eq!(&dst_buf[40..152], &guest_buf[40..152], "112 bytes of rows 1..4 must match guest");
+    assert_eq!(&dst_buf[152..160], &[0u8; 8], "last row trailing stride padding must stay untouched");
+
+    // A blob 1 byte shorter than needed is rejected.
+    let short_seg = [Entry::new(ram.pa(0x40000), 151)];
+    assert_eq!(
+        Gpu::rows_into(&scan, &short_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &dst, BGRX8),
+        RESP_ERR_INVALID_PARAMETER
+    );
+
+    // 2. Multi-segment guest backing across a page boundary with non-zero offset: byte-identical to row-by-row copy.
+    let off = 4096 - 60; // crosses segment boundary inside row 1
+    for (i, &byte) in guest_buf.iter().enumerate() {
+        let at = off + i;
+        let p = if at < 4096 { 0x42000 + at } else { 0x44000 + (at - 4096) };
+        ram.write(p, &[byte]);
+    }
+    let multi_seg = [Entry::new(ram.pa(0x42000), 4096), Entry::new(ram.pa(0x44000), 4096)];
+    let multi_scan = Scan { width: 8, height: 4, format: FMT_BGRA, stride: 40, offset: off as u32 };
+    let mut fast_buf = vec![0x55u8; 4 * 40];
+    // SAFETY: `fast_buf` stays alive for the duration of the test.
+    let fast_dst = unsafe { Frame::new(NonNull::new(fast_buf.as_mut_ptr()).unwrap(), fast_buf.len(), 8, 4, 40, BGRX8) };
+    assert_eq!(
+        Gpu::rows_into(&multi_scan, &multi_seg, &Rect { x: 0, y: 0, w: 8, h: 4 }, &fast_dst, BGRX8),
+        RESP_OK_NODATA
+    );
+    // Compare every visible pixel against a row-by-row copy (forced by a wider destination stride).
+    let mut slow_buf = vec![0x55u8; 4 * 48];
+    // SAFETY: `slow_buf` stays alive for the duration of the test.
+    let slow_dst = unsafe { Frame::new(NonNull::new(slow_buf.as_mut_ptr()).unwrap(), slow_buf.len(), 8, 4, 48, BGRX8) };
+    assert_eq!(
+        Gpu::rows_into(&multi_scan, &multi_seg, &Rect { x: 0, y: 0, w: 8, h: 4 }, &slow_dst, BGRX8),
+        RESP_OK_NODATA
+    );
+    for y in 0..4usize {
+        assert_eq!(
+            &fast_buf[y * 40..y * 40 + 32],
+            &slow_buf[y * 48..y * 48 + 32],
+            "row {y} pixels must be byte-identical"
+        );
+    }
+    assert_eq!(&fast_buf[3 * 40 + 32..4 * 40], &[0x55u8; 8], "last row trailing padding untouched");
+
+    // 3. Half-float RGBA16F -> RGBA16F padded stride (8x4, stride 72 = 64 px bytes + 8 pad bytes), flush (0, 1) 8x3.
+    let mut f16_guest = [0u8; 4 * 72];
+    for (i, b) in f16_guest.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(13) ^ 0x3c) as u8;
+    }
+    ram.write(0x46000, &f16_guest);
+    let f16_seg = [Entry::new(ram.pa(0x46000), 3 * 72 + 64)]; // exact end, no last-row padding
+    let f16_scan = Scan { width: 8, height: 4, format: FMT_RGBA16F, stride: 72, offset: 0 };
+    let mut f16_dst_buf = vec![0xaau8; 4 * 72];
+    // SAFETY: `f16_dst_buf` stays alive for the duration of the test.
+    let f16_dst =
+        unsafe { Frame::new(NonNull::new(f16_dst_buf.as_mut_ptr()).unwrap(), f16_dst_buf.len(), 8, 4, 72, RGBA16F) };
+    assert_eq!(
+        Gpu::rows_into(&f16_scan, &f16_seg, &Rect { x: 0, y: 1, w: 8, h: 3 }, &f16_dst, RGBA16F),
+        RESP_OK_NODATA
+    );
+    assert_eq!(&f16_dst_buf[..72], &[0xaau8; 72], "row 0 untouched");
+    assert_eq!(&f16_dst_buf[72..72 + 2 * 72 + 64], &f16_guest[72..72 + 2 * 72 + 64], "208 RGBA16F bytes copied");
+    assert_eq!(&f16_dst_buf[3 * 72 + 64..4 * 72], &[0xaau8; 8], "last row trailing padding untouched");
+}

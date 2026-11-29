@@ -535,7 +535,11 @@ once per flush; before, each of the 3120 rows went through a row buffer and sear
 (about 1100 segments of 16 KiB pages for a 1440x3120 frame). On an M4, for that frame: 4.2-10.6 ms before, 2.0-3.3 ms
 after (a stand-alone copy of both loops; not measured on the phone). Since 2026-11-28 a scanout whose layout is the display's
 (B,G,R,X/A onto B,G,R,X, half floats onto half floats) is copied byte for byte per segment, without the per-segment
-conversion call and the split-pixel carry (YMGPwcca/OneiOS `8be9ec18`; host-tested, not measured on the phone). xnuhost logs the copy every 10 s while frames
+conversion call and the split-pixel carry (YMGPwcca/OneiOS `8be9ec18`; host-tested, not measured on the phone); since
+2026-11-29 full-width rects (`x == 0`, `w == d.width`) with matching layout and stride (`scan.stride == d.stride`) copy
+all rows in one contiguous pass per guest segment while leaving out the last row's trailing stride padding (ported from
+`Clysmic590/OneIOS-s25plus` `e5b1ccdc`; host-tested in `virtio_gpu::tests::full_width_contiguous_rows_into`, not yet
+booted on a phone). xnuhost logs the copy every 10 s while frames
 come: `display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`, together with `display-damage: mono_ms=M window_ms=W
 blob_full=F blob_partial=P blob_invalid_or_empty=I` reusing the copy's monotonic start/end timestamps (ported 2026-11-29
 from `YMGPwcca/OneiOS` `45e51953`; host-tested in `virtio_gpu::tests::flush_note_reuses_timestamps_and_logs_display_damage`,
