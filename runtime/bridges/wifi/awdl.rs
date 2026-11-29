@@ -44,6 +44,32 @@ pub fn is_awdl_msg(kind: u16) -> bool {
     matches!(kind, OW_AWDL_ENABLE | OW_AWDL_CHANNEL | OW_AWDL_TX)
 }
 
+/// Extract the unicast AWDL data sequence token matching `switch_awdl_data_token()` in `drivers/net/awdl/awdl_data.c`:
+/// 802.11 Data frame (`fc0 == 0x08`), unicast RA (`(mpdu[4] & 1) == 0`), AWDL data header magic `0x03 0x04` at
+/// offsets 32..34, little-endian 16-bit sequence number at offsets 34..36.
+pub fn awdl_data_token(mpdu: &[u8]) -> Option<u16> {
+    if mpdu.len() < 40 || mpdu[0] != 0x08 || (mpdu[4] & 1) != 0 || mpdu[32] != 0x03 || mpdu[33] != 0x04 {
+        return None;
+    }
+    Some(u16::from_le_bytes([mpdu[34], mpdu[35]]))
+}
+
+/// Map a Wonder TX result into an `OW_AWDL_TX_*` completion outcome for `switch_awdl_core_tx_done()`.
+/// Transient queue/radio backpressure errors map to `OW_AWDL_TX_EXPIRED` so `awdl_data.c` requeues the frame cleanly.
+pub fn tx_outcome(res: Result<(), i32>) -> u8 {
+    match res {
+        Ok(()) => OW_AWDL_TX_ACKED,
+        Err(e) if e == -libc::EAGAIN || e == -libc::ENOBUFS || e == -libc::EBUSY || e == -libc::ETIMEDOUT => {
+            OW_AWDL_TX_EXPIRED
+        }
+        Err(_) => OW_AWDL_TX_FAILED,
+    }
+}
+
+fn valid_unicast_mac(mac: [u8; 6]) -> bool {
+    mac != [0; 6] && (mac[0] & 1) == 0
+}
+
 #[derive(Debug)]
 struct Active {
     ifindex: u32,
@@ -51,6 +77,9 @@ struct Active {
     up: bool,
     freq_mhz: u16,
     vdev_mac: [u8; 6],
+    guest_awdl_mac: [u8; 6],
+    last_tsf_us: u64,
+    tune_err_logged: u32,
     tx_frames: u64,
     tx_errors: u64,
     rx_frames: u64,
@@ -95,6 +124,10 @@ impl<O: WonderOps> AwdlSession<O> {
         self.active.as_ref().map_or([0; 6], |a| a.vdev_mac)
     }
 
+    pub fn last_tsf_us(&self) -> u64 {
+        self.active.as_ref().map_or(0, |a| a.last_tsf_us)
+    }
+
     /// Read-only probe of Wonder 1.5 availability: never opens `wonder0` or touches `wondertap0`.
     pub fn probe(&mut self) -> OwAwdlCaps {
         let Ok(radios) = self.ops.radios() else {
@@ -129,17 +162,21 @@ impl<O: WonderOps> AwdlSession<O> {
 
     /// Enable Wonder 1.5 (`wonder0` + `wondertap0`) on `req.freq_mhz` and return the resulting `OwAwdlState`.
     pub fn enable(&mut self, req: &OwAwdlEnable) -> OwAwdlState {
-        if let Some(a) = &self.active {
+        if let Some(a) = self.active.as_mut() {
+            if valid_unicast_mac(req.mac) {
+                a.guest_awdl_mac = req.mac;
+            }
             let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { a.freq_mhz };
-            if freq != a.freq_mhz {
+            let cur_freq = a.freq_mhz;
+            if freq != cur_freq {
                 let _ = self.set_channel(freq);
             }
             let a = self.active.as_ref().expect("active");
-            return OwAwdlState { running: 1, error: 0, freq_mhz: a.freq_mhz, mac: a.vdev_mac, tsf_us: 0 };
+            return OwAwdlState { running: 1, error: 0, freq_mhz: a.freq_mhz, mac: a.vdev_mac, tsf_us: a.last_tsf_us };
         }
 
         let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { 5745 };
-        match self.open_wonder(freq) {
+        match self.open_wonder(freq, req.mac) {
             Ok(active) => {
                 let state =
                     OwAwdlState { running: 1, error: 0, freq_mhz: active.freq_mhz, mac: active.vdev_mac, tsf_us: 0 };
@@ -150,7 +187,7 @@ impl<O: WonderOps> AwdlSession<O> {
         }
     }
 
-    fn open_wonder(&mut self, freq_mhz: u16) -> Result<Active, i32> {
+    fn open_wonder(&mut self, freq_mhz: u16, guest_awdl_mac: [u8; 6]) -> Result<Active, i32> {
         let mut radios = self.ops.radios().inspect_err(|rc| {
             br_error!("awdl: radios not read: {}", strerror(*rc));
         })?;
@@ -233,6 +270,9 @@ impl<O: WonderOps> AwdlSession<O> {
                 up: true,
                 freq_mhz,
                 vdev_mac,
+                guest_awdl_mac: if valid_unicast_mac(guest_awdl_mac) { guest_awdl_mac } else { [0; 6] },
+                last_tsf_us: 0,
+                tune_err_logged: 0,
                 tx_frames: 0,
                 tx_errors: 0,
                 rx_frames: 0,
@@ -279,12 +319,25 @@ impl<O: WonderOps> AwdlSession<O> {
         if hdr.freq_mhz != 0 && freq_ok(u32::from(hdr.freq_mhz)) {
             let need_tune = self.active.as_ref().is_some_and(|a| a.freq_mhz != hdr.freq_mhz);
             if need_tune {
-                let _ = self.set_channel(hdr.freq_mhz);
+                if let Err(e) = self.set_channel(hdr.freq_mhz) {
+                    if let Some(a) = self.active.as_mut() {
+                        if a.tune_err_logged < 4 {
+                            a.tune_err_logged += 1;
+                            br_error!("awdl: tx retune to {} MHz failed: {}", hdr.freq_mhz, strerror(e));
+                        }
+                    }
+                }
             }
         }
         let Some(a) = self.active.as_mut() else {
             return Err(-libc::ENETDOWN);
         };
+        if mpdu.len() >= 22 && mpdu[16..22] == AWDL_BSSID {
+            let src: [u8; 6] = mpdu[10..16].try_into().expect("6 bytes");
+            if valid_unicast_mac(src) {
+                a.guest_awdl_mac = src;
+            }
+        }
         let handle = a.handle;
         let rt = radiotap_tx(mpdu);
         match self.ops.send_frame(handle, &rt) {
@@ -303,6 +356,18 @@ impl<O: WonderOps> AwdlSession<O> {
         }
     }
 
+    /// Transmit one guest AWDL MPDU and build an `OW_AWDL_TX_DONE` completion frame if `mpdu` is a unicast AWDL data
+    /// frame (so `drivers/net/awdl/awdl_data.c`'s `in_flight` gate clears immediately instead of stalling for 1.2 s).
+    pub fn tx_with_done(&mut self, hdr: &OwAwdlTx, mpdu: &[u8]) -> (Result<(), i32>, Option<Vec<u8>>) {
+        let res = self.tx(hdr, mpdu);
+        let done = awdl_data_token(mpdu).and_then(|token| {
+            let msg = OwAwdlTxDone { token, outcome: tx_outcome(res), pad: 0, pad2: 0, tsf_us: self.last_tsf_us() };
+            let bytes = msg.to_bytes();
+            proto::frame(&self.guest_mac, &OW_ADDRESS, OW_AWDL_TX_DONE, &[&bytes])
+        });
+        (res, done)
+    }
+
     /// Convert one received radiotap frame from Wonder into an `OW_AWDL_RX` Ethernet control frame for the guest,
     /// returning `None` for non-AWDL, malformed, bad-FCS, oversized, or self-echoed frames.
     pub fn filter_rx(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
@@ -315,12 +380,17 @@ impl<O: WonderOps> AwdlSession<O> {
         if !matches!(rx.frame.kind, AwdlKind::Action | AwdlKind::Data) {
             return None;
         }
-        if a.vdev_mac != [0; 6] && rx.frame.source == a.vdev_mac {
+        if (a.vdev_mac != [0; 6] && rx.frame.source == a.vdev_mac)
+            || (a.guest_awdl_mac != [0; 6] && rx.frame.source == a.guest_awdl_mac)
+        {
             return None; // drop our own echoed transmissions
         }
         if rx.mpdu.len() > OW_AWDL_MAX_FRAME {
             a.rx_dropped += 1;
             return None;
+        }
+        if let Some(tsf) = rx.tsf_us {
+            a.last_tsf_us = tsf;
         }
         let mut flags = 0u8;
         if rx.tsf_us.is_some() {
@@ -549,7 +619,10 @@ fn worker_loop<O, F>(
                             if let (Some(s), Some(hdr)) =
                                 (session.as_mut(), OwAwdlTx::parse(&payload[..OwAwdlTx::SIZE]))
                             {
-                                let _ = s.tx(&hdr, &payload[OwAwdlTx::SIZE..]);
+                                let (_, done) = s.tx_with_done(&hdr, &payload[OwAwdlTx::SIZE..]);
+                                if let Some(done_frame) = done {
+                                    let _ = deliver(&done_frame);
+                                }
                             }
                         }
                         _ => {}
@@ -621,6 +694,7 @@ mod tests {
         frames_open: bool,
         rx_queue: VecDeque<Vec<u8>>,
         tx_frames: Vec<Vec<u8>>,
+        tx_fail: Option<i32>,
         freq_history: Vec<u32>,
         calls: Vec<String>,
     }
@@ -734,6 +808,9 @@ mod tests {
 
         fn send_frame(&mut self, _handle: i32, frame: &[u8]) -> Result<(), i32> {
             self.calls.push("send_frame".into());
+            if let Some(err) = self.tx_fail {
+                return Err(err);
+            }
             self.tx_frames.push(frame.to_vec());
             Ok(())
         }
@@ -872,5 +949,93 @@ mod tests {
         assert!(!s.ops().frames_open);
         assert!(!s.ops().monitor_up);
         assert!(!s.ops().monitor_created);
+    }
+
+    fn make_unicast_awdl_data(dst: [u8; 6], src: [u8; 6], token: u16, total_len: usize) -> Vec<u8> {
+        let mut mpdu = vec![0u8; total_len];
+        mpdu[0] = 0x08; // 802.11 Data
+        mpdu[4..10].copy_from_slice(&dst);
+        mpdu[10..16].copy_from_slice(&src);
+        mpdu[16..22].copy_from_slice(&AWDL_BSSID);
+        // Apple LLC/SNAP + AWDL data header (0x03 0x04 + le16 seq)
+        mpdu[24..32].copy_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00]);
+        mpdu[32] = 0x03;
+        mpdu[33] = 0x04;
+        mpdu[34..36].copy_from_slice(&token.to_le_bytes());
+        mpdu
+    }
+
+    #[test]
+    fn tx_done_jumbo_frames_and_guest_mac_echo_drop() {
+        let guest_eth_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let guest_awdl_mac = [0x02, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let peer_mac = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        let mut s = AwdlSession::new(MockWonder::with_wonder(), "wlan0", guest_eth_mac);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, mac: guest_awdl_mac, pad: 0 });
+        assert_eq!(st.running, 1);
+
+        // Action frames and multicast data frames produce no OW_AWDL_TX_DONE.
+        let mut action = [0u8; 48];
+        action[0] = 0xd0;
+        action[4..10].copy_from_slice(&[0xff; 6]);
+        action[10..16].copy_from_slice(&guest_awdl_mac);
+        action[16..22].copy_from_slice(&AWDL_BSSID);
+        assert!(awdl_data_token(&action).is_none());
+        let (rc, done) = s.tx_with_done(&OwAwdlTx { freq_mhz: 5745, flags: 1, stay_us: 0 }, &action);
+        assert!(rc.is_ok() && done.is_none());
+        let mcast = make_unicast_awdl_data([0x33, 0x33, 0, 0, 0, 0xfb], guest_awdl_mac, 7, 64);
+        assert!(awdl_data_token(&mcast).is_none());
+
+        // Receive one jumbo 1550 B AWDL data frame from peer -> establishes last_tsf_us and proves >1476 B RX works.
+        let mut jumbo_rx = make_radiotap_awdl(987_654, 5745, -42, false, peer_mac, true);
+        jumbo_rx.resize(24 + 1550, 0x5a);
+        let mut buf = [0u8; 2048];
+        s.ops_mut().rx_queue.push_back(jumbo_rx);
+        let rx_frame = s.recv_once(0, &mut buf).unwrap().expect("jumbo 1550 B RX forwarded");
+        let (kind, payload) = parse_guest_control(&rx_frame).unwrap();
+        assert_eq!(kind, OW_AWDL_RX);
+        assert_eq!(payload.len(), OwAwdlRx::SIZE + 1550);
+        assert_eq!(s.last_tsf_us(), 987_654);
+
+        // Self-echo with guest_awdl_mac (distinct from Wonder vdev_mac) is dropped!
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(999_000, 5745, -20, false, guest_awdl_mac, true));
+        assert!(s.recv_once(0, &mut buf).unwrap().is_none());
+
+        // Unicast jumbo 1600 B TX succeeds and emits OW_AWDL_TX_DONE(ACKED) carrying last_tsf_us.
+        let ucast = make_unicast_awdl_data(peer_mac, guest_awdl_mac, 0x1234, OW_AWDL_MAX_FRAME);
+        assert_eq!(awdl_data_token(&ucast), Some(0x1234));
+        let (rc, done) = s.tx_with_done(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 8192 }, &ucast);
+        assert!(rc.is_ok());
+        let done_frame = done.expect("unicast TX emits OW_AWDL_TX_DONE");
+        let (dkind, dpayload) = parse_guest_control(&done_frame).unwrap();
+        assert_eq!(dkind, OW_AWDL_TX_DONE);
+        let parsed = OwAwdlTxDone::parse(dpayload).unwrap();
+        assert_eq!((parsed.token, parsed.outcome, parsed.tsf_us), (0x1234, OW_AWDL_TX_ACKED, 987_654));
+
+        // Backpressure (-EAGAIN) maps to OW_AWDL_TX_EXPIRED (clean requeue in awdl_data.c).
+        s.ops_mut().tx_fail = Some(-libc::EAGAIN);
+        let (rc, done) = s.tx_with_done(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 8192 }, &ucast);
+        assert_eq!(rc, Err(-libc::EAGAIN));
+        let done = done.unwrap();
+        let (_, dp) = parse_guest_control(&done).unwrap();
+        assert_eq!(OwAwdlTxDone::parse(dp).unwrap().outcome, OW_AWDL_TX_EXPIRED);
+
+        // Hard error (-EIO) maps to OW_AWDL_TX_FAILED.
+        s.ops_mut().tx_fail = Some(-libc::EIO);
+        let (rc, done) = s.tx_with_done(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 8192 }, &ucast);
+        assert_eq!(rc, Err(-libc::EIO));
+        let done = done.unwrap();
+        let (_, dp) = parse_guest_control(&done).unwrap();
+        assert_eq!(OwAwdlTxDone::parse(dp).unwrap().outcome, OW_AWDL_TX_FAILED);
+
+        // Oversized (>1600 B) MPDU is rejected with -EMSGSIZE and emits OW_AWDL_TX_FAILED.
+        s.ops_mut().tx_fail = None;
+        let oversized = make_unicast_awdl_data(peer_mac, guest_awdl_mac, 0x5678, OW_AWDL_MAX_FRAME + 1);
+        let (rc, done) = s.tx_with_done(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 0 }, &oversized);
+        assert_eq!(rc, Err(-libc::EMSGSIZE));
+        let done = done.unwrap();
+        let (_, dp) = parse_guest_control(&done).unwrap();
+        let parsed = OwAwdlTxDone::parse(dp).unwrap();
+        assert_eq!((parsed.token, parsed.outcome), (0x5678, OW_AWDL_TX_FAILED));
     }
 }

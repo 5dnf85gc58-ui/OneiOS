@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 // Provided by OneiOSWifi.cpp: send an in-band OW_* control/AWDL message to xnuhost over virtio-net.
-// Returns 0 on success, -1 if dropped or payload exceeds OW_MAX_PAYLOAD.
+// Returns 0 on success, -1 if dropped or payload exceeds OW_AWDL_MAX_PAYLOAD (for OW_AWDL_TX) / OW_MAX_PAYLOAD.
 int oneios_wifi_send_msg(uint16_t type, const void *payload, uint16_t length);
 
 // Called by OneiOSWifi.cpp once en0 is attached with wlan0's MAC address.
@@ -22,6 +22,9 @@ void oneios_awdl_init(const uint8_t mac[6], const char country[2]);
 
 // Returns 1 if en0 should advertise Apple80211 capability bit 32 (AWDL), 0 otherwise.
 int oneios_awdl_capable(void);
+
+// Lock-free query for Bluetooth coexistence (drivers/bluetooth/oneios_bt_h4.c): 1 while Wonder AWDL is active.
+int oneios_awdl_active(void);
 
 // Apple80211 requests handled on en0 on behalf of awdl0:
 //   VIRTUAL_IF_CREATE (94), VIRTUAL_IF_DELETE (95), VIRTUAL_IF_STATE (503).
@@ -37,6 +40,7 @@ void oneios_awdl_set_country(const char country[2]);
 void oneios_awdl_host_caps(const struct ow_awdl_caps *caps);
 void oneios_awdl_host_state(const struct ow_awdl_state *st);
 void oneios_awdl_host_rx(const struct ow_awdl_rx *rx, const uint8_t *mpdu, size_t len);
+void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done);
 
 #ifdef __cplusplus
 }

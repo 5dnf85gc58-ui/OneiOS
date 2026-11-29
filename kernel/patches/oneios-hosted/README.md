@@ -2594,3 +2594,26 @@ and disabled masks before `callExternalMethod`, and logged at the 1st, 100th, 10
 The boot-arg check runs first, before any pointer dereference, `getMetaClass()`, `getProvider()`, or `OSDynamicCast`
 call, so with the default `0` the hook returns immediately. Not booted on the phone yet; `git apply --check` verified
 against the patched XNU `IOUserClient.cpp` and checked by `kernel/tests/host.sh` and `.github/scripts/check-invariants.sh`.
+
+## 0113-necp-signing-identifier-retry.patch (2026-11-29)
+
+Ported from `brunostjohn/ios-on-switch-lmao` commit `0150b66424` (`BSD-2-Clause-Patent`), `#if XNU_HOSTED`,
+`bsd/net/necp.h` and `bsd/net/necp.c`. On iOS 27 (`24A446` / `24B119`), `networkd` creates local-network NECP socket
+policies carrying `NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER` *without* `NECP_KERNEL_CONDITION_APP_ID`, paired with
+`DROP` policies bearing drop flag `0x08` (`NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER`). Stock `xnu-12377.121.6`
+evaluates `SIGNING_IDENTIFIER` only inside the `APP_ID` branch, omits it in `necp_kernel_socket_policy_is_unnecessary()`,
+and ignores drop flag `0x08`, dropping `sharingd` / AirDrop local-network connections over `awdl0`. This patch:
+
+- Defines `NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER` (`0x08`) and
+  `NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER` in `bsd/net/necp.h`.
+- Compares `NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER` (null-safe) in `necp_kernel_socket_policy_is_unnecessary()`.
+- Moves `NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER` evaluation outside the `NECP_KERNEL_CONDITION_APP_ID` block in
+  `necp_socket_check_policy()`, deferring standalone `SIGNING_IDENTIFIER` rules (`*skipped_signing_id = true`) until
+  `check_signing_id` is set.
+- Snapshots per-session evaluation state in `necp_socket_find_policy_match_with_info_locked()` and, when a matching
+  `NECP_KERNEL_POLICY_RESULT_DROP` policy carries `NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER` after a
+  deferred `SIGNING_IDENTIFIER` rule was seen, restores the session snapshot and rewinds the session with
+  `check_signing_id = true`.
+
+Not booted on the phone yet; `git apply --check` verified against the patched XNU `bsd/net/{necp.h,necp.c}` tree and
+checked by `kernel/tests/host.sh`.

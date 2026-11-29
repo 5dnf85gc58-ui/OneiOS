@@ -595,3 +595,11 @@
 # MaxNumLayers that never carried a surface are cleared from the swap's updated/disabled masks before callExternalMethod.
 # Boot-arg gate runs before any dereference, getMetaClass(), or OSDynamicCast call. README.md, "0112".
 0112-display-trim-layers.patch
+# 0113 (2026-11-29, airdrop-backport, ported from brunostjohn/ios-on-switch-lmao 0150b66424): iOS 27's networkd installs
+# local-network NECP socket policies carrying NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER without APP_ID, paired with DROP
+# policies bearing flag 0x08 (NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER). Stock xnu-12377.121.6 checks
+# SIGNING_IDENTIFIER only inside the APP_ID branch, drops it in necp_kernel_socket_policy_is_unnecessary(), and ignores
+# drop flag 0x08 — dropping sharingd/AirDrop local-network connections over awdl0. Under #if XNU_HOSTED, evaluate
+# SIGNING_IDENTIFIER outside APP_ID, deferring standalone SIGNING_IDENTIFIER rules until a DROP with flag 0x08 rewinds
+# and retries the session. README.md, "0113".
+0113-necp-signing-identifier-retry.patch
