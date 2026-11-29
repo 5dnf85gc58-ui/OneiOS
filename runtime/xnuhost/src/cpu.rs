@@ -1686,7 +1686,7 @@ pub(crate) mod tests {
             ((u128::from(ticks19 + 12) * 1_000_000_000) / 19_200_000) as u64
         );
         // Bit-identical across common frequencies, randomized inputs, and fast-path boundaries.
-        let mut rng = 0x13a4_2fcd_f1124u64;
+        let mut rng = 0x0001_3a42_fcdf_1124_u64;
         let mut next = || {
             rng ^= rng << 13;
             rng ^= rng >> 7;

@@ -569,7 +569,7 @@ impl Req {
 
 /// Validates a shmem response window `[rsp_at, rsp_at + rsp_size)` inside `SHMEM_BYTES`.
 fn rsp_bounds_ok(rsp_at: u32, rsp_size: usize) -> bool {
-    rsp_at >= 8 && rsp_at <= SHMEM_BYTES && rsp_size >= 4 && rsp_size <= (SHMEM_BYTES - rsp_at) as usize
+    (8..=SHMEM_BYTES).contains(&rsp_at) && rsp_size >= 4 && rsp_size <= (SHMEM_BYTES - rsp_at) as usize
 }
 
 impl Gpu {
