@@ -945,7 +945,13 @@ it is `runtime/abi/src/stub.rs`, shared by the stub and xnuhost.
   the deadline and raises nothing: one `timer_settime` per early signal, no interrupt, and the line still rises exactly
   at the deadline (`timer_due`). An earlier deadline arms the host timer at once, as before. `perf: ... timer_set N (M to
   the host timer, K kept it; R early signals armed it again)`. `timer-coalesce=0`: every new deadline and cancel is a
-  `timer_settime` and every signal raises the line (before).
+  `timer_settime` and every signal raises the line (before). Since 2026-11-29 (ported from `YMGPwcca/OneiOS` `96372fd7`,
+  keeping cancel coalescing unchanged; host-tested in `cpu::tests::timer_coalesce_and_wake_exhaustive` and
+  `timer_signal_exclusion_drain_loop`, not yet booted on a phone): `timer_set` serializes against same-thread
+  asynchronous `SIG_TIMER` delivery via `timer_programming` / `timer_signal_pending` (`timer_drain_pending`), `arm_host`
+  checks `SYS_timer_settime`'s return code before recording `timer_host_at`, the same-future fast path requires
+  `timer_host_at != 0` (`timer_same_future_skip`), and `timer_can_coalesce` / `timer_wake_action` are extracted pure
+  helpers.
 - The controller is a GICv3 model (`src/gic.rs`): distributor and redistributor frames by trapped MMIO, the CPU
   interface by trapped `ICC_*` registers, or the `irq_ack/irq_take/irq_eoi/irq_enable/ipi` host calls (the hosted
   kernel uses `ipi`, `irq_take` and `irq_eoi` for IPIs and the timer since hosted 0081; ArmCpu's trapped registers for
@@ -1113,6 +1119,13 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   is carrying out earlier maps (on the phone that made the kernel's fills wait about 100 us each, with the task's TLB
   lock held). A failed deferred map is logged (`tasks: pid N: a deferred map ... failed`); the
   toucher faults again and the kernel fills again. `map-defer=0` orders each map (and each unmap) as before.
+  Since 2026-11-29 (ported from `YMGPwcca/OneiOS` `5b764230`; host-tested in `xnuhost-abi` and `xnuhost::task::tests`,
+  not yet booted on a phone): `XsOp::queue_join` deduplicates contained map subsets in both directions (`op ⊆ self` and
+  `self ⊆ op`), `thread_run` re-reads `to_host` right after retiring an `XS_HOST_OPS_ACK` batch (`refresh_after_ack`) so
+  a trap published during retirement avoids a spurious `tgkill` or `FUTEX_WAIT` `EAGAIN`, `thread_run` defers loading
+  `tp->tid` (`Acquire`) until `th.uclamp != want`, `task::unmap` skips redundant `SeqCst` `npending` stores when joined
+  to an existing entry, and `Placed.epoch` / `Thread.epoch` are widened from `u8` to `u32` so 256 thermal steps never
+  alias an earlier placement (`needs_place`).
 - **Deferred unmaps (with `map-defer`, 2026-11-12).** `task_unmap` is the kernel's TLB flush: when it returns, no thread
   of the task may use the old mapping. A task none of whose threads is released (`task.running`: released by
   `thread_run` and not yet back, counted under the queue's lock in the same hold that takes the queue) cannot use it
@@ -1212,7 +1225,10 @@ null call C 9.95 us, Rust before 10.63, Rust after **6.48 us**; svc to the kerne
 user code 5.00 / 5.34 / **3.28**; xnuhost's `up` step 3.27 / 3.39 / **1.93** us; page fault 14.7 / 15.6 / **11.1**; timer
 interrupt 12.9 / 15.8 / **11.0**; rpc mode 2 (one vCPU) 19.5 / 18.3 / **12.2**. On the phone the same loop was about
 1500 bytes a trap at roughly a byte a cycle each way. The C stub kept the byte copy until it was deleted with the rest
-of the C runtime (2026-11-23).
+of the C runtime (2026-11-23). Since 2026-11-29 (`xnuhost_abi::copy_state`, ported from `YMGPwcca/OneiOS` `7a239ff7`
+and `e6457490`; host-tested across boundary sizes and `PROT_NONE` guard pages, not yet booted on a phone), aligned
+register blocks (`x0..x30`, `v0..v31`) copy in 32-byte chunks with four scalar ARM64 registers (`ldp`/`stp`, no SIMD
+registers and no `memcpy` symbol) plus 8-, 4-, and 1-byte tails.
 
 **On the phone, Rust against C** (2026-11-23, S24 Ultra; the same kernel.kc `988c2a7b...` and image set; C: runtime
 0.1.16, xnuhost `e2c013ab...`, session of 03:28; Rust: xnuhost `58a378e2...` from `rust-runtime` `00c174d`, staged with

@@ -271,6 +271,26 @@ pub fn sched_setattr_uclamp(tid: i32, flags: u64, lo: u32, hi: u32) -> i32 {
     unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr as *const Attr, 0) as i32 }
 }
 
+/// Whether a thread or task service thread last placed on `placed` (`vcpu + 1`, 0 = never) during `placed_epoch`
+/// needs placement again for `vcpu` at `epoch` (`PLACE_EPOCH`, full 32-bit epoch so 256 thermal steps never alias an
+/// earlier placement; YMGPwcca/OneiOS 5b764230).
+#[inline]
+pub const fn needs_place(placed: u8, placed_epoch: u32, vcpu: usize, epoch: u32) -> bool {
+    placed as usize != vcpu + 1 || placed_epoch != epoch
+}
+
+/// Refreshes a `to_host` snapshot after retiring an acknowledged deferred-map batch (`XS_HOST_OPS_ACK`): if the stub
+/// trapped while the host retired the batch, re-reading `to_host` returns `XS_HOST_TRAPPED` immediately so the caller
+/// never sends a redundant kick or enters `FUTEX_WAIT` only to get `EAGAIN` (YMGPwcca/OneiOS 5b764230).
+#[inline]
+pub fn refresh_after_ack(event: u32, reload: impl FnOnce() -> u32) -> u32 {
+    if event == xnuhost_abi::XS_HOST_OPS_ACK {
+        reload()
+    } else {
+        event
+    }
+}
+
 pub use machine::*;
 
 #[cfg(all(xh_machine, not(test)))]
@@ -315,7 +335,7 @@ mod machine {
     /// What `lock` guards: the vCPU + 1 its service thread was last put with (the place hook), and that epoch.
     struct Placed {
         vcpu: u8,
-        epoch: u8,
+        epoch: u32,
     }
 
     struct Task {
@@ -399,7 +419,7 @@ mod machine {
         area: AtomicU32,
         /// vCPU + 1 it was last put with, and that epoch
         placed: AtomicU8,
-        epoch: AtomicU8,
+        epoch: AtomicU32,
         /// the uclamp it carries, (min | max << 11) + 1 (0: never set; the uclamp hook)
         uclamp: AtomicU32,
         /// counter: its last release
@@ -413,7 +433,7 @@ mod machine {
                 task: AtomicU32::new(0),
                 area: AtomicU32::new(0),
                 placed: AtomicU8::new(0),
-                epoch: AtomicU8::new(0),
+                epoch: AtomicU32::new(0),
                 uclamp: AtomicU32::new(0),
                 released_at: AtomicU64::new(0),
             }
@@ -1262,9 +1282,9 @@ mod machine {
         }
         // The service thread on the ordering vCPU's host CPU, as an iOS thread is (cpu-pin): the order is then a
         // switch on that core and back, not the wake-up of another core.
-        let epoch = PLACE_EPOCH.load(Acquire) as u8;
+        let epoch = PLACE_EPOCH.load(Acquire);
         if let (Some(place), Some(v)) = (cpu::place_hook(), cpu::current()) {
-            if placed.vcpu as usize != v.index() + 1 || placed.epoch != epoch {
+            if needs_place(placed.vcpu, placed.epoch, v.index(), epoch) {
                 place(t.pid(), v.index());
                 placed.vcpu = (v.index() + 1) as u8;
                 placed.epoch = epoch;
@@ -1535,15 +1555,22 @@ mod machine {
                     q.pending[n] = op;
                 }
                 q.nunmaps += 1;
-                t.npending.store(if joined { n as u32 } else { n as u32 + 1 }, SeqCst);
+                // A joined entry already has a published nonzero `npending` (`n >= 1` under `qlock`); a release that
+                // observes it must acquire `qlock` before taking the modified entry. Only a new entry changes
+                // `npending`, while the `SeqCst` load of `running` still orders against a concurrent release
+                // (YMGPwcca/OneiOS 5b764230).
+                if !joined {
+                    t.npending.store(n as u32 + 1, SeqCst);
+                }
                 queued = t.running.load(SeqCst) == 0;
                 // A thread is counted: take the unmap back (a release that saw it waits for qlock to take the queue).
                 if !queued {
                     q.nunmaps -= 1;
                     if let Some(before) = saved {
                         q.pending[n - 1] = before;
+                    } else {
+                        t.npending.store(n as u32, SeqCst);
                     }
-                    t.npending.store(n as u32, SeqCst);
                     joined = false;
                 }
             }
@@ -1889,9 +1916,9 @@ mod machine {
         }
         let index = v.index();
         // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the vCPU's host CPUs.
-        let epoch = PLACE_EPOCH.load(Acquire) as u8;
+        let epoch = PLACE_EPOCH.load(Acquire);
         if let Some(place) = cpu::place_hook() {
-            if th.placed.load(Relaxed) as usize != index + 1 || th.epoch.load(Relaxed) != epoch {
+            if needs_place(th.placed.load(Relaxed), th.epoch.load(Relaxed), index, epoch) {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     place(tid as i32, index);
@@ -1919,13 +1946,15 @@ mod machine {
             let hi = 1024u32;
             cpu::own_uclamp(v, lo);
             let want = (lo | hi << 11) + 1;
-            let tid = word!(tp, tid).load(Acquire);
-            if th.uclamp.load(Relaxed) != want && tid != 0 {
-                // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
-                if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi) == 0 || errno() != libc::EINTR {
-                    th.uclamp.store(want, Relaxed);
+            if th.uclamp.load(Relaxed) != want {
+                let tid = word!(tp, tid).load(Acquire);
+                if tid != 0 {
+                    // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
+                    if sched_setattr_uclamp(tid as i32, 0x18 | 0x20 | 0x40, lo, hi) == 0 || errno() != libc::EINTR {
+                        th.uclamp.store(want, Relaxed);
+                    }
+                    p.count(Count::UclampSets, 1);
                 }
-                p.count(Count::UclampSets, 1);
             }
         }
         // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
@@ -1986,7 +2015,7 @@ mod machine {
             // Keep this exact acquire snapshot for FUTEX_WAIT below: the stub publishes deferred-map completion as
             // XS_HOST_OPS_ACK on `to_host` itself, so an ACK arriving between this load and FUTEX_WAIT returns EAGAIN
             // instead of sleeping 200 ms holding the task lock (YMGPwcca/OneiOS 9e5a9933).
-            let event = to_host.load(Acquire);
+            let mut event = to_host.load(Acquire);
             if drain.is_some() && xs_host_event_has_ack(event) {
                 for i in 0..nops {
                     log_map_failure(t, &get_op(ops, i), "in the released thread");
@@ -1994,6 +2023,10 @@ mod machine {
                 unmaps_done(t);
                 drain = None;
                 p.step(Step::Drain, perf::ticks_ns(cpu::counter() - released));
+                // The stub may have trapped while we retired the acknowledged batch. Refresh `event` so a stale
+                // XS_HOST_OPS_ACK never sends a redundant kick or enters FUTEX_WAIT only to get EAGAIN
+                // (YMGPwcca/OneiOS 5b764230).
+                event = refresh_after_ack(event, || to_host.load(Acquire));
             }
             if drain.is_none() && event == XS_HOST_TRAPPED {
                 break;
@@ -2338,5 +2371,52 @@ mod tests {
         );
         // no task and nothing trimmed: no line
         assert_eq!(trim_line(&before, &before, 60, &TrimLook::default(), 0, 0, 30), None);
+    }
+
+    #[test]
+    fn refresh_after_ack_observes_trapped_transition() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use xnuhost_abi::{xs_host_event_has_ack, XS_HOST_OPS_ACK, XS_HOST_PENDING, XS_HOST_TRAPPED};
+
+        // Stub publishes ACK, host retires deferred batch, stub publishes TRAPPED during retirement:
+        // refreshing `event` immediately observes TRAPPED so the wait loop breaks without FUTEX_WAIT or tgkill.
+        let to_host = AtomicU32::new(XS_HOST_OPS_ACK);
+        let mut event = to_host.load(Ordering::Acquire);
+        assert!(xs_host_event_has_ack(event));
+        to_host.store(XS_HOST_TRAPPED, Ordering::Release);
+        let mut reloads = 0u32;
+        event = refresh_after_ack(event, || {
+            reloads += 1;
+            to_host.load(Ordering::Acquire)
+        });
+        assert_eq!(reloads, 1);
+        assert_eq!(event, XS_HOST_TRAPPED);
+
+        // If the stub is still running user code, refresh returns XS_HOST_OPS_ACK for FUTEX_WAIT.
+        to_host.store(XS_HOST_OPS_ACK, Ordering::Release);
+        let event = refresh_after_ack(XS_HOST_OPS_ACK, || to_host.load(Ordering::Acquire));
+        assert_eq!(event, XS_HOST_OPS_ACK);
+
+        // If the initial snapshot was already TRAPPED (or PENDING), reload is not invoked.
+        assert_eq!(refresh_after_ack(XS_HOST_TRAPPED, || panic!("should not reload")), XS_HOST_TRAPPED);
+        assert_eq!(refresh_after_ack(XS_HOST_PENDING, || panic!("should not reload")), XS_HOST_PENDING);
+    }
+
+    #[test]
+    fn place_epoch_does_not_wrap_at_256() {
+        // Unplaced thread always needs placement.
+        assert!(needs_place(0, 0, 0, 0));
+        // Same vCPU and epoch: no placement needed.
+        assert!(!needs_place(1, 0, 0, 0));
+        assert!(!needs_place(3, 256, 2, 256));
+        assert!(!needs_place(8, u32::MAX, 7, u32::MAX));
+        // Different vCPU at same epoch: needs placement.
+        assert!(needs_place(1, 256, 1, 256));
+        // Epoch advanced by 256 (previously truncated to u8 and aliased 0 == 256u8): must still re-place.
+        assert!(needs_place(1, 0, 0, 256));
+        assert!(needs_place(1, 1, 0, 257));
+        assert!(needs_place(4, 17, 3, 17 + 256));
+        assert!(needs_place(4, 17, 3, 17 + 512));
+        assert!(needs_place(4, 0, 3, u32::MAX));
     }
 }

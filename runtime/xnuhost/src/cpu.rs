@@ -186,6 +186,11 @@ pub struct Vcpu {
     /// timer-coalesce: the deadline the host timer was last armed for, 0 when it is not armed or has fired (its signal
     /// clears it first). Written on the vCPU's own thread only (timer_set and the timer signal).
     pub timer_host_at: AtomicU64,
+    /// Same-thread exclusion between `timer_set` and its asynchronous `SIG_TIMER` handler (`YMGPwcca/OneiOS` 96372fd7):
+    /// while `timer_programming` is true, `SIG_TIMER` records `timer_signal_pending` and returns so `timer_set` drains
+    /// it once guest and host deadline state are consistent.
+    timer_programming: AtomicBool,
+    timer_signal_pending: AtomicBool,
     /// 1 while in cpu_idle
     pub idle: AtomicU32,
     pub sys: SysregState,
@@ -222,6 +227,8 @@ impl Vcpu {
             timer_armed: AtomicBool::new(false),
             timer_deadline: AtomicU64::new(0),
             timer_host_at: AtomicU64::new(0),
+            timer_programming: AtomicBool::new(false),
+            timer_signal_pending: AtomicBool::new(false),
             idle: AtomicU32::new(0),
             sys: SysregState::new(),
             stat: CpuStats::new(),
@@ -471,6 +478,76 @@ pub enum StartError {
     Already,
 }
 
+/// Whether an armed host timer at `host_at` (`0` = disarmed or failed/unknown) already covers guest `deadline` at
+/// `now` without another `SYS_timer_settime`: it must be known armed, still in the future, no later than `deadline`,
+/// and `deadline` must not be the cancel sentinel (`u64::MAX`) (`YMGPwcca/OneiOS` `96372fd7`).
+#[inline]
+pub const fn timer_can_coalesce(host_at: u64, now: u64, deadline: u64) -> bool {
+    host_at != 0 && deadline != u64::MAX && host_at > now && host_at <= deadline
+}
+
+/// Whether a repeated `timer_set` with the exact same future `deadline` can skip `SYS_timer_settime`: requires the
+/// guest timer to be armed at `deadline > now` AND the host timer to be known armed (`host_at != 0`) for an on-time
+/// wake (`host_at == deadline`, or an earlier wake when `coalesce` is enabled).
+#[inline]
+pub const fn timer_same_future_skip(
+    armed: bool,
+    cur_deadline: u64,
+    host_at: u64,
+    now: u64,
+    deadline: u64,
+    coalesce: bool,
+) -> bool {
+    deadline != u64::MAX
+        && armed
+        && cur_deadline == deadline
+        && deadline > now
+        && host_at != 0
+        && (host_at == deadline || (coalesce && timer_can_coalesce(host_at, now, deadline)))
+}
+
+/// What the vCPU's `SIG_TIMER` handler (`timer_signal`) should do when a host timer fires under `timer-coalesce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerWakeAction {
+    /// Guest timer is disarmed/cancelled: suppress the interrupt.
+    Ignore,
+    /// Guest deadline is due (`deadline <= now`): assert the timer interrupt line.
+    Raise,
+    /// Host timer fired early for a later guest deadline: rearm the host timer and do not assert yet.
+    Rearm,
+}
+
+/// Pure wake decision for `timer_signal` given the guest's current `(armed, deadline)` and counter `now`
+/// (`YMGPwcca/OneiOS` `96372fd7`).
+#[inline]
+pub const fn timer_wake_action(armed: bool, deadline: u64, now: u64) -> TimerWakeAction {
+    if !armed {
+        TimerWakeAction::Ignore
+    } else if deadline <= now {
+        TimerWakeAction::Raise
+    } else {
+        TimerWakeAction::Rearm
+    }
+}
+
+/// Same-thread `SIG_TIMER` exclusion exit for `timer_set`: drains any timer signal deferred into
+/// `timer_signal_pending` while `timer_programming` was held, closing the window between the last check and clearing
+/// `timer_programming` (`YMGPwcca/OneiOS` `96372fd7`). Returns `true` if any deferred signal asked to raise the line.
+pub fn timer_drain_pending(v: &Vcpu, mut on_signal: impl FnMut() -> bool) -> bool {
+    let mut raise = false;
+    loop {
+        if v.timer_signal_pending.swap(false, AcqRel) && on_signal() {
+            raise = true;
+        }
+        v.timer_programming.store(false, Release);
+        if !v.timer_signal_pending.load(Acquire) {
+            break;
+        }
+        v.timer_programming.store(true, Release);
+    }
+    raise
+}
+
 /// The level of a CPU's virtual timer line (INTID 27), for the GIC.
 pub fn timer_due(index: usize) -> bool {
     index < ncpu() && {
@@ -652,72 +729,85 @@ mod machine {
         line_with(index, line, || gic::pending(index))
     }
 
-    fn settime(v: &Vcpu, spec: &libc::itimerspec) {
+    fn settime(v: &Vcpu, spec: &libc::itimerspec) -> bool {
         // SAFETY: the kernel's timer_settime on the vCPU's own timer id; spec is live.
         unsafe {
-            libc::syscall(libc::SYS_timer_settime, v.timer.load(Relaxed), 0, spec as *const _, ptr::null::<u8>())
-        };
+            libc::syscall(libc::SYS_timer_settime, v.timer.load(Relaxed), 0, spec as *const _, ptr::null::<u8>()) == 0
+        }
     }
 
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         let index = v.index();
         v.perf.count(crate::perf::Count::TimerSets, 1);
-        // The same future deadline again (XNU sets it at each dispatch and idle exit, often unchanged): the host timer
-        // is armed for it already, so no timer_settime (host-overhead, 2026-11-15: the PC's boot made 2,000 a second,
-        // each a host call).
-        if deadline != u64::MAX
-            && v.timer_armed.load(Acquire)
-            && v.timer_deadline.load(Acquire) == deadline
-            && deadline > counter()
-        {
+        // Serialize against this thread's own asynchronous SIG_TIMER handler (YMGPwcca/OneiOS 96372fd7).
+        v.timer_programming.store(true, Release);
+        let due = timer_set_inner(v, deadline);
+        let wake_raise = timer_drain_pending(v, || timer_signal(v));
+        if due {
+            line(index, gic::pending(index));
+        } else if wake_raise && v.timer_armed.load(Acquire) && v.timer_host_at.load(Acquire) == 0 {
+            // Preserve wake-on-error (or non-coalescing wake) if a deferred signal could not arm the host timer;
+            // the GIC still evaluates the real deadline.
+            line(index, true);
+        } else {
             line(index, false);
-            return;
         }
+    }
+
+    /// Programs the guest deadline and host timer under `timer_programming` exclusion. Returns `true` when the
+    /// requested deadline is already due (`deadline <= now`) so `timer_set` raises the line via `gic::pending`.
+    fn timer_set_inner(v: &Vcpu, deadline: u64) -> bool {
         let coalesce = TIMER_COALESCE.load(Relaxed);
+        let now = counter();
+        let host_at = v.timer_host_at.load(Acquire);
+        // The same future deadline again (XNU sets it at each dispatch and idle exit, often unchanged): skip
+        // timer_settime only when the host timer is actually known armed for an on-time wake (`host_at != 0`).
+        if timer_same_future_skip(
+            v.timer_armed.load(Acquire),
+            v.timer_deadline.load(Acquire),
+            host_at,
+            now,
+            deadline,
+            coalesce,
+        ) {
+            return false;
+        }
         if deadline == u64::MAX {
             v.timer_armed.store(false, Release);
-            let host_at = v.timer_host_at.load(Acquire);
             if host_at == 0 {
                 // Already disarmed (never armed, already fired, or already cleared): skip a redundant timer_settime(0)
                 // syscall (YMGPwcca/OneiOS 257f7ee7).
-                line(index, false);
-                return;
+                return false;
             }
             if coalesce {
                 // timer-coalesce: the host timer stays armed; its signal finds nothing armed and raises nothing
                 v.perf.count(crate::perf::Count::TimerKept, 1);
-                line(index, false);
-                return;
+                return false;
             }
             v.perf.count(crate::perf::Count::TimerCalls, 1);
+            let _ = settime(v, &ZERO_SPEC);
             v.timer_host_at.store(0, Release);
-            settime(v, &ZERO_SPEC);
-            line(index, false);
-            return;
+            return false;
         }
         v.timer_deadline.store(deadline, Release);
         v.timer_armed.store(true, Release);
-        let now = counter();
         if deadline <= now {
-            if v.timer_host_at.load(Acquire) != 0 {
+            if host_at != 0 {
                 v.perf.count(crate::perf::Count::TimerCalls, 1);
+                let _ = settime(v, &ZERO_SPEC);
                 v.timer_host_at.store(0, Release);
-                settime(v, &ZERO_SPEC);
             }
-            line(index, gic::pending(index));
-            return;
+            return true;
         }
         // timer-coalesce: armed for an earlier time still to come. It fires then, and its signal arms the host timer for
-        // this deadline (read after the stores above: a signal between the two sees this deadline and arms for it).
-        let host_at = v.timer_host_at.load(Acquire);
-        if coalesce && host_at != 0 && host_at <= deadline && host_at > now {
+        // this deadline.
+        if coalesce && timer_can_coalesce(host_at, now, deadline) {
             v.perf.count(crate::perf::Count::TimerKept, 1);
-            line(index, false);
-            return;
+            return false;
         }
         v.perf.count(crate::perf::Count::TimerCalls, 1);
-        arm_host(v, deadline, now);
-        line(index, false);
+        let _ = arm_host(v, deadline, now);
+        false
     }
 
     const ZERO_SPEC: libc::itimerspec = libc::itimerspec {
@@ -725,10 +815,11 @@ mod machine {
         it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
     };
 
-    /// The vCPU's host timer at `deadline` (> `now`). On the vCPU's own thread (timer_set, or its timer signal).
-    fn arm_host(v: &Vcpu, deadline: u64, now: u64) {
+    /// The vCPU's host timer at `deadline` (> `now`). On the vCPU's own thread (under `timer_programming` in
+    /// `timer_set`, or in `timer_signal` with `SIG_TIMER` masked). Records `timer_host_at` only when
+    /// `SYS_timer_settime` succeeds, else clears it to 0 so future calls never coalesce on a failed arm.
+    fn arm_host(v: &Vcpu, deadline: u64, now: u64) -> bool {
         let mut spec = ZERO_SPEC;
-        v.timer_host_at.store(deadline, Release);
         let ns = ticks_to_ns(deadline - now, hostcalls::info().timebase_hz);
         spec.it_value.tv_sec = (ns / 1_000_000_000) as libc::time_t;
         spec.it_value.tv_nsec = (ns % 1_000_000_000) as libc::c_long + 1;
@@ -736,27 +827,35 @@ mod machine {
             spec.it_value.tv_sec += 1;
             spec.it_value.tv_nsec -= 1_000_000_000;
         }
-        settime(v, &spec);
+        let ok = settime(v, &spec);
+        v.timer_host_at.store(if ok { deadline } else { 0 }, Release);
+        ok
     }
 
     /// The vCPU's timer signal (xh_cpu_signal): whether to raise the line. With timer-coalesce the host timer may have
     /// been armed for an earlier deadline than the one set now, or a cancelled one: then it is armed for the deadline
-    /// (one timer_settime) and nothing is raised. Without, every signal raises the line, as before.
+    /// (one timer_settime) and nothing is raised unless rearming fails or the deadline has already arrived. Without,
+    /// every signal raises the line, as before.
     fn timer_signal(v: &Vcpu) -> bool {
         v.timer_host_at.store(0, Release);
         if !TIMER_COALESCE.load(Relaxed) {
             return true;
         }
-        if !v.timer_armed.load(Acquire) {
-            return false;
+        let armed = v.timer_armed.load(Acquire);
+        let deadline = v.timer_deadline.load(Acquire);
+        let now = counter();
+        match timer_wake_action(armed, deadline, now) {
+            TimerWakeAction::Ignore => false,
+            TimerWakeAction::Raise => true,
+            TimerWakeAction::Rearm => {
+                v.perf.count(crate::perf::Count::TimerRearms, 1);
+                if !arm_host(v, deadline, now) {
+                    // Preserve wake-on-error behavior; the GIC still evaluates the real deadline.
+                    return true;
+                }
+                counter() >= deadline
+            }
         }
-        let (now, deadline) = (counter(), v.timer_deadline.load(Acquire));
-        if deadline > now {
-            v.perf.count(crate::perf::Count::TimerRearms, 1);
-            arm_host(v, deadline, now);
-            return false;
-        }
-        true
     }
 
     pub fn idle(v: &Vcpu) {
@@ -1114,9 +1213,16 @@ mod machine {
             return restore();
         }
         if signo == sig_kick() || signo == sig_timer() {
-            let Some(v) = v else { return };
-            // timer-coalesce: a signal before the deadline (or after a cancel) arms the host timer again, raises nothing
-            if signo == sig_timer() && timer_signal(v) {
+            let Some(v) = v else { return restore() };
+            if signo == sig_timer() {
+                if v.timer_programming.load(Acquire) {
+                    v.timer_signal_pending.store(true, Release);
+                    return restore();
+                }
+                // timer-coalesce: a signal before the deadline (or after a cancel) arms the host timer again, raises nothing
+                if !timer_signal(v) {
+                    return restore();
+                }
                 v.cpu.irq_pending.store(1, Release);
             }
             maybe_interrupt(v, uc);
@@ -1671,5 +1777,97 @@ int main(void)
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Exhaustive transition checks for `timer_can_coalesce`, `timer_wake_action`, and `timer_same_future_skip`
+    /// (`YMGPwcca/OneiOS` `96372fd7`).
+    #[test]
+    fn timer_coalesce_and_wake_exhaustive() {
+        use super::{timer_can_coalesce, timer_same_future_skip, timer_wake_action, TimerWakeAction};
+
+        for now in 0u64..32 {
+            for host in 0u64..32 {
+                for deadline in 0u64..32 {
+                    let expect_coalesce = host != 0 && host > now && host <= deadline;
+                    assert_eq!(
+                        timer_can_coalesce(host, now, deadline),
+                        expect_coalesce,
+                        "coalesce host={host} now={now} deadline={deadline}"
+                    );
+                    assert_eq!(
+                        timer_wake_action(false, deadline, now),
+                        TimerWakeAction::Ignore,
+                        "disarmed deadline={deadline} now={now}"
+                    );
+                    assert_eq!(
+                        timer_wake_action(true, deadline, now),
+                        if deadline <= now { TimerWakeAction::Raise } else { TimerWakeAction::Rearm },
+                        "armed deadline={deadline} now={now}"
+                    );
+                    // Same-future fast path requires `host != 0` and an on-time host arm.
+                    assert_eq!(
+                        timer_same_future_skip(true, deadline, host, now, deadline, true),
+                        deadline > now && expect_coalesce,
+                        "same_future coalesce=true host={host} now={now} deadline={deadline}"
+                    );
+                    assert_eq!(
+                        timer_same_future_skip(true, deadline, host, now, deadline, false),
+                        deadline > now && host == deadline,
+                        "same_future coalesce=false host={host} now={now} deadline={deadline}"
+                    );
+                    assert!(!timer_same_future_skip(false, deadline, host, now, deadline, true));
+                    assert!(!timer_same_future_skip(true, deadline.wrapping_add(1), host, now, deadline, true));
+                }
+            }
+        }
+        // Cancel sentinel (`u64::MAX`) and disarmed/failed `host_at == 0` boundaries.
+        assert!(!timer_can_coalesce(10, 0, u64::MAX));
+        assert!(!timer_can_coalesce(0, 0, 10));
+        assert!(!timer_can_coalesce(u64::MAX, u64::MAX - 1, u64::MAX));
+        assert!(timer_can_coalesce(u64::MAX - 1, u64::MAX - 2, u64::MAX - 1));
+        assert!(!timer_same_future_skip(true, 100, 0, 50, 100, true));
+        assert!(!timer_same_future_skip(true, 100, 0, 50, 100, false));
+        assert!(!timer_same_future_skip(true, u64::MAX, 10, 0, u64::MAX, true));
+        assert_eq!(timer_wake_action(true, u64::MAX, u64::MAX), TimerWakeAction::Raise);
+        assert_eq!(timer_wake_action(true, u64::MAX, u64::MAX - 1), TimerWakeAction::Rearm);
+        assert_eq!(timer_wake_action(false, 0, 0), TimerWakeAction::Ignore);
+    }
+
+    /// Same-thread `SIG_TIMER` exclusion exit (`timer_drain_pending`): drains deferred signals and closes the window
+    /// right before clearing `timer_programming`.
+    #[test]
+    fn timer_signal_exclusion_drain_loop() {
+        use super::{timer_drain_pending, Vcpu};
+        use std::sync::atomic::Ordering::*;
+
+        let v = Vcpu::new();
+        // No deferred signal: clears `timer_programming`, does not run callback.
+        v.timer_programming.store(true, Release);
+        let mut calls = 0u32;
+        assert!(!timer_drain_pending(&v, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 0);
+        assert!(!v.timer_programming.load(Acquire));
+        assert!(!v.timer_signal_pending.load(Acquire));
+
+        // Deferred signal arrives while programming; a second arrives during the first drain.
+        v.timer_programming.store(true, Release);
+        v.timer_signal_pending.store(true, Release);
+        let raised = timer_drain_pending(&v, || {
+            calls += 1;
+            assert!(v.timer_programming.load(Acquire));
+            if calls == 1 {
+                v.timer_signal_pending.store(true, Release);
+                false
+            } else {
+                true
+            }
+        });
+        assert!(raised);
+        assert_eq!(calls, 2);
+        assert!(!v.timer_programming.load(Acquire));
+        assert!(!v.timer_signal_pending.load(Acquire));
     }
 }
