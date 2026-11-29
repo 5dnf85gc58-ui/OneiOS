@@ -726,7 +726,16 @@ impl Bridges {
             }
             Wifi::Auto => {
                 let session = Some(config.session.as_str()).filter(|s| !s.is_empty());
-                if let Some((open, mac)) = onebridges::wifi::wlan::prepare("wlan0", session) {
+                let wifi_iface = if onebridges::hw::select(Bridge::Wifi, Backend::Unset) == Backend::Treble {
+                    let found = onebridges::hw::treble::discover_wifi_iface("").unwrap_or_else(|| "wlan0".to_owned());
+                    if found != "wlan0" {
+                        logi!("wifi: treble: discovered primary STA interface {found}");
+                    }
+                    found
+                } else {
+                    "wlan0".to_owned()
+                };
+                if let Some((open, mac)) = onebridges::wifi::wlan::prepare(&wifi_iface, session) {
                     net.guest_mac = mac; // the Wi-Fi's is wlan0's
                     if net_device(slots, &net, open) {
                         self.wifi_up = true;
@@ -767,6 +776,7 @@ impl Bridges {
         let camera_off = std::env::var("ONEIOS_CAMERA").is_ok_and(|v| v == "0");
         if !slots.full() && !camera_off {
             if let Some(helper) = runtime_bin(&config.runtime, "oneios-camera") {
+                onebridges::hw::select(Bridge::Camera, Backend::Unset);
                 let backend = std::env::var("ONEIOS_CAMERA_BACKEND").ok();
                 self.camera = Camera::helper(&helper, backend.as_deref()).map(Arc::new);
                 if let Some(cam) = &self.camera {
