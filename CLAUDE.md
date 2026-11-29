@@ -50,6 +50,11 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > `624bab3`) as a stopgap without asking the owner first. `scripts/release/release.sh` defaults to `metal2vulkan-rt` and
 > refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
 
+> **Always include a changelog with commit/PR links on updates (2026-11-29).** Every release, GitHub release note,
+> tracker update, and user-facing update summary must include a clear categorized changelog of what changed, with
+> clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
+> vs host-tested only).
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
