@@ -12,8 +12,21 @@ scripts/bg.sh kernel kernel/build-linux.sh       # Linux, no Mac. Or: kernel/bui
 scripts/bg.sh -s kernel                          # state; log in logs/kernel.log
 ```
 
-This is the VM kernel. The kernel xnuhost runs is the **hosted** one (`build-hosted.sh`, the same base plus
-`patches/oneios-hosted/series`), which builds on Linux and on a Mac with the same command:
+For unlocked Android devices using the opt-in native-EL1 VM path (`/dev/kvm` primary generic path, or `/dev/gunyah`
+Qualcomm/Samsung workaround; [docs/gunyah.md](../docs/gunyah.md), **host-tested only — not yet booted on a phone**),
+`kernel/build-native-vm.sh` wraps the non-hosted virtio build (`KERNEL_DEFCONFIG=oneios_defconfig`, strictly without
+`CONFIG_XNU_HOSTED=y`) into its own isolated output tree (`out/kernel-native-vm/`, never clobbering `out/kernel` or
+`out/kernel-hosted*`):
+
+```sh
+kernel/build-native-vm.sh --check                # dry-run preflight (host tools, non-hosted defconfig, Gunyah compat status)
+scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
+# -> out/kernel-native-vm/builds/<build id>/{xnu.macho, xnu.macho.build.json, series.txt}, linked as out/kernel-native-vm/current
+```
+
+This is the VM kernel. The kernel xnuhost runs (the default on the locked Galaxy S24 Ultra) is the **hosted** one
+(`build-hosted.sh`, the same base plus `patches/oneios-hosted/series`, untouched by `build-native-vm.sh`), which builds
+on Linux and on a Mac with the same command:
 
 ```sh
 scripts/bg.sh kernel-hosted env HOSTED_OUT=lead ALLOW_XCODE=1 XNU_FILESET_REFERENCE=1 kernel/build-hosted.sh

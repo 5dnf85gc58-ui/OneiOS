@@ -16,9 +16,25 @@ owner fetches from Apple and builds.
 ```sh
 scripts/fetch/fetch.sh --list 'profiles/ios-27.0.1-iPhone18,2.toml'      # compare the profile with Apple's file, about 1 MiB
 scripts/bg.sh fetch scripts/fetch/fetch.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # 10.6 GiB -> inputs/24A446/
-scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # -> out/image/24A446/ and the .tar.zst
+scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml'    # -> out/image/24A446/ and the .tar.zst (hosted xnuhost default)
 scripts/image/verify.sh out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
 ```
+
+For unlocked Android devices using the opt-in native-EL1 VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah`
+Qualcomm/Samsung workaround; [gunyah.md](gunyah.md), **host-tested only — not yet booted on a phone**), the same
+Format 1 image set can be built with `--vm-backend kvm|auto|gunyah` and a native VM kernel (`kernel/build-native-vm.sh`,
+`oneios_defconfig`, without `CONFIG_XNU_HOSTED=y`):
+
+```sh
+scripts/bg.sh image scripts/image/build.sh 'profiles/ios-27.0.1-iPhone18,2.toml' \
+  --vm-backend kvm --kernel out/kernel-native-vm/24A446/kernel.kc
+```
+
+With `--vm-backend` omitted (or `xnuhost`), behavior is unchanged. For `auto`, `kvm`, or `gunyah`, `build.sh` checks the
+sibling kernel build record (`xnu.macho.build.json` / `${kernel%.kc}.build.json`) and refuses a hosted
+`oneios_hosted_defconfig` kernel unless `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and
+`hw-backend=auto` into `overlay/userland/xnuhost.conf` (which is excluded from `manifest.json` hashing and still
+overridden at runtime by `/data/local/tmp/oneios/config/xnuhost.conf`).
 
 ## 1. What is in a set
 
@@ -471,7 +487,9 @@ the image tool's own tests on generated stand-in files (a ZIP laid out like an I
 image build in one process (`make-image`) and the root tweaks. Since 2026-11-23 also `apfs::decmpfs::tests::layout_as_ios_reads_it`
 (Apple's resource map passes, the other fork's header copy in it fails, the chunk tables) and `udif::tests` (the UDIF
 converter); the stand-in volumes of `fixtures.rs` have a root folder now, so `verify` reads them. `scripts/image/tests/run.sh` (23 tests of the
-Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh`
-itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
+Python `imagetool.py`, `build.sh` from stand-in inputs among them) went with that script on 2026-11-21; `build.sh` itself is checked by a run on the real inputs (24A446 on 2026-11-21, after its Python blocks were replaced:
 `data.seed` `27ec4e10...`, the overlay and `manifest.json` byte for byte as with the Python record writer;
-`tools/oneios-tool/README.md` "image tweaks").
+`tools/oneios-tool/README.md` "image tweaks"). Its `--vm-backend` CLI validation, hosted-kernel build-record guard,
+`--allow-hosted-kernel` override, `overlay/userland/xnuhost.conf` writer, and `kernel/build-native-vm.sh --check`
+preflight are tested with mock fixtures (zero Apple files) by `bash scripts/image/test-vm-backend.sh` (**host-tested
+only — not yet booted on a phone**).
