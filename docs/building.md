@@ -65,7 +65,25 @@ scripts/bg.sh image scripts/image/build.sh "$P" --kernel out/kernel/24A446/kerne
 scripts/image/verify.sh out/image/OneiOS_iOS27.0.1_24A446_iPhone18-2.tar.zst
 ```
 
-`--no-kernel` builds a set without one (for work on the images only). The userland hook runs by default: since
+`--no-kernel` builds a set without one (for work on the images only). `--vm-backend xnuhost|auto|kvm|gunyah` (default
+`xnuhost`, byte-for-byte unchanged when omitted; `--help` prints all options) selects the target VM backend for unlocked
+Android devices running the opt-in native-EL1 virtio XNU + Project Treble path ([gunyah.md](gunyah.md); **host-tested
+only — not yet booted on a phone**):
+
+```sh
+# Primary unlocked generic path (/dev/kvm + Project Treble hw-backend=auto; no Gunyah needed)
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend kvm --kernel out/kernel-native-vm/24A446/kernel.kc
+# Or auto-detect (KVM, then Gunyah, else xnuhost) / Snapdragon unlocked Gunyah workaround:
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend auto --kernel out/kernel-native-vm/24A446/kernel.kc
+scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend gunyah --kernel out/kernel-native-vm/24A446/kernel.kc
+```
+
+For `auto`, `kvm`, or `gunyah`, `build.sh` inspects the sibling kernel build record (`xnu.macho.build.json` /
+`${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
+`--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and `hw-backend=auto` into
+`overlay/userland/xnuhost.conf` (excluded from manifest hashing and still overridable by
+`/data/local/tmp/oneios/config/xnuhost.conf`). Fast host test (no Apple files, no IPSW):
+`bash scripts/image/test-vm-backend.sh`. The userland hook runs by default: since
 2026-11-21 the Rust one, `oneios-tool image tweaks hook` (the same seed and overlay byte for byte as the Python
 `userland/image-hook`, deleted the same day with build.sh's `--python-hook`; `--no-hook` builds without the root
 tweaks; `tools/oneios-tool/README.md` "image tweaks"). build.sh runs no Python since 2026-11-21: the hook's record
@@ -175,8 +193,17 @@ scripts/bg.sh kernel-hosted env HOSTED_OUT=me kernel/build-hosted.sh
   and VideoToolbox paravirtualization driver, from the same checkout) and the display (`display`: needs `external/NativeMobileDisplay` and
   `external/UniXNU-droidvm` from `scripts/setup/get-references.sh`; its input for another kernelcache is remade with
   `oneios-tool kernel port-legacy-display`).
-- The VM kernel (UniXNU's own board, not used by xnuhost): `scripts/bg.sh kernel kernel/build-linux.sh`; on a Mac,
-  `kernel/build-macos.sh`. See [kernel/README.md](../kernel/README.md).
+- The VM kernel (non-hosted, native-EL1 virtio XNU, `oneios_defconfig` without `CONFIG_XNU_HOSTED=y`, not used by
+  `xnuhost`): `scripts/bg.sh kernel kernel/build-linux.sh` (or `kernel/build-macos.sh` on a Mac), or the isolated
+  native VM wrapper for unlocked `/dev/kvm` (primary) and `/dev/gunyah` (Snapdragon workaround) hosts:
+
+  ```sh
+  kernel/build-native-vm.sh --check                         # dry-run preflight (host tools, defconfig, Gunyah compat)
+  scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh  # -> out/kernel-native-vm/current/xnu.macho (isolated from out/kernel and out/kernel-hosted*)
+  ```
+
+  `kernel/build-native-vm.sh` never touches `kernel/build-hosted.sh` or `oneios_hosted_defconfig` (**host-tested only —
+  not yet booted on a phone**; see [gunyah.md](gunyah.md) and [kernel/README.md](../kernel/README.md)).
 
 - The build record (since 2026-11-21): the last step, `oneios-tool kernel build-record finish --kernel
   out/kernel/current-hosted-me/xnu.macho --post-link ...`, writes `xnu.macho.build.json` and `series.txt` next to the

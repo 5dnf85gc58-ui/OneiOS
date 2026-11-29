@@ -1,16 +1,26 @@
-# Opt-in Gunyah / `crosvm` VM Acceleration
+# Native XNU Kernel + Project Treble VM Acceleration (`/dev/kvm` Primary, `/dev/gunyah` Workaround)
 
 > **Status: Host-tested only — not yet booted on a phone.**
-> **Galaxy S24 Ultra default is unchanged:** `vm-backend=xnuhost` remains the default. No S24 Ultra hardware default is
-> flipped, and `xnuhost`'s `switches:` log line is byte-for-byte unchanged (`line: false` on all five Gunyah switches).
+> **Galaxy S24 Ultra default is unchanged:** `vm-backend=xnuhost` remains the default, `scripts/image/build.sh PROFILE`
+> without `--vm-backend` is byte-for-byte unchanged, and `kernel/build-hosted.sh` / `oneios_hosted_defconfig` are
+> untouched. `xnuhost`'s `switches:` log line is byte-for-byte unchanged (`line: false` on all VM backend switches).
 
-This document describes the opt-in Qualcomm Gunyah + `crosvm` VM backend (`oneios-gunyah`), why `xnuhost` remains the
-required default on locked-bootloader Galaxy S24 Ultra devices, what unlocked/permissive Snapdragon devices need to run
-it, and how to build, package, probe, and configure it.
+This document describes OneiOS's opt-in **native-EL1 virtio XNU + Project Treble VM acceleration** path for unlocked
+Android devices:
+
+- **Primary generic path (most unlocked Android phones):** a single **non-hosted, native-EL1 virtio XNU kernel**
+  (`kernel/build-native-vm.sh`, `oneios_defconfig`, **without** `CONFIG_XNU_HOSTED=y`) running under **`/dev/kvm`
+  (`--hypervisor kvm`, `vm-backend=kvm` or `auto`)** — **no Gunyah and no out-of-tree Qualcomm `.ko` modules needed** —
+  bridged to standard Android vendor HALs via **Project Treble (`hw-backend=auto|treble`)**.
+- **Qualcomm / Samsung unlocked workaround:** the same native-EL1 virtio XNU kernel + Format 1 image set running under
+  **`/dev/gunyah` (`--hypervisor gunyah`, `vm-backend=gunyah` or `auto`)** on unlocked Snapdragon devices where Qualcomm
+  exposes Gunyah instead of `/dev/kvm` (with `gunyah_host_share` and 2 MiB hugepage/CMA tradeoffs).
+- **Locked-bootloader / temp-root Galaxy S24 Ultra default:** hosted **`xnuhost`** (`vm-backend=xnuhost`, untouched
+  default; stock locked S24 Ultra firmware refuses unsigned Gunyah VMs with `VM_AUTH_IMAGE` error 6).
 
 ---
 
-## 1. Why Gunyah / `crosvm` exists alongside `xnuhost`
+## 1. Execution paths compared
 
 In OneiOS's standard hosted mode (`vm-backend=xnuhost`, see [architecture.md](architecture.md) and [booter.md](booter.md)),
 XNU runs as an ordinary Linux process on One UI's kernel:
@@ -21,18 +31,42 @@ XNU runs as an ordinary Linux process on One UI's kernel:
 - That is roughly **20–30× slower** than hardware EL1 execution on an iPhone for trap-heavy and fault-heavy workloads
   (app launch, `dyld`, `SpringBoard` transitions, CoreAnimation IPC).
 
-Under Qualcomm's **Gunyah** hypervisor driven by **`crosvm`**, XNU runs natively in EL1 with hardware Stage-1 and Stage-2
-MMU translation:
+Under a hardware hypervisor (**KVM** on most unlocked Android devices, or **Gunyah** on unlocked Snapdragon devices
+without KVM), a single native-EL1 virtio XNU kernel runs directly in EL1 with hardware Stage-1 and Stage-2 MMU
+translation:
 
-- iOS syscalls, Mach traps, and page faults stay entirely inside guest EL1/EL0 hardware exception paths — no seccomp
-  trap relay, no per-iOS-task Linux process, and no hosted `XNU_HOSTED` pmap/userfaultfd layer.
-- Guest devices reuse the same Droid-VM virtio-mmio stack (`virtio-gpu` + `drm2kgsl`, `virtio-blk`, `virtio-input`,
-  `virtio-snd`, `virtio-net`, `virtio-media`) and the standard VM kernel (`kernel/build-linux.sh`), rather than the
-  `XNU_HOSTED` kernel (`kernel/build-hosted.sh`).
+- iOS syscalls, Mach traps, and page faults stay inside guest EL1/EL0 hardware exception paths — no seccomp trap relay,
+  no per-iOS-task Linux process, and no `XNU_HOSTED` pmap/userfaultfd layer.
+- Guest devices reuse the Droid-VM virtio-mmio stack (`virtio-gpu`, `virtio-blk`, `virtio-input`, `virtio-snd`,
+  `virtio-net`, `virtio-media`), bridged on the Android host through **Project Treble** interfaces (`hw-backend=auto|treble`).
+
+| Path | Target devices | Kernel build | Hypervisor / runner | Host HAL bridge | `vm-backend` | Status |
+|---|---|---|---|---|---|---|
+| **Primary native VM (`/dev/kvm`)** | Most unlocked Android phones (AOSP / MediaTek / Exynos / Pixel / KVM-enabled Snapdragon) | `kernel/build-native-vm.sh` (`oneios_defconfig`, no `CONFIG_XNU_HOSTED=y`) | `/dev/kvm` via `crosvm` (`--hypervisor kvm`, no Gunyah needed) | Project Treble (`hw-backend=auto\|treble`) | `kvm` or `auto` | **Host-tested only — not yet booted on a phone** |
+| **Qualcomm / Samsung unlocked workaround (`/dev/gunyah`)** | Unlocked / permissive Snapdragon devices exposing `/dev/gunyah` instead of `/dev/kvm` | `kernel/build-native-vm.sh` (`oneios_defconfig`, no `CONFIG_XNU_HOSTED=y`) | `/dev/gunyah` via `crosvm` (`--hypervisor gunyah`) + out-of-tree GPL-2.0 `.ko` modules | Project Treble (`hw-backend=auto\|treble`) | `gunyah` or `auto` | **Host-tested only — not yet booted on a phone** |
+| **Locked-bootloader / temp-root default (`xnuhost`)** | Galaxy S24 Ultra (`SM-S928*`, locked bootloader, KernelSU) and any host without `/dev/kvm` or unsigned Gunyah | `kernel/build-hosted.sh` (`oneios_hosted_defconfig`, `CONFIG_XNU_HOSTED=y`) | Hosted Linux process (`bin/xnuhost`, no hypervisor) | `samsung` (S24 Ultra default) or `treble` | `xnuhost` (**default**) | Active S24 Ultra default |
 
 ---
 
-## 2. Galaxy S24 Ultra (`SM8650`) locked-bootloader reality
+## 2. Primary generic path: `/dev/kvm` + Project Treble (most unlocked Android phones)
+
+On most unlocked Android phones (with kernel KVM enabled and `/dev/kvm` accessible to root), **no Gunyah and no
+out-of-tree Qualcomm kernel modules are needed**:
+
+1. **Hypervisor:** `/dev/kvm` driven by `crosvm` with `--hypervisor kvm` (or `--hypervisor auto`, which prefers KVM
+   before Gunyah).
+2. **Kernel:** the non-hosted, native-EL1 virtio XNU kernel built by `kernel/build-native-vm.sh` (`oneios_defconfig`,
+   without `CONFIG_XNU_HOSTED=y`), prelinked into `kernel.kc`.
+3. **Image set:** standard Format 1 image set ([image-format.md](image-format.md)) built with
+   `scripts/image/build.sh PROFILE --vm-backend kvm --kernel FILE` (or `--vm-backend auto`), which checks that the
+   kernel is not a hosted `oneios_hosted_defconfig` build and writes `vm-backend=kvm` (or `auto`) + `hw-backend=auto`
+   into `overlay/userland/xnuhost.conf`.
+4. **Host bridges:** Project Treble standard interfaces (`hw-backend=auto|treble`: AIDL HALs via `servicemanager`,
+   capability-discovered evdev, standard sysfs classes; see [architecture.md](architecture.md) and [hardware.md](hardware.md) 7e).
+
+---
+
+## 3. Galaxy S24 Ultra (`SM8650`) locked-bootloader reality
 
 Although stock Galaxy S24 Ultra (`SM-S928B`, SM8650, GKI 6.1) exposes `/dev/gunyah` (`gunyah_loader`, `gh_rm_drv`), a
 real probe recorded in [agents.md](agents.md) (2026-11-10, `tools/gunyah/README.md` survey) proved that unsigned guest
@@ -47,14 +81,15 @@ VMs cannot start on locked S24 Ultra firmware:
   require out-of-tree kernel fixes on unlocked kernels.
 
 Because OneiOS's home target is a locked-bootloader Galaxy S24 Ultra running One UI beside iOS, **`xnuhost` remains the
-unconditional default (`vm-backend=xnuhost`)**. Gunyah is strictly opt-in for unlocked or permissive Snapdragon hosts.
+unconditional default (`vm-backend=xnuhost`)**.
 
 ---
 
-## 3. Prerequisites and tradeoffs (unlocked / permissive Snapdragon devices)
+## 4. Qualcomm / Samsung unlocked workaround (`/dev/gunyah` prerequisites and tradeoffs)
 
-On an unlocked or permissive Snapdragon device (for example, an SM8750 device or a custom-kernel SM8650 build where
-unsigned Gunyah guests are permitted), running `vm-backend=gunyah` requires:
+On an unlocked or permissive Snapdragon device where Qualcomm exposes `/dev/gunyah` instead of `/dev/kvm` (for example,
+an unlocked SM8750 device or a custom-kernel SM8650 build where unsigned Gunyah guests are permitted), running
+`vm-backend=gunyah` (`--hypervisor gunyah`) requires:
 
 1. **Hypervisor device:** `/dev/gunyah` present and accessible to root with unsigned guest launch permitted by firmware.
 2. **`crosvm` binary:** an arm64 Android `crosvm` built with Gunyah + Droid-VM virtio-gpu (`drm2kgsl`) support, either
@@ -77,45 +112,111 @@ unsigned Gunyah guests are permitted), running `vm-backend=gunyah` requires:
 
 ---
 
-## 4. Switches (`xnuhost.conf` / `--set`)
+## 5. Building the native VM XNU kernel and Format 1 image set
 
-All five switches are registered in [runtime/switches/src/lib.rs](../runtime/switches/src/lib.rs) and validated by
+### Step 1: Native-EL1 virtio XNU kernel (`kernel/build-native-vm.sh`)
+
+`kernel/build-native-vm.sh` builds the non-hosted, native-EL1 virtio XNU kernel (`KERNEL_DEFCONFIG=oneios_defconfig`,
+**without** `CONFIG_XNU_HOSTED=y`) into its own isolated output tree (`out/kernel-native-vm/`, never clobbering
+`out/kernel/` or `out/kernel-hosted*`). It never touches `kernel/build-hosted.sh` or `oneios_hosted_defconfig`.
+
+```sh
+# Dry-run preflight: check host tools, verify oneios_defconfig has no CONFIG_XNU_HOSTED=y,
+# and report external/UniXNU-droidvm Gunyah vCPU compat patch availability (builds nothing)
+kernel/build-native-vm.sh --check
+
+# Build the native-EL1 virtio XNU kernel in tmux
+scripts/bg.sh kernel-native-vm kernel/build-native-vm.sh
+# -> out/kernel-native-vm/builds/<build id>/{xnu.macho, xnu.macho.build.json, series.txt}
+# -> linked as out/kernel-native-vm/current
+```
+
+Prelink the resulting `xnu.macho` into a native VM `kernel.kc` before building the image set (see [building.md](building.md)
+section 3 and [kernel/prelink/README.md](../kernel/prelink/README.md)).
+
+### Step 2: Format 1 image set with `--vm-backend` (`scripts/image/build.sh`)
+
+`scripts/image/build.sh` supports `--vm-backend xnuhost|auto|kvm|gunyah` (default `xnuhost`, 100% unchanged when omitted):
+
+```sh
+P='profiles/ios-27.0.1-iPhone18,2.toml'
+
+# Primary unlocked generic path (/dev/kvm + Project Treble hw-backend=auto)
+scripts/bg.sh image scripts/image/build.sh "$P" \
+  --vm-backend kvm \
+  --kernel out/kernel-native-vm/24A446/kernel.kc
+
+# Auto-detect native VM backend (/dev/kvm, then /dev/gunyah, else xnuhost)
+scripts/bg.sh image scripts/image/build.sh "$P" \
+  --vm-backend auto \
+  --kernel out/kernel-native-vm/24A446/kernel.kc
+
+# Unlocked Snapdragon Gunyah workaround (/dev/gunyah + Project Treble hw-backend=auto)
+scripts/bg.sh image scripts/image/build.sh "$P" \
+  --vm-backend gunyah \
+  --kernel out/kernel-native-vm/24A446/kernel.kc
+```
+
+When `--vm-backend` is `auto`, `kvm`, or `gunyah`:
+
+- **Hosted-kernel mismatch guard:** `build.sh` inspects the sibling build record (`<kernel_dir>/xnu.macho.build.json`,
+  `${kernel%.kc}.build.json`, or `${kernel}.build.json` and its `inputs.kernel.path` record if present). If the record
+  is a hosted `oneios_hosted_defconfig` / `CONFIG_XNU_HOSTED=y` build, `build.sh` refuses with a clear error pointing to
+  `kernel/build-native-vm.sh`. Pass `--allow-hosted-kernel` only as an explicit testing escape hatch.
+- **Session config in overlay:** `build.sh` writes `vm-backend=<val>` and `hw-backend=auto` into
+  `overlay/userland/xnuhost.conf` (safely preserving any other lines a hook wrote). Because `overlay/userland/xnuhost.conf`
+  is excluded from `manifest.json` hashing ([image-format.md](image-format.md) section 3), it can still be overridden at
+  runtime by `/data/local/tmp/oneios/config/xnuhost.conf` via `oneios-tool phone conf set`.
+
+---
+
+## 6. Switches (`xnuhost.conf` / `--set`)
+
+All VM backend switches are registered in [runtime/switches/src/lib.rs](../runtime/switches/src/lib.rs) and validated by
 [runtime/xnuhost/src/config.rs](../runtime/xnuhost/src/config.rs). Every switch has `line: false`, so `xnuhost`'s
 `switches:` log line is unchanged at defaults and when modified.
 
 | Key | Values | Default | Meaning | Phone |
 |---|---|---|---|---|
-| `vm-backend` | `xnuhost\|gunyah\|auto` | `xnuhost` | `xnuhost`: hosted XNU process (default, required on locked S24 Ultra). `gunyah`: opt-in Gunyah/`crosvm` VM runner. `auto`: probe Gunyah and fall back to `xnuhost`. | Host-tested only (not booted) |
-| `gunyah-mem-mib` | `0..=65536` | `0` | Guest RAM in MiB for Gunyah (`0` = auto-sized from available 2 MiB hugepages minus `ram-session-reserve`). | Host-tested only (not booted) |
-| `gunyah-vcpus` | `0..=8` | `0` | Guest vCPU count for Gunyah (`0` = auto from host CPU topology). | Host-tested only (not booted) |
+| `vm-backend` | `xnuhost\|auto\|kvm\|gunyah` | `xnuhost` | `xnuhost`: hosted XNU process (default, required on locked S24 Ultra). `kvm`: primary native-EL1 VM path on unlocked Android phones via `/dev/kvm` + Project Treble (no Gunyah needed). `gunyah`: Qualcomm/Samsung unlocked workaround via `/dev/gunyah`. `auto`: probe `/dev/kvm` then `/dev/gunyah`, falling back to `xnuhost`. | Host-tested only (not booted) |
+| `gunyah-mem-mib` | `0..=65536` | `0` | Guest RAM in MiB for the VM runner (`0` = auto-sized minus `ram-session-reserve`; bounded by available 2 MiB hugepages on Gunyah). | Host-tested only (not booted) |
+| `gunyah-vcpus` | `0..=8` | `0` | Guest vCPU count for the VM runner (`0` = auto from host CPU topology). | Host-tested only (not booted) |
 | `gunyah-crosvm` | path (< 512 bytes) | `""` (empty) | Optional explicit path to the `crosvm` binary; empty auto-discovers. | Host-tested only (not booted) |
 | `gunyah-force` | `0\|1` | `0` | `1`: bypass host probe safety gates for experimental unlocked-kernel testing (may panic or reset a locked device). `0`: respect probe verdict. | Host-tested only (not booted) |
 
-Example fragment in `<stage>/config/xnuhost.conf` (via `oneios-tool phone conf set`):
+Example fragment in `<stage>/config/xnuhost.conf` (or `overlay/userland/xnuhost.conf` written by `scripts/image/build.sh --vm-backend`):
 
 ```text
-vm-backend=auto
-gunyah-mem-mib=4096
-gunyah-vcpus=6
-gunyah-crosvm=/data/local/tmp/crosvm
-gunyah-force=0
+# Primary unlocked generic device (/dev/kvm + Project Treble)
+vm-backend=kvm
+hw-backend=auto
+
+# Or Qualcomm/Samsung unlocked Gunyah workaround:
+# vm-backend=gunyah
+# hw-backend=auto
+# gunyah-mem-mib=4096
+# gunyah-vcpus=6
+# gunyah-crosvm=/data/local/tmp/crosvm
+# gunyah-force=0
 ```
 
 ---
 
-## 5. Commands
+## 7. Commands
 
 ### Probing and dry-run checks
 
 ```sh
-# Read-only host capability probe via bridgectl (checks /dev/gunyah, hugepages, modules, crosvm)
+# Read-only host capability probe via bridgectl (checks /dev/kvm, /dev/gunyah, hugepages, modules, crosvm)
 bridgectl gunyah
 bridgectl gunyah --json
 
-# Standalone runner probe, preflight check, and dry-run command preview (starts no VM)
+# Standalone VM runner probe, preflight check, and dry-run command preview (starts no VM)
 oneios-gunyah probe --json
-oneios-gunyah check
-oneios-gunyah --dry-run
+oneios-gunyah check --hypervisor kvm      # primary unlocked generic path (/dev/kvm)
+oneios-gunyah check --hypervisor gunyah   # unlocked Snapdragon workaround (/dev/gunyah)
+oneios-gunyah check --hypervisor auto
+oneios-gunyah --hypervisor kvm --dry-run
 ```
 
 ### Building `bin/oneios-gunyah`
@@ -158,14 +259,17 @@ manifests remain byte-for-byte backward-compatible. Standard `scripts/release/re
 
 ---
 
-## 6. Verification status
+## 8. Verification status
 
 - **Host-tested only — not yet booted on a phone.**
 - Verified on the build host:
+  - Native VM kernel preflight and image-builder `--vm-backend` flag validation, hosted-kernel build-record refusal,
+    `--allow-hosted-kernel` escape hatch, and `overlay/userland/xnuhost.conf` emission
+    (`bash scripts/image/test-vm-backend.sh` and `kernel/build-native-vm.sh --check`).
   - Switch catalog + `xnuhost` config parsing, validation, error messages, precedence, and unchanged `switches:` line
     (`cargo test -p oneios-switches -p xnuhost --lib`).
   - `oneios-package` manifest emission with/without `bin/oneios-gunyah` and `.ko` kernel-module refusal
     (`cargo test -p oneios-package`).
   - `runtime/package.sh --with-gunyah` staging, `gunyah_runner` manifest field, default-absent manifest check, and `.ko`
     refusal (`runtime/package/test.sh`).
-  - Static repository invariants (`.github/scripts/check-invariants.sh`).
+  - Static repository invariants (`.github/scripts/check-tracked-files.sh && .github/scripts/check-invariants.sh`).
