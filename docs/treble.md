@@ -57,7 +57,7 @@ manifests:
 
 | Subsystem | Samsung / S24 Ultra Default (`samsung`, unchanged) | Gap Found on Non-Samsung Treble Devices | Project Treble Backend Implementation (`treble` / `auto`) |
 |---|---|---|---|
-| **Backend selection & probing** | `hw-backend=samsung` (default), `hw-backend-fallback=0`, Samsung-only `host_device.rs` table. | No VINTF manifest reader, no unified hardware capability prober, no `auto` selector for non-Samsung Android hosts. | Added `runtime/bridges/hw/treble.rs` (zero-dependency VINTF XML parser + named-path sysfs/DRM/GPU/Wi-Fi prober), `treble_power.rs` (read-only cpufreq/devfreq/cooling/ADPF), `treble_input.rs` (bitmask evdev classifier with `never_grab` side keys), `treble_hal.rs` (full HAL readiness matrix + `no-xnuhost` verdict), `hw-backend=auto`, `bridgectl treble`, and `oneios-tool phone hw` `treble.txt`. |
+| **Backend selection & probing** | `hw-backend=samsung` (default), `hw-backend-fallback=0`, Samsung-only `host_device.rs` table. | No VINTF manifest reader, no unified hardware capability prober, no `auto` selector for non-Samsung Android hosts. | Added `runtime/bridges/hw/treble.rs` (zero-dependency VINTF XML parser + named-path sysfs/DRM/GPU/Wi-Fi prober), `treble_power.rs` (read-only cpufreq/devfreq/cooling/ADPF), `treble_input.rs` (bitmask evdev classifier with `never_grab` side keys), `treble_hal.rs` (full HAL readiness matrix + host HAL verdict for iOS), `hw-backend=auto`, `bridgectl treble`, and `oneios-tool phone hw` `treble.txt`. |
 | **Thermal & Power management** | `Sensors::find` matches only Qualcomm/Samsung zones (`cpu-*`, `cpuss-*`, `gpuss-*`, `ddr`, `xo-therm`), Samsung `/sys/class/sec/sec-ap-thermistor`, and `/sys/class/power_supply/battery/lrp`. | `IThermal` AIDL works when registered, but non-Samsung `IThermal` HALs that omit `SKIN`/`BATTERY` fell back only to Samsung `lrp`/`sec-ap-thermistor`; HIDL-only Treble devices with `hw-backend-fallback=1` missed Tensor (`BIG`/`MID`/`LITTLE`/`G3D`/`virtual-skin`), MediaTek (`mtkts_*`, `soc_max`), Exynos (`MIF`, `sgpu`, `xclipse`), and generic (`shell_front`, `quiet-therm`) zones. | Added `classify_thermal_zone` (excluding `cpu-hw-trip-*`, `*-trip*`, `bcl*`, `*_lvl*`) and `thermal::TrebleZones` with kernel `trip_point_*` medians. In Treble mode, `IThermal/default` remains primary, supplements missing `SKIN`/`BATTERY` from generic Treble zones if Samsung `lrp`/`ap` are absent, and falls back to `TrebleZones` on non-Samsung hosts when `hw-backend-fallback=1`. VINTF probe also reports `android.hardware.power` (`IPower` / ADPF) availability alongside existing `uclamp` / `cpufreq` support (`runtime/bridges/cpu/`, `thermal/clocks.rs`). |
 | **Battery / Power supply** | Hardcoded `/sys/class/power_supply/battery` and charger list `usb,ac,wireless,pogo`. | Non-Samsung devices name fuel gauges `mtk-gauge`, `bms`, `maxfg`, `max1720x_battery`, or `Battery`, and chargers `Mains`, `tcpm-source-psy-*`, `usb-pd`, `wls`. | `IHealth/default` AIDL remains primary in Treble mode; added `discover_power_supplies` (`type == "Battery"` and charger `type` detection excluding `otg`, `reverse`, `boost`, `dc`) and `battery::read_raw_treble` as generic sysfs fallback when `hw-backend-fallback=1`. |
 | **Backlight & Touch IC** | `/sys/class/backlight/panel` -> `panel0-backlight` -> dir scan; halved 510/51000 ranges; Samsung `/sys/class/sec/tsp*/enabled`. | `TREBLE_NAMES` only checked 5 `/sys/class/backlight/*` names, missing AOSP Lights HAL `/sys/class/leds/lcd-backlight` and SoC-named backlights (`mt6370_pmu_bled`, `sprd_backlight`, `qcom-wled`, `amdgpu_bl0`). | Extended Treble named-path lookup (`panel_find_named`) with `TREBLE_BACKLIGHT_EXTRA` and sibling `../leds/lcd-backlight` (still strictly named paths, zero directory listing, touch IC untouched). |
@@ -72,8 +72,8 @@ manifests:
 ## 4. Treble Power, Input, and HAL Readiness Modules
 
 Beyond the core VINTF/thermal/GPU prober in `runtime/bridges/hw/treble.rs`, three read-only subsystem discovery
-modules provide full Project Treble classification and `no-xnuhost` image readiness checks (all taking a `root: &Path`
-for host testing and using zero `unsafe`):
+modules provide full Project Treble classification and host HAL readiness checks for booting iOS (all taking a
+`root: &Path` for host testing and using zero `unsafe`):
 
 1. **Power management, cooling & DVFS (`runtime/bridges/hw/treble_power.rs`)**:
    - Strictly read-only — **never opens or writes `/sys/power`** or any sysfs node.
@@ -94,16 +94,17 @@ for host testing and using zero `unsafe`):
    - **Way-back safety invariant**: any device advertising `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, or `KEY_POWER` is
      unconditionally classified as `SideKeys` with `never_grab = true` so no Treble runner or bridge ever `EVIOCGRAB`s
      the hardware return keys.
-3. **Full HAL readiness matrix & `no-xnuhost` verdict (`runtime/bridges/hw/treble_hal.rs`)**:
+3. **Full HAL readiness matrix & host HAL verdict (`runtime/bridges/hw/treble_hal.rs`)**:
    - Evaluates five structured subsystem rows over `VintfInventory` + `/dev` + `/vendor` + `/system`:
      **graphics/display** (`IComposer`/`composer3`, `IAllocator`, `IMapper`, Vulkan ICDs, GPU render node, `SurfaceFlinger`
      vs `DRM/KMS` recommendation), **camera** (AIDL `ICameraProvider` instances + HIDL `2.4`–`2.7` fallback),
      **audio/media** (`audio`/`audio.core`, `libaaudio.so`, Codec2 `IComponentStore`, `libmediandk.so`),
      **connectivity** (`IWifi`/`ISupplicant`/`IHostapd`, `IBluetoothHci` AIDL/HIDL, `IRadio`), and
      **sensors/haptics** (`ISensors`, `IVibrator`, evdev `EV_FF`).
-   - Produces an explicit `TrebleVerdict` (`Ready`, `Degraded(reasons)`, or `Missing(reasons)`) for running an
-     Android-like Project Treble image via `oneios-treble` without `xnuhost`, checking `/dev/binder`, `/dev/hwbinder`
-     (when HIDL HALs are declared), `/vendor/etc/vintf/`, display/GPU, and touchscreen/side-key input readiness.
+   - Produces an explicit `TrebleVerdict` (`Ready`, `Degraded(reasons)`, or `Missing(reasons)`) evaluating whether the
+     host Android device's Project Treble vendor HALs can back an iOS session on OneiOS, checking `/dev/binder`,
+     `/dev/hwbinder` (when HIDL HALs are declared), `/vendor/etc/vintf/`, display/GPU, and touchscreen/side-key input
+     readiness.
 
 ## 5. Usage and Porting Workflow
 
@@ -172,7 +173,7 @@ without walking sysfs).
   - `bridgectl treble`: prints `treble: recommended hw-backend=treble (gpu=...)`, VINTF HAL table, classified thermal
     zones, battery/charger supplies, backlight path, camera AIDL/HIDL providers, GPU summary, DRM card, Wi-Fi iface,
     `power/dvfs:` (cpufreq cluster tiers, GPU devfreq, cooling devices, ADPF), `input:` (classified evdev devices with
-    `[never_grab]` on side keys), `hal readiness:` (5-row matrix), and `treble no-xnuhost: ready|degraded|missing`,
+    `[never_grab]` on side keys), `hal readiness:` (5-row matrix), and `treble host-hal: ready|degraded|missing`,
     ending with `ok`.
   - `xnuhost.log`:
     - `hw: thermal: backend treble (...)` followed by `thermal: on: the thermal HAL ...` (with `(SKIN)` or `(skin zone)`)

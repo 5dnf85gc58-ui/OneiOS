@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Project Treble full HAL readiness matrix and Android-like (`no-xnuhost`) image verdict (`docs/treble.md`).
+//! Project Treble full HAL readiness matrix and host HAL readiness verdict for booting iOS (`docs/treble.md`).
 //!
 //! Strictly read-only: inspects VINTF declarations alongside named `/dev`, `/vendor`, and `/system` paths under a
 //! caller-provided `root: &Path` so every matrix check runs in fast host unit tests without a phone or QEMU.
@@ -145,7 +145,7 @@ pub struct SensorsHapticsReadiness {
     pub evdev_ff_devices: Vec<String>,
 }
 
-/// Overall readiness verdict for running an Android-like Project Treble image via `oneios-treble` without `xnuhost`.
+/// Overall readiness verdict for a Project Treble Android host's vendor HALs backing an iOS session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrebleVerdict {
     Ready,
@@ -174,9 +174,9 @@ impl TrebleVerdict {
     }
 }
 
-/// Readiness evaluation for running an Android-like Treble image (`no-xnuhost`) via `oneios-treble`.
+/// Readiness evaluation of the host Android phone's Project Treble vendor HALs for booting iOS.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoXnuhostReadiness {
+pub struct HostHalReadiness {
     pub has_binder: bool,
     pub has_hwbinder: bool,
     pub has_vndbinder: bool,
@@ -195,7 +195,7 @@ pub struct HalReadinessMatrix {
     pub audio_media: AudioMediaReadiness,
     pub connectivity: ConnectivityReadiness,
     pub sensors_haptics: SensorsHapticsReadiness,
-    pub no_xnuhost: NoXnuhostReadiness,
+    pub host_hal: HostHalReadiness,
 }
 
 fn probe_graphics(root: &Path, vintf: &VintfInventory) -> GraphicsReadiness {
@@ -386,13 +386,13 @@ fn probe_sensors_haptics(vintf: &VintfInventory, input: &InputInventory) -> Sens
     SensorsHapticsReadiness { state, sensors_hal, vibrator_hal, evdev_ff_devices }
 }
 
-fn evaluate_no_xnuhost(
+fn evaluate_host_hal(
     root: &Path,
     vintf: &VintfInventory,
     graphics: &GraphicsReadiness,
     audio_media: &AudioMediaReadiness,
     input: &InputInventory,
-) -> NoXnuhostReadiness {
+) -> HostHalReadiness {
     let has_binder = under_root(root, "dev/binder").exists();
     let has_hwbinder = under_root(root, "dev/hwbinder").exists();
     let has_vndbinder = under_root(root, "dev/vndbinder").exists();
@@ -445,7 +445,7 @@ fn evaluate_no_xnuhost(
         }
     };
 
-    NoXnuhostReadiness {
+    HostHalReadiness {
         has_binder,
         has_hwbinder,
         has_vndbinder,
@@ -458,15 +458,15 @@ fn evaluate_no_xnuhost(
 }
 
 impl HalReadinessMatrix {
-    /// Builds the full Treble HAL readiness matrix and `no-xnuhost` verdict under `root` (strictly read-only).
+    /// Builds the full Treble HAL readiness matrix and host HAL verdict under `root` (strictly read-only).
     pub fn probe_in(root: &Path, vintf: &VintfInventory, input: &InputInventory) -> HalReadinessMatrix {
         let graphics = probe_graphics(root, vintf);
         let camera = probe_camera(vintf);
         let audio_media = probe_audio_media(root, vintf);
         let connectivity = probe_connectivity(root, vintf);
         let sensors_haptics = probe_sensors_haptics(vintf, input);
-        let no_xnuhost = evaluate_no_xnuhost(root, vintf, &graphics, &audio_media, input);
-        HalReadinessMatrix { graphics, camera, audio_media, connectivity, sensors_haptics, no_xnuhost }
+        let host_hal = evaluate_host_hal(root, vintf, &graphics, &audio_media, input);
+        HalReadinessMatrix { graphics, camera, audio_media, connectivity, sensors_haptics, host_hal }
     }
 
     /// Probes the live host `/` for VINTF, input, and all HAL readiness checks (strictly read-only).
@@ -543,19 +543,19 @@ impl HalReadinessMatrix {
             self.sensors_haptics.sensors_hal.name(),
             self.sensors_haptics.vibrator_hal.name(),
         );
-        let reasons = if self.no_xnuhost.verdict.reasons().is_empty() {
+        let reasons = if self.host_hal.verdict.reasons().is_empty() {
             String::new()
         } else {
-            format!(" ({})", self.no_xnuhost.verdict.reasons().join("; "))
+            format!(" ({})", self.host_hal.verdict.reasons().join("; "))
         };
         out += &format!(
-            "treble no-xnuhost: {} [binder={}, hwbinder={}, vintf={}, display/gpu={}, input={}]{reasons}\n",
-            self.no_xnuhost.verdict.name(),
-            if self.no_xnuhost.has_binder { "yes" } else { "no" },
-            if self.no_xnuhost.has_hwbinder { "yes" } else { "no" },
-            if self.no_xnuhost.has_vintf { "yes" } else { "no" },
-            if self.no_xnuhost.display_gpu_ready { "yes" } else { "no" },
-            if self.no_xnuhost.input_ready { "yes" } else { "no" },
+            "treble host-hal: {} [binder={}, hwbinder={}, vintf={}, display/gpu={}, input={}]{reasons}\n",
+            self.host_hal.verdict.name(),
+            if self.host_hal.has_binder { "yes" } else { "no" },
+            if self.host_hal.has_hwbinder { "yes" } else { "no" },
+            if self.host_hal.has_vintf { "yes" } else { "no" },
+            if self.host_hal.display_gpu_ready { "yes" } else { "no" },
+            if self.host_hal.input_ready { "yes" } else { "no" },
         );
         out
     }

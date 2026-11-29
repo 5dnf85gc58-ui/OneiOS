@@ -3,7 +3,7 @@
 //! - Power management, heterogeneous cpufreq clusters, GPU devfreq, cooling devices, and VINTF Power/Thermal/ADPF HALs
 //! - Generic evdev capability bitmask parsing (32-bit & 64-bit) and `never_grab` side-key protection
 //! - Full HAL readiness matrix across AIDL-only (Android 14–16), HIDL-only (legacy Treble/GSI), DRM-only, and
-//!   missing-vendor scenarios (`no-xnuhost` verdict)
+//!   missing-vendor scenarios (host HAL verdict for booting iOS)
 //! - Galaxy S24 Ultra default invariance and zero `/sys/power` touches
 
 use super::host_device::{host_find, HostFacts};
@@ -816,8 +816,8 @@ fn hal_readiness_matrix_aidl_only_hidl_only_drm_and_missing_vendor() {
     assert_eq!(m_a.connectivity.state, SubsystemState::Ready);
     assert_eq!(m_a.connectivity.radio_hal, HalTransport::Aidl);
     assert_eq!(m_a.sensors_haptics.state, SubsystemState::Ready);
-    assert_eq!(m_a.no_xnuhost.verdict, TrebleVerdict::Ready);
-    assert!(m_a.no_xnuhost.verdict.is_ready());
+    assert_eq!(m_a.host_hal.verdict, TrebleVerdict::Ready);
+    assert!(m_a.host_hal.verdict.is_ready());
 
     // 2. Legacy HIDL-only Treble/GSI: first WITHOUT /dev/hwbinder (Degraded), then WITH /dev/hwbinder (Ready).
     let hidl = tmp.at("hidl");
@@ -845,16 +845,16 @@ fn hal_readiness_matrix_aidl_only_hidl_only_drm_and_missing_vendor() {
     assert!(m_h_no_hw.camera.hidl_fallback_only);
     assert_eq!(m_h_no_hw.connectivity.bluetooth_hal, HalTransport::Hidl);
     assert_eq!(m_h_no_hw.connectivity.bluetooth_hidl_versions, ["1.1"]);
-    assert!(matches!(m_h_no_hw.no_xnuhost.verdict, TrebleVerdict::Degraded(_)));
+    assert!(matches!(m_h_no_hw.host_hal.verdict, TrebleVerdict::Degraded(_)));
     assert!(
-        m_h_no_hw.no_xnuhost.verdict.reasons().iter().any(|r| r.contains("/dev/hwbinder")),
+        m_h_no_hw.host_hal.verdict.reasons().iter().any(|r| r.contains("/dev/hwbinder")),
         "{:?}",
-        m_h_no_hw.no_xnuhost.verdict
+        m_h_no_hw.host_hal.verdict
     );
 
     tmp.put("hidl/dev/hwbinder", "");
     let m_h_ok = HalReadinessMatrix::probe_in(Path::new(&hidl), &vintf_h, &inp_h);
-    assert_eq!(m_h_ok.no_xnuhost.verdict, TrebleVerdict::Ready);
+    assert_eq!(m_h_ok.host_hal.verdict, TrebleVerdict::Ready);
 
     // 3. DRM/KMS mode recommendation when composer HAL is absent but DRM panel + render node exist.
     let drm = tmp.at("drm");
@@ -877,13 +877,13 @@ fn hal_readiness_matrix_aidl_only_hidl_only_drm_and_missing_vendor() {
     assert_eq!(m_empty.audio_media.state, SubsystemState::Missing);
     assert_eq!(m_empty.connectivity.state, SubsystemState::Missing);
     assert_eq!(m_empty.sensors_haptics.state, SubsystemState::Missing);
-    assert!(matches!(m_empty.no_xnuhost.verdict, TrebleVerdict::Missing(_)));
-    let reasons = m_empty.no_xnuhost.verdict.reasons();
+    assert!(matches!(m_empty.host_hal.verdict, TrebleVerdict::Missing(_)));
+    let reasons = m_empty.host_hal.verdict.reasons();
     assert!(reasons.iter().any(|r| r.contains("/dev/binder")), "{reasons:?}");
     assert!(reasons.iter().any(|r| r.contains("/vendor/etc/vintf/")), "{reasons:?}");
     assert!(reasons.iter().any(|r| r.contains("display/GPU")), "{reasons:?}");
     let report = m_empty.format_report();
-    assert!(report.contains("treble no-xnuhost: missing"), "{report}");
+    assert!(report.contains("treble host-hal: missing"), "{report}");
 }
 
 #[test]

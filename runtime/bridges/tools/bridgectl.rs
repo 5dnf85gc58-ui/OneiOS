@@ -4,7 +4,7 @@
 //!                                    (read only; ONEIOS_HOST_PROPS=FILE: a getprop dump of another phone)
 //!   bridgectl treble                 Project Treble / GSI capability summary: VINTF HALs, thermal zones, power_supply,
 //!                                    backlight, camera providers, GPU/DRM/udmabuf/dma_heap, Wi-Fi, power/DVFS/cooling,
-//!                                    evdev input (with never_grab side keys), and HAL readiness + no-xnuhost verdict
+//!                                    evdev input (with never_grab side keys), and HAL readiness + host HAL verdict
 //!                                    (read only; respects ONEIOS_HOST_PROPS and ONEIOS_HOST_ROOT)
 //!   bridgectl cpu [NVCPU]            the host's cores and the vCPU plan made from them
 //!   bridgectl haptic-inspect              O_RDONLY evdev queries only: name, sine/periodic/gain bits, max effects

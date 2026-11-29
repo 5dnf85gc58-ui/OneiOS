@@ -7,7 +7,7 @@ pub mod host_device; // hw/host_device.c: the host phone and its defaults
 pub mod hw_backend; // hw/hw_backend.c: the settings and the choice (pure)
 pub mod hw_log; // hw/hw_log.c: the `hw: <bridge>: backend ...` and `... treble: missing: ...` lines
 pub mod treble; // Project Treble / GSI VINTF manifest parser, sysfs/DRM/GPU discovery and classifiers
-pub mod treble_hal; // Project Treble full HAL readiness matrix and no-xnuhost verdict
+pub mod treble_hal; // Project Treble full HAL readiness matrix and host HAL verdict for iOS
 pub mod treble_input; // Project Treble generic evdev capability classifier (never_grab side keys)
 pub mod treble_power; // Project Treble read-only cpufreq, GPU devfreq, cooling, and power/thermal HAL discovery
 
