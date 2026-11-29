@@ -2,7 +2,9 @@
 //! The thermal bridge's session (thermal.c's second half): the worker that reads the sensors from the start (the cap
 //! is the host's own protection and does not wait for the guest), its two listeners, the load line.
 
-use super::{deci_text, decide, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State};
+use super::{
+    deci_text, decide, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State, TrebleZones,
+};
 use super::{BY_BATTERY, BY_SKIN, BY_SOC, LOAD_MS, POLL_MS, SOC_SAMPLES_MAX, UNKNOWN};
 use crate::hal::{self, Temperature};
 use crate::hw::{self, Backend, Bridge};
@@ -79,6 +81,7 @@ fn limits_from_env(l: &mut Limits) {
 /// Where the readings come from.
 enum Source {
     Files,
+    TrebleFiles(TrebleZones),
     Hal(hal::Hal),
 }
 
@@ -110,6 +113,7 @@ struct Run {
 
 struct Shared {
     sensors: Sensors,
+    treble_supplement: Option<TrebleZones>,
     source: Source,
     limits: Limits,
     poll: Duration,
@@ -145,28 +149,51 @@ impl Shared {
     /// The reading of either backend. A HAL that stops answering: one line, the readings unknown until it answers
     /// again.
     fn sensors_read(&self, run: &mut Run) -> Raw {
-        let Source::Hal(h) = &self.source else { return self.sensors.read() };
+        let h = match &self.source {
+            Source::Files => return self.sensors.read(),
+            Source::TrebleFiles(tz) => {
+                let (raw, case_from) = tz.read();
+                run.case_from = case_from;
+                return raw;
+            }
+            Source::Hal(h) => h,
+        };
         match hal_read(h) {
             Ok((mut raw, _)) => {
                 run.hal_failed = false;
-                // The HAL does not always report every type: Samsung's may leave SKIN out. Keep the case and battery
-                // rules by reading the files for what the HAL left unknown (in this mode the sensors hold no zones,
-                // so this reads the board thermistor, the battery and lrp). The open line says which answered.
+                // The HAL does not always report every type: Samsung's may leave SKIN out, and non-Samsung Treble
+                // HALs may omit SKIN or BATTERY. Supplement missing values from Samsung files first (unchanged
+                // priority for S24/S25), then generic Treble thermal zones / power_supply if present.
                 let files = self.sensors.read();
-                run.case_from = if raw.skin != UNKNOWN {
-                    "SKIN"
-                } else if files.skin == UNKNOWN {
-                    "unknown"
-                } else if files.lrp != UNKNOWN {
-                    "lrp"
+                let treble_extra = if raw.skin == UNKNOWN || raw.battery == UNKNOWN {
+                    self.treble_supplement.as_ref().map(TrebleZones::read)
                 } else {
-                    "ap thermistor"
+                    None
                 };
-                if raw.skin == UNKNOWN {
-                    raw.skin = files.skin;
+                if raw.skin != UNKNOWN {
+                    run.case_from = "SKIN";
+                } else if files.lrp != UNKNOWN {
+                    raw.skin = files.lrp;
+                    run.case_from = "lrp";
+                } else if files.ap != UNKNOWN {
+                    raw.skin = files.ap;
+                    run.case_from = "ap thermistor";
+                } else if let Some((extra, src)) = &treble_extra {
+                    if extra.skin != UNKNOWN {
+                        raw.skin = extra.skin;
+                        run.case_from = src;
+                    } else {
+                        run.case_from = "unknown";
+                    }
+                } else {
+                    run.case_from = "unknown";
                 }
                 if raw.battery == UNKNOWN {
-                    raw.battery = files.battery;
+                    raw.battery = if files.battery != UNKNOWN {
+                        files.battery
+                    } else {
+                        treble_extra.as_ref().map_or(UNKNOWN, |(extra, _)| extra.battery)
+                    };
                 }
                 raw
             }
@@ -262,7 +289,8 @@ impl Thermal {
     pub fn open(o: &Options) -> Option<Thermal> {
         let root = o.root.clone().unwrap_or_default();
         let mut found = None;
-        if hw::select(Bridge::Thermal, o.backend) == Backend::Treble {
+        let want_treble = hw::select(Bridge::Thermal, o.backend) == Backend::Treble;
+        if want_treble {
             let why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
                 Err(why) => why,
                 Ok(h) => match hal_read(&h) {
@@ -278,29 +306,54 @@ impl Thermal {
                 return None;
             }
         }
-        let (sensors, source, hal_temps) = match found {
+        let (sensors, treble_supplement, source, hal_temps) = match found {
             Some((h, n)) => {
-                let sensors =
-                    Sensors { root, zones: Vec::new(), trip_first: UNKNOWN, trip_hot: UNKNOWN, trip_zones: 0 };
-                (sensors, Source::Hal(h), n)
+                let tz = TrebleZones::find(&root);
+                let (trip_first, trip_hot, trip_zones) =
+                    tz.as_ref().map_or((UNKNOWN, UNKNOWN, 0), |t| (t.trip_first, t.trip_hot, t.trip_zones));
+                let sensors = Sensors { root, zones: Vec::new(), trip_first, trip_hot, trip_zones };
+                (sensors, tz, Source::Hal(h), n)
             }
             None => {
-                let Some(sensors) = Sensors::find(&root) else {
+                let samsung = Sensors::find(&root);
+                let samsung_specific = samsung.as_ref().is_some_and(|s| {
+                    if !s.zones.is_empty() {
+                        return true;
+                    }
+                    let r = s.read();
+                    r.lrp != UNKNOWN || r.ap != UNKNOWN
+                });
+                if !want_treble || samsung_specific {
+                    let Some(sensors) = samsung else {
+                        br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                        return None;
+                    };
+                    (sensors, None, Source::Files, 0)
+                } else if let Some(tz) = TrebleZones::find(&root) {
+                    let sensors = Sensors {
+                        root,
+                        zones: Vec::new(),
+                        trip_first: tz.trip_first,
+                        trip_hot: tz.trip_hot,
+                        trip_zones: tz.trip_zones,
+                    };
+                    (sensors, None, Source::TrebleFiles(tz), 0)
+                } else if let Some(sensors) = samsung {
+                    (sensors, None, Source::Files, 0)
+                } else {
                     br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
                     return None;
-                };
-                (sensors, Source::Files, 0)
+                }
             }
         };
         // The limits: the caller's; else the defaults, with ONEIOS_THERMAL_SOC_TRIPS=1 (or options.soc_trips) the SoC's
-        // raised to the phone's own trips (the files backend: the HAL has no trips here), then the environment's,
-        // which win.
+        // raised to the phone's own trips (files and treble-files backends), then the environment's, which win.
         let mut from_trips = false;
         let limits = match o.limits {
             Some(l) => l,
             None => {
                 let mut l = Limits::default();
-                if matches!(source, Source::Files) && o.soc_trips {
+                if matches!(source, Source::Files | Source::TrebleFiles(_)) && o.soc_trips {
                     from_trips = l.from_trips(sensors.trip_first, sensors.trip_hot);
                 }
                 if o.environment {
@@ -316,6 +369,7 @@ impl Thermal {
         let clocks = Clocks::read(&sensors.root);
         let shared = Shared {
             sensors,
+            treble_supplement,
             source,
             limits,
             poll: Duration::from_millis(poll_ms.into()),
@@ -358,6 +412,11 @@ impl Thermal {
                 hal::THERMAL_INSTANCE,
                 h.version()
             ),
+            Source::TrebleFiles(tz) => br_info!(
+                "thermal: on: {} treble zones; case {skin} ({case_from}), SoC {soc} ({zone}), battery {battery}; \
+                 {level}; read every {poll_ms} ms{cap_note}",
+                tz.zones.len()
+            ),
             Source::Files => br_info!(
                 "thermal: on: {} zones; case {skin} ({}), SoC {soc} ({zone}), battery {battery}; {level}; read every \
                  {poll_ms} ms{cap_note}",
@@ -383,10 +442,10 @@ impl Thermal {
         Some(t)
     }
 
-    /// Treble when the thermal HAL is read, Samsung for the files.
+    /// Treble when the thermal HAL or Treble multi-SoC zones are read, Samsung for the Samsung files.
     pub fn backend(&self) -> Backend {
         match self.shared.source {
-            Source::Hal(_) => Backend::Treble,
+            Source::Hal(_) | Source::TrebleFiles(_) => Backend::Treble,
             Source::Files => Backend::Samsung,
         }
     }

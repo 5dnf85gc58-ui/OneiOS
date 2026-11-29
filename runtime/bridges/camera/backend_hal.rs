@@ -439,6 +439,152 @@ pub fn camera_id(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
+/// Standard AIDL `ICameraProvider` instance suffixes tried in order when VINTF does not list others.
+/// `internal/0` stays first so Samsung / Qualcomm phones take the exact same first lookup.
+pub const DEFAULT_PROVIDER_INSTANCES: [&str; 4] = ["internal/0", "legacy/0", "default", "external/0"];
+
+fn push_unique_service(out: &mut Vec<String>, svc: String) {
+    if !svc.is_empty() && !out.iter().any(|existing| existing == &svc) {
+        out.push(svc);
+    }
+}
+
+fn normalize_provider_service(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let prefix = format!("{PROVIDER}/");
+    if trimmed.starts_with(&prefix) {
+        trimmed.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("ICameraProvider/") {
+        format!("{PROVIDER}/{rest}")
+    } else {
+        format!("{PROVIDER}/{trimmed}")
+    }
+}
+
+/// Parses AIDL `android.hardware.camera.provider.ICameraProvider/*` instance names from one VINTF XML string.
+fn parse_vintf_camera_providers(xml: &str) -> Vec<String> {
+    let mut clean = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => break,
+        }
+    }
+    clean.push_str(rest);
+
+    let mut found = Vec::new();
+    let mut slice = clean.as_str();
+    while let Some(pos) = slice.find("<hal") {
+        let after_name = &slice[pos + 4..];
+        let Some(first) = after_name.as_bytes().first().copied() else { break };
+        if !first.is_ascii_whitespace() && first != b'>' {
+            slice = after_name;
+            continue;
+        }
+        let Some(gt) = after_name.find('>') else { break };
+        let attrs = &after_name[..gt];
+        let body_start = &after_name[gt + 1..];
+        let Some(end) = body_start.find("</hal>") else { break };
+        let body = &body_start[..end];
+        slice = &body_start[end + 6..];
+
+        let is_aidl = attrs.contains("format=\"aidl\"") || attrs.contains("format='aidl'");
+        if !is_aidl || !body.contains("android.hardware.camera.provider") {
+            continue;
+        }
+        // <fqname>ICameraProvider/internal/0</fqname>
+        let mut fq = body;
+        while let Some(s) = fq.find("<fqname>") {
+            let after = &fq[s + 8..];
+            let Some(e) = after.find("</fqname>") else { break };
+            let text = after[..e].trim();
+            if text.starts_with("ICameraProvider/") || text.starts_with(&format!("{PROVIDER}/")) {
+                push_unique_service(&mut found, normalize_provider_service(text));
+            }
+            fq = &after[e + 9..];
+        }
+        // <interface><name>ICameraProvider</name><instance>legacy/0</instance></interface>
+        let mut iface = body;
+        while let Some(s) = iface.find("<interface") {
+            let Some(igt) = iface[s..].find('>') else { break };
+            let after = &iface[s + igt + 1..];
+            let Some(e) = after.find("</interface>") else { break };
+            let block = &after[..e];
+            iface = &after[e + 12..];
+            if !block.contains("ICameraProvider") {
+                continue;
+            }
+            let mut inst = block;
+            while let Some(is) = inst.find("<instance>") {
+                let iafter = &inst[is + 10..];
+                let Some(ie) = iafter.find("</instance>") else { break };
+                let name = iafter[..ie].trim();
+                if !name.is_empty() {
+                    push_unique_service(&mut found, normalize_provider_service(name));
+                }
+                inst = &iafter[ie + 11..];
+            }
+        }
+    }
+    found
+}
+
+/// Discovers candidate AIDL `ICameraProvider` service names for Project Treble devices:
+/// 1. Explicit `env_override` (`ONEIOS_CAMERA_PROVIDER`), if set;
+/// 2. `internal/0` first if declared in VINTF (or as first default), preserving S24 Ultra behavior;
+/// 3. Remaining AIDL `ICameraProvider/*` instances declared in `/vendor/etc/vintf` and `/odm/etc/vintf` under `root`;
+/// 4. Standard Treble fallbacks (`legacy/0`, `default`, `external/0`).
+pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(over) = env_override.filter(|s| !s.trim().is_empty()) {
+        push_unique_service(&mut out, normalize_provider_service(over));
+    }
+
+    let mut vintf_found = Vec::new();
+    let mut read_one = |path: &std::path::Path| {
+        if let Ok(bytes) = xh_core::fs::read_bytes(path, 512 * 1024) {
+            let text = String::from_utf8_lossy(&bytes);
+            for svc in parse_vintf_camera_providers(&text) {
+                push_unique_service(&mut vintf_found, svc);
+            }
+        }
+    };
+    for base in ["/vendor/etc/vintf", "/odm/etc/vintf"] {
+        read_one(&std::path::PathBuf::from(format!("{root}{base}/manifest.xml")));
+        let frag_dir = std::path::PathBuf::from(format!("{root}{base}/manifest"));
+        if let Ok(entries) = std::fs::read_dir(&frag_dir) {
+            let mut paths: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
+                .collect();
+            paths.sort();
+            for p in paths.into_iter().take(128) {
+                read_one(&p);
+            }
+        }
+    }
+
+    // Prefer internal/0 first whenever VINTF declares it, or as the first default when VINTF is absent.
+    let internal0 = format!("{PROVIDER}/internal/0");
+    if vintf_found.iter().any(|s| s == &internal0) {
+        push_unique_service(&mut out, internal0.clone());
+    }
+    for svc in vintf_found {
+        push_unique_service(&mut out, svc);
+    }
+    for suffix in DEFAULT_PROVIDER_INSTANCES {
+        push_unique_service(&mut out, format!("{PROVIDER}/{suffix}"));
+    }
+    out
+}
+
 #[cfg(target_os = "android")]
 pub use ffi::HalBackend;
 
@@ -744,5 +890,44 @@ pub(crate) mod tests {
         assert!(hal_stream(true).hal_buffers);
         assert_eq!(camera_id("device@1.1/internal/0"), "0");
         assert_eq!(camera_id("7"), "7");
+    }
+
+    #[test]
+    fn treble_camera_provider_discovery() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-vintf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+
+        // No VINTF files -> standard defaults starting with internal/0 (S24 Ultra first hit unchanged).
+        let defs = discover_provider_instances(&root, None);
+        assert_eq!(
+            defs,
+            [
+                "android.hardware.camera.provider.ICameraProvider/internal/0",
+                "android.hardware.camera.provider.ICameraProvider/legacy/0",
+                "android.hardware.camera.provider.ICameraProvider/default",
+                "android.hardware.camera.provider.ICameraProvider/external/0",
+            ]
+        );
+
+        // Vendor VINTF declaring custom MediaTek/GSI provider instance alongside legacy/0.
+        let vintf_dir = dir.join("vendor/etc/vintf/manifest");
+        std::fs::create_dir_all(&vintf_dir).unwrap();
+        std::fs::write(
+            vintf_dir.join("camera.xml"),
+            "<manifest><hal format=\"aidl\"><name>android.hardware.camera.provider</name>\
+             <fqname>ICameraProvider/legacy/0</fqname>\
+             <interface><name>ICameraProvider</name><instance>mtk/0</instance></interface></hal></manifest>",
+        )
+        .unwrap();
+        let found = discover_provider_instances(&root, None);
+        assert_eq!(found[0], "android.hardware.camera.provider.ICameraProvider/legacy/0");
+        assert_eq!(found[1], "android.hardware.camera.provider.ICameraProvider/mtk/0");
+        assert!(found.contains(&"android.hardware.camera.provider.ICameraProvider/internal/0".to_owned()));
+
+        // Explicit ONEIOS_CAMERA_PROVIDER override always comes first.
+        let over = discover_provider_instances(&root, Some("vendor/1"));
+        assert_eq!(over[0], "android.hardware.camera.provider.ICameraProvider/vendor/1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

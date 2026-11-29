@@ -4065,19 +4065,21 @@ it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone
 - The GPU: drm2kgsl's burst rule (`docs/gpu.md` 2.2) and its constraint are the gpu agent's; at heavy pressure they
   could stop constraining (a note on the board). The KGSL constraint stays under the thermal devfreq limit [inference].
 
-## 7e. Hardware backends: samsung (the default) and treble (hw-backend, 2026-11-15)
+## 7e. Hardware backends: samsung (the default), treble, and auto (hw-backend, 2026-11-15; expanded 2026-11-29)
 
 The owner's decision of 2026-11-15: the Samsung paths stay the default and keep working exactly as on the S24 Ultra;
-a second, vendor-neutral backend, `treble`, sits beside them so that the image can later run on other Android phones
-(other Samsung phones first). Device profiles (the fork's) come later: `oneos/interface.md`, "The hardware backend".
+a second, vendor-neutral backend, `treble`, sits beside them so that the image can run on generic Project Treble / GSI
+Android phones (Qualcomm, Exynos, MediaTek, Tensor, etc.) without changing any S24 Ultra default. Full Project Treble /
+GSI research, VINTF manifest discovery, Open Mapple / TrebleDroid comparison, and porting guide: [treble.md](treble.md).
+Device profiles (the fork's) come later: `oneos/interface.md`, "The hardware backend".
 
-**The settings** (`runtime/bridges/hw/hw_backend.rs`; xnuhost's `runtime/xnuhost/src/config.rs`; `docs/booter.md` 1):
+**The settings** (`runtime/bridges/hw/hw_backend.rs`, `runtime/bridges/hw/treble.rs`; xnuhost's `runtime/xnuhost/src/config.rs`; `docs/booter.md` 1):
 
 | Setting | Values | What |
 |---|---|---|
-| `hw-backend` | `samsung` (default), `treble` | every bridge |
-| `hw-backend-<bridge>` | `samsung`, `treble` | one bridge, over `hw-backend`: `backlight`, `battery`, `thermal`, `haptics`, `touch`, `keys`, `audio`, `camera`, `wifi`, `bluetooth`, `display` (for tests, or a phone whose one part is Samsung's) |
-| `hw-backend-fallback` | `0` (default), `1` | a treble bridge whose interface is missing uses its samsung form (1) or stays off (0) |
+| `hw-backend` | `samsung` (default), `treble`, `auto` | every bridge (`auto`: `samsung` on known/Samsung hosts, `treble` on non-Samsung Android phones) |
+| `hw-backend-<bridge>` | `samsung`, `treble`, `auto` | one bridge, over `hw-backend`: `backlight`, `battery`, `thermal`, `haptics`, `touch`, `keys`, `audio`, `camera`, `wifi`, `bluetooth`, `display`, `encoder` |
+| `hw-backend-fallback` | `0` (default), `1` | a treble bridge whose interface is missing uses its fallback form (1) or stays off (0) |
 
 Under them since 2026-11-21: the host phone's table entry (section 7h) may hold `hw-backend*` defaults; none
 does yet, so every known phone is samsung everywhere unless a setting says otherwise.
@@ -4121,12 +4123,12 @@ who or what it waits for).
 | Power key -> touch IC | `xnuhost/src/session/bridges.rs`, `Bright::key` | wakes the `sec_touchscreen` IC | nothing to wake (no touch IC node in treble) | - | **done** (`Bright::key` wakes nothing in treble) |
 | CPU topology, placement | `bridges/cpu/topology.rs` | `/sys/devices/system/cpu/...` (standard) | the same | named files | same (fix-host-overhead's) |
 | Audio | `bridges/audio/aaudio_helper.rs` | AAudio (NDK, `libaaudio.so`) | the same | - | same |
-| Camera | `bridges/camera/backend_hal.rs`, `backend_ndk.rs` | AIDL `android.hardware.camera.provider.ICameraProvider/internal/0`; Camera2 NDK | the same; another vendor may name its provider otherwise [I]: from servicemanager's list (`listServices`) | servicemanager | same; the instance name next |
-| Wi-Fi | `bridges/wifi/` | `wlan0` (AF_PACKET, nl80211), AIDL `android.hardware.wifi.supplicant.ISupplicant/default` | the same interfaces; the interface's name from nl80211 instead of `wlan0` | nl80211 | next (after fix-settings-wifi-cpu merges) |
-| Bluetooth | `bridges/bt/hci_hidl.rs` | HIDL `android.hardware.bluetooth@1.1::IBluetoothHci/default` on `/dev/hwbinder` | AIDL `android.hardware.bluetooth.IBluetoothHci/default` (Android 13+), HIDL as before | servicemanager, hwservicemanager | next (after fix-bt-virtual merges) |
-| Display (drm mode) | `xnuhost/src/display.rs` | `/dev/dri/card0` | the DRM card found at run time: `/dev/dri/card0..7` by `DRM_IOCTL_VERSION` and a connected connector | eventN-style probe of named nodes | next (after fix-boot-black merges) |
+| Camera | `bridges/camera/backend_hal.rs`, `backend_ndk.rs` | AIDL `android.hardware.camera.provider.ICameraProvider/internal/0`; Camera2 NDK | VINTF-discovered AIDL `ICameraProvider/*` instances (`internal/0` first, then VINTF, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` override) | VINTF XML + servicemanager | **done** (host-tested, not booted; `docs/treble.md`) |
+| Wi-Fi | `bridges/wifi/`, `xnuhost/src/session/bridges.rs` | `wlan0` (AF_PACKET, nl80211), AIDL `android.hardware.wifi.supplicant.ISupplicant/default` | primary STA interface discovered by named paths (`wlan0`, `swlan0`, `mlan0`, `wifi0`, `wlp1s0`) + AIDL `ISupplicant/default` | named `/sys/class/net/<iface>` | **done** (host-tested, not booted; `docs/treble.md`) |
+| Bluetooth | `bridges/bt/hci_hidl.rs` | HIDL `android.hardware.bluetooth@1.1::IBluetoothHci/default` on `/dev/hwbinder` | HIDL 1.1/1.0 on `/dev/hwbinder` with automatic fallback to AIDL `android.hardware.bluetooth.IBluetoothHci/default` on `/dev/binder` | servicemanager, hwservicemanager | **done** (already dual HIDL+AIDL) |
+| Display (drm mode) | `xnuhost/src/display.rs`, `bridges/hw/treble.rs` | `/dev/dri/card0` | `/dev/dri/card0..7` probed for a connected built-in panel connector (`DSI`, `eDP`, `LVDS`, `DPI`), falling back to `card0` | named `/dev/dri/cardN` + connector status | **done** (host-tested, not booted; `docs/treble.md`) |
 | Display (shm mode) | `runtime/display` (the helper) | SurfaceControl (Java, app_process) | the same | - | same |
-| GPU 3D | `xnuhost/src/gpu3d_kgsl.rs`, drm2kgsl | KGSL (`/dev/kgsl-3d0`), `/dev/dma_heap/system`, `/dev/udmabuf` | KGSL when present (Qualcomm), else 2D | named nodes | next (Qualcomm only today) |
+| GPU 3D | `xnuhost/src/gpu3d_kgsl.rs`, `gpu3d_amdgpu.rs`, `bridges/hw/treble.rs` | KGSL (`/dev/kgsl-3d0`), `/dev/dma_heap/system`, `/dev/udmabuf` | `hw::treble::probe_gpu`: KGSL Adreno (3D), DRM amdgpu/sgpu (3D with Radeon gpuaddon), clean 2D routing + diagnostics for mainline `msm`, Mali (`panfrost`/`panthor`/`/dev/mali0`), PowerVR | named `/dev` + renderD128..135 uevent | **done** for probing & 2D routing (host-tested; Qualcomm/Xclipse 3D only today) |
 | RAM fix, KGSL memory | `xnuhost/src/ramfix.rs` | `/sys/class/kgsl/kgsl/proc/PID`, the session cgroup | the same on Qualcomm | named files | same (fix-ram-locked's) |
 | Phone tool: backlight, touch | `oneios-tool phone backlight`, `phone touch` | `/sys/class/backlight/panel0-backlight`, `/sys/class/sec/tsp/enabled` | the backlight names above; no touch IC | named paths | next (the tool) |
 | Session scripts (the fork's; read only) | `switcher/assets/oneios_switch.sh`, `oneios_return.sh`, `oneios_root.sh` | `/sys/class/backlight/*/brightness` (glob), `/sys/kernel/gpu/gpu_max_clock` and `/sys/devices/system/cpu/cpufreq_limit/*` (Samsung's), `/sys/class/kgsl/kgsl-3d0/max_gpuclk`, `/sys/class/power_supply/usb/online`, `/sys/class/udc/*/state`, watchdogs, `/sys/class/input/event*/device/enable` | cpufreq `policy*/scaling_max_freq` (standard), the KGSL devfreq, the backlight names above, `/sys/class/udc` | the fork's device profiles | next (the fork) |

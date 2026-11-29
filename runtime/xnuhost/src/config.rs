@@ -1575,7 +1575,7 @@ impl Config {
             return Ok(());
         }
         // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
-        let device = self.host_device_layer(&image)?;
+        let (device, auto_backend) = self.host_device_layer(&image)?;
         // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
         // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
         // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
@@ -1647,8 +1647,11 @@ impl Config {
         take!(self, image, "cpu-pin", cpu_pin);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
-                                   // haptics-native-impacts: the command line's, else the image set's, else unset (None: ONEIOS_HAPTIC_NATIVE_IMPACTS
-                                   // decides, as before). On only with the vibrator HAL and no fallback to evdev: the presets are the HAL's.
+        if self.hw.has_auto() {
+            self.hw.resolve_auto(auto_backend);
+        }
+        // haptics-native-impacts: the command line's, else the image set's, else unset (None: ONEIOS_HAPTIC_NATIVE_IMPACTS
+        // decides, as before). On only with the vibrator HAL and no fallback to evdev: the presets are the HAL's.
         take!(self, image, "haptics-native-impacts", haptics_native_impacts);
         if self.haptics_native_impacts == Some(true)
             && (!self.bridges
@@ -1985,7 +1988,7 @@ impl Config {
     /// entry's xnuhost settings over the defaults, and self.host and self.host_line say what was found and what of it
     /// is taken. Only the keys of [`device_key`] are merged as device defaults; a table entry with another key is
     /// refused here, so a new default cannot be added to the table without its merge (the tests check every entry).
-    fn host_device_layer(&mut self, image: &Config) -> Result<Config, ConfigError> {
+    fn host_device_layer(&mut self, image: &Config) -> Result<(Config, Backend), ConfigError> {
         let mut device = Config::new();
         if self.host_device.is_empty() {
             self.host_device = if image.host_device.is_empty() { "auto".to_owned() } else { image.host_device.clone() };
@@ -2001,6 +2004,7 @@ impl Config {
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
                 ConfigError::new(format!("{why} (host-device: auto, none or one of {})", bhw::host_names()))
             })?;
+        let auto_backend = bhw::treble::resolve_auto_backend(&facts, entry);
         let Some(entry) = entry else {
             self.host_line = if self.host_device.eq_ignore_ascii_case("none") {
                 "host: detection off (host-device=none): today's defaults".to_owned()
@@ -2011,7 +2015,7 @@ impl Config {
                     bhw::host_names()
                 )
             };
-            return Ok(device);
+            return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
         let mut over = self.hw;
@@ -2044,7 +2048,7 @@ impl Config {
             entry.label,
             bhw::host_describe(&facts)
         );
-        Ok(device)
+        Ok((device, auto_backend))
     }
 
     /// --host-info (session::main): the host table's row for this phone, the one line (without its line break) for the

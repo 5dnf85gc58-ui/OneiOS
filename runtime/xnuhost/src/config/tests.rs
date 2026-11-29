@@ -2340,3 +2340,97 @@ fn config_hardening_warns_on_unknown_and_malformed_lines() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regression check: S24 Ultra defaults are 100% unchanged; explicit `hw-backend=auto` selects Samsung on S24 Ultra
+/// and Treble on non-Samsung Project Treble / GSI devices while respecting per-bridge overrides.
+#[test]
+fn hw_backend_auto_and_s24_ultra_default_invariance() {
+    let dir = testdir("treble-auto");
+    let image = image_set(&dir, "image");
+    let s24_props = dir.join("s24.props");
+    let pixel_props = dir.join("pixel.props");
+    let mtk_props = dir.join("mtk.props");
+    let empty_root = dir.join("empty");
+    fs::create_dir_all(&empty_root).unwrap();
+    write(
+        &s24_props,
+        "[ro.product.model]: [SM-S928B]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n\
+         [ro.soc.model]: [SM8650]\n[ro.soc.manufacturer]: [QTI]\n",
+    );
+    write(
+        &pixel_props,
+        "[ro.product.model]: [Pixel 9 Pro]\n[ro.product.device]: [caiman]\n[ro.board.platform]: [zumapro]\n\
+         [ro.soc.model]: [Tensor G4]\n[ro.soc.manufacturer]: [Google]\n",
+    );
+    write(
+        &mtk_props,
+        "[ro.product.model]: [RMX3151]\n[ro.product.device]: [spaced]\n[ro.board.platform]: [mt6781]\n\
+         [ro.soc.model]: [MT6781]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+
+    // 1. S24 Ultra with no hw-backend set: 100% unchanged defaults (Samsung everywhere, pen=auto, encoder=auto, no fallback).
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", s24_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
+    assert_eq!(c.hw, HwSettings::default());
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.choose(b, Backend::Unset), (Backend::Samsung, "the default".to_owned()));
+    }
+    assert!(!c.hw.fallback_allowed());
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert!(!c.ram_giveback && c.ram_prefault && c.ram_lock);
+
+    // 2. S24 Ultra with explicit hw-backend=auto -> stays Samsung everywhere.
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--hw-backend",
+        "auto",
+        "--set",
+        &format!("host-props={}", s24_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.backend(b, Backend::Unset), Backend::Samsung);
+    }
+
+    // 3. Pixel / MediaTek with explicit hw-backend=auto -> resolves to Treble, honoring per-bridge overrides.
+    for props in [&pixel_props, &mtk_props] {
+        let c = run(&[
+            "--image",
+            &image,
+            "--ram",
+            "4G",
+            "--hw-backend",
+            "auto",
+            "--hw-backend-backlight",
+            "samsung",
+            "--set",
+            &format!("host-props={}", props.display()),
+            "--set",
+            &format!("host-root={}", empty_root.display()),
+        ])
+        .unwrap();
+        assert_eq!(c.hw.backend(Bridge::Thermal, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Battery, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Display, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Wifi, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Backlight, Backend::Unset), Backend::Samsung);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
