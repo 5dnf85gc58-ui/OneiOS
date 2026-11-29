@@ -88,6 +88,10 @@
 0033-gpu-grant-decides.patch
 # lead, a debugging aid (off without its boot argument): oneios-sysfail=NAME,... prints the file system calls of
 # those processes that fail, with the path and the errno. The guest's user-space log is not on the console.
+# 2026-11-29 (pr/kernel-bootstrap-pmap-runs-diag, from YMGPwcca/OneiOS 3b2406bf/43676bb5): oneios-errno-summary=1
+# (off by default, a TUNABLE checked before anything is read) counts every failed BSD call by pid, call and errno in a
+# fixed 1024-key table and prints "oneios-errno: NAME[pid] bsd N errno E count C" at a key's 64th, 128th, ... (ENOSYS:
+# its first too), at most 512 lines. README.md, "0034".
 0034-syscall-failures.patch
 # lead: the removable system apps (Camera, Photos, Safari, ...: the OS volume's /private/var/staged_system_apps) are
 # shown over /Applications unless owner-staged-apps=0. UniXNU's view wanted owner-staged-apps=1, which xnuhost never
@@ -324,6 +328,12 @@
 # pmap entries-kept path works; the shared-region no-op count was still 0, so that optimization and typing A/B stay open.
 # 2026-11-22 (0082): the count stays 0 because every shared-region protect of dyld carries VM_PROT_COPY; 0082 removes
 # the big ones.
+# 2026-11-29 (pr/kernel-bootstrap-pmap-runs-diag, from YMGPwcca/OneiOS a00b7af7, its 0080 part only): oneios-protect-runs=1
+# flushes a user pmap's changed entries as up to 8 runs (osfmk/arm64/hosted/hosted_protect_ranges.h) instead of one span
+# over them; more runs or entries out of order fall back to the span, shared-region and commpage pmaps keep the span.
+# Default 0 (off: the S24 Ultra's flush is unchanged) until a phone A/B boot compares it; oneios-top's "pmap_protect
+# flushes: S as one span, R as N runs" line is the proof. kernel/tests/protect-ranges.c (20,000 random cases) checks
+# the header. Not booted.
 0080-shared-region-protect.patch
 # fix-mach-rpc (2026-11-15): interrupts and IPIs by host call. ArmCpu sent each IPI as a store to GICD_ISPENDR and took
 # each interrupt with ICC_IAR1_EL1, a GICD_ICPENDR store, ICC_EOIR1_EL1 and ICC_IAR1_EL1 again: under xnuhost every one a
@@ -519,6 +529,12 @@
 # upgrade, enter, tables, other), "kept mapped", "fast fills N (not M)", "nested exact=1: K KiB". README.md, "0101".
 # Numbered 0101: 0098 and 0100 are on main (launchd DisableAllowed, the kill reason), 0099 is left to fix/audio-late. Applies
 # after 0100 (git apply --check on the patched tree; pmap.c, hosted_pmap.h, hosted_user.c are not theirs).
+# 2026-11-29 (pr/kernel-bootstrap-pmap-runs-diag): rebased on 0080's runs (HOSTED_WHY(PROTECT) before each flush of
+# the loop: each flush takes the cause), and hardened from YMGPwcca/OneiOS 9d0aa6ed: (a) hosted_upgrade_only keeps
+# the host mapping only for two valid entries of the same RAM-window page that differ in the access flag, access
+# permissions and software write bit only; (b) the fill path's fast fault is for data faults on the current map's
+# pmap only (not an instruction fetch, not another task's pmap); (c) the cause's per-vCPU slot names the thread
+# that set it, so another thread flushing on that vCPU does not take it. Not booted.
 0101-unmap-fanout.patch
 # a56-full (2026-11-24, port/a56-full; OneiOS issue 73): the Galaxy A56 fork's (Musicalista/OneiOS-A56) kernel fixes for
 # iOS 16.5 (20F66) not taken before, renumbered (fork -> here: 0078 -> 0102, 0079 -> 0103, 0080 -> 0104, its 0043
@@ -603,3 +619,12 @@
 # SIGNING_IDENTIFIER outside APP_ID, deferring standalone SIGNING_IDENTIFIER rules until a DROP with flag 0x08 rewinds
 # and retries the session. README.md, "0113".
 0113-necp-signing-identifier-retry.patch
+# 0114 (2026-11-29, pr/kernel-bootstrap-pmap-runs-diag, from YMGPwcca/OneiOS 81617086, 43676bb5 and 964c36af's 0083):
+# oneios-cpu-diag=1 (off by default) counts madvise calls by advice and the Mach traps that fail (direct and from a
+# continuation, invalid trap numbers, MACH_PORT_NULL from a port-returning trap) by pid, selector and result in
+# bounded tables (1024 keys a kind), with "oneios-cpu-diag:" lines at a key's 64th, 128th, ... (at most 384 a kind)
+# and, with oneios-perf, window lines from 0101's report block in hosted_user.c. Every hook checks the gate
+# (hosted_diag_enabled(), hosted_cpu_diag) before it evaluates current_proc(), args[], the trap table or a register
+# (kernel/tests/host.sh checks the call sites). Applies after 0113 (systemcalls.c is 0034's, hosted_user.c 0101's).
+# README.md, "0114". Not booted.
+0114-cpu-madvise-mach-diag.patch

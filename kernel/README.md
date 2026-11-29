@@ -89,7 +89,12 @@ projects' scripts the build runs as they are (UniXNU's `./unixnu` driver and its
   (`out/toolchain/unixnu`), with the host's clang in place of the clang UniXNU builds from LLVM. Its links name the
   real path of `out/toolchain` (since 2026-11-25: a worktree whose `out/` linked to the main checkout's wrote its own
   path, and every link broke when that worktree was removed), and `build-hosted.sh` makes the layout again when its
-  `ld` link is broken.
+  `ld` link is broken or the layout is older than `unixnu-layout.sh` or `clang-wrapper`. Since 2026-11-29 (from
+  `YMGPwcca/OneiOS` `5d5ed36b`, a clean Linux checkout): `build-hosted.sh` fetches `Droid-VM-UniXNU` (the shims' source,
+  `scripts/linux/`) before the layout, the layout fetches it itself when run by hand on a checkout without it, and it
+  checks every input (UniXNU's shims, the wrapper, the toolchain's tools and libraries) before it removes the old layout:
+  a missing one stops it with the old layout kept (`UNIXNU_LAYOUT_SRC=DIR` takes the shims from another UniXNU checkout;
+  `kernel/tests/host.sh` runs it on a made-up toolchain to check that).
 - `linux/clang-wrapper` is the compiler xnu's makefiles get: the arm64e triple, the ptrauth and destructor flags
   Apple's clang has by default, ARMv8.5 for the assembler, ld64 for links, warnings off. The PAC ABI flags
   (`-fptrauth-intrinsics -fptrauth-calls -fptrauth-returns`, from the A56 fork, 2026-11-21) are explicit: clang 23

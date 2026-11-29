@@ -212,6 +212,14 @@ backtrace).
   `oneios-sysfail: installd[99] mkdir(/private/var/installd/Library) -> errno 13`. `ENOENT` is left out unless
   `oneios-sysfail-enoent=1`; at most `oneios-sysfail-max` lines (800). The guest's user-space log is not on the
   console; this is what shows a daemon that cannot make or open what it needs.
+- **0034, `oneios-errno-summary=1`** (2026-11-29, ported from `YMGPwcca/OneiOS` `3b2406bf`/`43676bb5`; off by default,
+  a `TUNABLE` read before anything else in the hook): every BSD call of every process that returns an errno, the ones
+  without a path and `ENOSYS` too, counted by pid, call number and errno in a fixed table (1024 keys, 8 probes; no
+  allocation, no user memory read, the result untouched). A line at a key's 64th, 128th, 256th, ... failure, and at an
+  `ENOSYS` key's first; at most 512 a boot: `oneios-errno: cfprefsd[57] bsd 338 errno 2 count 4096`. A key with no slot
+  is counted (`oneios-errno: overflow count N`, at powers of two). With `oneios-cpu-diag=1` and `oneios-perf`, 0114's
+  report adds `oneios-errno: window: N failed BSD calls, M with no slot`. Off, the cost is one load and a branch per
+  call. Host-tested (`kernel/tests/host.sh` checks the default and that the hook's gate comes first); not booted.
 
 ## 0036-icon-store-generation.patch and 0037-lsd-first-boot.patch (lead, 2026-11-11)
 
@@ -1832,6 +1840,21 @@ pmap report did show entries kept mapped (48,376 unchanged in one 30 s period). 
 **2026-11-22:** the no-op count stays 0 because every shared-region protect of dyld carries `VM_PROT_COPY`, which the
 shortcut excludes. The big ones were dyld's `makeDataConstWritable` over all of `__DATA_CONST`; 0082 removes them.
 
+**Runs, 2026-11-29 (`oneios-protect-runs=1`, off by default; ported from `YMGPwcca/OneiOS` `a00b7af7`, its 0080 part
+only).** The span above still covers the unchanged entries between two changed ones. With `oneios-protect-runs=1` a
+user pmap's changed entries are kept as up to 8 runs (`osfmk/arm64/hosted/hosted_protect_ranges.h`, on the stack of
+`pmap_protect_options_internal`, filled under the pmap's exclusive lock in address order) and each run is flushed by
+itself, after the same PTE barrier, so the pages between the runs keep their host mappings. A ninth run or a range below
+the last run sets `wide`: the one span, as before. A nested (shared region) or commpage pmap keeps the one span: each of
+its flushes goes to every task that filled the block (`hosted_tlb_flush_region`), and runs would multiply that fan-out.
+Off (the default, the S24 Ultra's until a phone A/B boot compares it), the flush is the span exactly as before. A
+lasting line after the shared-region one: `oneios-top: pmap_protect flushes: S as one span, R as N runs
+(oneios-protect-runs=0|1)`. Tested: `kernel/tests/protect-ranges.c`, built by `kernel/tests/host.sh` with the header
+taken out of the patch, 20,000 random cases (every changed page flushed, the runs exact while they fit, the span after a
+ninth run or out of order); `git apply` of the series with no offset. **Not booted.** The A/B to run: the same session
+with `oneios-protect-runs=0` and `=1`, comparing this line, `pmap: user maps/unmaps`, `oneios-perf`'s `vm_fault` count
+and `frame:`, `touch:` and `thermal:` lines.
+
 ## 0076-compressor-jetsam-report.patch (fix-ios-compressor, 2026-11-15)
 
 Three more lines in 0058's `oneios-mem:` report (every 30 s), from counters XNU keeps anyway, and one debugging tool, off by
@@ -2358,6 +2381,24 @@ times a few, not times 250; `pmap: ... unmaps` near the maps; `0101: ... fast fi
 and `to vm_fault (us)` a fraction of 45-49 s; `refmod` the largest cause left; `nested exact=1: B KiB` against the
 wired count.
 
+**2026-11-29: rebased on 0080's runs, and hardened** (the three defensive fixes of `YMGPwcca/OneiOS` `9d0aa6ed`'s 0084,
+which carries this patch's code; its other parts not taken):
+
+- 0080's flush is now one or several `PMAP_UPDATE_TLBS` (the runs): `HOSTED_WHY(PROTECT)` is set before each one,
+  since each flush takes the cause and puts it back to `OTHER`.
+- `hosted_upgrade_only` keeps a host mapping only for a strict upgrade: both entries valid, the same page, that page in
+  the RAM window, and the entries different only in the access flag, the access permissions and the software write bit
+  (a change of the memory type, execute, the wired bit or any other bit flushes as before). Before, any same-page change
+  with no less host access qualified.
+- `hosted_user_fill_trap`'s fast fault (part 3) is taken only for a data access on the current map's pmap: an
+  instruction fetch, and a fault on any other pmap, go the exception path as before.
+- The cause's per-vCPU slot names the thread that set it (`hosted_flush_why` masks interrupts while it writes the
+  thread and the cause; `hosted_take_why` takes it only for that thread): a thread preempted between its `HOSTED_WHY`
+  and its flush no longer gives its cause to another thread's flush on that vCPU (that one counts `OTHER`). The cause is
+  a report only; no flush depends on it.
+
+`git apply` of the whole series with no offset; `kernel/tests/host.sh`; built (`HOSTED_OUT=prb`). **Not booted.**
+
 ## 0102-0106: the other Galaxy A56 fork's iOS 16.5 fixes (port/a56-full, 2026-11-24)
 
 Taken from Musicalista/OneiOS-A56 (branch `main` to `c83b9ca`, its last push of 2026-11-22; OneiOS issue 73,
@@ -2617,3 +2658,57 @@ and ignores drop flag `0x08`, dropping `sharingd` / AirDrop local-network connec
 
 Not booted on the phone yet; `git apply --check` verified against the patched XNU `bsd/net/{necp.h,necp.c}` tree and
 checked by `kernel/tests/host.sh`.
+
+## 0114-cpu-madvise-mach-diag.patch (2026-11-29)
+
+Ported from `YMGPwcca/OneiOS` `81617086`, `43676bb5` and `964c36af`'s 0083 (their `oneios-cpu-diag` and Mach result
+attribution), with every gate moved first. `oneios-cpu-diag=1` (off by default, a `TUNABLE`: `hosted_cpu_diag`) counts,
+by pid, selector and result, in a fixed table per kind (1024 keys, 16 probes, no allocation, no user memory read, no
+result changed):
+
+| kind | what | selector | result |
+|---|---|---|---|
+| 1 | `madvise` (`bsd/dev/arm/systemcalls.c`, in 0034's hook) | the advice | 0 or the errno (`last_len`: the length) |
+| 2 | a Mach trap that returned an error (`osfmk/arm64/bsd_arm64.c` `mach_syscall`; an argument copy that failed too) | the trap number | the `kern_return_t`, all 32 bits |
+| 3 | the same from a continuation (`osfmk/arm64/sleh.c` `thread_syscall_return`) | the trap number | the same |
+| 4 | a trap number with no trap (out of the table or `kern_invalid`: an `EXC_SYSCALL` follows) | the number | 0 |
+| 5, 6 | a trap that returns a port and returned `MACH_PORT_NULL` (direct, continuation) | the trap number | 0 |
+
+A line at a key's 64th, 128th, 256th, ... event (kinds 4-6: also its first), at most 384 a kind:
+`oneios-cpu-diag: kind=2 backboardd[53] selector=31 result=0x10004003 count=1024 last_len=0`. Mach receive and send
+timeouts and `KERN_OPERATION_TIMED_OUT` are only counted (an IPC outcome, and the commonest). With `oneios-perf`, each
+report (from 0101's block in `hosted_user.c`, only when `hosted_cpu_diag` is set) adds:
+
+```text
+oneios-cpu-diag: window: madvise N, mach errors N (continuation N), invalid traps N, null ports N (continuation N), with no slot N; mach timeouts receive/send/operation R/S/O (continuation R/S/O)
+oneios-cpu-diag: madvise by advice: 5: N (K KiB, F failed), 7: ...
+oneios-errno: window: N failed BSD calls, M with no slot          (with oneios-errno-summary=1, 0034)
+```
+
+**Gate first.** Every hook checks the gate before its call evaluates an argument: `if (hosted_diag_enabled()) ...`
+around the `current_proc()`, `args[1]`/`args[2]` and `call_number` calls, and `hosted_mach_diag_return` checks it again
+before it reads `mach_trap_table[]`; `thread_syscall_return` checks `hosted_cpu_diag` before it reads the saved
+`x16`. The fork read `args[2]`, `mach_trap_table[]` and `current_proc()` with the switch off. Off, a trap or a call
+costs one load and a branch. `kernel/tests/host.sh` checks every added call of these hooks for an earlier gate in
+its function (and that the three switches of this work default to 0). The fork's `oneios-errno-summary` alias for
+this switch is not taken: `oneios-errno-summary` is 0034's own switch.
+
+Applies after 0113 (`systemcalls.c` is 0034's, `hosted_user.c`'s report block 0101's; `git apply` with no offset).
+Built (`HOSTED_OUT=prb`); **not booted.**
+
+## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
+
+After `YumikoHayamato/OneiOS` `0432e7df`'s disk counters (its disk part only; its chunk-hash timing has no
+counterpart here: xnuhost checks the chunks). A lasting line, from the GPU archive's report thread (every
+`oneios-gpu-report` seconds, 10 by default) for each disk that had requests since its last line:
+
+```text
+oneios-disk: 10 s: data +412 requests (0 timed out) 9216 KiB, device 61 ms (max 4210 us), flushes 3 (38 ms), gate 12 ms (max 3900 us)
+```
+
+`device` is the requests' own time (from the notify, inside which xnuhost serves the queue, to the answer; a late flush
+is answered by xnuhost's flush thread), `flushes` the flushes and their part of it, `gate` the callers' wait for each
+other's requests. Counted under the disk's gate (two `mach_absolute_time` reads a request and two a gate lock). The
+report only tries the gate: a disk whose gate is held (a late flush sleeps up to a minute) prints at the next report,
+whose seconds are then the time since its last line, so the report thread never waits for a disk. The GPU archive
+calls `oneios_disk_report` through a weak symbol. Built (`HOSTED_OUT=prb`); **not booted.**
