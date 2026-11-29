@@ -67,15 +67,18 @@ constexpr uint32_t kRingSize = 64 * 1024;
 constexpr IOOptionBits kSharedOptions =
     static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
 constexpr uint32_t kMaxRequest = 4096;
-// 14 eth + 8 ow_hdr + 16 ow_awdl_rx + 40 AWDL data encap + 1420 IPv6 payload = 1498 <= 1514 (virtio-net frame max).
-// Exceeds IPv6's 1280-byte minimum MTU cleanly without fragmentation.
-constexpr uint32_t kOneiOSAwdlMtu = 1420;
+// Standard Apple AWDL MTU is 1484 (40 B AWDL data encap + 1484 = 1524 B <= 1600 B OW_AWDL_MAX_FRAME).
+// Fall back to 1420 when talking to an older xnuhost whose OW_AWDL_CAPS.max_frame is 1476.
+constexpr uint32_t kOneiOSAwdlMtuFull = 1484;
+constexpr uint32_t kOneiOSAwdlMtuFallback = 1420;
 
 IOLock *gLock;     // protects core, facade, event ring, peer state and host bridge state
 IOLock *gSend;     // serialises awdl0 ifOutput (taken before gLock)
 int gCapable = -1; // -1 waiting for host OW_AWDL_CAPS, 0 off, 1 on
+int gAwdlActive;   // atomic 0/1 mirror of gHostRunning for lock-free Bluetooth coex queries
 bool gBootDisabled;
 bool gStackReady;
+bool gCoreInitialized;
 bool gDownScheduled;
 
 uint8_t gStationMac[6];
@@ -238,19 +241,25 @@ void postEvent(uint32_t event, const void *payload, uint32_t length)
 }
 
 // ---- core host callbacks (gLock held) -------------------------------------------------------------------------------
+uint32_t awdlMtuLocked()
+{
+    const uint16_t maxFrame = gHostCaps.max_frame ? gHostCaps.max_frame : OW_AWDL_MAX_FRAME;
+    return maxFrame >= 40u + kOneiOSAwdlMtuFull ? kOneiOSAwdlMtuFull : kOneiOSAwdlMtuFallback;
+}
+
 int hostTx(void *, const uint8_t *frame, size_t length, uint16_t freq, uint64_t stayUntil, int noAck)
 {
     if (!gHostRunning || gHostError)
         return AWDL_TX_BUSY;
     const uint16_t maxFrame = gHostCaps.max_frame ? gHostCaps.max_frame : OW_AWDL_MAX_FRAME;
-    if (length == 0 || length > maxFrame || sizeof(ow_awdl_tx) + length > OW_MAX_PAYLOAD)
+    if (length == 0 || length > maxFrame || sizeof(ow_awdl_tx) + length > OW_AWDL_MAX_PAYLOAD)
         return -1;
 
     uint16_t targetFreq = validWonderFreq(freq) ? freq : (gActiveFreq ? gActiveFreq : defaultSocialFreq());
     const uint64_t now = nowTsf();
     const uint64_t dwell = stayUntil > now ? stayUntil - now : 0;
 
-    static uint8_t buf[OW_MAX_PAYLOAD]; // serialised under gLock
+    static uint8_t buf[OW_AWDL_MAX_PAYLOAD]; // serialised under gLock
     ow_awdl_tx hdr = {};
     hdr.freq_mhz = targetFreq;
     hdr.flags = static_cast<uint16_t>(noAck ? 1u : 0u);
@@ -544,6 +553,7 @@ void opStop(void *)
         IOLog("ONEIOS AWDL: disabling Wonder\n");
     }
     gHostRunning = false;
+    __atomic_store_n(&gAwdlActive, 0, __ATOMIC_RELEASE);
     gStartPending = false;
     gHostError = 0;
     gActiveFreq = 0;
@@ -605,6 +615,10 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         } else {
             e = a80211_awdl_request(&gFacade, static_cast<int>(set), rq.req_type, &rq.req_val, data, &length, capacity,
                                     nowTsf());
+            if (!e && set && !gFacade.enabled) {
+                gHostError = 0;
+                gStartPending = false;
+            }
             rearm();
         }
         IOLockUnlock(gLock);
@@ -1006,7 +1020,10 @@ void createInterface(thread_call_param_t, thread_call_param_t)
         gCreating = false;
         return;
     }
-    ifnet_set_mtu(ifp, kOneiOSAwdlMtu);
+    IOLockLock(gLock);
+    const uint32_t mtu = awdlMtuLocked();
+    IOLockUnlock(gLock);
+    ifnet_set_mtu(ifp, mtu);
     ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
     ifnet_set_baudrate(ifp, 300000000ULL);
     ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
@@ -1028,7 +1045,7 @@ void createInterface(thread_call_param_t, thread_call_param_t)
     IOLockUnlock(gLock);
     publishService();
     IOLog("ONEIOS AWDL: %s created (%02x:%02x:%02x:%02x:%02x:%02x, MTU %u)\n", gName, gMac[0], gMac[1], gMac[2], gMac[3],
-          gMac[4], gMac[5], kOneiOSAwdlMtu);
+          gMac[4], gMac[5], mtu);
 }
 
 static_assert(A80211_IFF_BROADCAST == IFF_BROADCAST && A80211_IFF_SIMPLEX == IFF_SIMPLEX &&
@@ -1198,6 +1215,11 @@ extern "C" int oneios_awdl_capable(void)
     return __atomic_load_n(&gCapable, __ATOMIC_ACQUIRE) > 0 ? 1 : 0;
 }
 
+extern "C" int oneios_awdl_active(void)
+{
+    return __atomic_load_n(&gAwdlActive, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+}
+
 extern "C" void oneios_awdl_set_infra(uint16_t freq_mhz)
 {
     if (!gLock)
@@ -1234,10 +1256,15 @@ extern "C" void oneios_awdl_host_caps(const struct ow_awdl_caps *caps)
     gHostCaps = *caps;
     const bool ok = caps->capable != 0 && socialMaskFromHost(caps->channels_mask) != 0;
     if (ok) {
-        initCoreLocked();
+        if (!gCoreInitialized) {
+            initCoreLocked();
+            gCoreInitialized = true;
+        } else if (gCore) {
+            switch_awdl_core_set_channels(gCore, socialMaskFromHost(gHostCaps.channels_mask), nowTsf());
+        }
         __atomic_store_n(&gCapable, 1, __ATOMIC_RELEASE);
-        IOLog("ONEIOS AWDL: available via Wonder (channels mask 0x%x, max frame %u B)\n",
-              static_cast<unsigned>(caps->channels_mask), caps->max_frame);
+        IOLog("ONEIOS AWDL: available via Wonder (channels mask 0x%x, max frame %u B, MTU %u)\n",
+              static_cast<unsigned>(caps->channels_mask), caps->max_frame, awdlMtuLocked());
     } else {
         __atomic_store_n(&gCapable, 0, __ATOMIC_RELEASE);
         IOLog("ONEIOS AWDL: unavailable on host (capable=%u mask=0x%x)\n",
@@ -1255,11 +1282,13 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
     uint8_t newMac[6] = {};
     bool updateLladdr = false;
     ifnet_t ifp = nullptr;
+    mbuf_t oldInput = nullptr;
 
     IOLockLock(gLock);
     gStartPending = false;
     gHostError = st->error;
     gHostRunning = st->running != 0 && st->error == 0;
+    __atomic_store_n(&gAwdlActive, gHostRunning ? 1 : 0, __ATOMIC_RELEASE);
     if (st->freq_mhz)
         gActiveFreq = st->freq_mhz;
     if (st->tsf_us)
@@ -1272,6 +1301,10 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
             memcpy(gMac, st->mac, 6);
             if (gCore)
                 awdl_core_set_addr(gCore, gMac);
+            oldInput = gInputHead;
+            gInputHead = gInputTail = nullptr;
+            if (gFacade.core)
+                switch_a80211_awdl_refresh(&gFacade);
             if (gIf && !ifnet_reference(gIf)) {
                 ifp = gIf;
                 updateLladdr = true;
@@ -1296,10 +1329,49 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
     }
     IOLockUnlock(gLock);
 
+    if (oldInput)
+        mbuf_freem_list(oldInput);
     if (updateLladdr && ifp) {
         (void)ifnet_set_lladdr(ifp, newMac, 6);
         ifnet_release(ifp);
     }
+    drain();
+}
+
+extern "C" void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done)
+{
+    if (!done || !gLock)
+        return;
+    IOLockLock(gLock);
+    if (gCore && gHostRunning && awdl_core_running(gCore)) {
+        const uint64_t ns = hostNs();
+        if (done->tsf_us)
+            awdl_tsf_clock_anchor(&gClock, done->tsf_us, ns);
+        const uint64_t now = nowTsf();
+        const uint64_t tsf = done->tsf_us ? done->tsf_us : now;
+        enum switch_awdl_tx_outcome outcome = SWITCH_AWDL_TX_FAILED;
+        switch (done->outcome) {
+        case OW_AWDL_TX_ACKED:
+            outcome = SWITCH_AWDL_TX_ACKED;
+            break;
+        case OW_AWDL_TX_UNACKED:
+            outcome = SWITCH_AWDL_TX_UNACKED;
+            break;
+        case OW_AWDL_TX_EXPIRED:
+            outcome = SWITCH_AWDL_TX_EXPIRED;
+            break;
+        case OW_AWDL_TX_CANCELLED:
+            outcome = SWITCH_AWDL_TX_CANCELLED;
+            break;
+        default:
+            outcome = SWITCH_AWDL_TX_FAILED;
+            break;
+        }
+        switch_awdl_core_tx_done(gCore, done->token, outcome, tsf, now);
+        switch_awdl_core_tx_ready(gCore, now);
+        rearm();
+    }
+    IOLockUnlock(gLock);
     drain();
 }
 

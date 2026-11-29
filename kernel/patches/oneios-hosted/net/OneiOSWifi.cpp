@@ -259,8 +259,9 @@ static void first_time(unsigned what, const char *text) {
 
 // A message to the host's bridge, as a frame of our own type on the transmit queue.
 static int send(uint16_t type, const void *payload, uint16_t length) {
-    uint8_t frame[WIFI_FRAME];
-    if (length > OW_MAX_PAYLOAD) return -1;
+    uint8_t frame[OW_AWDL_FRAME_MAX];
+    const uint16_t max_payload = type == OW_AWDL_TX ? OW_AWDL_MAX_PAYLOAD : OW_MAX_PAYLOAD;
+    if (length > max_payload) return -1;
     memcpy(frame, ow_address, 6);
     memcpy(frame + 6, gMac, 6);
     frame[12] = (uint8_t)(OW_ETHERTYPE >> 8); frame[13] = (uint8_t)OW_ETHERTYPE;
@@ -669,6 +670,12 @@ static void host_message(uint16_t type, const uint8_t *payload, size_t length) {
         if (length < sizeof(ow_awdl_rx)) return;
         ow_awdl_rx rx; memcpy(&rx, payload, sizeof rx);
         oneios_awdl_host_rx(&rx, payload + sizeof rx, length - sizeof rx);
+        break;
+    }
+    case OW_AWDL_TX_DONE: {
+        if (length < sizeof(ow_awdl_tx_done)) return;
+        ow_awdl_tx_done done; memcpy(&done, payload, sizeof done);
+        oneios_awdl_host_tx_done(&done);
         break;
     }
     default: break;

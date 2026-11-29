@@ -928,10 +928,10 @@ impl Wlan {
     /// A frame that finds the send buffer full waits in [`Wlan::uplink`] (Ok): the vCPU does not wait.
     fn send(&self, frame: &[u8]) -> Result<(), i32> {
         if frames::ethertype(frame) == CONTROL_TYPE {
-            if frame.len() > FRAME {
-                return Err(libc::EMSGSIZE);
-            }
             if awdl::parse_guest_control(frame).is_some_and(|(t, _)| awdl::is_awdl_msg(t)) {
+                if frame.len() > OW_AWDL_FRAME_MAX {
+                    return Err(libc::EMSGSIZE);
+                }
                 if let Some(a) = &self.awdl {
                     a.guest_message(frame);
                 }

@@ -39,6 +39,7 @@ pub const OW_CHANNELS: u16 = 20; // OwChannels, then count OwChannel: the radio'
 pub const OW_AWDL_CAPS: u16 = 21; // OwAwdlCaps: whether the host has Wonder for AWDL (after OW_HELLO)
 pub const OW_AWDL_STATE: u16 = 22; // OwAwdlState: Wonder vdev state, MAC and TSF
 pub const OW_AWDL_RX: u16 = 23; // OwAwdlRx + raw 802.11 MPDU (FCS stripped)
+pub const OW_AWDL_TX_DONE: u16 = 24; // OwAwdlTxDone: unicast AWDL TX completion for awdl_data.c
 
 // OwState.radio
 pub const OW_RADIO_NONE: u32 = 0;
@@ -74,13 +75,20 @@ pub const OW_CH_NO_HT40: u8 = 8;
 pub const OW_CH_NO_80MHZ: u8 = 16;
 pub const OW_MAX_CHANNELS: usize = 128;
 
-pub const OW_AWDL_MAX_FRAME: usize = OW_MAX_PAYLOAD - 16;
+pub const OW_AWDL_MAX_FRAME: usize = 1600;
+pub const OW_AWDL_MAX_PAYLOAD: usize = 16 + OW_AWDL_MAX_FRAME;
+pub const OW_AWDL_FRAME_MAX: usize = 14 + 8 + OW_AWDL_MAX_PAYLOAD;
 pub const OW_AWDL_CH_6: u32 = 1;
 pub const OW_AWDL_CH_44: u32 = 2;
 pub const OW_AWDL_CH_149: u32 = 4;
 pub const OW_AWDL_RX_HAS_TSF: u8 = 1;
 pub const OW_AWDL_RX_HAS_RSSI: u8 = 2;
 pub const OW_AWDL_RX_DATA: u8 = 4;
+pub const OW_AWDL_TX_ACKED: u8 = 0;
+pub const OW_AWDL_TX_UNACKED: u8 = 1;
+pub const OW_AWDL_TX_EXPIRED: u8 = 2;
+pub const OW_AWDL_TX_CANCELLED: u8 = 3;
+pub const OW_AWDL_TX_FAILED: u8 = 4;
 
 impl Le for i8 {
     const SIZE: usize = 1;
@@ -341,10 +349,24 @@ wire_struct! {
     }
 }
 
+wire_struct! {
+    pub struct OwAwdlTxDone {
+        pub token: u16,
+        pub outcome: u8,
+        pub pad: u8,
+        pub pad2: u32,
+        pub tsf_us: u64,
+    }
+}
+
 /// A station message as a frame: `dst`, `src`, the type, the header, then the payload's parts.
 pub fn frame(dst: &[u8; 6], src: &[u8; 6], kind: u16, parts: &[&[u8]]) -> Option<Vec<u8>> {
     let length: usize = parts.iter().map(|p| p.len()).sum();
-    if 14 + OwHeader::SIZE + length > OW_FRAME_MAX {
+    let max_frame = match kind {
+        OW_AWDL_TX | OW_AWDL_RX => OW_AWDL_FRAME_MAX,
+        _ => OW_FRAME_MAX,
+    };
+    if 14 + OwHeader::SIZE + length > max_frame {
         return None;
     }
     let mut f = Vec::with_capacity(14 + OwHeader::SIZE + length);
@@ -383,7 +405,8 @@ mod tests {
             ("OW_AWDL_CHANNEL", OW_AWDL_CHANNEL.into()), ("OW_AWDL_TX", OW_AWDL_TX.into()),
             ("OW_STATE", OW_STATE.into()), ("OW_BSS", OW_BSS.into()),
             ("OW_SCAN_DONE", OW_SCAN_DONE.into()), ("OW_JOIN_RESULT", OW_JOIN_RESULT.into()), ("OW_CHANNELS", OW_CHANNELS.into()),
-            ("OW_AWDL_CAPS", OW_AWDL_CAPS.into()), ("OW_AWDL_STATE", OW_AWDL_STATE.into()), ("OW_AWDL_RX", OW_AWDL_RX.into()),
+            ("OW_AWDL_CAPS", OW_AWDL_CAPS.into()), ("OW_AWDL_STATE", OW_AWDL_STATE.into()),
+            ("OW_AWDL_RX", OW_AWDL_RX.into()), ("OW_AWDL_TX_DONE", OW_AWDL_TX_DONE.into()),
             ("OW_RADIO_NONE", OW_RADIO_NONE.into()), ("OW_RADIO_OK", OW_RADIO_OK.into()),
             ("OW_LINK_OFF", OW_LINK_OFF.into()), ("OW_LINK_IDLE", OW_LINK_IDLE.into()), ("OW_LINK_SCANNING", OW_LINK_SCANNING.into()),
             ("OW_LINK_AUTH", OW_LINK_AUTH.into()), ("OW_LINK_ASSOC", OW_LINK_ASSOC.into()), ("OW_LINK_KEYS", OW_LINK_KEYS.into()),
@@ -397,9 +420,14 @@ mod tests {
             ("OW_CH_NO_HT40", OW_CH_NO_HT40.into()), ("OW_CH_NO_80MHZ", OW_CH_NO_80MHZ.into()),
             ("OW_MAX_CHANNELS", OW_MAX_CHANNELS as i64),
             ("OW_AWDL_MAX_FRAME", OW_AWDL_MAX_FRAME as i64),
+            ("OW_AWDL_MAX_PAYLOAD", OW_AWDL_MAX_PAYLOAD as i64),
+            ("OW_AWDL_FRAME_MAX", OW_AWDL_FRAME_MAX as i64),
             ("OW_AWDL_CH_6", OW_AWDL_CH_6.into()), ("OW_AWDL_CH_44", OW_AWDL_CH_44.into()), ("OW_AWDL_CH_149", OW_AWDL_CH_149.into()),
             ("OW_AWDL_RX_HAS_TSF", OW_AWDL_RX_HAS_TSF.into()), ("OW_AWDL_RX_HAS_RSSI", OW_AWDL_RX_HAS_RSSI.into()),
             ("OW_AWDL_RX_DATA", OW_AWDL_RX_DATA.into()),
+            ("OW_AWDL_TX_ACKED", OW_AWDL_TX_ACKED.into()), ("OW_AWDL_TX_UNACKED", OW_AWDL_TX_UNACKED.into()),
+            ("OW_AWDL_TX_EXPIRED", OW_AWDL_TX_EXPIRED.into()), ("OW_AWDL_TX_CANCELLED", OW_AWDL_TX_CANCELLED.into()),
+            ("OW_AWDL_TX_FAILED", OW_AWDL_TX_FAILED.into()),
         ];
         check_values(&h, &["OW_"], values);
         check_struct::<OwHeader>(&h, "ow_header", &["magic", "type", "length"]);
@@ -423,6 +451,7 @@ mod tests {
         check_struct::<OwAwdlTx>(&h, "ow_awdl_tx", &["freq_mhz", "flags", "stay_us"]);
         check_struct::<OwAwdlState>(&h, "ow_awdl_state", &["running", "error", "freq_mhz", "mac", "tsf_us"]);
         check_struct::<OwAwdlRx>(&h, "ow_awdl_rx", &["tsf_us", "freq_mhz", "rssi_dbm", "flags", "pad"]);
+        check_struct::<OwAwdlTxDone>(&h, "ow_awdl_tx_done", &["token", "outcome", "pad", "pad2", "tsf_us"]);
         let text = std::fs::read_to_string(repo_file("drivers/net/oneios_wifi_proto.h")).unwrap();
         assert!(text.contains("ow_address[6] = { 0x02, 0x4f, 0x57, 0x49, 0x46, 0x49 }"));
     }
@@ -437,5 +466,23 @@ mod tests {
         assert!(h.kind == OW_JOIN_RESULT && OwJoinResult::parse(p).unwrap().code == 15);
         assert!(message(&f[..20]).is_none());
         assert!(frame(&mac, &OW_ADDRESS, OW_BSS, &[&[0; 1500]]).is_none());
+        // Jumbo AWDL frames fit up to OW_AWDL_MAX_PAYLOAD (1616 B) while OW_AWDL_MAX_PAYLOAD + 1 is rejected.
+        let jumbo =
+            frame(&mac, &OW_ADDRESS, OW_AWDL_RX, &[&[0u8; OwAwdlRx::SIZE], &[0xaa; OW_AWDL_MAX_FRAME]]).unwrap();
+        assert_eq!(jumbo.len(), OW_AWDL_FRAME_MAX);
+        assert!(
+            frame(&mac, &OW_ADDRESS, OW_AWDL_RX, &[&[0u8; OwAwdlRx::SIZE], &[0xaa; OW_AWDL_MAX_FRAME + 1]]).is_none()
+        );
+        let done = frame(
+            &mac,
+            &OW_ADDRESS,
+            OW_AWDL_TX_DONE,
+            &[&OwAwdlTxDone { token: 42, outcome: OW_AWDL_TX_EXPIRED, pad: 0, pad2: 0, tsf_us: 123_456 }.to_bytes()],
+        )
+        .unwrap();
+        let (dh, dp) = message(&done).unwrap();
+        assert_eq!(dh.kind, OW_AWDL_TX_DONE);
+        let parsed = OwAwdlTxDone::parse(dp).unwrap();
+        assert_eq!((parsed.token, parsed.outcome, parsed.tsf_us), (42, OW_AWDL_TX_EXPIRED, 123_456));
     }
 }

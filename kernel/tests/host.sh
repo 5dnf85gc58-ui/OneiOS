@@ -134,6 +134,26 @@ grep -qF 'if (hosted_dq_tools_on())' kernel/patches/oneios-hosted/0110-data-queu
 hosted_hook_unguarded_cast kernel/patches/oneios-hosted/*.patch kernel/patches/oneios-hosted/optional/*.patch ||
   fail "a hosted patch casts an IOKit pointer directly in a hosted_*() call argument (above)"
 ok "hosted patches guard diagnostic hooks before IOKit pointer casts"
+# Hosted 0113 (ported from brunostjohn/ios-on-switch-lmao 0150b66424): NECP SIGNING_IDENTIFIER outside APP_ID with
+# session rewind on DROP flag 0x08 (needed for iOS 27 local-network / AirDrop policies).
+p0113=kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch
+grep -qF '#define NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER  0x08' "$p0113" ||
+  fail "0113 must define NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER 0x08"
+grep -qF '#define NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER   NECP_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER' "$p0113" ||
+  fail "0113 must define NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER"
+grep -qF 'compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER' "$p0113" ||
+  fail "0113 must compare NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER in necp_kernel_socket_policy_is_unnecessary"
+grep -qF 'if (!check_signing_id && !(kernel_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID))' "$p0113" ||
+  fail "0113 must defer standalone SIGNING_IDENTIFIER rules until retry"
+grep -qF 'NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER' "$p0113" ||
+  fail "0113 must check NECP_KERNEL_POLICY_DROP_FLAG_RETRY_SIGNING_IDENTIFIER on DROP"
+grep -qF '"RETRY SESSION (Signing Identifier Drop)"' "$p0113" ||
+  fail "0113 must trace RETRY SESSION (Signing Identifier Drop)"
+grep -qF 'i = session_start_index - 1;' "$p0113" ||
+  fail "0113 must rewind session_start_index on SIGNING_IDENTIFIER drop retry"
+grep -q '^0113-necp-signing-identifier-retry\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0113-necp-signing-identifier-retry.patch must be listed in kernel/patches/oneios-hosted/series"
+ok "0113: NECP SIGNING_IDENTIFIER outside APP_ID with drop-flag 0x08 retry"
 # The codec archive's picture helpers (kernel/patches/oneios-hosted/codec/OneiOSCodecPicture.h, which the staged
 # DroidVMVTHost.cpp includes): the NV12 copy of a tile and the HEVC SPS's conformance-window crop, built for the host
 # with the sanitizers (without them where the compiler has no sanitizer runtime: a slim Linux container); warnings

@@ -403,3 +403,16 @@ fn the_gpu_edits_fit_the_pinned_sources() {
     assert_eq!(staged.matches("oneios_gpu_discovery_hidden(").count(), 5);
     assert!(staged.contains("if(oneios_gpu_open_refused(type))return kIOReturnUnsupported;"));
 }
+
+#[test]
+fn the_net_transport_edit_fits_the_pinned_source() {
+    let source = repo().join("external/UniXNU-droidvm/package/DroidVMVirtioNet.c");
+    if !source.exists() {
+        eprintln!("external/UniXNU-droidvm is not here: the net transport's edit was checked on the synthetic source only");
+        return;
+    }
+    let staged = build_oneios_net::staged_text(std::fs::read_to_string(&source).unwrap()).unwrap();
+    assert!(staged.contains("if (broadcast || ours || (dst[0] & 1))"));
+    assert!(staged.contains("raw[12] == 0x88 && raw[13] == 0xb5) ? (DROIDVM_NET_BUFFER - DROIDVM_NET_HDR) : DROIDVM_NET_FRAME"));
+    assert!(build_oneios_net::staged_text(staged).is_err()); // applied twice: anchors are gone
+}
