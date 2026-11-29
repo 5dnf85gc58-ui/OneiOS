@@ -3,8 +3,9 @@
 //!   bridgectl host                   the host phone: the properties read, the table entry they match and why, the table
 //!                                    (read only; ONEIOS_HOST_PROPS=FILE: a getprop dump of another phone)
 //!   bridgectl treble                 Project Treble / GSI capability summary: VINTF HALs, thermal zones, power_supply,
-//!                                    backlight, camera providers, GPU/DRM/udmabuf/dma_heap, Wi-Fi (read only; respects
-//!                                    ONEIOS_HOST_PROPS and ONEIOS_HOST_ROOT)
+//!                                    backlight, camera providers, GPU/DRM/udmabuf/dma_heap, Wi-Fi, power/DVFS/cooling,
+//!                                    evdev input (with never_grab side keys), and HAL readiness + no-xnuhost verdict
+//!                                    (read only; respects ONEIOS_HOST_PROPS and ONEIOS_HOST_ROOT)
 //!   bridgectl cpu [NVCPU]            the host's cores and the vCPU plan made from them
 //!   bridgectl haptic-inspect              O_RDONLY evdev queries only: name, sine/periodic/gain bits, max effects
 //!   bridgectl haptic-hal-inspect          read-only AIDL getCapabilities/version: never on, off or amplitude
@@ -104,6 +105,13 @@ fn treble_cmd() -> i32 {
     println!("host: {} ({why})", e.map_or("none", |e| e.name));
     let profile = hw::treble::TrebleProfile::probe(&root, &f, e);
     print!("{}", profile.format_report());
+    let root_path = if root.is_empty() { std::path::Path::new("/") } else { std::path::Path::new(&root) };
+    let power = hw::treble_power::PowerProfile::probe_in(root_path, &profile.vintf);
+    let input = hw::treble_input::InputInventory::probe_in(root_path);
+    let hal_matrix = hw::treble_hal::HalReadinessMatrix::probe_in(root_path, &profile.vintf, &input);
+    print!("{}", power.format_report());
+    print!("{}", input.format_report());
+    print!("{}", hal_matrix.format_report());
     0
 }
 

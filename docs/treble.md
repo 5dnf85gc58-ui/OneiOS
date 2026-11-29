@@ -57,7 +57,7 @@ manifests:
 
 | Subsystem | Samsung / S24 Ultra Default (`samsung`, unchanged) | Gap Found on Non-Samsung Treble Devices | Project Treble Backend Implementation (`treble` / `auto`) |
 |---|---|---|---|
-| **Backend selection & probing** | `hw-backend=samsung` (default), `hw-backend-fallback=0`, Samsung-only `host_device.rs` table. | No VINTF manifest reader, no unified hardware capability prober, no `auto` selector for non-Samsung Android hosts. | Added `runtime/bridges/hw/treble.rs` (zero-dependency VINTF XML parser + named-path sysfs/DRM/GPU/Wi-Fi prober), `hw-backend=auto` (`Samsung` on Samsung/known hosts, `Treble` on non-Samsung Android hosts), `bridgectl treble`, and `oneios-tool phone hw` `treble.txt`. |
+| **Backend selection & probing** | `hw-backend=samsung` (default), `hw-backend-fallback=0`, Samsung-only `host_device.rs` table. | No VINTF manifest reader, no unified hardware capability prober, no `auto` selector for non-Samsung Android hosts. | Added `runtime/bridges/hw/treble.rs` (zero-dependency VINTF XML parser + named-path sysfs/DRM/GPU/Wi-Fi prober), `treble_power.rs` (read-only cpufreq/devfreq/cooling/ADPF), `treble_input.rs` (bitmask evdev classifier with `never_grab` side keys), `treble_hal.rs` (full HAL readiness matrix + `no-xnuhost` verdict), `hw-backend=auto`, `bridgectl treble`, and `oneios-tool phone hw` `treble.txt`. |
 | **Thermal & Power management** | `Sensors::find` matches only Qualcomm/Samsung zones (`cpu-*`, `cpuss-*`, `gpuss-*`, `ddr`, `xo-therm`), Samsung `/sys/class/sec/sec-ap-thermistor`, and `/sys/class/power_supply/battery/lrp`. | `IThermal` AIDL works when registered, but non-Samsung `IThermal` HALs that omit `SKIN`/`BATTERY` fell back only to Samsung `lrp`/`sec-ap-thermistor`; HIDL-only Treble devices with `hw-backend-fallback=1` missed Tensor (`BIG`/`MID`/`LITTLE`/`G3D`/`virtual-skin`), MediaTek (`mtkts_*`, `soc_max`), Exynos (`MIF`, `sgpu`, `xclipse`), and generic (`shell_front`, `quiet-therm`) zones. | Added `classify_thermal_zone` (excluding `cpu-hw-trip-*`, `*-trip*`, `bcl*`, `*_lvl*`) and `thermal::TrebleZones` with kernel `trip_point_*` medians. In Treble mode, `IThermal/default` remains primary, supplements missing `SKIN`/`BATTERY` from generic Treble zones if Samsung `lrp`/`ap` are absent, and falls back to `TrebleZones` on non-Samsung hosts when `hw-backend-fallback=1`. VINTF probe also reports `android.hardware.power` (`IPower` / ADPF) availability alongside existing `uclamp` / `cpufreq` support (`runtime/bridges/cpu/`, `thermal/clocks.rs`). |
 | **Battery / Power supply** | Hardcoded `/sys/class/power_supply/battery` and charger list `usb,ac,wireless,pogo`. | Non-Samsung devices name fuel gauges `mtk-gauge`, `bms`, `maxfg`, `max1720x_battery`, or `Battery`, and chargers `Mains`, `tcpm-source-psy-*`, `usb-pd`, `wls`. | `IHealth/default` AIDL remains primary in Treble mode; added `discover_power_supplies` (`type == "Battery"` and charger `type` detection excluding `otg`, `reverse`, `boost`, `dc`) and `battery::read_raw_treble` as generic sysfs fallback when `hw-backend-fallback=1`. |
 | **Backlight & Touch IC** | `/sys/class/backlight/panel` -> `panel0-backlight` -> dir scan; halved 510/51000 ranges; Samsung `/sys/class/sec/tsp*/enabled`. | `TREBLE_NAMES` only checked 5 `/sys/class/backlight/*` names, missing AOSP Lights HAL `/sys/class/leds/lcd-backlight` and SoC-named backlights (`mt6370_pmu_bled`, `sprd_backlight`, `qcom-wled`, `amdgpu_bl0`). | Extended Treble named-path lookup (`panel_find_named`) with `TREBLE_BACKLIGHT_EXTRA` and sibling `../leds/lcd-backlight` (still strictly named paths, zero directory listing, touch IC untouched). |
@@ -69,7 +69,43 @@ manifests:
 | **Audio, Codec, Input** | AAudio (`oneios-audio`), MediaCodec (`oneios-encoder`), evdev capability scan (`input.rs`, `pen.rs`). | Already vendor-neutral; side keys are never grabbed. | Tracked in `VintfManifest::subsystem_summary` (`audio`, `codec2`). |
 | **Ambient light / Motion sensors** | Qualcomm SSC over QRTR (`sensors=auto`) or Samsung evdev `als_rear`. | Generic Treble devices without Qualcomm SSC expose sensors via AIDL `android.hardware.sensors.ISensors/default` (FMQ transport, not yet implemented). | Cleanly reported in VINTF summary (`sensors`); `brightness` logs `treble: missing` cleanly without failing boot, and `sensors=auto` gracefully disables SSC when QRTR service 400 is absent. |
 
-## 4. Usage and Porting Workflow
+## 4. Treble Power, Input, and HAL Readiness Modules
+
+Beyond the core VINTF/thermal/GPU prober in `runtime/bridges/hw/treble.rs`, three read-only subsystem discovery
+modules provide full Project Treble classification and `no-xnuhost` image readiness checks (all taking a `root: &Path`
+for host testing and using zero `unsafe`):
+
+1. **Power management, cooling & DVFS (`runtime/bridges/hw/treble_power.rs`)**:
+   - Strictly read-only — **never opens or writes `/sys/power`** or any sysfs node.
+   - Probes `/sys/devices/system/cpu/cpufreq/policy0..15` (`related_cpus`, `cpuinfo_min_freq`, `cpuinfo_max_freq`,
+     `scaling_governor`, `scaling_available_governors`) and classifies heterogeneous clusters into `uniform`, `little`,
+     `mid`, `big`, and `prime` tiers across Qualcomm, Tensor, Exynos, and MediaTek SoCs.
+   - Probes GPU `devfreq` nodes (`/sys/class/kgsl/kgsl-3d0/devfreq` and GPU-named `/sys/class/devfreq/*` entries:
+     `min_freq`, `max_freq`, `cur_freq`, `governor`) and thermal cooling devices
+     (`/sys/class/thermal/cooling_device0..31`: `type`, `cur_state`, `max_state`).
+   - Detects VINTF `android.hardware.power.IPower`, `android.hardware.power.stats.IPowerStats`,
+     `android.hardware.thermal.IThermal` (AIDL & HIDL 1.x/2.0), and ADPF hint-session support (AIDL `IPower` >= v2).
+2. **Generic input / evdev capability classifier (`runtime/bridges/hw/treble_input.rs`)**:
+   - Reads `/sys/class/input/event0..63/device/{name,properties,capabilities/{ev,abs,key}}` without opening or grabbing
+     `/dev/input/event*`.
+   - Parses Linux multi-word space-separated hex bitmasks cleanly across both 64-bit and 32-bit kernel word widths
+     (`SysfsBitmask`), classifying `Touchscreen`, `Stylus`, `SideKeys`, `Keyboard`, `Gamepad`, and `Other` purely from
+     capability bitmasks (no hardcoded Samsung device names).
+   - **Way-back safety invariant**: any device advertising `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, or `KEY_POWER` is
+     unconditionally classified as `SideKeys` with `never_grab = true` so no Treble runner or bridge ever `EVIOCGRAB`s
+     the hardware return keys.
+3. **Full HAL readiness matrix & `no-xnuhost` verdict (`runtime/bridges/hw/treble_hal.rs`)**:
+   - Evaluates five structured subsystem rows over `VintfInventory` + `/dev` + `/vendor` + `/system`:
+     **graphics/display** (`IComposer`/`composer3`, `IAllocator`, `IMapper`, Vulkan ICDs, GPU render node, `SurfaceFlinger`
+     vs `DRM/KMS` recommendation), **camera** (AIDL `ICameraProvider` instances + HIDL `2.4`–`2.7` fallback),
+     **audio/media** (`audio`/`audio.core`, `libaaudio.so`, Codec2 `IComponentStore`, `libmediandk.so`),
+     **connectivity** (`IWifi`/`ISupplicant`/`IHostapd`, `IBluetoothHci` AIDL/HIDL, `IRadio`), and
+     **sensors/haptics** (`ISensors`, `IVibrator`, evdev `EV_FF`).
+   - Produces an explicit `TrebleVerdict` (`Ready`, `Degraded(reasons)`, or `Missing(reasons)`) for running an
+     Android-like Project Treble image via `oneios-treble` without `xnuhost`, checking `/dev/binder`, `/dev/hwbinder`
+     (when HIDL HALs are declared), `/vendor/etc/vintf/`, display/GPU, and touchscreen/side-key input readiness.
+
+## 5. Usage and Porting Workflow
 
 ### S24 Ultra Default Guarantee
 
@@ -115,7 +151,7 @@ ONEIOS_HOST_PROPS=phone.props ONEIOS_HOST_ROOT=/path/to/snapshot bridgectl trebl
 `oneios-tool phone hw --out DIR` also captures `treble.txt` (VINTF manifests and named GPU/DRM/backlight node presence
 without walking sysfs).
 
-## 5. Verification Status and Phone Proof Lines
+## 6. Verification Status and Phone Proof Lines
 
 - **Status (2026-11-29)**: **Host-tested only; not yet booted on a phone.**
 - Host tests covering this backend:
@@ -123,6 +159,10 @@ without walking sysfs).
     malformed XML), multi-SoC thermal zone classification, generic `power_supply` discovery (with OTG/dc exclusion),
     backlight + AOSP LED discovery, multi-vendor GPU/DRM/Wi-Fi probing, `hw-backend=auto` resolution, and S24 Ultra
     default invariance.
+  - `runtime/bridges/hw/test_treble_subsystems.rs`: multi-cluster Qualcomm/Tensor/MediaTek cpufreq & GPU devfreq
+    parsing, cooling devices, ADPF detection, 32-bit and 64-bit sysfs hex bitmask parsing and `never_grab` side-key
+    protection, HAL readiness matrix across AIDL-only (Android 14–16), HIDL-only (legacy Treble/GSI), DRM-only, and
+    missing-vendor scenarios, and S24 Ultra default invariance.
   - `runtime/bridges/thermal/tests.rs` (`treble_multi_soc_zones`), `runtime/bridges/battery/tests.rs`
     (`treble_power_supply_discovery`), `runtime/bridges/brightness/tests.rs` (`treble` + LED backlight),
     `runtime/bridges/camera/backend_hal.rs` (`treble_camera_provider_discovery`),
@@ -130,7 +170,10 @@ without walking sysfs).
     `tools/oneios-tool/crates/oneios-phone/src/hw.rs` (`the_script_reads_named_files_only`).
 - **Expected proof lines on a real non-Samsung Treble phone boot (`hw-backend=auto` or `hw-backend=treble`)**:
   - `bridgectl treble`: prints `treble: recommended hw-backend=treble (gpu=...)`, VINTF HAL table, classified thermal
-    zones, battery/charger supplies, backlight path, camera AIDL/HIDL providers, GPU summary, DRM card, and Wi-Fi iface.
+    zones, battery/charger supplies, backlight path, camera AIDL/HIDL providers, GPU summary, DRM card, Wi-Fi iface,
+    `power/dvfs:` (cpufreq cluster tiers, GPU devfreq, cooling devices, ADPF), `input:` (classified evdev devices with
+    `[never_grab]` on side keys), `hal readiness:` (5-row matrix), and `treble no-xnuhost: ready|degraded|missing`,
+    ending with `ok`.
   - `xnuhost.log`:
     - `hw: thermal: backend treble (...)` followed by `thermal: on: the thermal HAL ...` (with `(SKIN)` or `(skin zone)`)
       or `thermal: on: N treble zones; ...` when `hw-backend-fallback=1` on a HIDL-only vendor.
