@@ -52,6 +52,9 @@ manifest_check() {
   done
 }
 manifest_check || fail "manifest does not match the content"
+if [ ! -f "$ROOT/runtime/gunyah/Cargo.toml" ]; then
+  ! grep -q '"gunyah_runner"' "$T/x/runtime.json" || fail "default runtime.json unexpectedly contains gunyah_runner"
+fi
 ok "package, checksum, member order, manifest"
 zstd -dc "$P" | tar -tv | awk '$1 !~ /^-/ {bad=1} END {exit bad}' || fail "a member is not a regular file"
 ok "regular files only"
@@ -117,6 +120,7 @@ refuse ".ipsw" touch_file restore.ipsw
 refuse ".dmg" touch_file os/090-12345-678.dmg
 refuse ".aea" touch_file os.dmg.aea
 refuse ".img" touch_file image/os.img
+refuse "Linux kernel module (.ko)" touch_file lib/modules/gunyah_host_share.ko
 refuse "cryptex" touch_file cryptex1-systemos
 im4p() { mkdir -p "$T/extra/bin"; printf '\x30\x83\x12\x34\x56\x16\x04IM4P\x16\x04krnl' > "$T/extra/bin/blob"; }
 refuse "IM4P content under another name" im4p
@@ -313,4 +317,23 @@ if [ -f "$ROOT/external/metal2vulkan/LICENSE-GPL-2.0" ] && [ -f "$ROOT/external/
 else
   echo "not run: the A56's GPU plug-ins (no external/metal2vulkan, external/mesa-droidvm or external/Jesvi-iOS)"
 fi
+
+# 7. Optional Gunyah runner (--with-gunyah, bin/oneios-gunyah, runtime.json "gunyah_runner").
+rm -rf "$T/extra" "$OUT_DIR"
+if [ ! -f "$ROOT/runtime/gunyah/Cargo.toml" ]; then
+  rc=0; "$ROOT/runtime/package.sh" --with-gunyah $V > "$T/log" 2>&1 || rc=$?
+  [ "$rc" = 1 ] && grep -q 'requires bin/oneios-gunyah to be staged' "$T/log" ||
+    { cat "$T/log"; fail "--with-gunyah without bin/oneios-gunyah: exit $rc"; }
+  GUNYAH_BIN=$T/x/bin/bridgectl "$ROOT/runtime/package.sh" --with-gunyah $V > "$T/log" 2>&1 ||
+    { cat "$T/log"; fail "--with-gunyah with GUNYAH_BIN"; }
+else
+  "$ROOT/runtime/package.sh" --with-gunyah $V > "$T/log" 2>&1 ||
+    { cat "$T/log"; fail "--with-gunyah with runtime/gunyah"; }
+fi
+zstd -dc "$P" | tar -xO runtime.json > "$T/m.json"
+[ "$("${J[@]}" get "$T/m.json" gunyah_runner)" = bin/oneios-gunyah ] ||
+  { cat "$T/m.json"; fail "runtime.json missing gunyah_runner: bin/oneios-gunyah"; }
+[ "$("${J[@]}" get "$T/m.json" 'files[path=bin/oneios-gunyah].mode')" = 0755 ] ||
+  { cat "$T/m.json"; fail "bin/oneios-gunyah is not listed as 0755"; }
+ok "optional Gunyah runner: --with-gunyah stages bin/oneios-gunyah (0755) and records gunyah_runner in runtime.json"
 echo "all $pass tests passed"

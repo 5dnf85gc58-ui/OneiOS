@@ -398,6 +398,71 @@ pub const SWITCHES: &[Switch] = &[
         "Drop vibration requests weaker than N of 1000 (stops still pass). 0: play every request, as before.",
     ),
     Switch {
+        phone: Phone::NotBooted,
+        warning: Some(
+            "Experimental opt-in: Gunyah/crosvm requires an unlocked or permissive Snapdragon kernel; locked Galaxy \
+             S24 Ultra firmware refuses unsigned QTVM images (docs/gunyah.md).",
+        ),
+        line: false,
+        ..text(
+            conf("vm-backend", Kind::Choice(&["xnuhost", "gunyah", "auto"]), "xnuhost", None),
+            "VM",
+            "VM execution backend",
+            "xnuhost: hosted XNU process (default; required on locked S24 Ultra). gunyah: opt-in Gunyah/crosvm VM \
+             runner on unlocked/permissive Snapdragon devices. auto: probe Gunyah and fall back to xnuhost.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-mem-mib", Kind::Int { min: 0, max: 65536 }, "0", None),
+            "VM",
+            "Gunyah guest RAM (MiB)",
+            "Guest memory for the opt-in Gunyah VM in MiB. 0: auto-size from available 2 MiB hugepages minus \
+             ram-session-reserve.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-vcpus", Kind::Int { min: 0, max: 8 }, "0", None),
+            "VM",
+            "Gunyah guest vCPUs",
+            "Number of vCPUs for the opt-in Gunyah VM (0..8). 0: auto-select from the host CPU topology.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        line: false,
+        ..text(
+            conf("gunyah-crosvm", Kind::Text { max_len: 512 }, "", None),
+            "VM",
+            "Gunyah crosvm binary path",
+            "Optional path to the crosvm binary used by the opt-in Gunyah runner. Empty: auto-discover.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "gunyah",
+        warning: Some(
+            "Bypasses Gunyah host probe safety gates for experimental unlocked-kernel testing; may panic or reset a \
+             locked Snapdragon device.",
+        ),
+        line: false,
+        ..text(
+            conf("gunyah-force", BOOL, "0", None),
+            "VM",
+            "Force Gunyah VM start",
+            "1: bypass host probe checks when testing Gunyah on an experimental unlocked kernel. 0: respect probe \
+             verdict (default).",
+        )
+    },
+    Switch {
         auto: Some(
             "xnuhost adds 7 (15 with a magnetometer) with sensors=auto or ssc when the hub has an accelerometer and the \
              kernel collection has no com.apple.driver.AppleSPU",

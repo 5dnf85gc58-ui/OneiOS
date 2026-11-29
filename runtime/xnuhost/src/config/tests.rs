@@ -2134,6 +2134,7 @@ fn the_catalog() {
         ("uclamp-rule", UclampRule::ALL.iter().map(|v| v.as_str()).collect()),
         ("stop-loop", StopLoop::ALL.iter().map(|v| v.as_str()).collect()),
         ("session-mode", SessionMode::ALL.iter().map(|v| v.as_str()).collect()),
+        ("vm-backend", VmBackend::ALL.iter().map(|v| v.as_str()).collect()),
         ("sensors", Sensors::ALL.iter().map(|v| v.as_str()).collect()),
         ("display-format", DisplayFormat::ALL.iter().map(|v| v.as_str()).collect()),
         ("gpu", Gpu::ALL.iter().map(|v| v.as_str()).collect()),
@@ -2337,6 +2338,122 @@ fn config_hardening_warns_on_unknown_and_malformed_lines() {
     write(&user_conf, "pen=auto\ncpus=99\n");
     let e = run(&["--image", &image, "--ram", "4G"]).unwrap_err();
     assert_eq!(e.lines, [format!("{}:2: bad setting cpus", user_conf.display())]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gunyah_switches_and_defaults() {
+    // Defaults stay 100% standard xnuhost; all 5 Gunyah switches are opt-in and line: false (switches_line unchanged).
+    let mut c = Config::default();
+    let default_line = c.switches_line();
+    assert_eq!(c.vm_backend, VmBackend::Xnuhost);
+    assert_eq!(c.gunyah_mem_mib, 0);
+    assert_eq!(c.gunyah_vcpus, 0);
+    assert!(c.gunyah_crosvm.is_empty());
+    assert!(!c.gunyah_force);
+    for key in ["vm-backend", "gunyah-mem-mib", "gunyah-vcpus", "gunyah-crosvm", "gunyah-force"] {
+        let s = oneios_switches::switch(key).expect(key);
+        assert!(!s.line, "{key} must stay line: false so xnuhost's switches: line is unchanged");
+        assert!(!default_line.contains(key), "{key} must not appear in switches_line: {default_line}");
+    }
+
+    // Valid values for all 5 keys (including boundary values and bool spellings).
+    for (k, v) in [
+        ("vm-backend", "gunyah"),
+        ("vm-backend", "auto"),
+        ("vm-backend", "xnuhost"),
+        ("gunyah-mem-mib", "0"),
+        ("gunyah-mem-mib", "4096"),
+        ("gunyah-mem-mib", "65536"),
+        ("gunyah-vcpus", "0"),
+        ("gunyah-vcpus", "4"),
+        ("gunyah-vcpus", "8"),
+        ("gunyah-crosvm", ""),
+        ("gunyah-crosvm", "/data/local/tmp/crosvm"),
+        ("gunyah-force", "1"),
+        ("gunyah-force", "true"),
+        ("gunyah-force", "yes"),
+        ("gunyah-force", "0"),
+        ("gunyah-force", "false"),
+        ("gunyah-force", "no"),
+    ] {
+        assert!(c.set(k, v).is_ok(), "{k}={v}");
+    }
+    assert!(c.set("vm-backend", "gunyah").is_ok());
+    assert!(c.set("gunyah-mem-mib", "4096").is_ok());
+    assert!(c.set("gunyah-vcpus", "6").is_ok());
+    assert!(c.set("gunyah-crosvm", "/vendor/bin/crosvm").is_ok());
+    assert!(c.set("gunyah-force", "1").is_ok());
+    assert_eq!(c.vm_backend, VmBackend::Gunyah);
+    assert_eq!(c.gunyah_mem_mib, 4096);
+    assert_eq!(c.gunyah_vcpus, 6);
+    assert_eq!(c.gunyah_crosvm, "/vendor/bin/crosvm");
+    assert!(c.gunyah_force);
+    // Even when changed, switches_line remains byte-for-byte identical.
+    assert_eq!(c.switches_line(), default_line);
+
+    // Invalid values are rejected cleanly with descriptive messages.
+    let too_long = "a".repeat(512);
+    for (k, v, hint) in [
+        ("vm-backend", "kvm", "expected one of: xnuhost, gunyah, auto"),
+        ("vm-backend", "", "expected one of: xnuhost, gunyah, auto"),
+        ("gunyah-mem-mib", "-1", "expected a whole number in 0..=65536 MiB"),
+        ("gunyah-mem-mib", "65537", "expected a whole number in 0..=65536 MiB"),
+        ("gunyah-mem-mib", "4G", "expected a whole number in 0..=65536 MiB"),
+        ("gunyah-vcpus", "-1", "expected a whole number in 0..=8"),
+        ("gunyah-vcpus", "9", "expected a whole number in 0..=8"),
+        ("gunyah-vcpus", "auto", "expected a whole number in 0..=8"),
+        ("gunyah-crosvm", too_long.as_str(), "expected a path shorter than 512 bytes"),
+        ("gunyah-force", "2", "expected 0, 1, no, yes, false, or true"),
+        ("gunyah-force", "on", "expected 0, 1, no, yes, false, or true"),
+    ] {
+        assert!(Config::default().set(k, v).is_err(), "{k}={v} must be rejected");
+        let e = args(&mut Config::new(), &["--set", &format!("{k}={v}")]).unwrap_err();
+        assert!(e.lines[0].contains(hint), "{k}={v}: {:?}", e.lines);
+    }
+
+    // Precedence: user/image xnuhost.conf applies and CLI --set overrides it.
+    let dir = testdir("gunyah-conf");
+    let image = image_set(&dir, "image");
+    let user_dir = dir.join("config");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_conf = user_dir.join("xnuhost.conf");
+    write(
+        &user_conf,
+        "vm-backend=auto\ngunyah-mem-mib=3072\ngunyah-vcpus=4\ngunyah-crosvm=/data/local/tmp/crosvm\ngunyah-force=1\n",
+    );
+    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    assert_eq!(c.vm_backend, VmBackend::Auto);
+    assert_eq!(c.gunyah_mem_mib, 3072);
+    assert_eq!(c.gunyah_vcpus, 4);
+    assert_eq!(c.gunyah_crosvm, "/data/local/tmp/crosvm");
+    assert!(c.gunyah_force);
+    assert_eq!(c.switches_line(), default_line);
+
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        "vm-backend=xnuhost",
+        "--set",
+        "gunyah-vcpus=8",
+        "--set",
+        "gunyah-force=0",
+    ])
+    .unwrap();
+    assert_eq!(c.vm_backend, VmBackend::Xnuhost);
+    assert_eq!(c.gunyah_mem_mib, 3072);
+    assert_eq!(c.gunyah_vcpus, 8);
+    assert_eq!(c.gunyah_crosvm, "/data/local/tmp/crosvm");
+    assert!(!c.gunyah_force);
+
+    // Invalid value in xnuhost.conf fails fast with the helpful hint.
+    write(&user_conf, "vm-backend=qemu\n");
+    let e = run(&["--image", &image, "--ram", "4G"]).unwrap_err();
+    assert!(e.lines[0].contains("expected one of: xnuhost, gunyah, auto"), "{:?}", e.lines);
 
     let _ = fs::remove_dir_all(&dir);
 }
