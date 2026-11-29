@@ -60,23 +60,27 @@ the headers the hosted kernel and the guest drivers include (`runtime/xnuhost/in
 `kernel/`, `drivers/`, `userland/`. The crate map, the conventions and the commands:
 [runtime/RUST.md](../runtime/RUST.md).
 
-## The backend layer: samsung and treble
+## The backend layer: samsung, treble and auto
 
 Each hardware bridge has two forms of its Linux or Android side, chosen at start by the setting `hw-backend`
-(`samsung`, the default, or `treble`) and, per bridge, `hw-backend-<bridge>` (`docs/booter.md` 1):
+(`samsung`, the default, `treble`, or `auto`) and, per bridge, `hw-backend-<bridge>` (`docs/booter.md` 1,
+[treble.md](treble.md)):
 
 - **samsung**: today's paths on the Galaxy S24 Ultra (Samsung's nodes and device names), unchanged;
-- **treble**: the vendor-neutral interfaces of any Treble/GSI phone: the stable AIDL HALs through servicemanager
-  (health, thermal, vibrator; the client is the Wi-Fi bridge's binder code, no Android library), evdev found by its
-  capabilities, the standard sysfs classes by named paths.
+- **treble**: the vendor-neutral interfaces of any Treble/GSI phone: VINTF manifest discovery (`hw/treble.rs`), the
+  stable AIDL HALs through servicemanager (health, thermal, vibrator, camera provider instances), evdev found by its
+  capabilities, named-path backlight/LED/DRM/GPU/Wi-Fi probing, and multi-SoC thermal/power_supply classifiers;
+- **auto**: resolves to `samsung` on known/Samsung hosts and `treble` on non-Samsung Project Treble / GSI devices
+  (`hw::treble::resolve_auto_backend`); when unset, the default remains `samsung`.
 
-The choice lives in one place, `onebridges::hw` (`runtime/bridges/hw/hw_backend.rs`, pure, and `hw/hw_log.rs`),
-which xnuhost's `config.rs` fills and its session (`session/bridges.rs`) hands to the bridges (`hw::hw_configure`)
-before any opens. Each bridge asks it once at open (`hw::select`: one log line with the backend and why) and builds
-its samsung or treble source behind the same API, so the bridge device, the drivers and iOS do not know which one
-runs. A treble interface that is missing is one line (`hw::missing`); the bridge then stays off, or with
-`hw-backend-fallback=1` uses its samsung form. Touch and the side keys have one lookup for both (evdev by
-capabilities, never grabbed). The audit table of every path, and each bridge's status: [hardware.md](hardware.md) 7e.
+The choice lives in one place, `onebridges::hw` (`runtime/bridges/hw/hw_backend.rs`, pure, `hw/treble.rs`, and
+`hw/hw_log.rs`), which xnuhost's `config.rs` fills and its session (`session/bridges.rs`) hands to the bridges
+(`hw::hw_configure`) before any opens. Each bridge asks it once at open (`hw::select`: one log line with the backend
+and why) and builds its samsung or treble source behind the same API, so the bridge device, the drivers and iOS do not
+know which one runs. A treble interface that is missing is one line (`hw::missing`); the bridge then stays off, or with
+`hw-backend-fallback=1` uses its fallback form. Touch and the side keys have one lookup for both (evdev by capabilities,
+never grabbed). The audit table of every path, and each bridge's status: [hardware.md](hardware.md) 7e; full Project
+Treble / GSI design and capability probe (`bridgectl treble`): [treble.md](treble.md).
 
 ## The host device table: one tree, many phones
 

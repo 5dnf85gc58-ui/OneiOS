@@ -530,7 +530,30 @@ fn treble() {
     o.backlight_dir = Some(tmp.0.clone());
     o.backend = Backend::Unset;
     let b = Bright::open(&o).unwrap();
-    assert!(b.info().backend == Backend::Treble && b.info().node.contains("/panel0-backlight/"));
+    assert_eq!(b.info().backend, Backend::Treble);
+    assert!(b.info().node.contains("/panel0-backlight/"));
+    b.close();
+
+    // AOSP Lights HAL LED backlight (/sys/class/leds/lcd-backlight) discovered cleanly in Treble mode when backlight
+    // class has no matching device (MediaTek / Pixel / GSI phones).
+    let led_root = Tmp::new("treble-led");
+    mkdir(&led_root.path("sys/class/backlight"));
+    let led_bl = led_root.path("sys/class/leds/lcd-backlight");
+    mkdir(&led_bl);
+    put(&led_bl, "max_brightness", "2047\n");
+    put(&led_bl, "brightness", "500\n");
+    let lo = Options {
+        backlight_dir: Some(led_root.path("sys/class/backlight")),
+        touch_dir: Some(led_root.path("nosec")),
+        no_als: true,
+        backend: Backend::Treble,
+        ..Options::default()
+    };
+    let b = Bright::open(&lo).unwrap();
+    let i = b.info();
+    assert!(i.backend == Backend::Treble && i.panel && i.node.ends_with("leds/lcd-backlight/brightness"));
+    assert_eq!(i.max_brightness, 2047);
+    assert_eq!(i.saved, 500);
     b.close();
 }
 

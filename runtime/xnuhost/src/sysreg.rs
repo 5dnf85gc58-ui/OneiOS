@@ -190,6 +190,9 @@ pub fn stats_log() {
     if other != 0 {
         xh_core::logi!("emulated: {} of other instructions", other);
     }
+    if let Some(line) = crate::arm64_emu::format_summary() {
+        xh_core::logi!("{}", line);
+    }
 }
 
 /// CTR_EL0 of the host (its DminLine: the line size), 4 << 16 (64-byte lines) where it cannot be read.
@@ -291,7 +294,12 @@ pub fn emulate(v: &Vcpu, r: &mut Regs, insn: u32) -> bool {
         r.pc += 4; // SPSel, PAN, UAO, ...: no effect here
         return true;
     }
-    let Some(s) = decode_sys(insn) else { return false };
+    let Some(s) = decode_sys(insn) else {
+        if crate::arm64_emu::is_active() {
+            return crate::arm64_emu::emulate_kernel(r, insn);
+        }
+        return false;
+    };
     let mut value = if s.read { 0 } else { r.get(s.rt) };
     let key = s.key();
     let sys = &v.sys;
@@ -426,5 +434,15 @@ pub(crate) mod tests {
         assert!(emulate(v, &mut r, 0xd51a_0008)); // msr csselr_el1, x8
         assert!(emulate(v, &mut r, 0xd539_0009)); // mrs x9, ccsidr_el1
         assert_eq!(r.x[9], 2 | 3 << 3 | 255 << 13);
+        // non-PAC fallback: inactive by default (zero impact on PAC hosts), emulates PAC/LSE/RCpc when active
+        let xpaci_x5 = 0xdac1_43e5; // xpaci x5
+        r.x[5] = 0x5a00_0001_0000_2000;
+        crate::arm64_emu::set_active(false);
+        assert!(!emulate(v, &mut r, xpaci_x5));
+        assert_eq!(r.x[5], 0x5a00_0001_0000_2000);
+        crate::arm64_emu::set_active(true);
+        assert!(emulate(v, &mut r, xpaci_x5));
+        assert_eq!(r.x[5], 0x0000_0001_0000_2000);
+        crate::arm64_emu::set_active(false);
     }
 }

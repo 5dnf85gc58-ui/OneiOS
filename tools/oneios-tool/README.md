@@ -23,6 +23,7 @@ script before it may replace it; the commands and the results are below. What is
 | `cycle` | the test cycle of `docs/building.md` section 6 by hand (new) | written; **not run as a whole cycle on the phone or with real builds** (`phone log` itself ran on 2026-11-16) | not applicable; 117 checks pass with a stand-in checkout and phone (`tests/cycle/run.sh`) |
 | `ios` | `scripts/ios/{ios-sign,macho-check,make-tbds}.py` (over the `ipsw` program), `userland/metal/shim/codesign` and `userland/metal/build.sh`'s inline Python (**retired 2026-11-21**: deleted) | done; the callers (`scripts/setup/ios-toolchain.sh`, `userland/helpers`, `userland/camera`, `userland/metal`) run it | yes: `sign` 96 of 96 byte for byte, `macho-check` 11 of 11 reports, `tbds` every exported name of 24A446's 4723 stubs (4.5 s; no `ipsw`), the Metal steps' tree, record and sidecar ("ios", below) |
 | `json` | the inline `python3 -c 'import json ...'` lines of the shell scripts (new, 2026-11-21) | done | not applicable; 4 unit tests (the edited file as Python's `json.dump(indent=2)` wrote it) |
+| `a64` | ported from `akshaynexus/iOSPlus10` `op10tool` (`laurel-sprout`, MIT) for non-PAC ARMv8.0–8.2 Project Treble targets | host-tested only (`census`, `lower`, `verify`, `preflight`, `selftest`) | unit tests + `a64 selftest` (`qemu-aarch64` native `-cpu max` vs lowered `-cpu cortex-a53`); S24 Ultra defaults untouched |
 
 **No Python of this repository is left** (2026-11-21: the owner retired it; the last were `scripts/ios/`, the root tweaks' frozen original and the comparisons' Python halves, which went with it). The Python that still runs is other projects' pinned code inside the kernel and Metal builds (todo_rust.md section 7, "external"). The image scripts call `oneios-tool image`
 (`IMAGETOOL_IMPL` is gone; `scripts/image/imagetool.py` is left in the tree, unused), as do the retired tools' callers (`kernel/prelink/build.sh`
@@ -2217,7 +2218,7 @@ oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then 
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
-oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, kernel.config (read only)
+oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
@@ -2636,7 +2637,7 @@ magic; `dtc -I dtb -O dts` decompiles it), `cmdline.txt`, `version.txt`, `cpuinf
 `drm.txt` (`/sys/class/drm/card0-DSI-1/{status,modes}`), `by-name.txt` (`ls -l /dev/block/by-name`), `props.txt`,
 `modules.txt` (`/proc/modules`), `hyp.txt` (`ls -lZ` of `/dev/gunyah`, `/dev/kvm`, `/dev/udmabuf` and AVF's
 `crosvm`, `vm`, `pvmfw.img` by name; the hypervisor's properties; the package manager's virtualization features),
-`avf.txt` (`vm info`, `crosvm version`, `crosvm run --help`: queries, no VM is made, 20 s each) and `config.gz`
+`avf.txt` (`vm info`, `crosvm version`, `crosvm run --help`: queries, no VM is made, 20 s each), `treble.txt` (Project Treble probe: named-file reads of `/vendor/etc/vintf/manifest.xml`, `/odm/etc/vintf/manifest.xml`, `/dev/kgsl-3d0`, `/dev/dri/renderD128..129`, `/dev/dri/card0..3`, `/dev/mali0`, `/dev/pvrsrvkm`, `/dev/udmabuf`, `/dev/dma_heap/system`, and named backlight/LED nodes; [docs/treble.md](../../docs/treble.md)) and `config.gz`
 (`/proc/config.gz`, also unpacked to `kernel.config`); `hw.txt` lists what came. One script for the texts (each after
 a `=== NAME` line, each in a subshell whose stdin is /dev/null: on the fork's phone `vm info` waited on the script's
 own stdin for ever), one `exec-out` per binary. Named files only (`hw::tests::the_script_reads_named_files_only`; 3
@@ -3896,3 +3897,28 @@ ends with a traceback for (a non-string `CFBundleExecutable`, a dictionary key t
 with a message; a wrong command line ends with clap's usage (status 2, as argparse's).
 
 Not done: **a run on the phone** (as root under `serve`); the Mac (nothing was built or run there).
+
+## a64: `arm64e` -> `arm64` (ARMv8.0) lowering for non-PAC Project Treble devices
+
+Crate `crates/oneios-a64` (ported from `akshaynexus/iOSPlus10` `tools/op10tool/src/`, branch `laurel-sprout`, MIT
+license; details in [docs/a64-lowering.md](../../docs/a64-lowering.md)). Rewrites `arm64e` Mach-O executables and split
+dyld shared caches (PAC, LSE, RCpc, FP16 compare/immediate-move, DIT/SB, slide info v5 authenticated rebases, corecrypto
+FIPS HMACs, and code signatures) so they can run on non-PAC ARMv8.0–8.2 Project Treble devices while leaving Galaxy S24
+Ultra (`arm64e`) defaults completely untouched.
+
+```sh
+oneios-tool a64 selftest [--words lse-words.txt] [--out DIR]
+oneios-tool a64 census [--cache DSC] [--root DIR]... --out DIR [--sample N] [--all-slices]
+oneios-tool a64 lower [--cache DSC] [--macho PATH]... --out DIR [--rules all] [--page-shift 0|12] [--dead-image SUBSTR]... [--plan]
+oneios-tool a64 verify --orig DSC --lowered DIR [--dead-image SUBSTR]... [--macho-orig DIR]
+oneios-tool a64 preflight [--cache] DSC
+```
+
+- `census` and `lower`/`verify` require `llvm-mc` on `PATH` for ARMv8.0 (`-mcpu=cortex-a73`) vs full A-profile decoding.
+- `selftest` requires `qemu-aarch64` on `PATH` and compares every register, `NZCV`, `FPSR`, the 128-byte Darwin red
+  zone, and memory between native execution (`-cpu max`) and lowered trampolines/stubs (`-cpu cortex-a53`).
+- `lower` never writes in place, checks every original instruction word before rewriting, refuses `--dead-image` targets
+  that contain load-time initializers (`__mod_init_func`, `__init_offsets`, `+load` sections), reseals corecrypto
+  `__fips_hmacs` with pure-Rust HMAC-SHA256, and rehashes CodeDirectories in place (or rebuilds for `--page-shift 12`).
+- **Status**: host-tested only (unit tests, synthetic Mach-O & cache round-trip, and `qemu-aarch64` self-test); not yet
+  booted on a non-PAC phone through OneiOS.

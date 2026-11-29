@@ -936,8 +936,11 @@ mod machine {
 
     /// Every 60 s from the main loop: the tasks' line when a count moved (health_line).
     pub fn tick() {
-        static LAST: Mutex<(u64, TaskCounts)> =
-            Mutex::new((0, TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 }));
+        static LAST: Mutex<(u64, TaskCounts, crate::arm64_emu::Stats)> = Mutex::new((
+            0,
+            TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 },
+            crate::arm64_emu::Stats { pac: 0, lse: 0, rcpc: 0, faults: 0 },
+        ));
         let now = xh_core::time::monotonic_ns() / 1_000_000_000;
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.0 == 0 {
@@ -947,22 +950,29 @@ mod machine {
         if now - last.0 < 60 {
             return;
         }
+        let elapsed = now - last.0;
         let mut c = tables().counts;
         c.fatal = FATAL.load(Relaxed);
-        if let Some(line) = health_line(&c, &last.1, now - last.0) {
+        if let Some(line) = health_line(&c, &last.1, elapsed) {
             logi!("{}", line);
+        }
+        let emu_now = crate::arm64_emu::stats();
+        if crate::arm64_emu::is_active() {
+            if let Some(line) = crate::arm64_emu::format_delta(emu_now, last.2, elapsed) {
+                logi!("{}", line);
+            }
         }
         if TRIM_ON.load(Relaxed) {
             let mut s = trim_state();
             let idle_s = TRIM_IDLE_S.load(Relaxed);
-            if let Some(line) = trim_line(&s.counts, &s.said, now - last.0, &s.look, s.most_awake, s.most_ns, idle_s) {
+            if let Some(line) = trim_line(&s.counts, &s.said, elapsed, &s.look, s.most_awake, s.most_ns, idle_s) {
                 logi!("{}", line);
             }
             s.said = s.counts;
             s.most_awake = s.look.awake;
             s.most_ns = 0;
         }
-        *last = (now, c);
+        *last = (now, c, emu_now);
     }
 
     // ---- the trim (docs/booter.md 2.6, "The trim") -------------------------------------------------------------------
@@ -1886,7 +1896,7 @@ mod machine {
         let t = &TASKS[th.task.load(Relaxed) as usize];
         let tp = trap_page(handle as u32);
         let p = &v.perf;
-        let entered = cpu::counter();
+        let mut entered = cpu::counter();
         // The kernel's work since the last trap this vCPU handed it (its idle time taken out).
         let ret_at = p.ret_at.get();
         if ret_at != 0 {
@@ -1957,199 +1967,224 @@ mod machine {
                 }
             }
         }
-        // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
-        // task's lock is held until it says they are done, so no unmap or protect of the task can pass them; with
-        // unmaps among them (unmaps_out) no other thread of the task is released before they are done either. The
-        // thread counts as running from here (running, under qlock in the same hold that takes the queue).
-        let mut drain: Option<MutexGuard<'_, Placed>> = None;
-        let mut nops = 0usize;
-        let ops = (tp as usize + XS_OPS_OFF as usize) as *mut XsOp;
-        t.running.fetch_add(1, SeqCst); // counted first, then the queue is read (running)
-        if t.npending.load(SeqCst) != 0 || t.unmaps_out.load(SeqCst) {
-            // `lock`: also the wait for a taker that is carrying out unmaps (it holds `lock` until they are done).
-            let guard = t.lock();
-            let mut q = t.qlock();
-            if t.npending.load(Relaxed) != 0 && !t.dead() {
-                nops = take_queue(t, &mut q, ops);
-                word!(tp, ops_done).store(0, Relaxed);
-                word!(tp, nops).store(nops as u32, Relaxed);
-                drain = Some(guard);
-            }
-            drop(q);
-        }
-        // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
-        unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
-        word!(tp, command).store(XS_RUN, Relaxed);
-        word64!(tp, spin_ticks).store(SPIN_TASK.load(Relaxed), Relaxed);
-        word!(tp, to_host).store(XS_HOST_PENDING, Release);
-        // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
-        // that comes first is a kick that stays pending in the stub and stops the thread before its first instruction.
-        v.run_pid.store(t.pid(), Relaxed);
-        v.run_tid.store(word!(tp, tid).load(Acquire), Relaxed);
-        let seq = v.run_seq.load(Relaxed) + 1;
-        v.run_seq.store(seq, Relaxed);
-        v.run_word.store(seq << 1, SeqCst);
-        let released = cpu::counter();
-        p.count(Count::PrepTicks, released - entered); // placement, uclamp, the queue: host work before the hand-off
-        th.released_at.store(released, Relaxed);
-        // The trim: the task is awake again; if it was trimmed, it faults its pages in again from here.
-        t.last_release.store(released, Relaxed);
-        if t.trimmed.load(Relaxed) {
-            t.trimmed.store(false, Relaxed);
-        }
-        // xnuhost-abi's stub.rs: store, then wake only a sleeper.
-        word!(tp, to_task).store(1, Release);
-        std::sync::atomic::fence(SeqCst);
-        if word!(tp, task_sleeping).load(Relaxed) != 0 {
-            // SAFETY: a field address of the mapped trap page.
-            futex(unsafe { addr_of_mut!((*tp).to_task) }, libc::FUTEX_WAKE, 1, None);
-            p.count(Count::TaskWakes, 1);
-        }
-        let (mut kicked, mut sleeping) = (false, false);
-        let (mut kicked_at, mut kicked_last) = (0, 0);
-        let kick_again = KICK_AGAIN.load(Relaxed);
-        let spin_host = SPIN_HOST.load(Relaxed);
-        let step = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
-        let to_host = word!(tp, to_host);
         loop {
-            // Keep this exact acquire snapshot for FUTEX_WAIT below: the stub publishes deferred-map completion as
-            // XS_HOST_OPS_ACK on `to_host` itself, so an ACK arriving between this load and FUTEX_WAIT returns EAGAIN
-            // instead of sleeping 200 ms holding the task lock (YMGPwcca/OneiOS 9e5a9933).
-            let mut event = to_host.load(Acquire);
-            if drain.is_some() && xs_host_event_has_ack(event) {
-                for i in 0..nops {
-                    log_map_failure(t, &get_op(ops, i), "in the released thread");
+            // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
+            // task's lock is held until it says they are done, so no unmap or protect of the task can pass them; with
+            // unmaps among them (unmaps_out) no other thread of the task is released before they are done either. The
+            // thread counts as running from here (running, under qlock in the same hold that takes the queue).
+            let mut drain: Option<MutexGuard<'_, Placed>> = None;
+            let mut nops = 0usize;
+            let ops = (tp as usize + XS_OPS_OFF as usize) as *mut XsOp;
+            t.running.fetch_add(1, SeqCst); // counted first, then the queue is read (running)
+            if t.npending.load(SeqCst) != 0 || t.unmaps_out.load(SeqCst) {
+                // `lock`: also the wait for a taker that is carrying out unmaps (it holds `lock` until they are done).
+                let guard = t.lock();
+                let mut q = t.qlock();
+                if t.npending.load(Relaxed) != 0 && !t.dead() {
+                    nops = take_queue(t, &mut q, ops);
+                    word!(tp, ops_done).store(0, Relaxed);
+                    word!(tp, nops).store(nops as u32, Relaxed);
+                    drain = Some(guard);
                 }
-                unmaps_done(t);
-                drain = None;
-                p.step(Step::Drain, perf::ticks_ns(cpu::counter() - released));
-                // The stub may have trapped while we retired the acknowledged batch. Refresh `event` so a stale
-                // XS_HOST_OPS_ACK never sends a redundant kick or enters FUTEX_WAIT only to get EAGAIN
-                // (YMGPwcca/OneiOS 5b764230).
-                event = refresh_after_ack(event, || to_host.load(Acquire));
+                drop(q);
             }
-            if drain.is_none() && event == XS_HOST_TRAPPED {
+            // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
+            unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
+            word!(tp, command).store(XS_RUN, Relaxed);
+            word64!(tp, spin_ticks).store(SPIN_TASK.load(Relaxed), Relaxed);
+            word!(tp, to_host).store(XS_HOST_PENDING, Release);
+            // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
+            // that comes first is a kick that stays pending in the stub and stops the thread before its first instruction.
+            v.run_pid.store(t.pid(), Relaxed);
+            v.run_tid.store(word!(tp, tid).load(Acquire), Relaxed);
+            let seq = v.run_seq.load(Relaxed) + 1;
+            v.run_seq.store(seq, Relaxed);
+            v.run_word.store(seq << 1, SeqCst);
+            let released = cpu::counter();
+            p.count(Count::PrepTicks, released - entered); // placement, uclamp, the queue: host work before the hand-off
+            th.released_at.store(released, Relaxed);
+            // The trim: the task is awake again; if it was trimmed, it faults its pages in again from here.
+            t.last_release.store(released, Relaxed);
+            if t.trimmed.load(Relaxed) {
+                t.trimmed.store(false, Relaxed);
+            }
+            // xnuhost-abi's stub.rs: store, then wake only a sleeper.
+            word!(tp, to_task).store(1, Release);
+            std::sync::atomic::fence(SeqCst);
+            if word!(tp, task_sleeping).load(Relaxed) != 0 {
+                // SAFETY: a field address of the mapped trap page.
+                futex(unsafe { addr_of_mut!((*tp).to_task) }, libc::FUTEX_WAKE, 1, None);
+                p.count(Count::TaskWakes, 1);
+            }
+            let (mut kicked, mut sleeping) = (false, false);
+            let (mut kicked_at, mut kicked_last) = (0, 0);
+            let kick_again = KICK_AGAIN.load(Relaxed);
+            let spin_host = SPIN_HOST.load(Relaxed);
+            let step = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
+            let to_host = word!(tp, to_host);
+            loop {
+                // Keep this exact acquire snapshot for FUTEX_WAIT below: the stub publishes deferred-map completion as
+                // XS_HOST_OPS_ACK on `to_host` itself, so an ACK arriving between this load and FUTEX_WAIT returns EAGAIN
+                // instead of sleeping 200 ms holding the task lock (YMGPwcca/OneiOS 9e5a9933).
+                let mut event = to_host.load(Acquire);
+                if drain.is_some() && xs_host_event_has_ack(event) {
+                    for i in 0..nops {
+                        log_map_failure(t, &get_op(ops, i), "in the released thread");
+                    }
+                    unmaps_done(t);
+                    drain = None;
+                    p.step(Step::Drain, perf::ticks_ns(cpu::counter() - released));
+                    // The stub may have trapped while we retired the acknowledged batch. Refresh `event` so a stale
+                    // XS_HOST_OPS_ACK never sends a redundant kick or enters FUTEX_WAIT only to get EAGAIN
+                    // (YMGPwcca/OneiOS 5b764230).
+                    event = refresh_after_ack(event, || to_host.load(Acquire));
+                }
+                if drain.is_none() && event == XS_HOST_TRAPPED {
+                    break;
+                }
+                if t.dead() {
+                    v.run_word.store(0, SeqCst);
+                    if drain.take().is_some() {
+                        unmaps_done(t);
+                    }
+                    if sleeping {
+                        word!(tp, host_sleeping).store(0, Relaxed);
+                    }
+                    trap.kind = XH_TRAP_EXITED;
+                    trap.exit_status = t.exit_status.load(Relaxed);
+                    t.running.fetch_sub(1, SeqCst);
+                    let turn = cpu::counter() - released;
+                    p.count(Count::TicksUser, turn);
+                    p.count(CLASS_TICKS[class], turn);
+                    run_done(v, trap.kind);
+                    return 0;
+                }
+                // The vCPU's interrupt line rose (its timer or another CPU signalled this thread, which ended the wait
+                // below): force the iOS thread to stop. Again at each futex step (200 ms) while it is not back: a kick that
+                // did not get there (tgkill refused: the queue of real-time signals full) must not leave the vCPU deaf to
+                // its interrupts and to the debugger's cross-call (a stackshot panics after debug-ack, 5 s). The first
+                // refusal is said. The first kick of a release is whoever sets bit 0 of run_word: a raiser on another
+                // thread (kick, which then signalled the thread already) or this loop; the second, 200 ms on, is always
+                // this loop's. The counter is read only once the line is up: a hand-off that comes back with no interrupt
+                // costs nothing more.
+                if (v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping())
+                    && (!kicked || cpu::counter() - kicked_last >= kick_again)
+                {
+                    let tid = word!(tp, tid).load(Acquire);
+                    let mut send = kicked;
+                    if !kicked {
+                        let w = v.run_word.load(Acquire);
+                        send = w & 1 == 0 && v.run_word.compare_exchange(w, w | 1, AcqRel, Acquire).is_ok();
+                    }
+                    kicked_last = cpu::counter();
+                    if kicked {
+                        p.count(Count::KicksAgain, 1);
+                    } else if send {
+                        kicked_at = kicked_last;
+                    } else {
+                        // a raiser's kick, sent from its own thread (kick)
+                        let at = v.run_kicked_at.load(Relaxed);
+                        kicked_at = if at >= released && at <= kicked_last { at } else { kicked_last };
+                    }
+                    if send
+                        && tid != 0
+                        && tgkill_result(t.pid(), tid as i32, kick_signal()) != 0
+                        && !KICK_FAILED_SAID.swap(true, Relaxed)
+                    {
+                        loge!(
+                            "tasks: the kick of pid {} tid {} (vCPU {}'s interrupt) was refused: {}; it is sent again every 200 ms",
+                            t.pid(),
+                            tid,
+                            v.index(),
+                            xh_core::sys::strerror(xh_core::sys::errno())
+                        );
+                    }
+                    kicked = true;
+                }
+                if !sleeping {
+                    // Spin a while: a thread that comes back at once (a system call after a few instructions, a fault) is
+                    // seen without a futex sleep and wake on either side.
+                    if spin_host != 0 && cpu::counter() - released < spin_host {
+                        spin_hint();
+                        continue;
+                    }
+                    word!(tp, host_sleeping).store(1, Relaxed);
+                    std::sync::atomic::fence(SeqCst);
+                    sleeping = true;
+                    continue; // look at the words once more before the first sleep
+                }
+                p.count(Count::HostSleeps, 1);
+                futex(to_host.as_ptr(), libc::FUTEX_WAIT, event, Some(&step));
+            }
+            if sleeping {
+                word!(tp, host_sleeping).store(0, Relaxed);
+            }
+            // No more direct kicks for this release; a raiser's kick that landed while the loop did not look (the trap came
+            // back first) counts for the histogram when the trap is the interrupt it caused.
+            let last_word = v.run_word.swap(0, SeqCst);
+            let seen = cpu::counter();
+            if !kicked && last_word & 1 != 0 {
+                let at = v.run_kicked_at.load(Relaxed);
+                if at >= released && at <= seen {
+                    kicked = true;
+                    kicked_at = at;
+                }
+            }
+            t.running.fetch_sub(1, SeqCst);
+            p.count(Count::TicksUser, seen - released);
+            p.count(CLASS_TICKS[class], seen - released);
+            // SAFETY: the thread trapped (to_host seen with acquire): its state and trap are written and stay until the
+            // next release.
+            unsafe {
+                *state = ptr::read(addr_of_mut!((*tp).state));
+                *trap = ptr::read(addr_of_mut!((*tp).trap));
+            }
+            // The two hand-offs of this stay (counter ticks of the same clock in both processes).
+            let (woken, entered_stub) = (word64!(tp, t_woken).load(Relaxed), word64!(tp, t_enter).load(Relaxed));
+            if woken >= released && woken <= seen {
+                p.step(Step::Down, perf::ticks_ns(woken - released));
+            }
+            if entered_stub >= woken && entered_stub <= seen {
+                p.step(Step::Up, perf::ticks_ns(seen - entered_stub));
+            }
+            if word!(tp, slept).load(Relaxed) != 0 {
+                p.count(Count::TaskSleeps, 1);
+            }
+            if kicked && trap.kind == XH_TRAP_INTERRUPT {
+                p.step(Step::Kick, perf::ticks_ns(seen - kicked_at));
+            }
+            if xh_core::insn::TEXT_FIXUP_SVC.load(Relaxed)
+                && trap.kind == XH_TRAP_ILLEGAL
+                && trap.insn == xh_core::insn::SVC_MARK
+            {
+                // The system call text_fixup marked: as a trapped svc reports it, with pc after the instruction.
+                trap.kind = XH_TRAP_SYSCALL;
+                trap.svc = 0x80;
+                state.pc += 4;
                 break;
             }
-            if t.dead() {
-                v.run_word.store(0, SeqCst);
-                if drain.take().is_some() {
-                    unmaps_done(t);
-                }
-                if sleeping {
-                    word!(tp, host_sleeping).store(0, Relaxed);
-                }
-                trap.kind = XH_TRAP_EXITED;
-                trap.exit_status = t.exit_status.load(Relaxed);
-                t.running.fetch_sub(1, SeqCst);
-                let turn = cpu::counter() - released;
-                p.count(Count::TicksUser, turn);
-                p.count(CLASS_TICKS[class], turn);
-                run_done(v, trap.kind);
-                return 0;
-            }
-            // The vCPU's interrupt line rose (its timer or another CPU signalled this thread, which ended the wait
-            // below): force the iOS thread to stop. Again at each futex step (200 ms) while it is not back: a kick that
-            // did not get there (tgkill refused: the queue of real-time signals full) must not leave the vCPU deaf to
-            // its interrupts and to the debugger's cross-call (a stackshot panics after debug-ack, 5 s). The first
-            // refusal is said. The first kick of a release is whoever sets bit 0 of run_word: a raiser on another
-            // thread (kick, which then signalled the thread already) or this loop; the second, 200 ms on, is always
-            // this loop's. The counter is read only once the line is up: a hand-off that comes back with no interrupt
-            // costs nothing more.
-            if (v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping())
-                && (!kicked || cpu::counter() - kicked_last >= kick_again)
-            {
-                let tid = word!(tp, tid).load(Acquire);
-                let mut send = kicked;
-                if !kicked {
-                    let w = v.run_word.load(Acquire);
-                    send = w & 1 == 0 && v.run_word.compare_exchange(w, w | 1, AcqRel, Acquire).is_ok();
-                }
-                kicked_last = cpu::counter();
-                if kicked {
-                    p.count(Count::KicksAgain, 1);
-                } else if send {
-                    kicked_at = kicked_last;
-                } else {
-                    // a raiser's kick, sent from its own thread (kick)
-                    let at = v.run_kicked_at.load(Relaxed);
-                    kicked_at = if at >= released && at <= kicked_last { at } else { kicked_last };
-                }
-                if send
-                    && tid != 0
-                    && tgkill_result(t.pid(), tid as i32, kick_signal()) != 0
-                    && !KICK_FAILED_SAID.swap(true, Relaxed)
+            // ARMv8.0 non-PAC software SIGILL emulation (arm64_emu.rs): active only when non-pac-emu is enabled
+            // (inactive and zero overhead on hardware-PAC hosts like Galaxy S24 Ultra). On Handled, resume the guest
+            // thread directly without escalating to XNU; on MemFault or Unhandled, fall through unchanged.
+            if trap.kind == XH_TRAP_ILLEGAL && crate::arm64_emu::is_active() {
+                flush_pending(t);
+                if let crate::arm64_emu::EmuResult::Handled(_) =
+                    crate::arm64_emu::emulate_user(t.pid(), BASE.load(Relaxed), state, trap.insn)
                 {
-                    loge!(
-                        "tasks: the kick of pid {} tid {} (vCPU {}'s interrupt) was refused: {}; it is sent again every 200 ms",
-                        t.pid(),
-                        tid,
-                        v.index(),
-                        xh_core::sys::strerror(xh_core::sys::errno())
-                    );
-                }
-                kicked = true;
-            }
-            if !sleeping {
-                // Spin a while: a thread that comes back at once (a system call after a few instructions, a fault) is
-                // seen without a futex sleep and wake on either side.
-                if spin_host != 0 && cpu::counter() - released < spin_host {
-                    spin_hint();
+                    if t.dead() {
+                        trap.kind = XH_TRAP_EXITED;
+                        trap.exit_status = t.exit_status.load(Relaxed);
+                        break;
+                    }
+                    if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
+                        trap.kind = XH_TRAP_INTERRUPT;
+                        break;
+                    }
+                    entered = cpu::counter();
                     continue;
                 }
-                word!(tp, host_sleeping).store(1, Relaxed);
-                std::sync::atomic::fence(SeqCst);
-                sleeping = true;
-                continue; // look at the words once more before the first sleep
             }
-            p.count(Count::HostSleeps, 1);
-            futex(to_host.as_ptr(), libc::FUTEX_WAIT, event, Some(&step));
-        }
-        if sleeping {
-            word!(tp, host_sleeping).store(0, Relaxed);
-        }
-        // No more direct kicks for this release; a raiser's kick that landed while the loop did not look (the trap came
-        // back first) counts for the histogram when the trap is the interrupt it caused.
-        let last_word = v.run_word.swap(0, SeqCst);
-        let seen = cpu::counter();
-        if !kicked && last_word & 1 != 0 {
-            let at = v.run_kicked_at.load(Relaxed);
-            if at >= released && at <= seen {
-                kicked = true;
-                kicked_at = at;
-            }
-        }
-        t.running.fetch_sub(1, SeqCst);
-        p.count(Count::TicksUser, seen - released);
-        p.count(CLASS_TICKS[class], seen - released);
-        // SAFETY: the thread trapped (to_host seen with acquire): its state and trap are written and stay until the
-        // next release.
-        unsafe {
-            *state = ptr::read(addr_of_mut!((*tp).state));
-            *trap = ptr::read(addr_of_mut!((*tp).trap));
-        }
-        // The two hand-offs of this stay (counter ticks of the same clock in both processes).
-        let (woken, entered_stub) = (word64!(tp, t_woken).load(Relaxed), word64!(tp, t_enter).load(Relaxed));
-        if woken >= released && woken <= seen {
-            p.step(Step::Down, perf::ticks_ns(woken - released));
-        }
-        if entered_stub >= woken && entered_stub <= seen {
-            p.step(Step::Up, perf::ticks_ns(seen - entered_stub));
-        }
-        if word!(tp, slept).load(Relaxed) != 0 {
-            p.count(Count::TaskSleeps, 1);
-        }
-        if kicked && trap.kind == XH_TRAP_INTERRUPT {
-            p.step(Step::Kick, perf::ticks_ns(seen - kicked_at));
-        }
-        if xh_core::insn::TEXT_FIXUP_SVC.load(Relaxed)
-            && trap.kind == XH_TRAP_ILLEGAL
-            && trap.insn == xh_core::insn::SVC_MARK
-        {
-            // The system call text_fixup marked: as a trapped svc reports it, with pc after the instruction.
-            trap.kind = XH_TRAP_SYSCALL;
-            trap.svc = 0x80;
-            state.pc += 4;
+            break;
         }
         run_done(v, trap.kind);
         v.stat.traps.add(1);

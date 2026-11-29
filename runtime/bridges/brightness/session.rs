@@ -872,9 +872,23 @@ fn panel_find(dir: &Path) -> io::Result<(PathBuf, u32)> {
         .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
 }
 
-/// The treble backend's lookup: the standard class device names only, each a named file; no folder is listed.
+/// The treble backend's lookup: the standard class device names first, then extra standard Treble/SoC names, then
+/// (when `dir` is a `.../backlight` class folder) the standard AOSP Lights HAL LED path `../leds/lcd-backlight`.
+/// Named files only; no folder is ever listed.
 fn panel_find_named(dir: &Path) -> io::Result<(PathBuf, u32)> {
-    TREBLE_NAMES.iter().find_map(|name| panel_at(dir, name)).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+    if let Some(found) =
+        TREBLE_NAMES.iter().chain(crate::hw::treble::TREBLE_BACKLIGHT_EXTRA.iter()).find_map(|name| panel_at(dir, name))
+    {
+        return Ok(found);
+    }
+    if dir.file_name() == Some(std::ffi::OsStr::new("backlight")) {
+        if let Some(class_dir) = dir.parent() {
+            if let Some(found) = panel_at(class_dir, crate::hw::treble::TREBLE_LED_BACKLIGHT_REL) {
+                return Ok(found);
+            }
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOENT))
 }
 
 /// The touch ICs: every <dir>/tsp*/enabled whose input/name is sec_touchscreen. Not the pen (sec_e-pen), not the

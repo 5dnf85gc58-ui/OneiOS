@@ -93,6 +93,11 @@ enum Tool {
         #[command(subcommand)]
         command: oneios_conf::Command,
     },
+    /// ARM64 arm64e (PAC / LSE / RCpc / FP16 / DIT) -> arm64 (ARMv8.0) lowering toolchain for non-PAC Project Treble devices: census, lower, verify, preflight, selftest
+    A64 {
+        #[command(subcommand)]
+        command: oneios_a64::Command,
+    },
 }
 
 /// `oneios-tool [--jobs N] [--nice N] TOOL ...`: the two options every command that runs alone takes, before the
@@ -174,6 +179,7 @@ fn main() {
             Tool::Ios { command } => oneios_ios::main(command),
             Tool::Switches(cli) => oneios_conf::switches_main(cli),
             Tool::Conf { command } => oneios_conf::main(command),
+            Tool::A64 { command } => oneios_a64::main(command),
         },
         Err(e) if !e.use_stderr() => {
             let _ = e.print();

@@ -239,9 +239,26 @@ impl Session {
             kernel.segments.len(),
             kernel.entries.len()
         );
-        if kernel.cpusubtype & 0xff_ffff == 2 && hostcalls::info().features & XH_FEATURE_PAC == 0 {
-            loge!("an arm64e kernel needs pointer authentication with keys shared across fork; this host has none");
-            return Err(BootFailed);
+        let has_hw_pac = hostcalls::info().features & XH_FEATURE_PAC != 0;
+        let is_arm64e = kernel.cpusubtype & 0xff_ffff == 2;
+        let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+        crate::arm64_emu::set_active(emu_active);
+        if is_arm64e && !has_hw_pac {
+            if config.non_pac_emu == config::NonPacEmu::On {
+                logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation");
+            } else {
+                loge!(
+                    "an arm64e kernel needs pointer authentication with keys shared across fork; this host has none \
+                     (lower the kernel/userland with 'oneios-tool a64 lower' or pass non-pac-emu=1)"
+                );
+                return Err(BootFailed);
+            }
+        }
+        if emu_active {
+            logi!(
+                "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps)",
+                if has_hw_pac { "forced via non-pac-emu=1" } else { "host lacks hardware PAC" }
+            );
         }
 
         // RAM: the kernel's window, then the GPU's pool (the memory of the renderer's that the guest maps: each 3D
@@ -695,6 +712,11 @@ impl Session {
             }
         }
         let have_3d = gpu.is_some();
+        if !have_3d && (!kgsl || config.hw.all == onebridges::hw::Backend::Treble) {
+            let vintf = onebridges::hw::treble::read_vintf("");
+            let probe = onebridges::hw::treble::probe_gpu("", &vintf);
+            logi!("gpu: treble probe: {}", probe.summary_line());
+        }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
         virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;

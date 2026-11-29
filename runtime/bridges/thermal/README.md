@@ -50,10 +50,13 @@ Only the sensors differ: the levels, the hysteresis, xnuhost's step and the load
   one `getTemperatures()` (code 3 of the frozen `IThermal.aidl`) per reading. `thermal::from_hal`: cpu and gpu the
   hottest of their `TemperatureType`, soc the hottest of CPU, GPU and SOC (its name in `soc_zone`), battery, and the
   case = the hottest SKIN (the HAL's own skin sensor, where samsung takes Samsung's `lrp`). A type the HAL leaves out
-  keeps the files' reading for skin (`lrp`/`ap`) and battery, and the open line says which answered (`(lrp)` or
-  `(ap thermistor)` in place of `(SKIN)`). ddr, xo, ap and lrp are unknown. Values below -40 C or above 200 C (an off sensor) are skipped.
-- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or the
-  files with `hw-backend-fallback=1`. A HAL that stops answering: one line, the readings unknown until it answers
+  keeps the files' reading for skin (`lrp`/`ap`, or a generic Treble skin thermal zone on non-Samsung devices) and
+  battery, and the open line says which answered (`(lrp)`, `(ap thermistor)`, or `(skin zone)` in place of `(SKIN)`).
+  ddr, xo, ap and lrp are unknown unless supplemented. Values below -40 C or above 200 C (an off sensor) are skipped.
+- Not registered, or no temperature at the open: `hw: thermal: treble: missing: ...; the bridge stays off`, or with
+  `hw-backend-fallback=1` the Samsung files on Samsung hosts and multi-SoC `TrebleZones` (`hw::treble::classify_thermal_zone`,
+  covering Qualcomm, Exynos, MediaTek, Google Tensor, and generic Linux thermal zones with kernel `trip_point_*` medians)
+  on non-Samsung hosts (`docs/treble.md`). A HAL that stops answering: one line, the readings unknown until it answers
   (each reading then counts as a missing file does).
 
 `thermalctl` (no argument) reads `ONEIOS_HW_BACKEND`, `ONEIOS_HW_BACKEND_THERMAL`, `ONEIOS_HW_FALLBACK` and prints

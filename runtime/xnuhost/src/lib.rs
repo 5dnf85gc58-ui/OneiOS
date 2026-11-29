@@ -5,6 +5,8 @@
 pub mod addon;
 /// Context switches and trap entry.
 pub mod arch;
+/// ARMv8.0 software SIGILL emulation (PAC, LSE atomics, RCpc LDAPR) for non-PAC hosts.
+pub mod arm64_emu;
 /// Disks.
 pub mod blk;
 /// The settings.

@@ -49,7 +49,7 @@ fn host_device() {
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 8 && t[0].name == "galaxy-s24-ultra");
+    assert!(t.len() == 9 && t[0].name == "galaxy-s24-ultra");
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -88,9 +88,10 @@ fn host_device() {
     // The home device: its S Pen and its hardware codecs only (2026-11-28), no environment.
     assert!(t[0].config == ["pen=auto", "encoder=auto"] && t[0].env.is_empty());
     assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
+    assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3"
     );
 
     // Each known phone by its model (the phone gates' properties).
@@ -126,11 +127,22 @@ fn host_device() {
         ("s26-snap", "SM-S942B", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
         ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
+        ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
     ] {
         let p = phone(&tmp, name, model, device, platform, soc, maker);
         let (got, why) = detect(&p, &empty);
         assert!(got == want && why.contains(model), "{name}: {got} {why}");
     }
+    // Xiaomi Mi A3 (laurel_sprout) on 4.14 / LineageOS where ro.soc.model is often empty: matched by model, codename, or platform.
+    let p = phone(&tmp, "mia3-nosoc", "", "laurel_sprout", "trinket", "", "");
+    assert_eq!(detect(&p, &empty), ("xiaomi-mi-a3", "matched by ro.product.device=laurel_sprout".to_owned()));
+    let p = phone(&tmp, "mia3-plat", "", "", "trinket", "", "");
+    let (got, why) = detect(&p, &empty);
+    assert!(got == "xiaomi-mi-a3" && why.contains("ro.board.platform=trinket"), "{got} {why}");
+    let mia3 = host_find("xiaomi-mi-a3").unwrap();
+    assert!(mia3.config.contains(&"hw-backend=treble") && mia3.config.contains(&"hw-backend-fallback=1"));
+    assert!(mia3.config.contains(&"panel-fallback=720x1560@60") && mia3.env == ["ONEIOS_BRIGHT_MAX=2047"]);
+    assert!(!mia3.takeover);
     // Then the codename, then the SoC (a phone of the same SoC gets its entry: the S24 on SM8650 the home device's).
     let p = phone(&tmp, "codename", "", "pa1q", "", "", "");
     assert_eq!(detect(&p, &empty), ("galaxy-s25", "matched by ro.product.device=pa1q".to_owned()));

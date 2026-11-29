@@ -2146,6 +2146,7 @@ fn the_catalog() {
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
+        ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),
     ] {
         let rule = oneios_switches::switch(name)
             .map(|s| s.rule())
@@ -2458,5 +2459,160 @@ fn gunyah_switches_and_defaults() {
     let e = run(&["--image", &image, "--ram", "4G"]).unwrap_err();
     assert!(e.lines[0].contains("expected one of: xnuhost, auto, kvm, gunyah"), "{:?}", e.lines);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression check: S24 Ultra defaults are 100% unchanged; explicit `hw-backend=auto` selects Samsung on S24 Ultra
+/// and Treble on non-Samsung Project Treble / GSI devices while respecting per-bridge overrides.
+#[test]
+fn hw_backend_auto_and_s24_ultra_default_invariance() {
+    let dir = testdir("treble-auto");
+    let image = image_set(&dir, "image");
+    let s24_props = dir.join("s24.props");
+    let pixel_props = dir.join("pixel.props");
+    let mtk_props = dir.join("mtk.props");
+    let empty_root = dir.join("empty");
+    fs::create_dir_all(&empty_root).unwrap();
+    write(
+        &s24_props,
+        "[ro.product.model]: [SM-S928B]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n\
+         [ro.soc.model]: [SM8650]\n[ro.soc.manufacturer]: [QTI]\n",
+    );
+    write(
+        &pixel_props,
+        "[ro.product.model]: [Pixel 9 Pro]\n[ro.product.device]: [caiman]\n[ro.board.platform]: [zumapro]\n\
+         [ro.soc.model]: [Tensor G4]\n[ro.soc.manufacturer]: [Google]\n",
+    );
+    write(
+        &mtk_props,
+        "[ro.product.model]: [RMX3151]\n[ro.product.device]: [spaced]\n[ro.board.platform]: [mt6781]\n\
+         [ro.soc.model]: [MT6781]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+
+    // 1. S24 Ultra with no hw-backend set: 100% unchanged defaults (Samsung everywhere, pen=auto, encoder=auto, no fallback).
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", s24_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
+    assert_eq!(c.hw, HwSettings::default());
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.choose(b, Backend::Unset), (Backend::Samsung, "the default".to_owned()));
+    }
+    assert!(!c.hw.fallback_allowed());
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert!(!c.ram_giveback && c.ram_prefault && c.ram_lock);
+
+    // 2. S24 Ultra with explicit hw-backend=auto -> stays Samsung everywhere.
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--hw-backend",
+        "auto",
+        "--set",
+        &format!("host-props={}", s24_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.backend(b, Backend::Unset), Backend::Samsung);
+    }
+
+    // 3. Pixel / MediaTek with explicit hw-backend=auto -> resolves to Treble, honoring per-bridge overrides.
+    for props in [&pixel_props, &mtk_props] {
+        let c = run(&[
+            "--image",
+            &image,
+            "--ram",
+            "4G",
+            "--hw-backend",
+            "auto",
+            "--hw-backend-backlight",
+            "samsung",
+            "--set",
+            &format!("host-props={}", props.display()),
+            "--set",
+            &format!("host-root={}", empty_root.display()),
+        ])
+        .unwrap();
+        assert_eq!(c.hw.backend(Bridge::Thermal, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Battery, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Display, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Wifi, Backend::Unset), Backend::Treble);
+        assert_eq!(c.hw.backend(Bridge::Backlight, Backend::Unset), Backend::Samsung);
+    }
+
+    // 4. Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket, even with empty ro.soc.model):
+    // matches xiaomi-mi-a3 and resolves to Treble defaults without altering S24 Ultra.
+    let mia3_props = dir.join("mia3.props");
+    write(
+        &mia3_props,
+        "[ro.product.model]: [Mi A3]\n[ro.product.device]: [laurel_sprout]\n[ro.board.platform]: [trinket]\n\
+         [ro.soc.model]: []\n[ro.soc.manufacturer]: []\n",
+    );
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", mia3_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert_eq!(c.host.map(|h| h.0.name), Some("xiaomi-mi-a3"));
+    assert_eq!(c.gpu, Gpu::Auto);
+    assert_eq!(c.panel_fallback, Some(PanelMode { width: 720, height: 1560, hz: 60 }));
+    assert!(c.width == 720 && c.height == 1560 && c.scale == 2 && c.hz == 60);
+    assert_eq!(c.return_graceful_ms, 4000);
+    assert!(!c.astc);
+    assert!(c.hw.fallback_allowed());
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.backend(b, Backend::Unset), Backend::Treble);
+    }
+    assert!(c.host_line.contains("ONEIOS_BRIGHT_MAX=2047"), "{}", c.host_line);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_pac_emu_switch_and_unchanged_switches_line() {
+    let base_line = Config::default().switches_line();
+    assert!(!base_line.contains("non-pac-emu"), "{base_line}");
+
+    let mut c = Config::default();
+    assert_eq!(c.non_pac_emu, NonPacEmu::Auto);
+    assert_eq!(c.switch_value("non-pac-emu").as_deref(), Some("auto"));
+    for (v, expect) in [("0", NonPacEmu::Off), ("1", NonPacEmu::On), ("auto", NonPacEmu::Auto)] {
+        assert!(c.set("non-pac-emu", v).is_ok(), "{v}");
+        assert_eq!(c.non_pac_emu, expect);
+        assert_eq!(c.switch_value("non-pac-emu").as_deref(), Some(v));
+        // `line: false`: `switches:` line remains byte-for-byte unchanged across all values.
+        assert_eq!(c.switches_line(), base_line);
+    }
+    for bad in ["yes", "no", "on", "off", "2", ""] {
+        assert!(c.set("non-pac-emu", bad).is_err(), "{bad} should be refused");
+    }
+
+    // Image xnuhost.conf sets non-pac-emu, and CLI --set overrides it.
+    let dir = testdir("non-pac-emu");
+    let image = image_set(&dir, "image");
+    write(format!("{image}/xnuhost.conf"), "non-pac-emu=1\n");
+    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    assert_eq!(c.non_pac_emu, NonPacEmu::On);
+    let c = run(&["--image", &image, "--ram", "4G", "--set", "non-pac-emu=0"]).unwrap();
+    assert_eq!(c.non_pac_emu, NonPacEmu::Off);
     let _ = fs::remove_dir_all(&dir);
 }
