@@ -372,6 +372,31 @@ pub const SWITCHES: &[Switch] = &[
             "Which of the hub's light sensors: auto takes the first that is not a rear one; N takes that one.",
         )
     },
+    text(
+        conf(
+            "memory-class",
+            Kind::Choice(&["off", "auto", "0", "1", "2", "3", "4", "6", "8", "9", "12", "15", "16"]),
+            "off",
+            None,
+        ),
+        "Memory",
+        "CoreUI memory class",
+        "Writes /product device-perf-memory-class for CoreUI cache sizing (auto picks the tier for the guest RAM, or \
+         pick a CoreUI class ID). off: unchanged.",
+    ),
+    text(
+        conf("brightness-hold-off", BOOL, "0", None),
+        "Display",
+        "Hold brightness while display off",
+        "1: hold non-zero brightness writes while iOS's display is off and apply them on wake instead of lighting a \
+         locked panel. 0: write immediately, as before.",
+    ),
+    text(
+        conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
+        "Input",
+        "Haptics minimum intensity",
+        "Drop vibration requests weaker than N of 1000 (stops still pass). 0: play every request, as before.",
+    ),
     Switch {
         auto: Some(
             "xnuhost adds 7 (15 with a magnetometer) with sensors=auto or ssc when the hub has an accelerometer and the \
@@ -604,6 +629,110 @@ pub const SWITCHES: &[Switch] = &[
             "rt add-on only: the render server's GPU queues at the high priority. Off: the driver's default.",
         )
     },
+    Switch {
+        phone: Phone::Tested,
+        ..text(
+            arg("oneios-complete-on-post", BOOL, "0", Some("1")),
+            "Display",
+            "Retire display swaps on post",
+            "0: the guest display waits for the host scanout copy before retiring a swap, preventing mid-screen \
+             overwrite glitches. 1: retire immediately on post, as before.",
+        )
+    },
+    text(
+        arg("oneios-audio-zero-step", Kind::Int { min: 0, max: 127 }, "0", None),
+        "Audio",
+        "Speaker mute step floor",
+        "Silence speaker volume steps 0..N to gain 0 (e.g. 12 silences slider 0 on routes that stop at -58 dB). 0: \
+         only step 0 is silent.",
+    ),
+    text(
+        arg("oneios-gpu-role", BOOL, "0", None),
+        "GPU",
+        "RunningBoard GPU role client",
+        "1: answer runningboardd's IOGPUDeviceSetAppGPURole (sel 33) with a role-only client instead of failing with a \
+         nil IOGPU ref; GPU scheduling is unchanged. 0: off.",
+    ),
+    text(
+        arg("oneios-display-trim-layers", BOOL, "0", None),
+        "Display",
+        "Trim empty display swap layers",
+        "1: drop empty disabled layers at or past MaxNumLayers from swap_submit to eliminate per-swap 'SID: 0x0 not \
+         found' errors. 0: off.",
+    ),
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-screenrec", BOOL, "0", None),
+            "Display",
+            "Screen recording CPU scaler",
+            "1: install backboardd's CPU IOSurfaceAccelerator stand-in so Control Center Screen Recording captures \
+             frames (24A446/24B156). 0: off, nothing is patched.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-prewarm", BOOL, "0", None),
+            "GPU",
+            "Render pipeline prewarm",
+            "1: keep backboardd render pipeline states, journal descriptors to prewarm2.log, and replay on a utility \
+             queue 20 s after the first pipeline. 0: off.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-prewarm-archive", BOOL, "0", None),
+            "GPU",
+            "Async binary-archive compile",
+            "1: answer MTLPipelineOptionFailOnBinaryArchiveMiss from kept states or compile asynchronously on \
+             QOS_CLASS_UTILITY. 0: off.",
+        )
+    },
+    Switch {
+        part: "metal",
+        ..text(
+            arg("oneios-client-cache", Kind::Choice(&["persistent", "temp"]), "persistent", Some("temp")),
+            "GPU",
+            "App shader cache location",
+            "persistent: use $HOME/Library/Caches/<app>/m2v as a persistent shader cache fallback for sandboxed apps. \
+             temp: use only confstr cache/temp directories.",
+        )
+    },
+    text(
+        arg("oneios-hid-lock-key-delay", Kind::Int { min: 0, max: 1000 }, "0", Some("150")),
+        "Input",
+        "Power key lock delay (ms)",
+        "LockKeyDelay published on the buttons HID service in ms. 0: immediate power-key delivery to SpringBoard. \
+         150: iOS's default keyboard filter hold.",
+    ),
+    text(
+        arg("oneios-awdl", BOOL, "1", Some("0")),
+        "Wi-Fi",
+        "AWDL interface (awdl0)",
+        "1: bring up the guest awdl0 interface when the host Wonder bridge reports AWDL capability. 0: disable awdl0 \
+         at boot.",
+    ),
+    text(
+        arg("oneios-protect-runs", BOOL, "0", None),
+        "Memory",
+        "Sparse pmap_protect run flushes",
+        "1: flush only changed page runs (up to 8 runs) in user pmap_protect instead of the full range (hosted 0080). \
+         0: off.",
+    ),
+    text(
+        arg("oneios-errno-summary", BOOL, "0", None),
+        "Diagnostics",
+        "BSD errno summary table",
+        "1: collect a bounded per-boot BSD syscall errno summary table in the kernel log (hosted 0034). 0: off.",
+    ),
+    text(
+        arg("oneios-cpu-diag", BOOL, "0", None),
+        "Diagnostics",
+        "Kernel CPU & madvise diagnostics",
+        "1: aggregate madvise and Mach timeout diagnostics in the kernel log (hosted 0114). 0: off.",
+    ),
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {

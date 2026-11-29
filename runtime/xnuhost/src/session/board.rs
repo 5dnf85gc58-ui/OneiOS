@@ -741,6 +741,11 @@ impl Session {
         input_script::start(&input_dev, script_pen_dev).map_err(|_| BootFailed)?;
 
         let mut machine = Machine::default();
+        if config.memory_class != xm::MemoryClass::Off
+            && std::env::var(xm::MEMORY_CLASS_ENV).ok().filter(|v| !v.is_empty()).is_none()
+        {
+            machine.memory_class = config.memory_class;
+        }
         if have_3d {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
@@ -916,6 +921,10 @@ impl Session {
                     return Err(BootFailed);
                 }
             }
+        }
+        if let Some((class, _)) = machine.memory_class_value(machine.identity.as_ref().and_then(|i| i.child("product")))
+        {
+            logi!("memory: /product device-perf-memory-class={}", class);
         }
         let mut tree = machine.tree().map_err(|e| {
             loge!("device tree: {}", e);

@@ -495,6 +495,13 @@ impl Bridges {
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
     ) -> Bridges {
         let mut b = Bridges { runtime: config.runtime.clone(), ..Bridges::default() };
+        // haptic-min-intensity=N (0..1000, default 0): pass to the haptics bridge before opening it (both session and
+        // sim paths), without overriding an explicit ONEIOS_HAPTIC_MIN_INTENSITY in the environment.
+        if config.haptic_min_intensity != 0
+            && std::env::var("ONEIOS_HAPTIC_MIN_INTENSITY").ok().filter(|v| !v.is_empty()).is_none()
+        {
+            std::env::set_var("ONEIOS_HAPTIC_MIN_INTENSITY", config.haptic_min_intensity.to_string());
+        }
         let planned = config.bridges && plan_cpus(config, machine);
         if !planned && config.cpu_pin == CpuPin::Always {
             pin_by_index(config);
@@ -594,6 +601,11 @@ impl Bridges {
         let mut bright = brightness::Options::from_env();
         if !config.touch_sleep {
             bright.no_touch_off = true; // touch-sleep=0 (ONEIOS_TSP_OFF=0)
+        }
+        if config.brightness_hold_off
+            && std::env::var("ONEIOS_BRIGHTNESS_HOLD_OFF").ok().filter(|v| !v.is_empty()).is_none()
+        {
+            bright.hold_off = true; // brightness-hold-off=1 (ONEIOS_BRIGHTNESS_HOLD_OFF=1)
         }
         if pen_ic {
             bright.pen_ic = true; // the host's pen given to the guest (ONEIOS_PEN_IC=1)
