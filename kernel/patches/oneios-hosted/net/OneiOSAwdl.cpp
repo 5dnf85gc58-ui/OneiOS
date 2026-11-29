@@ -714,7 +714,10 @@ errno_t ifIoctl(ifnet_t ifp, unsigned long cmd, void *arg)
     }
     case SIOCSIFMTU: {
         const int mtu = static_cast<const struct ifreq *>(arg)->ifr_mtu;
-        if (mtu <= 0 || static_cast<uint32_t>(mtu) > kOneiOSAwdlMtu)
+        IOLockLock(gLock);
+        const uint32_t maxMtu = awdlMtuLocked();
+        IOLockUnlock(gLock);
+        if (mtu <= 0 || static_cast<uint32_t>(mtu) > maxMtu)
             return EINVAL;
         return ifnet_set_mtu(ifp, static_cast<uint32_t>(mtu));
     }
