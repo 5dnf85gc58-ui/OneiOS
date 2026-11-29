@@ -693,8 +693,11 @@ mod affinity_tests {
 
     fn cpus(mask: u64) -> Vec<usize> {
         let set = cpu_set_of(mask);
+        // `libc::CPU_SETSIZE` is `i32` on glibc and `usize` on Android.
+        #[allow(clippy::unnecessary_cast)]
+        let limit = libc::CPU_SETSIZE as usize;
         // SAFETY: a valid cpu_set_t; i < CPU_SETSIZE.
-        (0..libc::CPU_SETSIZE as usize).filter(|&i| unsafe { libc::CPU_ISSET(i, &set) }).collect()
+        (0..limit).filter(|&i| unsafe { libc::CPU_ISSET(i, &set) }).collect()
     }
 
     #[test]
