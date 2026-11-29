@@ -20,7 +20,7 @@ pub use xh_core::fs::{meminfo_value, proc_values};
 use xh_core::log::Level;
 use xh_core::parse;
 pub use xh_core::parse::size as parse_size;
-use xnuloader::machine::CAMERA_MODEL;
+use xnuloader::machine::{MemoryClass, CAMERA_MODEL};
 
 use onebridges::hw::{self as bhw, Backend, Bridge, HostDevice, HwSettings};
 
@@ -511,6 +511,9 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "sensors-light",
+    "memory-class",
+    "brightness-hold-off",
+    "haptic-min-intensity",
     "encoder",
     "camera-vm",
     "camera-model",
@@ -718,6 +721,12 @@ pub struct Config {
     pub sensors_hz: u32,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
+    /// memory-class=off|auto|0|1|2|3|4|6|8|9|12|15|16 (off): CoreUI /product device-perf-memory-class (xnuloader)
+    pub memory_class: MemoryClass,
+    /// brightness-hold-off=0|1 (0): hold non-zero brightness writes while iOS's display is off (brightness bridge)
+    pub brightness_hold_off: bool,
+    /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
+    pub haptic_min_intensity: u32,
     pub encoder: Encoder,
     pub camera_vm: CameraVm,
     /// camera-model=NAME: /product unique-model with the cameras (MobileGestalt's HWModelDescriptionForCamera;
@@ -858,6 +867,26 @@ fn camera_model_ok(value: &str) -> bool {
 /// One of a setting's names.
 fn named<T>(parsed: Option<T>) -> Result<T, BadSetting> {
     parsed.ok_or(BadSetting)
+}
+
+/// memory-class=: exact match against the catalog's choice list (off, auto, or a CoreUI class ID).
+fn parse_memory_class(value: &str) -> Option<MemoryClass> {
+    match value {
+        "off" => Some(MemoryClass::Off),
+        "auto" => Some(MemoryClass::Auto),
+        "0" => Some(MemoryClass::Fixed(0)),
+        "1" => Some(MemoryClass::Fixed(1)),
+        "2" => Some(MemoryClass::Fixed(2)),
+        "3" => Some(MemoryClass::Fixed(3)),
+        "4" => Some(MemoryClass::Fixed(4)),
+        "6" => Some(MemoryClass::Fixed(6)),
+        "8" => Some(MemoryClass::Fixed(8)),
+        "9" => Some(MemoryClass::Fixed(9)),
+        "12" => Some(MemoryClass::Fixed(12)),
+        "15" => Some(MemoryClass::Fixed(15)),
+        "16" => Some(MemoryClass::Fixed(16)),
+        _ => None,
+    }
 }
 
 /// 1/yes/true, 0/no/false.
@@ -1004,6 +1033,9 @@ impl Config {
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
+            memory_class: MemoryClass::Off,
+            brightness_hold_off: false,
+            haptic_min_intensity: 0,
             encoder: Encoder::Off,
             camera_vm: CameraVm::Hide,
             camera_model: CAMERA_MODEL.to_owned(),
@@ -1218,6 +1250,9 @@ impl Config {
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
             }
+            "memory-class" => self.memory_class = named(parse_memory_class(value))?,
+            "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
+            "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
             "encoder" => self.encoder = named(Encoder::parse(value))?,
             "camera-vm" => self.camera_vm = named(CameraVm::parse(value))?,
             "camera-model" => {
@@ -1502,6 +1537,9 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "sensors-light", sensors_light);
+        take!(self, image, "memory-class", memory_class);
+        take!(self, image, "brightness-hold-off", brightness_hold_off);
+        take!(self, image, "haptic-min-intensity", haptic_min_intensity);
         // encoder= of the image set: the way a phone session turns the video encoder on (the OneOS app passes no --set
         // encoder=). Until 2026-11-22 it was read and then dropped, so encoder=auto in xnuhost.conf did nothing.
         take!(self, image, "encoder", encoder);
@@ -2655,6 +2693,13 @@ impl Config {
             "sensors" => self.sensors.as_str().to_string(),
             "sensors-hz" => self.sensors_hz.to_string(),
             "sensors-light" => self.sensors_light.map_or("auto".to_string(), |n| n.to_string()),
+            "memory-class" => match self.memory_class {
+                MemoryClass::Off => "off".to_string(),
+                MemoryClass::Auto => "auto".to_string(),
+                MemoryClass::Fixed(n) => n.to_string(),
+            },
+            "brightness-hold-off" => on(self.brightness_hold_off),
+            "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             _ => return None,
         })
     }

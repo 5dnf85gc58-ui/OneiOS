@@ -1660,6 +1660,7 @@ fn the_switches() {
     assert!(c.gpu_blob_entries == 65532 && c.stop_loop == StopLoop::Wait);
     assert!(!c.display_post_serial);
     assert!(c.timer_coalesce);
+    assert!(c.memory_class == MemoryClass::Off && !c.brightness_hold_off && c.haptic_min_intensity == 0);
     for (k, v) in [
         ("wifi-ring-wait", "0"),
         ("wifi-send-wait", "0"),
@@ -1679,10 +1680,14 @@ fn the_switches() {
         ("display-present", "window"),
         ("timer-coalesce", "0"),
         ("astc", "0"),
+        ("memory-class", "auto"),
+        ("brightness-hold-off", "1"),
+        ("haptic-min-intensity", "150"),
     ] {
         assert!(c.set(k, v).is_ok(), "{k}={v}");
     }
     assert!(c.display_post_serial && !c.display_present_ahb);
+    assert!(c.memory_class == MemoryClass::Auto && c.brightness_hold_off && c.haptic_min_intensity == 150);
     assert!(Config::default().display_present_ahb, "display-present=ahb by default");
     for (k, v) in [
         ("gpu-blob-entries", "65533"),
@@ -1702,6 +1707,12 @@ fn the_switches() {
         ("display-present", "1"),
         ("timer-coalesce", "sometimes"),
         ("astc", "on"),
+        ("memory-class", "5"),
+        ("memory-class", ""),
+        ("memory-class", " 6"),
+        ("brightness-hold-off", "on"),
+        ("haptic-min-intensity", "1001"),
+        ("haptic-min-intensity", "-1"),
     ] {
         assert!(c.set(k, v).is_err(), "{k}={v} refused");
     }
@@ -1709,7 +1720,10 @@ fn the_switches() {
                    oneios-disable-allowed=0 oneios-nested-exact=0 oneios-upgrade-flush=1 oneios-fill-fast-fault=0 \
                    oneios-audio-rt=0 oneios-audio-curve=0 oneios-codec-irq=0 oneios-idle-spares=0 oneios-bo-cache-idle=0 \
                    oneios-keep-room=0 oneios-dl-full=0 sheng-vsync-min=24 sheng-vsync-fixed=0 oneios-compile-s=0 oneios-snapshot-astc=1 \
-                   oneios-camera-notify=0 oneios-m2v-shader-fix=0 oneios-dont-care=1 oneios-queue-priority=0"
+                   oneios-camera-notify=0 oneios-m2v-shader-fix=0 oneios-dont-care=1 oneios-queue-priority=0 \
+                   oneios-complete-on-post=1 oneios-audio-zero-step=12 oneios-gpu-role=1 oneios-display-trim-layers=1 \
+                   oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-client-cache=temp \
+                   oneios-hid-lock-key-delay=150 oneios-awdl=0 oneios-protect-runs=1 oneios-errno-summary=1 oneios-cpu-diag=1"
         .into();
     let line = c.switches_line();
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
@@ -1717,6 +1731,7 @@ fn the_switches() {
         line.contains(" display-post=serial display-present=window decoder=off decoder-codecs=vp9,av1 astc=0 "),
         "{line}"
     );
+    assert!(line.contains(" memory-class=auto brightness-hold-off=1 haptic-min-intensity=150 "), "{line}");
     // Each kernel switch by its key (orumanayurpanjayat-ux/OneiOS 0f57b388): a new switch placed between two others
     // in the summary does not break this check; their order is still checked by the "not at the default" list below.
     for (key, value) in [
@@ -1742,30 +1757,50 @@ fn the_switches() {
         ("oneios-camera-notify", "0"),
         ("oneios-m2v-shader-fix", "0"),
         ("oneios-dont-care", "1"),
+        ("oneios-queue-priority", "0"),
+        ("oneios-complete-on-post", "1"),
+        ("oneios-audio-zero-step", "12"),
+        ("oneios-gpu-role", "1"),
+        ("oneios-display-trim-layers", "1"),
+        ("oneios-screenrec", "1"),
+        ("oneios-prewarm", "1"),
+        ("oneios-prewarm-archive", "1"),
+        ("oneios-client-cache", "temp"),
+        ("oneios-hid-lock-key-delay", "150"),
+        ("oneios-awdl", "0"),
+        ("oneios-protect-runs", "1"),
+        ("oneios-errno-summary", "1"),
     ] {
         assert!(line.contains(&format!(" {key}={value} ")), "{key}={value}: {line}");
     }
-    assert!(line.contains(" oneios-queue-priority=0 (docs/switches.md)"), "{line}");
+    assert!(line.contains(" oneios-cpu-diag=1 (docs/switches.md)"), "{line}");
     assert!(
         line.ends_with(
             "not at the default: stop-loop timer-coalesce uclamp-rule gpu-down gpu-kgsl-ui-rb gpu-off-level gpu-blob-entries wifi-ring-wait wifi-send-wait \
              wifi-buffers wifi-joined-scan encoder-10bit encoder-warmup display-post display-present decoder decoder-codecs astc \
+             memory-class brightness-hold-off haptic-min-intensity \
              oneios-wifi-rssi oneios-telemetry-jobs oneios-pool-cut oneios-pressure-big oneios-disable-allowed \
              oneios-nested-exact oneios-upgrade-flush oneios-fill-fast-fault oneios-audio-rt oneios-audio-curve \
              oneios-codec-irq oneios-idle-spares oneios-bo-cache-idle oneios-keep-room oneios-dl-full sheng-vsync-min sheng-vsync-fixed oneios-compile-s \
-             oneios-snapshot-astc oneios-camera-notify oneios-m2v-shader-fix oneios-dont-care oneios-queue-priority"
+             oneios-snapshot-astc oneios-camera-notify oneios-m2v-shader-fix oneios-dont-care oneios-queue-priority \
+             oneios-complete-on-post oneios-audio-zero-step oneios-gpu-role oneios-display-trim-layers oneios-screenrec \
+             oneios-prewarm oneios-prewarm-archive oneios-client-cache oneios-hid-lock-key-delay oneios-awdl \
+             oneios-protect-runs oneios-errno-summary oneios-cpu-diag"
         ),
         "{line}"
     );
-    // sensors-als (2026-11-25): the hub's switches after decoder-codecs, the guest's two before oneios-wifi-rssi
+    // sensors-als (2026-11-25): the hub's switches after decoder-codecs, then the opt-in conf switches, then the guest's two before oneios-wifi-rssi
     let mut s = Config::default();
     assert!(s.switches_line().contains(
-        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
+        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
     ));
     assert!(s.set("sensors", "ssc").is_ok() && s.set("sensors-light", "1").is_ok());
     s.boot_args = "oneios-motion=15 oneios-als-spu=1".into();
     let line = s.switches_line();
-    assert!(line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 oneios-motion=15 oneios-als-spu=1 "), "{line}");
+    assert!(
+        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
+        "{line}"
+    );
     assert!(line.ends_with("not at the default: sensors sensors-light oneios-motion oneios-als-spu"), "{line}");
     // sensors=off, the way to turn the hub off (no socket opened), is not the default
     assert!(s.set("sensors", "off").is_ok() && s.switches_line().contains(" sensors=off sensors-hz=50 "));
@@ -1791,14 +1826,28 @@ fn the_switches() {
     write(
         format!("{image}/xnuhost.conf"),
         &format!(
-            "boot-args=-v\nwifi-joined-scan=low\ngpu-down=bottom\nencoder-10bit=8bit\ndecoder=off\ndecoder-codecs=h264\nwifi-send-wait=0\nram-meminfo={}\n",
+            "boot-args=-v\nwifi-joined-scan=low\ngpu-down=bottom\nencoder-10bit=8bit\ndecoder=off\ndecoder-codecs=h264\nwifi-send-wait=0\nmemory-class=6\nbrightness-hold-off=1\nhaptic-min-intensity=200\nram-meminfo={}\n",
             meminfo.display()
         ),
     );
-    let c = run(&["--image", &image, "--mode", "takeover", "--set", "wifi-joined-scan=cache"]).unwrap();
+    let c = run(&[
+        "--image",
+        &image,
+        "--mode",
+        "takeover",
+        "--set",
+        "wifi-joined-scan=cache",
+        "--set",
+        "memory-class=auto",
+    ])
+    .unwrap();
     assert!(c.wifi_joined_scan == WifiJoinedScan::Cache && c.gpu_down == GpuDown::Bottom);
     assert!(c.encoder_10bit == Encoder10::EightBit && !c.wifi_send_wait && c.wifi_ring_wait);
     assert!(c.decoder == Decoder::Off && c.decoder_codecs == 1, "decoder= and decoder-codecs= of the image");
+    assert!(
+        c.memory_class == MemoryClass::Auto && c.brightness_hold_off && c.haptic_min_intensity == 200,
+        "opt-in conf switches from image and CLI override"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
