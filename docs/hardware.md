@@ -156,7 +156,10 @@ eight CPUs have `paca` and `pacg` [F, owner's phone]. Top frequencies are not in
   the host CPUs it may use (`affinity`: all cores of its kind; with `pin` one core each, the X4 first), the frequency
   table and cache sizes of the core cpu-pin gives it (the rank-th of its kind, vCPU *i* on CPU *i* here; before
   2026-11-15 the fastest core in the mask), the boost frequencies included (`scaling_boost_frequencies`).
-- `cpu::set_affinity(tid, mask)` with the plan's mask (`CpuPlan::pin_mask` with cpu-pin): `sched_setaffinity`. For the vCPU thread, and for the Linux thread of the iOS
+- `cpu::set_affinity(tid, mask)` with the plan's mask (`CpuPlan::pin_mask` with cpu-pin): `sched_setaffinity`. The
+  `cpu_set_t` is built by a bit scan over the mask's set bits (`cpu_set_of`, `trailing_zeros` and `bits &= bits - 1`: one
+  step per CPU of the mask, not 64; after YMGPwcca/OneiOS 5b764230, 2026-11-29; host-tested, `affinity_tests`: empty,
+  singleton, multi-bit and bit-63 masks, every one- and two-bit mask against the old loop; not booted). For the vCPU thread, and for the Linux thread of the iOS
   thread a vCPU runs (iOS threads are threads of other processes; booter's `thread_run`, `runtime/xnuhost/src/task.rs`).
 - `Cpufreq` (an `xh_core::mmio::MmioDevice`): the register window. A write of a frequency sets the utilisation clamp
   (`sched_setattr`, `SCHED_FLAG_UTIL_CLAMP_MIN`, capacity x kHz / max kHz) of the vCPU's thread; the lowest table
@@ -2205,6 +2208,16 @@ What is built:
   bridgectl haptic-native-inspect` checks the same preset preflight without playing anything (runtime/bridges
   README, "On the phone"). The fork felt one `perform(HEAVY_CLICK, STRONG)` on the S26 Ultra (2026-11-16, its
   bridges README); no guest-to-motor tap has been felt on any phone.
+- **Intensity floor** (off by default, 2026-11-29, from YumikoHayamato/OneiOS 6b1b1976, haptics floor only):
+  `ONEIOS_HAPTIC_MIN_INTENSITY=N` (read once, clamped to 0..1000; unset, empty, not a number or 0 = off, every request
+  played as before) makes the bridge drop a vibrate request weaker than N of 1000 in `Haptic::vib` before it is queued
+  (counted in `vib`, never replaces a pending request, the worker is not woken; stops always pass). Lasting log lines:
+  `haptics: requests weaker than N of 1000 are not played` once when set, and `haptics: K request(s) under the floor
+  not played (the last: ...)` on each power of two of K. The fork used 150 against UIKit's selection ticks (about 12 %
+  of full scale, lifted to the LRA's floor into clear 20 ms buzzes); the S24 Ultra default stays 0 (no unbooted
+  default flip). The OneOS fork starts xnuhost with no environment, so for now it reaches a manual run (`bridgectl`,
+  xnuhost started by hand); no `xnuhost.conf` key yet (out of this change's scope). Host-tested (`haptic.rs`
+  `floor_tests`); not booted.
 - **The closed-loop node**: `oneios_haptic.c` waits (5 s at most) for the audio archive's decision
   (`oneios_haptic_actuator_published`), then publishes `/product/haptics {closed-loop 1, supports-3rd-party-haptics 1}`
   when the device exists (the old rule, an Actuator HAL plug-in in the root, stays as the second way in). Not copied

@@ -549,14 +549,24 @@ pub fn set_uclamp_min(tid: i32, util: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets Linux thread `tid`'s (0 = caller) affinity to the CPUs of `mask`.
-pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
+/// The CPUs of `mask` as a cpu_set_t: a bit scan over the set bits only (one step per CPU of the mask, not 64), after
+/// YMGPwcca/OneiOS 5b764230 (task.c's affinity set).
+pub(crate) fn cpu_set_of(mask: u64) -> libc::cpu_set_t {
     // SAFETY: an all-zero cpu_set_t is the empty set.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for i in (0..64).filter(|i| mask >> i & 1 != 0) {
-        // SAFETY: i < 64 < CPU_SETSIZE, inside the set.
-        unsafe { libc::CPU_SET(i, &mut set) };
+    let mut bits = mask;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        // SAFETY: cpu < 64 < CPU_SETSIZE, inside the set.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+        bits &= bits - 1;
     }
+    set
+}
+
+/// Sets Linux thread `tid`'s (0 = caller) affinity to the CPUs of `mask`.
+pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
+    let set = cpu_set_of(mask);
     // SAFETY: a valid cpu_set_t of its size.
     if unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
         return Err(io::Error::last_os_error());
@@ -674,5 +684,34 @@ impl xh_core::mmio::MmioDevice for Cpufreq {
     }
     fn mmio_write(&self, offset: u64, size: u32, value: u64) {
         self.write(offset, size, value)
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::cpu_set_of;
+
+    fn cpus(mask: u64) -> Vec<usize> {
+        let set = cpu_set_of(mask);
+        // SAFETY: a valid cpu_set_t; i < CPU_SETSIZE.
+        (0..libc::CPU_SETSIZE as usize).filter(|&i| unsafe { libc::CPU_ISSET(i, &set) }).collect()
+    }
+
+    #[test]
+    fn cpu_set_of_bit_scan() {
+        assert_eq!(cpus(0), Vec::<usize>::new()); // the empty mask
+        assert_eq!(cpus(1), vec![0]);
+        assert_eq!(cpus(1 << 7), vec![7]); // a singleton (the X4 of an SM8650)
+        assert_eq!(cpus(0b1111_1100), vec![2, 3, 4, 5, 6, 7]);
+        assert_eq!(cpus(0x8000_0000_0000_0001), vec![0, 63]);
+        assert_eq!(cpus(1 << 63), vec![63]); // bit 63
+        assert_eq!(cpus(u64::MAX), (0..64).collect::<Vec<_>>());
+        // The same set as the old 0..64 loop, for every one- and two-bit mask.
+        for a in 0..64 {
+            for b in a..64 {
+                let m = (1u64 << a) | (1u64 << b);
+                assert_eq!(cpus(m), (0..64).filter(|i| m >> i & 1 != 0).collect::<Vec<_>>());
+            }
+        }
     }
 }
