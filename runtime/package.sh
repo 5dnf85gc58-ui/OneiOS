@@ -1,6 +1,10 @@
 #!/bin/bash
 # Assemble the OneiOS runtime package: out/release/oneios-runtime-VERSION-arm64.tar.zst and its .sha256.
-#   runtime/package.sh VERSION            VERSION like 0.1.0 or 0.1.0-dev (a tag v0.1.0 gives 0.1.0)
+#   runtime/package.sh [--with-gunyah] VERSION   VERSION like 0.1.0 or 0.1.0-dev (a tag v0.1.0 gives 0.1.0);
+#                                                --with-gunyah (or WITH_GUNYAH=1) requires bin/oneios-gunyah to be
+#                                                staged (built when runtime/gunyah/Cargo.toml is present, or from
+#                                                GUNYAH_BIN=PATH) and records "gunyah_runner": "bin/oneios-gunyah" in
+#                                                runtime.json (omitted when absent; docs/gunyah.md)
 # What goes in (oneos/interface.md section 1 is the format the OneOS fork reads):
 #   runtime.json           the manifest: version, git commit, every file with size, SHA-256 and mode
 #   bin/                   xnuhost and its helpers, built for arm64 Android by runtime/build.sh (the booter's);
@@ -44,9 +48,34 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 NDK_REVISION=28.2.13676358
-VERSION=${1:-}
+WITH_GUNYAH=${WITH_GUNYAH:-0}
+VERSION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --with-gunyah)
+      WITH_GUNYAH=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "usage: runtime/package.sh [--with-gunyah] VERSION   (N.N.N or N.N.N-suffix; got '$1')" >&2; exit 2
+      ;;
+    *)
+      if [ -z "$VERSION" ]; then
+        VERSION=$1
+      else
+        echo "usage: runtime/package.sh [--with-gunyah] VERSION   (extra argument '$1')" >&2; exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+if [ -z "$VERSION" ] && [ $# -gt 0 ]; then VERSION=$1; shift; fi
 if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$ ]]; then
-  echo "usage: runtime/package.sh VERSION   (N.N.N or N.N.N-suffix; got '${VERSION}')" >&2; exit 2
+  echo "usage: runtime/package.sh [--with-gunyah] VERSION   (N.N.N or N.N.N-suffix; got '${VERSION}')" >&2; exit 2
 fi
 for tool in zstd tar git; do
   command -v "$tool" >/dev/null || { echo "package: missing host tool $tool" >&2; exit 1; }
@@ -88,7 +117,11 @@ export SOURCE_DATE_EPOCH
 PLACEHOLDER=0
 if [ -x "$ROOT/runtime/build.sh" ]; then
   echo "package: runtime/build.sh"
-  NDK=${NDK:-$ANDROID_NDK_ROOT} "$ROOT/runtime/build.sh" "$STAGE"
+  if [ "$WITH_GUNYAH" = 1 ] && [ -z "${GUNYAH_BIN:-}" ] && [ -f "$ROOT/runtime/gunyah/Cargo.toml" ]; then
+    NDK=${NDK:-$ANDROID_NDK_ROOT} "$ROOT/runtime/build.sh" --with-gunyah "$STAGE"
+  else
+    NDK=${NDK:-$ANDROID_NDK_ROOT} "$ROOT/runtime/build.sh" "$STAGE"
+  fi
   [ -f "$STAGE/bin/xnuhost" ] || { echo "package: runtime/build.sh left no bin/xnuhost" >&2; exit 1; }
 else
   echo "package: no runtime/build.sh yet: placeholder xnuhost"
@@ -97,6 +130,11 @@ else
     -C linker="$CC_aarch64_linux_android" -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-Wl,-e,_start \
     -C link-arg=-Wl,--build-id=none -C strip=symbols -A linker_messages \
     -o "$STAGE/bin/xnuhost" "$ROOT/runtime/package/placeholder-xnuhost.rs"
+fi
+if [ -n "${GUNYAH_BIN:-}" ]; then
+  [ -f "$GUNYAH_BIN" ] || { echo "package: GUNYAH_BIN=$GUNYAH_BIN is not a file" >&2; exit 1; }
+  cp "$GUNYAH_BIN" "$STAGE/bin/oneios-gunyah"
+  chmod 0755 "$STAGE/bin/oneios-gunyah"
 fi
 # 1b. oneios-tool for the phone (tools/oneios-tool, Rust, aarch64-linux-android): bin/oneios-tool, which the OneOS
 # app runs as root from the staged runtime (`oneios_root.sh tool`, oneos/interface.md section 9), and the same file
@@ -416,6 +454,14 @@ fi
 } > "$STAGE/NOTICE"
 [ -f "$ROOT/LICENSE" ] && cp "$ROOT/LICENSE" "$STAGE/LICENSE"
 if [ -n "${PACKAGE_EXTRA_DIR:-}" ]; then cp -R "$PACKAGE_EXTRA_DIR/." "$STAGE/"; fi
+if [ "$WITH_GUNYAH" = 1 ]; then
+  if [ ! -x "$STAGE/bin/oneios-gunyah" ]; then
+    echo "package: --with-gunyah requires bin/oneios-gunyah to be staged (missing runtime/gunyah/Cargo.toml or GUNYAH_BIN)" >&2
+    exit 1
+  fi
+  gunyah_kind=$(od -An -tx1 -N20 "$STAGE/bin/oneios-gunyah" | tr -d ' \n')
+  case "$gunyah_kind" in 7f454c460201*b700|2321*) ;; *) echo "package: bin/oneios-gunyah is not an arm64 ELF or a script" >&2; exit 1 ;; esac
+fi
 
 # 5. Checks and manifest. First: can Android load every dynamic ELF file of the stage (elf-check.sh's header)?
 # runtime/build.sh has checked its own stage; this is the package's content as it goes out.
