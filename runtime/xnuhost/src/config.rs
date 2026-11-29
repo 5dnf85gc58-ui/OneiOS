@@ -258,6 +258,12 @@ named!(
     /// path as before 2026-11-23.
     CameraVm { Hide = "hide", Show = "show" }
 );
+named!(
+    /// non-pac-emu=: auto (default: active only when the host lacks hardware PAC, i.e. XH_FEATURE_PAC == 0; inactive
+    /// and zero overhead on Galaxy S24 Ultra) | 0 (off even on non-PAC hosts) | 1 (force software PAC/LSE/RCpc SIGILL
+    /// emulation and allow arm64e kernels on non-PAC hosts).
+    NonPacEmu { Auto = "auto", Off = "0", On = "1" }
+);
 
 impl DisplayFormat {
     /// include/xnuhost/pixels.h's XH_PIXELS_*.
@@ -549,6 +555,7 @@ const GIVEN_KEYS: &[&str] = &[
     "task-trim",
     "task-trim-idle",
     "timer-coalesce",
+    "non-pac-emu",
     "thermal-cap",
     "ram-tasks-awake",
     "ram-task-idle-cost",
@@ -796,6 +803,8 @@ pub struct Config {
     pub task_trim_idle: u32,
     /// timer-coalesce (on): a later deadline or a cancel leaves the vCPU's host timer armed (cpu::TIMER_COALESCE)
     pub timer_coalesce: bool,
+    /// non-pac-emu (auto): ARMv8.0 software PAC/LSE/RCpc SIGILL emulation (arm64_emu.rs); inactive when XH_FEATURE_PAC != 0
+    pub non_pac_emu: NonPacEmu,
     /// thermal-cap= (on by default): at the cell's critical temperature, narrow the vCPUs to fewer host cores.
     /// Set to 0 to keep every core while still reporting the thermal level to iOS (NoNameBuilder/OneiOS 23cb7469).
     pub thermal_cap: bool,
@@ -1070,6 +1079,7 @@ impl Config {
             task_trim: true,
             task_trim_idle: TASK_TRIM_IDLE,
             timer_coalesce: true,
+            non_pac_emu: NonPacEmu::Auto,
             thermal_cap: true,
             selftest: false,
             bridges: true,
@@ -1314,6 +1324,7 @@ impl Config {
             "task-trim" => self.task_trim = flag(value)?,
             "task-trim-idle" => self.task_trim_idle = number(value, 1, 86400)?,
             "timer-coalesce" => self.timer_coalesce = flag(value)?,
+            "non-pac-emu" => self.non_pac_emu = named(NonPacEmu::parse(value))?,
             "thermal-cap" => self.thermal_cap = flag(value)?,
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
@@ -1640,6 +1651,7 @@ impl Config {
         take!(self, image, "task-trim", task_trim);
         take!(self, image, "task-trim-idle", task_trim_idle);
         take!(self, image, "timer-coalesce", timer_coalesce);
+        take!(self, image, "non-pac-emu", non_pac_emu);
         take!(self, image, "thermal-cap", thermal_cap);
         if !self.given("thermal-cap") && !image.given("thermal-cap") && device.given("thermal-cap") {
             self.thermal_cap = device.thermal_cap;
@@ -2703,6 +2715,7 @@ impl Config {
             "takeover-swappiness" => self.takeover_swappiness.map_or("keep".to_string(), |n| n.to_string()),
             "task-trim" => on(self.task_trim),
             "timer-coalesce" => on(self.timer_coalesce),
+            "non-pac-emu" => self.non_pac_emu.as_str().to_string(),
             "ram-fit-terms" => (if self.ram_fit_terms_old { "old" } else { "tasks" }).to_string(),
             "ram-ondemand" => on(self.ram_ondemand),
             "uclamp-rule" => self.uclamp_rule.as_str().to_string(),

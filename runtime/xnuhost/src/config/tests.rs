@@ -2145,6 +2145,7 @@ fn the_catalog() {
         ("pen-rotate", PenRotate::ALL.iter().map(|v| v.as_str()).collect()),
         ("encoder", Encoder::ALL.iter().map(|v| v.as_str()).collect()),
         ("camera-vm", CameraVm::ALL.iter().map(|v| v.as_str()).collect()),
+        ("non-pac-emu", NonPacEmu::ALL.iter().map(|v| v.as_str()).collect()),
     ] {
         let rule = oneios_switches::switch(name)
             .map(|s| s.rule())
@@ -2463,5 +2464,35 @@ fn hw_backend_auto_and_s24_ultra_default_invariance() {
     }
     assert!(c.host_line.contains("ONEIOS_BRIGHT_MAX=2047"), "{}", c.host_line);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_pac_emu_switch_and_unchanged_switches_line() {
+    let base_line = Config::default().switches_line();
+    assert!(!base_line.contains("non-pac-emu"), "{base_line}");
+
+    let mut c = Config::default();
+    assert_eq!(c.non_pac_emu, NonPacEmu::Auto);
+    assert_eq!(c.switch_value("non-pac-emu").as_deref(), Some("auto"));
+    for (v, expect) in [("0", NonPacEmu::Off), ("1", NonPacEmu::On), ("auto", NonPacEmu::Auto)] {
+        assert!(c.set("non-pac-emu", v).is_ok(), "{v}");
+        assert_eq!(c.non_pac_emu, expect);
+        assert_eq!(c.switch_value("non-pac-emu").as_deref(), Some(v));
+        // `line: false`: `switches:` line remains byte-for-byte unchanged across all values.
+        assert_eq!(c.switches_line(), base_line);
+    }
+    for bad in ["yes", "no", "on", "off", "2", ""] {
+        assert!(c.set("non-pac-emu", bad).is_err(), "{bad} should be refused");
+    }
+
+    // Image xnuhost.conf sets non-pac-emu, and CLI --set overrides it.
+    let dir = testdir("non-pac-emu");
+    let image = image_set(&dir, "image");
+    write(format!("{image}/xnuhost.conf"), "non-pac-emu=1\n");
+    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    assert_eq!(c.non_pac_emu, NonPacEmu::On);
+    let c = run(&["--image", &image, "--ram", "4G", "--set", "non-pac-emu=0"]).unwrap();
+    assert_eq!(c.non_pac_emu, NonPacEmu::Off);
     let _ = fs::remove_dir_all(&dir);
 }
