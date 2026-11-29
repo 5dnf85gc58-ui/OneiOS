@@ -39,6 +39,7 @@ oneios-imagebuild = { path = "crates/oneios-imagebuild" }
 oneios-json = { path = "crates/oneios-json" }
 oneios-ios = { path = "crates/oneios-ios" }
 oneios-conf = { path = "crates/oneios-conf" }
+oneios-a64 = { path = "crates/oneios-a64" }
 # xnuhost's switch catalog (runtime/switches, a member of runtime/'s workspace): one list for xnuhost and `switches`/`conf`
 oneios-switches = { path = "../../runtime/switches" }
 
