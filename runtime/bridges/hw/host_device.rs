@@ -553,6 +553,10 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
     let setting = var("ONEIOS_HOST_DEVICE");
     let (entry, f, why) = host_choose(&setting, &var("ONEIOS_HOST_PROPS"), &var("ONEIOS_HOST_ROOT"))
         .map_err(|why| format!("host: {why} (ONEIOS_HOST_DEVICE: auto, none or one of {})", host_names()))?;
+    if hw.has_auto() {
+        let resolved = super::treble::resolve_auto_backend(&f, entry);
+        hw.resolve_auto(resolved);
+    }
     let Some(e) = entry else {
         let line = if setting.eq_ignore_ascii_case("none") {
             "host: detection off (ONEIOS_HOST_DEVICE=none): today's defaults".to_owned()

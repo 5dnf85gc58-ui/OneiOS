@@ -695,6 +695,11 @@ impl Session {
             }
         }
         let have_3d = gpu.is_some();
+        if !have_3d && (!kgsl || config.hw.all == onebridges::hw::Backend::Treble) {
+            let vintf = onebridges::hw::treble::read_vintf("");
+            let probe = onebridges::hw::treble::probe_gpu("", &vintf);
+            logi!("gpu: treble probe: {}", probe.summary_line());
+        }
         let (base, spi) = slots.next();
         let Some(input_dev) = input_dev else { return Err(BootFailed) };
         virtio_gpu::create_3d(base, spi, fb_width, fb_height, gpu).ok_or(BootFailed)?;

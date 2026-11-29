@@ -47,6 +47,16 @@ getprop | grep -i -E 'hypervisor|virtualization|gunyah|avf'; pm list features 2>
     // given 20 s: `vm info` waited on a pipe for ever on 2026-11-20 when it had the script's stdin (now /dev/null)
     ("avf.txt", "timeout 20 /apex/com.android.virt/bin/vm info; timeout 20 /apex/com.android.virt/bin/crosvm version; \
 timeout 20 /apex/com.android.virt/bin/crosvm run --help"),
+    // Project Treble discovery (docs/treble.md): VINTF manifests, GPU/DRM/DMA-buf/backlight nodes by exact named paths
+    // only (never globbed or walked over /sys).
+    ("treble.txt", "for f in /vendor/etc/vintf/manifest.xml /odm/etc/vintf/manifest.xml; do \
+if [ -r \"$f\" ]; then echo \"--- $f ---\"; cat \"$f\"; fi; done; \
+for f in /dev/kgsl-3d0 /dev/dri/renderD128 /dev/dri/renderD129 /dev/dri/card0 /dev/dri/card1 /dev/dri/card2 /dev/dri/card3 \
+/dev/mali0 /dev/pvrsrvkm /dev/udmabuf /dev/dma_heap/system \
+/sys/class/backlight/panel0-backlight/max_brightness /sys/class/backlight/panel/max_brightness \
+/sys/class/backlight/backlight/max_brightness /sys/class/backlight/mtk_disp_backlight/max_brightness \
+/sys/class/leds/lcd-backlight/max_brightness; do \
+if [ -e \"$f\" ]; then echo \"present: $f\"; fi; done"),
 ];
 
 /// The binary files, copied as they are: (file in DIR, the phone's file). `config.gz` is also unpacked to

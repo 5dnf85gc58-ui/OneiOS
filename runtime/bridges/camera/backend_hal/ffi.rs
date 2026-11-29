@@ -638,15 +638,31 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             // binder_threads() above: the HAL's calls into the callback arrive on those threads.
-            let name = CString::new(format!("{PROVIDER}/internal/0")).unwrap();
-            let provider = check(name.as_ptr());
-            if provider.is_null() {
-                cam_log!("hal: no service {PROVIDER}/internal/0");
-                return Err(libc::ENOENT);
+            // Discover AIDL ICameraProvider instances (ONEIOS_CAMERA_PROVIDER override, VINTF manifests, then
+            // standard Treble fallbacks starting with internal/0 so Samsung/Qualcomm takes the exact same first hit).
+            let env_override = std::env::var("ONEIOS_CAMERA_PROVIDER").ok();
+            let candidates = super::discover_provider_instances("", env_override.as_deref());
+            let mut chosen: Option<(*mut AIBinder, String)> = None;
+            for svc in &candidates {
+                let Ok(name) = CString::new(svc.as_str()) else { continue };
+                let candidate = check(name.as_ptr());
+                if candidate.is_null() {
+                    continue;
+                }
+                if !AIBinder_associateClass(candidate, provider_class) {
+                    cam_log!("hal: {svc} is not an {PROVIDER}");
+                    AIBinder_decStrong(candidate);
+                    continue;
+                }
+                chosen = Some((candidate, svc.clone()));
+                break;
             }
-            if !AIBinder_associateClass(provider, provider_class) {
-                cam_log!("hal: the provider is not an {PROVIDER}");
-                return Err(libc::EPROTO);
+            let Some((provider, chosen_name)) = chosen else {
+                cam_log!("hal: no service {PROVIDER}/internal/0 (tried: {})", candidates.join(", "));
+                return Err(libc::ENOENT);
+            };
+            if chosen_name != format!("{PROVIDER}/internal/0") {
+                cam_log!("hal: using camera provider {chosen_name}");
             }
             let callback = AIBinder_new(callback_class, null_mut());
             if callback.is_null() {
