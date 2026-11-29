@@ -1546,9 +1546,7 @@ fn flush_note_reuses_timestamps_and_logs_display_damage() {
         note.note_damage(base + 9_999_400_000, base + 10_000_000_000, 0, false, false);
     });
     assert!(
-        lines
-            .iter()
-            .any(|(_, l)| l == "display: 10 s: flushes 3, copy mean 400 us max 600 us (3 MiB)"),
+        lines.iter().any(|(_, l)| l == "display: 10 s: flushes 3, copy mean 400 us max 600 us (3 MiB)"),
         "expected display flush line: {lines:?}"
     );
     assert!(

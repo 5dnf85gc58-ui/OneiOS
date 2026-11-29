@@ -192,7 +192,7 @@ fn test_input_coalescing() {
         event(&dev, EV_SYN, SYN_REPORT, 0);
         assert_eq!(d.used_idx(0), 2);
         assert_eq!(backlog(&dev), 2); // tail of partially drained report: TS(100), SYN
-        // Queue a 2-event report with identical tail length and code (extreme boundary case): partial=true blocks merge.
+                                      // Queue a 2-event report with identical tail length and code (extreme boundary case): partial=true blocks merge.
         event(&dev, EV_ABS, ABS_MT_POSITION_X, 22);
         event(&dev, EV_SYN, SYN_REPORT, 0);
         assert_eq!(merged(&dev), 0);

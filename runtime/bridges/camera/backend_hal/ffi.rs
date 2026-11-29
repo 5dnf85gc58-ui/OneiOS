@@ -410,13 +410,7 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
         // SAFETY: our buffer, locked for reading and unlocked below.
         if unsafe {
-            AHardwareBuffer_lockPlanes(
-                buffer,
-                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                -1,
-                std::ptr::null(),
-                &mut planes,
-            )
+            AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut planes)
         } == 0
         {
             let p = planes.planes;

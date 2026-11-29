@@ -552,9 +552,7 @@ fn wonder_session() {
     let mut f = fake_phone();
     f.new_rc = Some(-libc::EOPNOTSUPP);
     let (rc, _) = session(&mut f, &p, &mut r);
-    assert!(
-        rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wonder0) link" && r.link_after
-    );
+    assert!(rc == Err(-libc::EOPNOTSUPP) && f.calls() == "link radios country(0) new(1,wonder0) link" && r.link_after);
     let mut f = fake_phone();
     f.vendor_fail = Some((1, -libc::EINVAL)); // SET_FREQUENCY refused: removed, never up
     let (rc, logs) = session(&mut f, &p, &mut r);

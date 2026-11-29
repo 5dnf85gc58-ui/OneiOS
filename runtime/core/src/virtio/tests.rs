@@ -537,7 +537,10 @@ fn raise_calls_set_spi_only_on_isr_zero_to_nonzero() {
 
     // 0 -> ISR_QUEUE raises the level line once.
     assert_eq!(d.send(0, &buf, true), Some(4));
-    assert_eq!((testing::spi_raised(72), testing::spi_level(72), dev.mmio_read(0x60, 4)), (raised + 1, true, ISR_QUEUE as u64));
+    assert_eq!(
+        (testing::spi_raised(72), testing::spi_level(72), dev.mmio_read(0x60, 4)),
+        (raised + 1, true, ISR_QUEUE as u64)
+    );
 
     // Additional used buffers and config changes while isr != 0 do not re-assert the level line.
     assert_eq!(d.send(0, &buf, true), Some(4));

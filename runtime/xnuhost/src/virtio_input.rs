@@ -66,7 +66,7 @@ struct State {
     backlog: Box<[Event; BACKLOG]>, // events the guest had no buffer for
     head: usize,
     count: usize,
-    partial: bool,           // the oldest queued report has already started reaching the guest (or lost its prefix)
+    partial: bool, // the oldest queued report has already started reaching the guest (or lost its prefix)
     first_motion_end: usize, // queued events through the first motion report after touch-down (0: none)
     contact_began: bool,
     report_has_position: bool,

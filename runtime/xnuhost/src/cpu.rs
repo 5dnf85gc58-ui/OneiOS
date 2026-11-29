@@ -784,10 +784,8 @@ mod machine {
                     }
                     // due but not enabled or masked at the GIC: nothing to deliver; sleep the step
                 } else if (deadline - now) / hz == 0 {
-                    step = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000,
-                    };
+                    step =
+                        libc::timespec { tv_sec: 0, tv_nsec: ticks_to_ns(deadline - now, hz) as libc::c_long + 1000 };
                 }
             }
             futex(&v.cpu.irq_pending, libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, 0, Some(&step));

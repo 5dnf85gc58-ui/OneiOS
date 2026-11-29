@@ -68,13 +68,7 @@ pub struct AwdlSession<O: WonderOps> {
 
 impl<O: WonderOps> AwdlSession<O> {
     pub fn new(ops: O, station: impl Into<String>, guest_mac: [u8; 6]) -> Self {
-        Self {
-            ops,
-            station: station.into(),
-            name: WONDER_IFNAME.to_owned(),
-            guest_mac,
-            active: None,
-        }
+        Self { ops, station: station.into(), name: WONDER_IFNAME.to_owned(), guest_mac, active: None }
     }
 
     pub fn ops(&self) -> &O {
@@ -141,35 +135,18 @@ impl<O: WonderOps> AwdlSession<O> {
                 let _ = self.set_channel(freq);
             }
             let a = self.active.as_ref().expect("active");
-            return OwAwdlState {
-                running: 1,
-                error: 0,
-                freq_mhz: a.freq_mhz,
-                mac: a.vdev_mac,
-                tsf_us: 0,
-            };
+            return OwAwdlState { running: 1, error: 0, freq_mhz: a.freq_mhz, mac: a.vdev_mac, tsf_us: 0 };
         }
 
         let freq = if freq_ok(u32::from(req.freq_mhz)) { req.freq_mhz } else { 5745 };
         match self.open_wonder(freq) {
             Ok(active) => {
-                let state = OwAwdlState {
-                    running: 1,
-                    error: 0,
-                    freq_mhz: active.freq_mhz,
-                    mac: active.vdev_mac,
-                    tsf_us: 0,
-                };
+                let state =
+                    OwAwdlState { running: 1, error: 0, freq_mhz: active.freq_mhz, mac: active.vdev_mac, tsf_us: 0 };
                 self.active = Some(active);
                 state
             }
-            Err(err) => OwAwdlState {
-                running: 0,
-                error: err,
-                freq_mhz: 0,
-                mac: [0; 6],
-                tsf_us: 0,
-            },
+            Err(err) => OwAwdlState { running: 0, error: err, freq_mhz: 0, mac: [0; 6], tsf_us: 0 },
         }
     }
 
@@ -188,11 +165,8 @@ impl<O: WonderOps> AwdlSession<O> {
         }
 
         // Remove any stale wonder0 (or legacy wondermon0) left by an earlier crashed session.
-        if let Some(old) = radios
-            .ifaces
-            .iter()
-            .find(|f| (f.name == self.name || f.name == "wondermon0") && f.wiphy == wiphy)
-            .cloned()
+        if let Some(old) =
+            radios.ifaces.iter().find(|f| (f.name == self.name || f.name == "wondermon0") && f.wiphy == wiphy).cloned()
         {
             br_info!("awdl: removing stale {} (index {})", old.name, old.ifindex);
             let _ = self.ops.set_up(&old.name, false);

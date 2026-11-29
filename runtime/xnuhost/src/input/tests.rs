@@ -239,7 +239,12 @@ fn power_key_autorepeat_dropped() {
     let keys: Vec<_> = got.iter().copied().filter(|e| e.0 == EV_KEY).collect();
     assert_eq!(keys, vec![(EV_KEY, KEY_POWER, 1), (EV_KEY, KEY_POWER, 0)]);
     // Volume key autorepeat continues to pass unchanged.
-    k.feed(&[ev(now + 40_000_000, EV_KEY, KEY_VOLUMEUP, 2), ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0)], now, counter, hz);
+    k.feed(
+        &[ev(now + 40_000_000, EV_KEY, KEY_VOLUMEUP, 2), ev(now + 40_000_000, EV_SYN, SYN_REPORT, 0)],
+        now,
+        counter,
+        hz,
+    );
     let got = g.take();
     assert!(got.contains(&(EV_KEY, KEY_VOLUMEUP, 2)), "volume autorepeat stays forwarded: {got:?}");
     set_power_key(None);

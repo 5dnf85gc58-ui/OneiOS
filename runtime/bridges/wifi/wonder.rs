@@ -167,14 +167,7 @@ pub fn radiotap_rx(f: &[u8]) -> Option<RadiotapRx<'_>> {
     } else if out.frame_type == 2 && h[1] & 3 == 0 && h[16..22] == AWDL_BSSID {
         out.kind = AwdlKind::Data;
     }
-    Some(RadiotapRx {
-        tsf_us,
-        freq_mhz,
-        rssi_dbm: out.signal_dbm,
-        bad_fcs: out.bad_fcs,
-        frame: out,
-        mpdu: &h[..len],
-    })
+    Some(RadiotapRx { tsf_us, freq_mhz, rssi_dbm: out.signal_dbm, bad_fcs: out.bad_fcs, frame: out, mpdu: &h[..len] })
 }
 
 /// None: not a radiotap frame with a whole 802.11 header (counted as unparsed).
@@ -538,18 +531,11 @@ pub fn run(ops: &mut dyn WonderOps, p: &WonderParams<'_>, r: &mut WonderResult) 
         br_error!("wonder: refused: wiphy {wiphy} lacks SET_FREQUENCY, SET_REGULATORY or GET_IF_MAC_ADDR: not a Wonder this tool knows");
         return Err(-libc::EOPNOTSUPP);
     }
-    if let Some(old) = radios
-        .ifaces
-        .iter()
-        .find(|f| (f.name == name || f.name == "wondermon0") && f.wiphy == wiphy)
-        .cloned()
+    if let Some(old) =
+        radios.ifaces.iter().find(|f| (f.name == name || f.name == "wondermon0") && f.wiphy == wiphy).cloned()
     {
         // a session of ours that did not end (a kill): ours to remove
-        br_info!(
-            "wonder: {} (index {}) is left from a session that did not end: removed first",
-            old.name,
-            old.ifindex
-        );
+        br_info!("wonder: {} (index {}) is left from a session that did not end: removed first", old.name, old.ifindex);
         let mut left = Ok(());
         remove_iface(ops, &old.name, old.ifindex, true, &mut left);
         left?;
