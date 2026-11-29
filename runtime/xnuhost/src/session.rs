@@ -772,6 +772,39 @@ pub fn main() -> i32 {
     }
     let Ok(fb) = display::init(&config) else { return EXIT_SETUP };
     s.fb = fb;
+    // Android may still be reclaiming stopped services when finish_with ran (e.g. Galaxy S25+ issue #100: MemAvailable
+    // rose +2964 MiB in the 900 ms before display::init finished). Refresh ram=auto once here before mem::map so the
+    // guest gets the freed RAM; only grows, never shrinks, and never touches an explicit ram=SIZE.
+    let before_refresh = (
+        config.ram_bytes,
+        config.ram_auto_total,
+        config.ram_auto_available,
+        config.ram_auto_bound,
+        config.ram_fit,
+        config.ram_fit_available,
+        config.ram_lock_fit,
+    );
+    if let Some((old_avail, new_avail, old_ram, new_ram)) = config.refresh_ram_auto() {
+        if mem::grow(new_ram).is_ok() {
+            logi!(
+                "memory: ram=auto refreshed after display connect: host MemAvailable {} -> {} MiB; guest RAM {} -> {} MiB",
+                old_avail >> 20,
+                new_avail >> 20,
+                old_ram >> 20,
+                new_ram >> 20
+            );
+        } else {
+            (
+                config.ram_bytes,
+                config.ram_auto_total,
+                config.ram_auto_available,
+                config.ram_auto_bound,
+                config.ram_fit,
+                config.ram_fit_available,
+                config.ram_lock_fit,
+            ) = before_refresh;
+        }
+    }
     // The display driver's scale, refresh rate and fixed-rate flag go on the kernel's command line (a value given
     // there stays).
     if config::display_boot_args(

@@ -168,8 +168,10 @@ static TABLE: [HostDevice; 8] = [
     // built-in fallback's mode too, said here so that this phone keeps it.
     // boot-args-add [I]: the side keys and power key as built-in Consumer Control buttons with their haptic, as on the
     // base S25 (NoNameBuilder/OneiOS 23b9b85f; the fork's 0.1.34 config adds oneios-hid-buttons-builtin=1 for this
-    // phone). The SoC rule as the S25 Ultra's [I] (same SM8750, the fork's sessions keep it): the thresholds come from
-    // this phone's own trips, never under 95/105 C.
+    // phone). encoder=auto [I] (2026-11-29, issue #100): enables virtio-media hardware H.264/HEVC/VP9/AV1 via Android
+    // MediaCodec (without it, v0.1.53 logged `ONEIOS CODEC: 0 virtio-media device(s), 0 up` and decoded video in
+    // software on CPU). The SoC rule as the S25 Ultra's [I] (same SM8750, the fork's sessions keep it): the thresholds
+    // come from this phone's own trips, never under 95/105 C.
     // Not taken from the fork: its RAM share (ram-percent 56 and a headroom step), its memory reaper and vm_compressor
     // settings (iOS's RAM is never swapped, docs/booter.md), its skin/battery thermal thresholds (one phone's tuning,
     // unmeasured here), and its 1080x2340 fallback. Backlight top, corner radius, Bluetooth HAL and node names [U].
@@ -180,7 +182,11 @@ static TABLE: [HostDevice; 8] = [
         devices: &["pa2q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: &["panel-fallback=1440x3120@120", "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"],
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },

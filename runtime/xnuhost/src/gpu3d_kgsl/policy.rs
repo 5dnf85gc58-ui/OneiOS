@@ -331,6 +331,9 @@ pub struct Policy {
     pub down_at_bottom: bool,
     pub easy: u32,
     pub down_need: u32,
+    /// consecutive fast frames at TOP (would fit at DOWN_GUESS_X16), reset on a heavy TOP frame or a governor miss:
+    /// lets a one-time boot spike in gov_x16 decay after a sustained fast stretch even when misses > 0
+    pub fast_at_top: u32,
     // counters (since the start)
     pub frames: u64,
     pub frames_top: u64,
@@ -353,6 +356,13 @@ pub const FENCE_SLOW_US: u64 = 100_000;
 /// The governor's clock in a burst before one is measured: half the top's (x16). The first frames at the governor teach
 /// the real ratio ([`Policy::gov_x16`]); a frame that (nearly) misses there sends the level back up at once.
 pub const DOWN_GUESS_X16: u32 = 32;
+
+/// Consecutive fast frames at TOP required after a governor miss (`misses > 0`) before `gov_x16` begins decaying back
+/// toward [`DOWN_GUESS_X16`]: strictly above short heavy bursts so genuinely heavy workloads stay stably at TOP, while
+/// a single boot-time miss can no longer pin the GPU at TOP (and vCPU `uclamp.min 1024`) for the entire session.
+const POST_MISS_DECAY_DELAY: u32 = 256;
+/// After [`POST_MISS_DECAY_DELAY`] fast frames at TOP following a miss, decay `gov_x16` by 1 every N fast frames.
+const POST_MISS_DECAY_STEP: u32 = 8;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -512,19 +522,34 @@ impl Policy {
             // Whether it would fit at the governor's clock (a burst's: not its bottom, which a cold frame meets).
             let cost = if self.down_at_bottom { self.at_bottom(gpu_us) } else { self.at_governor(gpu_us) };
             self.easy = if cost <= fit { self.easy + 1 } else { 0 };
-            if !self.down_at_bottom
-                && self.misses == 0
-                && self.gov_x16 > DOWN_GUESS_X16
-                && (gpu_us as u64 * DOWN_GUESS_X16 as u64 / 16) as u32 <= fit
-            {
-                // A spike at the governor's clock (e.g. during boot) must not lock the GPU at TOP forever:
-                // decay gov_x16 back toward DOWN_GUESS_X16 across fast frames at TOP so the governor is retried.
-                self.gov_x16 = (self.gov_x16 - 1).max(DOWN_GUESS_X16);
+            let fast_for_guess = (gpu_us as u64 * DOWN_GUESS_X16 as u64 / 16) as u32 <= fit;
+            if fast_for_guess {
+                self.fast_at_top = self.fast_at_top.saturating_add(1);
+            } else {
+                self.fast_at_top = 0;
+            }
+            if !self.down_at_bottom && self.gov_x16 > DOWN_GUESS_X16 && fast_for_guess {
+                let decay = if self.misses == 0 {
+                    true
+                } else {
+                    self.fast_at_top >= POST_MISS_DECAY_DELAY
+                        && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0
+                };
+                if decay {
+                    // A spike at the governor's clock (e.g. during boot) must not lock the GPU at TOP forever:
+                    // decay gov_x16 back toward DOWN_GUESS_X16 across fast frames at TOP so the governor is retried.
+                    self.gov_x16 = (self.gov_x16 - 1).max(DOWN_GUESS_X16);
+                }
             }
             if self.level == Level::Top && self.easy >= self.down_need {
                 self.level = Level::Governor;
                 self.downs += 1;
                 self.easy = 0;
+                // Clear a stale gov_us (> fit from an earlier miss) so the next burst frame actually runs at
+                // Level::Governor and re-measures the governor instead of bouncing straight back to TOP in frame_start.
+                if self.gov_us > fit {
+                    self.gov_us = 0;
+                }
             }
             return;
         }
@@ -544,6 +569,7 @@ impl Policy {
                 self.ups += 1;
             }
             self.easy = 0;
+            self.fast_at_top = 0;
             self.down_need = if self.down_need < 64 { self.down_need * 4 } else { 64 };
         }
     }

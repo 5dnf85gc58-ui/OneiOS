@@ -386,7 +386,12 @@ multiple of 2 MiB away from the link base, which is the slide the kernel finds w
   - Since 2026-11-23 (the terms below, "The terms of 2026-11-23"): `fit = (MemAvailable - ram-session-reserve -
     ram-gpu-reserve - tasks) / (1 + (ram-hold-percent + ram-pagetable-percent) / 100)`, where `tasks` is
     `ram-tasks-awake * ram-task-cost + (ram-tasks - ram-tasks-awake) * ram-task-idle-cost` with the trim (the default
-    since 2026-11-23, "The trim" below) and `ram-tasks * ram-task-cost` without it. The rest of this point and the next
+    since 2026-11-23, "The trim" below) and `ram-tasks * ram-task-cost` without it. Since 2026-11-29 (issue #100,
+    `Config::refresh_ram_auto` + `mem::grow`), when `ram=auto` was used xnuhost re-reads `ram-meminfo` once more right
+    after `display::init` connects and before `mem::map` — if Android finished reclaiming stopped services during that
+    window and `MemAvailable` rose by at least one 256 MiB step, the shrink-sealed RAM memfd is grown via `ftruncate`
+    and `memory: ram=auto refreshed after display connect:` is logged (grows only, never shrinks, never overrides an
+    explicit `ram=SIZE`). The rest of this point and the next
     ones are the history of the terms. As of 2026-11-14:
     `fit = (MemAvailable - ram-session-reserve - ram-gpu-reserve) / (1 + ram-pagetable-percent / 100)` (`config::ram_fit`,
     `config.rs`), MemAvailable read at xnuhost's start, which is after the fork stopped One UI's zygote and

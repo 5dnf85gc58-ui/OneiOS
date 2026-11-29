@@ -1953,6 +1953,34 @@ impl Config {
         Ok(())
     }
 
+    /// Re-reads `ram_meminfo` after the display helper connects (while Android finishes stopping) and grows `ram_bytes`
+    /// when `ram=auto` was used and host `MemAvailable` rose enough to fit more guest RAM (256 MiB steps).
+    ///
+    /// Never shrinks, never overrides an explicit `ram=SIZE`, and is a no-op when `MemAvailable` did not rise.
+    /// Returns `Some((old_available, new_available, old_ram, new_ram))` when the guest's RAM grew.
+    pub fn refresh_ram_auto(&mut self) -> Option<(u64, u64, u64, u64)> {
+        if self.ram_auto_total == 0 {
+            return None;
+        }
+        let (total, available) = meminfo(&self.ram_meminfo)?;
+        let new_fit = ram_fit(available, &self.fit_terms());
+        let fit = if self.ram_fit_on { Some(new_fit) } else { None };
+        let (new_ram, new_bound) = ram_fit_auto(total, self.ram_percent, self.ram_host_floor, fit);
+        if new_ram <= self.ram_bytes || new_ram & 0x1fffff != 0 || !(STEP_256M..=RAM_MAX).contains(&new_ram) {
+            return None;
+        }
+        let old_available = self.ram_auto_available;
+        let old_ram = self.ram_bytes;
+        self.ram_bytes = new_ram;
+        self.ram_auto_total = total;
+        self.ram_auto_available = available;
+        self.ram_auto_bound = new_bound;
+        self.ram_fit = new_fit;
+        self.ram_fit_available = available;
+        self.ram_lock_fit = if self.ram_lock_expected { new_fit & !(STEP_256M - 1) } else { 0 };
+        Some((old_available, available, old_ram, new_ram))
+    }
+
     /// The host phone's layer (onebridges::hw; docs/hardware.md, "The host device"): the returned config holds the table
     /// entry's xnuhost settings over the defaults, and self.host and self.host_line say what was found and what of it
     /// is taken. Only the keys of [`device_key`] are merged as device defaults; a table entry with another key is

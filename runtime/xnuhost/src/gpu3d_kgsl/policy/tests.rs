@@ -826,3 +826,53 @@ fn display_off_syncs_told_and_cancels_pwr_min_on_wake() {
     t += 200 * MS;
     assert_eq!(frame(&mut p, Class::Render, t, 0, 500), Action::None);
 }
+
+/// Galaxy S25+ issue #100 regression: Adreno 830 has KGSL clocks 160-1200 MHz (`ratio_x16 = 120`, x7.50). One boot-time
+/// governor miss (`37324 us`) set `gov_x16 = 120`, `gov_us = 37324`, and `misses = 1`; previously `misses == 0` blocked
+/// `gov_x16` decay forever (and stale `gov_us > fit` bounced any step-down right back to TOP), pinning both Adreno 830
+/// at 1200 MHz and all 8 Oryon cores at `uclamp.min 1024` for the whole session. After sustained fast 1.8 ms frames,
+/// `gov_x16` must decay and the policy must step down to `Level::Governor` and emit `Action::Governor`.
+#[test]
+fn s25_plus_boot_miss_recovers_to_governor() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 16 * 1200 / 160; // 120 (x7.50)
+    let mut t = 50_000 * MS;
+    // Initial 8 fast boot frames at TOP -> step down to Governor.
+    for _ in 0..8 {
+        t += 8333 * US;
+        frame(&mut p, Class::Render, t, 0, 1800);
+    }
+    assert_eq!(p.level, Level::Governor);
+    // One boot-time miss at the governor's clock (37.3 ms, matching S25+ issue #100 log).
+    t += 8333 * US;
+    let (a, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(a, Action::Governor);
+    p.frame_done(&f, 37_324);
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.misses, 1);
+    assert_eq!(p.gov_x16, 120);
+    assert_eq!(p.gov_us, 37_324);
+    // First 200 fast frames stay stably at TOP without premature decay.
+    for _ in 0..200 {
+        t += 8333 * US;
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::Top);
+        p.frame_done(&f, 1800);
+    }
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.gov_x16, 120);
+    // Sustained fast frames (1.8 ms at TOP, 3.6 ms at Governor) decay gov_x16, step down, and stay at Governor.
+    let mut stepped_down_action = false;
+    for _ in 0..800 {
+        t += 8333 * US;
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        if a == Action::Governor {
+            stepped_down_action = true;
+        }
+        p.frame_done(&f, if f.level == Level::Top { 1800 } else { 3600 });
+    }
+    assert!(stepped_down_action, "frame_start must emit Action::Governor to release PWR_MAX and uclamp.min 1024");
+    assert_eq!(p.level, Level::Governor);
+    assert!(p.gov_x16 < 120, "gov_x16 must decay and re-learn from governor frames (got {})", p.gov_x16);
+    assert_eq!(p.misses, 1, "no further misses after recovering to fast governor frames");
+}
