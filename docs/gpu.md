@@ -612,6 +612,26 @@ own descriptor's signal, a close-on-exec descriptor is reused (still open, `FD_C
 original closed); and `gpu3d_kgsl`'s 22 scenarios (`a830`'s `NCTX_NO_WAITTS` submit among them) pass as before.
 Not booted: on the phone the proof is an `NCTX_NO_WAITTS=1` session on an SM8750 with no `virgl_fence_set_fd` line.
 
+### 2.4d `drm2kgsl/patches/0014-release-vcpu-boost-when-idle.patch` & `fence_retired` step-down (2026-11-29)
+
+Two host-side idle-boost leaks kept `GPU_VCPU_BOOST` (`vCPU uclamp.min = 1024`) and KGSL's `PWR_MAX` hold armed after
+an animation, swipe, or boot burst ended:
+
+1. **`fence_retired` did not push `Level::Top -> Level::Governor` to drm2kgsl:** `Policy::frame_done()` stepped
+   `self.level` down to `Level::Governor` without syncing `self.told` or calling `d2k::set_level(false)`, leaving the
+   150 ms KGSL `PWR_MAX` keepalive active until a future submission arrived. `Policy::take_step_down()` now consumes
+   that transition in `gpu3d_kgsl.rs::fence_retired` and calls `d2k::set_level(false)` outside `ST`.
+2. **`kgsl_vcpu_animating()` leaked `vCPU uclamp.min 1024` across idle:** `kgsl_vcpu_animating(-1)` only ran when a
+   *subsequent* submission on the same constrained context saw `want == false` (or `oneios_lowest == true`), so any
+   burst ending at `Level::Top` — or stepping down on its last frame with no following frame while the screen was still
+   — left `GPU_VCPU_BOOST = 1024` pinned for the entire idle period. Patch `0014` adds `g_vcpu_idle` (lock order
+   `g_hold.lock -> g_vcpu_lock`) so `drm2kgsl_renderer_set_level(0)` drops `vCPU uclamp.min` to `0` immediately,
+   `oneios_hold_thread` drops it automatically when the hold expires idle (even if KGSL keepalive setup is off or
+   `DRM2KGSL_PWR_HOLD_MS=0`), and `oneios_hold_extend()` resumes it on the next top-level burst.
+
+Host-tested only (`gpu3d_kgsl::policy::tests::take_step_down_consumes_top_to_governor_transition`,
+`gpu3d_kgsl::tests::idle_releases_vcpu_boost`, all 25 `gpu3d_kgsl` tests green); not yet booted on a phone.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
@@ -1713,11 +1733,12 @@ their subject; those below are the ones about memory held at rest):
 - The GPU block size: 64 MiB (`BLOCK_BYTES`) on the legacy `624bab3` runtime. 16 MiB (`METAL2VULKAN_BLOCK_MIB`, Droid-VM 0019, from
   `/private/var/ngpu/debug/block-mib`) hung the render server's GPU context in 3 of 5 app open and close cycles (0 of 5
   at 64; NativeMetal `NativeAdrenoMetalPlugin.mm` `boundPooledBlocks`). On `metal2vulkan-rt` (`rt 0019` + `RtSwitches.inc`,
-  2026-11-29), the default unit is 16 MiB with warm reserves in `backboardd` for zero-alloc frame latency, while every
-  non-`backboardd` client defaults to `METAL2VULKAN_BLOCK_MIB=4` and `METAL2VULKAN_FREE_RESERVE_MS=2000` (lazy/evictable
-  reserves, empty texture blocks, and staging region, avoiding `iconservicesagent`'s `InactiveHard 15 MB` jetsam kill
-  and 2 GiB client blob explosion). The `GM` row now says how much of the pooled bytes hold placements, empty reserves,
-  and Turnip's `tuc` BO cache.
+  2026-11-29), the default unit is 16 MiB with warm reserves in `backboardd` for zero-alloc frame latency, `SpringBoard`
+  uses `METAL2VULKAN_BLOCK_MIB=8` and `METAL2VULKAN_FREE_RESERVE_MS=15000` (warm across interactive pauses, freed once
+  idle 15 s), and other non-`backboardd` clients default to `METAL2VULKAN_BLOCK_MIB=4` and
+  `METAL2VULKAN_FREE_RESERVE_MS=5000` (lazy/evictable reserves, empty texture blocks, and staging region, avoiding both
+  `iconservicesagent`'s `InactiveHard 15 MB` jetsam kill and 2-second interactive reserve thrash). The `GM` row now says
+  how much of the pooled bytes hold placements, empty reserves, and Turnip's `tuc` BO cache.
 - Turnip's own knobs: the plug-in sets `TU_DEBUG=nocb` in every Metal process (concurrent binning off: BV ran ahead
   of BR and the two stopped waiting on each other inside a pass, int-261p, int-262, int-265), and `sysmem,nocb` with
   `sheng-fb-bgra=1`. In `metal2vulkan-rt`'s `RtSwitches.inc`, the default on 8-bit BGRA displays is `TU_DEBUG=nocb`
@@ -1767,10 +1788,13 @@ build stays as fallback (docs/switches.md, "The Metal add-on"). `RtSwitches.inc`
 `CAEnableIOSurfaceCompression=false` (plus `CAEnableFramebufferCompression=false` in `backboardd`) early in its
 constructor before QuartzCore's `dispatch_once` `CADeviceUseCompression` check, sweeps all `CA_DISABLE_*COMPRESS*`/
 `*LOSSY*` QuartzCore debug options (`LOSSY_TEXTURES`, `COMPRESSED_CG_IMAGES`, `FRAMEBUFFER_COMPRESSION`) via both
-`setenv` and `CAGetDebugOptionEnvVariableName`/`CASetDebugOption`, sets `METAL2VULKAN_BLOCK_MIB=4` and
-`METAL2VULKAN_FREE_RESERVE_MS=2000` for non-`backboardd` clients, and bounds `backboardd`'s freed-BO cache to
-`48 + 12 MiB` while `CommandPoolRow.inc` trims idle cached BOs every 20 s (15 s age) and reports `tuc` directly on
-`GM` rows (splitting into two rows above `streamText`'s 63-char cap). Staged frontend
+`setenv` and `CAGetDebugOptionEnvVariableName`/`CASetDebugOption`, sets `METAL2VULKAN_BLOCK_MIB=8` /
+`METAL2VULKAN_FREE_RESERVE_MS=15000` for `SpringBoard` and `METAL2VULKAN_BLOCK_MIB=4` /
+`METAL2VULKAN_FREE_RESERVE_MS=5000` for other non-`backboardd` clients, and bounds `backboardd`'s freed-BO cache to
+`48 + 12 MiB` while `CommandPoolRow.inc` trims idle cached BOs every 30 s (30 s age) and reports `tuc` directly on
+`GM` rows (splitting into two rows above `streamText`'s 63-char cap). `nmb_device_trim_memory` (`abi/device.rs`,
+`abi/memory.rs`) honors `idle_ms` via per-slab `empty_since` timestamps so `watchIdleMemory()`'s 2 s timer does not
+evict active between-frame slabs. Staged frontend
 edits (`oneios-tool ios metal-stage-edit`) route `NBRenderEncoder::textureBarrier` and render-targets-only
 `memoryBarrierWithScope:` to weak `nmb_encoder_texture_barrier`, keep `backboardd`'s `native-metal-encode` thread on
 `QOS_CLASS_USER_INTERACTIVE` by default instead of fixed-priority `SCHED_RR` 54 (fixing XNU's 1 s fixed-priority spin
@@ -1783,8 +1807,9 @@ waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureA
 isCompressed`, honor `tQuietProblems` in `NBLOG`, skip `MH_MAGIC_64` Apple-GPU binary archives and `tile_*` kernels in
 `PrimeShaders.h`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than
 the dylib's per-link `LC_UUID`. `DisplayLinks.inc` restricts unmarked pre-existing ProMotion display-link promotion to
-interactive animation ranges (`min >= 20`, `max >= 120`, `30 <= preferred < 120`) so idle `10..120/10` and `15..120/15`
-links stay at their asked rate instead of redrawing a still home screen at 98 fps. Host-tested 2026-11-29 (`rt` lib
+`SpringBoard`'s interactive animation ranges (`min >= 20`, `max >= 120`, `30 <= preferred < 120`) so idle `10..120/10`
+and `15..120/15` links and other processes' pre-existing 30/60 Hz links stay at their asked rate instead of redrawing a
+still home screen at 98 fps. Host-tested 2026-11-29 (`rt` lib
 tests 225/225, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan with 80 MiB default -> 12 MiB client footprint,
 `--cfg m2v_gpu` 50/50 pool/places/staging + 85/85 barrier/swizzle/over tests on Intel Iris Xe, `oneios-ios` 24 unit +
 3 integration tests including pinned `NativeBridgeMetalFrontend.mm` verification); not yet booted on the phone.

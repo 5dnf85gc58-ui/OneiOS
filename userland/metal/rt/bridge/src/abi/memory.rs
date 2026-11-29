@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The largest buffer a slab slot holds.
 const SMALL_MAX: u64 = 32 << 10;
@@ -36,6 +37,17 @@ struct Slab {
     block: rt::Block,
     free: Vec<u32>,
     slots: u32,
+    empty_since: Option<Instant>,
+}
+
+/// Whether an empty slab may be returned to `rt` for a trim asking `idle_ms` ms of idle time.
+/// `idle_ms == 0` (memory pressure) frees every empty slab immediately; otherwise the slab must have
+/// stayed wholly empty for at least `idle_ms` so active between-frame slabs are not thrashed every 2 s.
+fn slab_is_idle_enough(empty_since: Option<Instant>, now: Instant, idle_ms: u32) -> bool {
+    if idle_ms == 0 {
+        return true;
+    }
+    empty_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(idle_ms as u64))
 }
 
 /// The slabs of every (memory class, size class).
@@ -52,12 +64,13 @@ impl SmallPools {
         let pool = &mut pools[class_index(class)][sc];
         if let Some((&id, slab)) = pool.iter_mut().find(|(_, s)| !s.free.is_empty()) {
             let slot = slab.free.pop().expect("a free slot");
+            slab.empty_since = None;
             return Ok((id, slot as u64 * size, size));
         }
         let block = device.take_block(class, SLAB).map_err(e("small buffer slab"))?;
         let slots = (SLAB / size) as u32;
         let id = block.id.get() as u64;
-        let mut slab = Slab { block, free: (1..slots).rev().collect(), slots };
+        let mut slab = Slab { block, free: (1..slots).rev().collect(), slots, empty_since: None };
         slab.free.shrink_to_fit();
         pool.insert(id, slab);
         Ok((id, 0, size))
@@ -77,7 +90,11 @@ impl SmallPools {
         let empty = match pool.get_mut(&id) {
             Some(slab) => {
                 slab.free.push((offset / size) as u32);
-                slab.free.len() as u32 == slab.slots
+                let is_empty = slab.free.len() as u32 == slab.slots;
+                if is_empty {
+                    slab.empty_since = Some(Instant::now());
+                }
+                is_empty
             }
             None => false,
         };
@@ -86,18 +103,27 @@ impl SmallPools {
         }
     }
 
-    /// Gives every empty slab back to rt (memory pressure, the plug-in's idle trim): how many went.
-    pub fn trim(&self) -> usize {
+    /// Gives empty slabs that have been idle for at least `idle_ms` ms back to rt (`0`: every empty slab
+    /// immediately, for memory pressure): how many went.
+    pub fn trim_idle(&self, idle_ms: u32) -> usize {
+        let now = Instant::now();
         let mut pools = self.pools.lock().unwrap_or_else(|p| p.into_inner());
         let mut n = 0;
         for class in pools.iter_mut() {
             for pool in class.iter_mut() {
                 let before = pool.len();
-                pool.retain(|_, s| s.free.len() as u32 != s.slots);
+                pool.retain(|_, s| {
+                    s.free.len() as u32 != s.slots || !slab_is_idle_enough(s.empty_since, now, idle_ms)
+                });
                 n += before - pool.len();
             }
         }
         n
+    }
+
+    /// Gives every empty slab back to rt immediately (memory pressure): how many went.
+    pub fn trim(&self) -> usize {
+        self.trim_idle(0)
     }
 }
 
@@ -422,4 +448,24 @@ pub extern "C" fn nmb_device_heap_buffer_size_and_align(device: *const NmbDevice
         unsafe { (*out, *out.add(1)) = (sa.size, sa.align) };
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slab_is_idle_enough;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn slab_idle_trim_honors_idle_ms() {
+        let now = Instant::now();
+        let just_emptied = now - Duration::from_millis(50);
+        let stale = now - Duration::from_millis(2500);
+        // Memory-pressure trim (idle_ms == 0) frees any empty slab immediately.
+        assert!(slab_is_idle_enough(None, now, 0));
+        assert!(slab_is_idle_enough(Some(just_emptied), now, 0));
+        // Periodic idle trim (watchIdleMemory, 2000 ms) keeps recently emptied slabs warm and frees stale ones.
+        assert!(!slab_is_idle_enough(None, now, 2000));
+        assert!(!slab_is_idle_enough(Some(just_emptied), now, 2000));
+        assert!(slab_is_idle_enough(Some(stale), now, 2000));
+    }
 }

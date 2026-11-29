@@ -574,6 +574,18 @@ impl Policy {
         }
     }
 
+    /// Whether `frame_done` stepped `level` down from `Top` to `Governor` without `told` being synced yet.
+    /// Consuming this lets `fence_retired` drop KGSL's top-level hold and vCPU uclamp boost immediately instead
+    /// of leaving them armed until the next frame submission.
+    pub fn take_step_down(&mut self) -> bool {
+        if self.level == Level::Governor && self.told == Level::Top {
+            self.told = Level::Governor;
+            true
+        } else {
+            false
+        }
+    }
+
     /// While the display is off (`gpu-off-level=1`): drop any held top level and record that KGSL is pinned to its
     /// lowest level (`PWR_MIN`), so the first wake frame cancels the constraint even if it arrives inside `idle_us`.
     pub fn display_off(&mut self, now_ns: u64, priority_on: bool) -> (Action, bool) {

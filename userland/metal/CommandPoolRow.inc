@@ -37,7 +37,7 @@
 // enc: render encoders ended; inst: their render pass instances begun; split: the splits of their passes (inst - enc is
 // about split, plus resolve-only instances); barrier: the splits at a memory barrier of the program's.
 //
-// The idle trim of Turnip's BO cache (userland/metal/turnip-idle-bo-cache.patch): every 60 s, the cached BOs no allocation
+// The idle trim of Turnip's BO cache (userland/metal/turnip-idle-bo-cache.patch): every 30 s, the cached BOs no allocation
 // took for 30 s go back to the host (tu_darwin_bo_cache_trim_idle). The cache went back only past its budgets (96 + 16
 // MiB in the render server, 16 + 8 elsewhere) or at a memory pressure rise, so a still render server kept it full (tuc
 // 78M at a still screen, mac-int). A busy process takes its BOs back within seconds, so the trim reaches only a still one.
@@ -93,11 +93,11 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
         void (*cacheStats)(uint64_t *) = nullptr;
         uint64_t (*cacheTrim)(uint64_t) = nullptr;
         uint64_t shown[6] = {}, memoryShown[16] = {}, passShown[4] = {}, trimmed = 0, tucShown = 0;
-        // Trim idle Turnip BOs every 20 s (15 s idle age) so post-boot bursts (backboardd, SpringBoard,
-        // iconservicesagent, MercuryPosterExtension) return freed udmabufs promptly; log CP/GM rows every 60 s
+        // Trim idle Turnip BOs every 30 s (30 s idle age, matching v0.1.44's idle window so reading pauses keep hot
+        // BOs cached while post-boot bursts still return freed udmabufs within 30-60 s); log CP/GM rows every 60 s
         // and RP rows every 5 minutes.
         for (unsigned tick = 1;; ++tick) {
-            sleep(20);
+            sleep(30);
             if (!cacheStats) {
                 char path[1024];
                 if (turnip::libraryPath(path, sizeof path))
@@ -106,9 +106,9 @@ extern "C" void oneios_gpu_pool_row_start(unsigned port) {
                         cacheTrim = (uint64_t (*)(uint64_t))dlsym(library, "tu_darwin_bo_cache_trim_idle");
                     }
             }
-            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(15000);
-            if (tick % 3 != 0) continue;
-            const unsigned minute = tick / 3;
+            if (cacheTrim && gOneiosBoCacheIdle) trimmed += cacheTrim(30000);
+            if (tick % 2 != 0) continue;
+            const unsigned minute = tick / 2;
             uint64_t now[6] = {};
             if (m2v_command_pool_census(now, 6) == 6) {
                 const uint64_t moved = now[1] > shown[1] ? now[1] - shown[1] : shown[1] - now[1];

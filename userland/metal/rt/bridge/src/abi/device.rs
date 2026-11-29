@@ -419,8 +419,8 @@ pub extern "C" fn nmb_device_scheduler_counts(device: *const NmbDevice, out: *mu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_device_trim_memory(device: *const NmbDevice, _idle_ms: u32) -> u32 {
-    guard(0, || Ok(get(device)?.pools.trim() as u32))
+pub extern "C" fn nmb_device_trim_memory(device: *const NmbDevice, idle_ms: u32) -> u32 {
+    guard(0, || Ok(get(device)?.pools.trim_idle(idle_ms) as u32))
 }
 
 /// The old runtime's hold-back (Droid-VM 0020) has no counterpart: rt keeps one 16 MiB reserve per class and frees the rest

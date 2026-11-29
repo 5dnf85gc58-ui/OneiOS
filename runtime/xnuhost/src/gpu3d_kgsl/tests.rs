@@ -49,6 +49,7 @@ fn scenario(name: &str, body: fn()) {
             | "teardown_destroys_drawctxts_before_unbind"
             | "submit_fence_error_rolls_back_pending"
             | "lowest_clears_vcpu_boost_and_queue_reuse"
+            | "idle_releases_vcpu_boost"
     );
     if !udmabuf && !policy {
         println!("drm2kgsl on a stand-in KGSL: {name}: skipped (no /dev/udmabuf here: the memory scenarios need it)");
@@ -1004,6 +1005,68 @@ fn lowest_clears_vcpu_boost_and_queue_reuse() {
             s.constraints
         );
         drop(s);
+        r.gpu.unref(2);
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(1);
+    });
+}
+
+/// Patch 0014: `vCPU uclamp.min` must drop to 0 (a) immediately on `set_level(false)` even with no subsequent
+/// submission on the constrained context, and (b) automatically once the clock hold expires while idle, and
+/// resume cleanly on the next `set_level(true)`.
+#[test]
+fn idle_releases_vcpu_boost() {
+    scenario("idle_releases_vcpu_boost", || {
+        // Short hold window for this isolated child process so the idle expiry path runs quickly.
+        std::env::set_var("DRM2KGSL_PWR_HOLD_MS", "60");
+        let submit_direct = |c: &Context, queue: u32, res: u32, fence: u32| -> Result<(), i32> {
+            c.seqno.set(c.seqno.get() + 1);
+            let mut req = Req::new(7);
+            req.u32(0).u32(queue).u32(1).u32(1).u32(fence);
+            req.u32(1).u32(res).u64(0);
+            req.u32(1).u32(0).u32(0).u32(4).u32(0).u32(0).u64(0);
+            let len = req.0.len() as u32;
+            req.0[4..8].copy_from_slice(&len.to_le_bytes());
+            req.0[8..12].copy_from_slice(&c.seqno.get().to_le_bytes());
+            let words: Vec<u32> = req.0.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            drm2kgsl_sys::submit(c.id, &words).map_err(|e| -e.0)?;
+            if c.shmem_u32(0) != c.seqno.get() {
+                return Err(-libc::EIO);
+            }
+            Ok(())
+        };
+        let r = renderer(kgsl::A750);
+        let render = r.context_named(1, 1, "xnu:backboardd").unwrap();
+        let q = r.queue_new(&render, 0x8000_0000);
+        assert_ne!(q, 0);
+        assert_eq!(r.guest_buffer(&render, 2, 1, render.slice + (16 << 20), 0x4000, &pages(1 << 20, 0x4000)), Ok(()));
+        // 1. Top-level submission activates vCPU boost.
+        drm2kgsl_sys::set_level(true);
+        assert!(submit_direct(&render, q, 2, 1).is_ok());
+        assert_ne!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "vCPU boost must turn on with PWR_MAX");
+        // 2. Dropping to Governor must release vCPU boost immediately, with no further submission.
+        drm2kgsl_sys::set_level(false);
+        assert_eq!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must drop to 0 immediately on set_level(false)"
+        );
+        // 3. Re-entering Top resumes vCPU boost, and going idle past the hold window releases it automatically.
+        drm2kgsl_sys::set_level(true);
+        assert_ne!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must resume when a new top-level burst begins"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(
+            crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed),
+            0,
+            "vCPU boost must drop to 0 automatically once the clock hold expires idle"
+        );
         r.gpu.unref(2);
         r.gpu.unref(1);
         r.gpu.ctx_destroy(1);

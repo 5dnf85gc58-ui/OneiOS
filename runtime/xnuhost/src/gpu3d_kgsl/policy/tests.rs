@@ -876,3 +876,28 @@ fn s25_plus_boot_miss_recovers_to_governor() {
     assert!(p.gov_x16 < 120, "gov_x16 must decay and re-learn from governor frames (got {})", p.gov_x16);
     assert_eq!(p.misses, 1, "no further misses after recovering to fast governor frames");
 }
+
+/// Stepping down from `Level::Top` to `Level::Governor` inside `frame_done` must be consumable via
+/// `take_step_down()` so `fence_retired` drops KGSL's hold and vCPU uclamp immediately instead of
+/// leaving them armed across idle until the next frame submission.
+#[test]
+fn take_step_down_consumes_top_to_governor_transition() {
+    let mut p = Policy::new(Mode::Deadline);
+    let mut t = 50_000 * MS;
+    for i in 0..8 {
+        t += 8333 * US;
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::Top);
+        p.frame_done(&f, 800);
+        if i < 7 {
+            assert!(!p.take_step_down(), "must not step down before down_need easy frames");
+        }
+    }
+    assert_eq!(p.level, Level::Governor);
+    assert!(p.take_step_down(), "first call must report the Top -> Governor step-down");
+    assert!(!p.take_step_down(), "second call must be a no-op once told is synced");
+    // The next frame at Governor must not emit a redundant Action::Governor.
+    t += 8333 * US;
+    let (a, _) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(a, Action::None);
+}

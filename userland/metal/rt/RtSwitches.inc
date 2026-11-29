@@ -108,14 +108,21 @@ __attribute__((constructor)) static void rtSwitches() {
     if (renderServer) {
         setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
         setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
+    } else if (name && !strcmp(name, "SpringBoard")) {
+        // SpringBoard stays resident and draws on every gesture, notification, and transition: 8 MiB units and a
+        // 15 s idle reserve keep interactive pauses from freeing and re-allocating Private/Shared/Staging udmabufs
+        // every 2 s, while still releasing idle blocks on a still screen.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "8", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "15000", 0);
     } else {
         // A client's pooled GPU memory (rt 0019, client memory footprint): 4 MiB blocks instead of 16, and a freed block
-        // given back after 2 s instead of kept warm. Every block is wired guest memory, and a resident app or extension
-        // drawing a few small layers held whole 16 MiB blocks; backboardd keeps 16 MiB and the warm reserve so its frames
-        // never wait on an allocation. overwrite=0, and /private/var/ngpu/debug/block-mib (the plug-in's
-        // boundPooledBlocks(), which runs later with overwrite=0 too) still wins when the file is there.
+        // given back after 5 s idle instead of kept warm. Small resident daemons/extensions (iconservicesagent) stay
+        // well below jetsam limits while interactive foreground apps avoid 2-second reserve churn during short reading
+        // pauses; backboardd keeps 16 MiB and the warm reserve so its frames never wait on an allocation. overwrite=0,
+        // and /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
+        // too) still wins when the file is there.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
-        setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
     }
     const char *tu = getenv("TU_DEBUG");
     const char *dc = getenv("METAL2VULKAN_DONT_CARE_STORES");

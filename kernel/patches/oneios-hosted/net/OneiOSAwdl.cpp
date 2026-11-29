@@ -203,9 +203,10 @@ void armTimer(uint64_t tsf)
         thread_call_cancel(gTimer);
         return;
     }
+    const uint64_t minHost = hostNs() + 1000000ULL;
     uint64_t deadline = 0;
     uint64_t leeway = 0;
-    nanoseconds_to_absolutetime(host, &deadline);
+    nanoseconds_to_absolutetime(host < minHost ? minHost : host, &deadline);
     nanoseconds_to_absolutetime(1000000ULL, &leeway);
     thread_call_enter_delayed_with_leeway(gTimer, nullptr, deadline, leeway, THREAD_CALL_DELAY_LEEWAY);
 }

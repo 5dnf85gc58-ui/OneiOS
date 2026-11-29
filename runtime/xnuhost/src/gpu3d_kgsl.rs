@@ -370,10 +370,11 @@ impl St {
 /// drm2kgsl's retire callback: the stats, the level's frame, then the device's answer.
 fn fence_retired(ctx: u32, ring: u32, fence: u64) {
     let now = now_us();
-    let retire = {
+    let (drop_top, retire) = {
         let mut g = st();
         let Some(s) = g.as_mut() else { return };
         let mut done: Option<Pending> = None;
+        let mut drop_top = false;
         let mut fg_done = 0;
         let mut t = std::mem::take(&mut s.t);
         if let Some(c) = s.find(ctx).filter(|_| (ring as usize) < STAT_RINGS) {
@@ -414,13 +415,17 @@ fn fence_retired(ctx: u32, ring: u32, fence: u64) {
                 let from = newest.at.max(from_last);
                 let gpu = now.saturating_sub(from);
                 s.pol.frame_done(&newest.frame, gpu.min(u32::MAX as u64) as u32);
+                drop_top = s.pol.take_step_down();
             }
         }
         s.t = t;
         s.fg_pending = s.fg_pending.saturating_sub(fg_done);
         s.report(now);
-        s.retire.clone()
+        (drop_top, s.retire.clone())
     };
+    if drop_top {
+        d2k::set_level(false);
+    }
     if let Some(f) = retire {
         f(ctx, ring, fence);
     }

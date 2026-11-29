@@ -21,9 +21,10 @@
 // display-based path, a guess from the class name): each that exists is hooked, marking is the same in all three.
 //
 // Switch: boot argument oneios-dl-full=0 (boot-args-add=oneios-dl-full=0 in the image set's xnuhost.conf) keeps every
-// rate asked (docs/switches.md). A link made before the plug-in loaded has no target class recorded; if it asks an
-// interactive animation range (min >= 20, max >= 120, 30 <= preferred < 120: 20..120, 30 / 60..120, 60), it is raised
-// to the panel's rate too. The idle ranges SpringBoard's pre-existing links ask on a still screen (10..120, 10 and
+// rate asked (docs/switches.md). In SpringBoard only, a link made before the plug-in loaded has no target class
+// recorded; if it asks an interactive animation range (min >= 20, max >= 120, 30 <= preferred < 120: 20..120, 30 /
+// 60..120, 60), it is raised to the panel's rate too. Other processes' pre-existing links keep their asked rate. The
+// idle ranges SpringBoard's pre-existing links ask on a still screen (10..120, 10 and
 // 15..120, 15: the clock's second hand, the ambient links) keep their rate: raising them (v0.1.49) redrew a still home
 // screen at 98 fps (982 flushes in 10 s, backboardd 240% CPU, 16.8 GB of copies in 10 s, the SoC at 95 C). 1 Hz clock
 // links (min < 10) and fixed low-rate links (_UIMotionEffectEngine 32..32, max < 120) stay untouched as before.
@@ -59,13 +60,17 @@ static std::atomic<unsigned> kept{0};
 static bool full(id link) { return link && objc_getAssociatedObject(link, &fullKey) != nil; }
 
 // Links created before NativeAdrenoMetal loaded (SpringBoard's InProcessAnimationManager creates its CADisplayLink
-// early, then updates its range on every animation: 20..120/30, 60..120/60) have no classKey. Raise only the
-// interactive animation ranges (minimum >= 20, 30 <= preferred < 120, maximum >= 120). The idle ranges of a still
-// screen (10..120/10, 15..120/15: SpringBoard's clock second hand and ambient links) keep theirs: at 120 Hz they redrew
-// a still home screen at 98 fps (v0.1.49). 1 Hz clocks (minimum < 10) and fixed low-rate links (maximum < 120) are
-// untouched; every kept one is named by sayKept (its first 4 a process).
+// early, then updates its range on every animation: 20..120/30, 60..120/60) have no classKey. Scope this fallback
+// strictly to SpringBoard so other processes (Safari, Photos, PosterBoard, video players) do not have unmarked
+// 30/60 Hz links promoted to 120 Hz fixed. Raise only SpringBoard's interactive animation ranges (minimum >= 20,
+// 30 <= preferred < 120, maximum >= 120). The idle ranges of a still screen (10..120/10, 15..120/15: SpringBoard's
+// clock second hand and ambient links) keep theirs: at 120 Hz they redrew a still home screen at 98 fps (v0.1.49).
+// 1 Hz clocks (minimum < 10) and fixed low-rate links (maximum < 120) are untouched; every kept one is named by
+// sayKept (its first 4 a process).
 static bool preExistingAnimation(id link, const Range &asked) {
     if (!link || objc_getAssociatedObject(link, &classKey) != nil) return false;
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "SpringBoard")) return false;
     return asked.maximum >= 120.0f && asked.minimum >= 20.0f && asked.preferred >= 30.0f && asked.preferred < 120.0f;
 }
 
