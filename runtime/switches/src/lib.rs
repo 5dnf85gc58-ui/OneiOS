@@ -210,6 +210,17 @@ pub const SWITCHES: &[Switch] = &[
         "A vCPU's host timer is armed again only when the guest's deadline comes earlier, which saves a system call \
          per timer change. Off: every new deadline and cancel is a timer_settime, as before.",
     ),
+    Switch {
+        line: false,
+        ..text(
+            conf("non-pac-emu", Kind::Choice(&["auto", "0", "1"]), "auto", Some("0")),
+            "CPU",
+            "Software PAC/LSE/RCpc emulation",
+            "auto: emulate ARMv8.3 PAC, ARMv8.1 LSE atomics and ARMv8.3 LDAPR on SIGILL only when the host lacks \
+             hardware PAC (inactive and zero overhead on S24 Ultra). 1: force emulation and allow arm64e kernels on \
+             non-PAC hosts. 0: off.",
+        )
+    },
     text(
         conf("ram-fit-terms", Kind::Choice(&["tasks", "old"]), "tasks", Some("old")),
         "Memory",
