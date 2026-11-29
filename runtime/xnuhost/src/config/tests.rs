@@ -924,6 +924,55 @@ fn ram_config() {
 }
 
 #[test]
+fn ram_auto_refresh() {
+    let dir = testdir("ram-refresh");
+    let image = image_set(&dir, "image");
+    let meminfo_path = dir.join("meminfo");
+    // Real Galaxy S25+ issue #100 startup numbers: MemTotal 11113 MiB, MemAvailable 5476 MiB at finish_with -> 2560 MiB
+    // locked ((5476 - 1536 - 256 - 850) / 1.07 = 2649 -> 2560 MiB), then 8440 MiB 900 ms later after display connect ->
+    // (8440 - 1536 - 256 - 850) / 1.07 = 5418 -> 5376 MiB locked (5120 MiB unlocked).
+    let set_meminfo = format!("ram-meminfo={}", meminfo_path.display());
+    let mem =
+        |avail_mib: u64| format!("MemTotal:       {} kB\nMemAvailable:   {} kB\n", 11113u64 << 10, avail_mib << 10);
+    write(&meminfo_path, &mem(5476));
+    let mut c = run_lock(&["--image", &image, "--set", &set_meminfo], true).unwrap();
+    assert_eq!(c.ram_bytes, 2560 * M);
+    assert_eq!(c.ram_auto_available, 5476 * M);
+    // Flat MemAvailable is a 0-op.
+    assert_eq!(c.refresh_ram_auto(), None);
+    assert_eq!(c.ram_bytes, 2560 * M);
+    // Lower MemAvailable never shrinks.
+    write(&meminfo_path, &mem(4000));
+    assert_eq!(c.refresh_ram_auto(), None);
+    assert_eq!(c.ram_bytes, 2560 * M);
+    assert_eq!(c.ram_auto_available, 5476 * M);
+    // Higher MemAvailable grows ram_bytes, ram_fit, ram_lock_fit, and ram_auto_available.
+    write(&meminfo_path, &mem(8440));
+    assert_eq!(c.refresh_ram_auto(), Some((5476 * M, 8440 * M, 2560 * M, 5376 * M)));
+    assert_eq!(c.ram_bytes, 5376 * M);
+    assert_eq!(c.ram_auto_available, 8440 * M);
+    assert_eq!(c.ram_fit_available, 8440 * M);
+    assert_eq!(c.ram_lock_fit, 5376 * M);
+    // Unlocked host (1792 MiB reserve) grows 2304 -> 5120 MiB for the same 5476 -> 8440 MiB jump.
+    write(&meminfo_path, &mem(5476));
+    let mut u = run_lock(&["--image", &image, "--set", &set_meminfo], false).unwrap();
+    assert_eq!(u.ram_bytes, 2304 * M);
+    write(&meminfo_path, &mem(8440));
+    assert_eq!(u.refresh_ram_auto(), Some((5476 * M, 8440 * M, 2304 * M, 5120 * M)));
+    assert_eq!(u.ram_bytes, 5120 * M);
+    assert_eq!(u.ram_lock_fit, 0);
+    // Explicit --ram SIZE is never touched by refresh_ram_auto.
+    write(&meminfo_path, &mem(5476));
+    let mut explicit = run_lock(&["--image", &image, "--set", &set_meminfo, "--ram", "3G"], true).unwrap();
+    assert_eq!(explicit.ram_bytes, 3 * G);
+    assert_eq!(explicit.ram_auto_total, 0);
+    write(&meminfo_path, &mem(8440));
+    assert_eq!(explicit.refresh_ram_auto(), None);
+    assert_eq!(explicit.ram_bytes, 3 * G);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn boot_argument_helpers() {
     // owner-hide-vmm naming bluetoothd (a crash loop in 24A446): found in any position of the list, not as a prefix
     assert!(boot_args_hides_vmm_from("-v owner-hide-vmm=bluetoothd,BlueTool wdt=-1", "bluetoothd"));

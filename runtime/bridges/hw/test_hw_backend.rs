@@ -145,6 +145,7 @@ fn host_device() {
         s25p.config.contains(&"panel-fallback=1440x3120@120") && !s25p.config.iter().any(|c| c.contains("1080x2340"))
     );
     assert!(s25p.config.contains(&"boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
+    assert!(s25p.config.contains(&"encoder=auto"));
     assert!(s25p.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && !s25p.takeover);
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
