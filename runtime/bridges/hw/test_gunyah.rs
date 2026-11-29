@@ -2,8 +2,8 @@
 //! Host unit tests for the read-only Gunyah / hypervisor readiness probe (`hw/gunyah.rs`).
 
 use super::gunyah::{
-    parse_buddyinfo, parse_kernel_version, parse_proc_modules, probe, GunyahDriverFamily, GunyahVerdict, ProbeOptions,
-    LOCKED_FIRMWARE_MSG,
+    parse_buddyinfo, parse_kernel_version, parse_proc_modules, probe, GunyahDriverFamily, GunyahVerdict,
+    HypervisorKind, ProbeOptions, LOCKED_FIRMWARE_MSG,
 };
 use super::testdir::TempDir;
 use std::fs;
@@ -207,6 +207,7 @@ fn locked_s24_ultra_is_blocked() {
     );
     let res = probe(&ProbeOptions { host_props: props, host_root: root, ..ProbeOptions::default() }).unwrap();
     assert_eq!(res.verdict, GunyahVerdict::BlockedLockedFirmware);
+    assert_eq!(res.selected_hypervisor, HypervisorKind::Gunyah);
     assert!(res.locked_bootloader);
     assert!(res.samsung_sm8650);
     assert_eq!(res.reason, LOCKED_FIRMWARE_MSG);
@@ -217,6 +218,7 @@ fn locked_s24_ultra_is_blocked() {
     let json = res.format_json();
     JsonValidator::validate(&json).expect("valid JSON");
     assert!(json.contains("\"verdict\": \"blocked_locked_firmware\""));
+    assert!(json.contains("\"selected_hypervisor\": \"gunyah\""));
     assert!(json.contains("\"ready\": false"));
 }
 
@@ -271,6 +273,7 @@ fn unlocked_s25_ultra_gki_6_6_is_ready() {
     );
     let res = probe(&ProbeOptions { host_props: props, host_root: root, ..ProbeOptions::default() }).unwrap();
     assert_eq!(res.verdict, GunyahVerdict::Ready);
+    assert_eq!(res.selected_hypervisor, HypervisorKind::Gunyah);
     assert_eq!(res.host_name.as_deref(), Some("galaxy-s25-ultra"));
     assert!(!res.locked_bootloader);
     assert!(!res.samsung_sm8650);
@@ -291,11 +294,13 @@ fn unlocked_s25_ultra_gki_6_6_is_ready() {
 
     let report = res.format_report();
     assert!(report.contains("gunyah: verdict=ready"));
+    assert!(report.contains("selected_hypervisor=gunyah"));
     assert!(report.contains("total_2m=5400 MiB"));
 
     let json = res.format_json();
     JsonValidator::validate(&json).expect("valid JSON");
     assert!(json.contains("\"verdict\": \"ready\""));
+    assert!(json.contains("\"selected_hypervisor\": \"gunyah\""));
     assert!(json.contains("\"ready\": true"));
     assert!(json.contains("\"total_2m_mib\": 5400"));
 }
@@ -374,4 +379,71 @@ fn parsers_handle_edge_cases() {
         parse_buddyinfo("Node 0, zone DMA 0 0 0 0 0 0 0 0 0 4 3\nNode 0, zone Normal 0 0 0 0 0 0 0 0 0 6 2 1\n");
     // order9: 4+6=10, order10: 3+2=5 (10x2M), order11: 1 (4x2M) => total 24x2M
     assert_eq!((o9, o10, pages), (10, 5, 24));
+}
+
+#[test]
+fn generic_unlocked_phone_kvm_ready_without_gunyah_or_hugepages() {
+    let tmp = TempDir::new("kvm-generic-ready");
+    let props = tmp.put(
+        "pixel.props",
+        "[ro.product.model]: [Pixel 9 Pro]\n\
+         [ro.product.device]: [caiman]\n\
+         [ro.board.platform]: [zuma]\n\
+         [ro.soc.model]: [Tensor G4]\n\
+         [ro.boot.flash.locked]: [0]\n\
+         [ro.boot.verifiedbootstate]: [orange]\n",
+    );
+    let root = tmp.at("root");
+    // Only /dev/kvm R/W + crosvm; NO /dev/gunyah, NO Gunyah modules, 0 hugepages.
+    tmp.put("root/dev/kvm", b"");
+    tmp.put("root/proc/version", "Linux version 6.6.30-android15-4 #1 SMP PREEMPT\n");
+    tmp.put("root/proc/modules", "mali_kbase 524288 2 - Live 0x0\n");
+    tmp.put("root/proc/buddyinfo", "Node 0, zone   Normal   100 50 20 10 5 2 1 0 0 0 0\n");
+    tmp.put(
+        "root/proc/meminfo",
+        "MemTotal:       12582912 kB\nMemAvailable:    8388608 kB\nHugePages_Free:        0\nHugepagesize:       2048 kB\n",
+    );
+    let crosvm = tmp.put("root/apex/com.android.virt/bin/crosvm", b"#!/bin/sh\n");
+    make_executable(&crosvm);
+
+    let res =
+        probe(&ProbeOptions { host_props: props.clone(), host_root: root.clone(), ..ProbeOptions::default() }).unwrap();
+    assert_eq!(res.selected_hypervisor, HypervisorKind::Kvm);
+    assert_eq!(res.verdict, GunyahVerdict::Ready);
+    assert!(!res.devices.gunyah.present);
+    assert!(res.devices.kvm.present && res.devices.kvm.readable && res.devices.kvm.writable);
+    assert!(res.missing_modules.is_empty());
+    assert_eq!(res.memory.total_2m_mib, 0);
+    assert!(res.reason.contains("KVM"), "reason: {}", res.reason);
+    assert!(res.reason.contains("Project Treble"), "reason: {}", res.reason);
+
+    let report = res.format_report();
+    assert!(report.contains("gunyah: verdict=ready selected_hypervisor=kvm"));
+
+    let json = res.format_json();
+    JsonValidator::validate(&json).expect("valid JSON");
+    assert!(json.contains("\"verdict\": \"ready\""));
+    assert!(json.contains("\"selected_hypervisor\": \"kvm\""));
+    assert!(json.contains("\"ready\": true"));
+
+    // Missing crosvm on KVM shifts verdict to NeedsCrosvm while preserving selected_hypervisor == Kvm.
+    fs::remove_file(&crosvm).unwrap();
+    let res = probe(&ProbeOptions { host_props: props, host_root: root, ..ProbeOptions::default() }).unwrap();
+    assert_eq!(res.selected_hypervisor, HypervisorKind::Kvm);
+    assert_eq!(res.verdict, GunyahVerdict::NeedsCrosvm);
+    JsonValidator::validate(&res.format_json()).expect("valid JSON");
+}
+
+#[test]
+fn neither_kvm_nor_gunyah_is_unavailable_none() {
+    let tmp = TempDir::new("no-hv");
+    let root = tmp.at("root");
+    tmp.put("root/proc/version", "Linux version 6.6.30-android15-4 #1 SMP\n");
+    let res = probe(&ProbeOptions { host_root: root, ..ProbeOptions::default() }).unwrap();
+    assert_eq!(res.selected_hypervisor, HypervisorKind::None);
+    assert_eq!(res.verdict, GunyahVerdict::Unavailable);
+    assert!(res.reason.contains("use xnuhost"));
+    let json = res.format_json();
+    JsonValidator::validate(&json).expect("valid JSON");
+    assert!(json.contains("\"selected_hypervisor\": \"none\""));
 }

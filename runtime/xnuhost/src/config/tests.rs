@@ -2361,6 +2361,7 @@ fn gunyah_switches_and_defaults() {
     // Valid values for all 5 keys (including boundary values and bool spellings).
     for (k, v) in [
         ("vm-backend", "gunyah"),
+        ("vm-backend", "kvm"),
         ("vm-backend", "auto"),
         ("vm-backend", "xnuhost"),
         ("gunyah-mem-mib", "0"),
@@ -2380,6 +2381,8 @@ fn gunyah_switches_and_defaults() {
     ] {
         assert!(c.set(k, v).is_ok(), "{k}={v}");
     }
+    assert!(c.set("vm-backend", "kvm").is_ok());
+    assert_eq!(c.vm_backend, VmBackend::Kvm);
     assert!(c.set("vm-backend", "gunyah").is_ok());
     assert!(c.set("gunyah-mem-mib", "4096").is_ok());
     assert!(c.set("gunyah-vcpus", "6").is_ok());
@@ -2396,8 +2399,8 @@ fn gunyah_switches_and_defaults() {
     // Invalid values are rejected cleanly with descriptive messages.
     let too_long = "a".repeat(512);
     for (k, v, hint) in [
-        ("vm-backend", "kvm", "expected one of: xnuhost, gunyah, auto"),
-        ("vm-backend", "", "expected one of: xnuhost, gunyah, auto"),
+        ("vm-backend", "qemu", "expected one of: xnuhost, auto, kvm, gunyah"),
+        ("vm-backend", "", "expected one of: xnuhost, auto, kvm, gunyah"),
         ("gunyah-mem-mib", "-1", "expected a whole number in 0..=65536 MiB"),
         ("gunyah-mem-mib", "65537", "expected a whole number in 0..=65536 MiB"),
         ("gunyah-mem-mib", "4G", "expected a whole number in 0..=65536 MiB"),
@@ -2453,7 +2456,7 @@ fn gunyah_switches_and_defaults() {
     // Invalid value in xnuhost.conf fails fast with the helpful hint.
     write(&user_conf, "vm-backend=qemu\n");
     let e = run(&["--image", &image, "--ram", "4G"]).unwrap_err();
-    assert!(e.lines[0].contains("expected one of: xnuhost, gunyah, auto"), "{:?}", e.lines);
+    assert!(e.lines[0].contains("expected one of: xnuhost, auto, kvm, gunyah"), "{:?}", e.lines);
 
     let _ = fs::remove_dir_all(&dir);
 }

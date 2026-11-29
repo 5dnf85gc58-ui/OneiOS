@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! CLI parsing and layered `xnuhost.conf` configuration for `oneios-gunyah` (Session ABI 1).
 
-use onebridges::hw::gunyah::{is_safe_path, ProbeOptions};
+use onebridges::hw::gunyah::{is_safe_path, GunyahProbe, GunyahVerdict, HypervisorKind, ProbeOptions};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -11,7 +11,7 @@ use xh_core::parse;
 /// Default host memory headroom kept for One UI and the way back (`1536 MiB`, matching `xnuhost`).
 pub const DEFAULT_RAM_SESSION_RESERVE: u64 = 1536 << 20;
 
-/// Maximum vCPU count allowed for a Gunyah iOS guest.
+/// Maximum vCPU count allowed for a native EL1 iOS guest.
 pub const MAX_VCPUS: u32 = 8;
 
 /// Minimum guest memory in MiB.
@@ -20,10 +20,12 @@ pub const MIN_MEM_MIB: u64 = 512;
 /// Maximum guest memory in MiB.
 pub const MAX_MEM_MIB: u64 = 32768;
 
-/// Selected VM backend setting (`vm-backend=xnuhost|gunyah`).
+/// Selected VM backend setting (`vm-backend=xnuhost|auto|kvm|gunyah`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmBackend {
     Xnuhost,
+    Auto,
+    Kvm,
     Gunyah,
 }
 
@@ -31,6 +33,8 @@ impl VmBackend {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "xnuhost" => Some(VmBackend::Xnuhost),
+            "auto" => Some(VmBackend::Auto),
+            "kvm" => Some(VmBackend::Kvm),
             "gunyah" => Some(VmBackend::Gunyah),
             _ => None,
         }
@@ -39,7 +43,40 @@ impl VmBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             VmBackend::Xnuhost => "xnuhost",
+            VmBackend::Auto => "auto",
+            VmBackend::Kvm => "kvm",
             VmBackend::Gunyah => "gunyah",
+        }
+    }
+}
+
+/// Host hardware bridge backend (`hw-backend=auto|treble|samsung`) for native EL1 XNU sessions.
+///
+/// Defaults to `auto` inside the native VM runner so non-Samsung devices automatically bridge to
+/// Project Treble host HALs while preserving explicit `treble` or `samsung` overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HwBackend {
+    #[default]
+    Auto,
+    Treble,
+    Samsung,
+}
+
+impl HwBackend {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(HwBackend::Auto),
+            "treble" => Some(HwBackend::Treble),
+            "samsung" => Some(HwBackend::Samsung),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HwBackend::Auto => "auto",
+            HwBackend::Treble => "treble",
+            HwBackend::Samsung => "samsung",
         }
     }
 }
@@ -135,7 +172,8 @@ pub struct RunnerConfig {
     pub data: String,
     pub session: String,
     pub vm_backend: VmBackend,
-    /// `None` means `auto` (bounded by available 2 MiB hugepages minus `ram_session_reserve`).
+    pub hw_backend: HwBackend,
+    /// `None` means `auto` (bounded by MemAvailable on KVM or 2 MiB hugepages on Gunyah, minus `ram_session_reserve`).
     pub mem_mib: Option<u64>,
     /// `None` means `auto` (online host CPUs capped at 8).
     pub vcpus: Option<u32>,
@@ -165,7 +203,8 @@ impl Default for RunnerConfig {
             image: String::new(),
             data: String::new(),
             session: String::new(),
-            vm_backend: VmBackend::Gunyah,
+            vm_backend: VmBackend::Auto,
+            hw_backend: HwBackend::Auto,
             mem_mib: None,
             vcpus: None,
             crosvm: None,
@@ -198,6 +237,50 @@ impl RunnerConfig {
         }
     }
 
+    /// Resolves the effective hypervisor (`HypervisorKind::Kvm` or `HypervisorKind::Gunyah`) for this runner
+    /// configuration against `probe`.
+    ///
+    /// - `vm-backend=xnuhost` refuses (directing caller to `xnuhost`).
+    /// - `vm-backend=kvm` requires `/dev/kvm` R/W (refuses if absent).
+    /// - `vm-backend=gunyah` requires `/dev/gunyah` and Gunyah preflight (refuses locked S24 Ultra unless forced).
+    /// - `vm-backend=auto` prefers KVM when `/dev/kvm` is R/W, else Gunyah if ready, else refuses directing to `xnuhost`.
+    pub fn resolve_hypervisor(&self, probe: &GunyahProbe) -> Result<HypervisorKind, String> {
+        let kvm_rw = probe.devices.kvm.present && probe.devices.kvm.readable && probe.devices.kvm.writable;
+        match self.vm_backend {
+            VmBackend::Xnuhost => {
+                Err("preflight refused: vm-backend=xnuhost is configured; launch xnuhost (default backend) instead"
+                    .to_owned())
+            }
+            VmBackend::Kvm => {
+                if kvm_rw || (self.force && self.dry_run) {
+                    Ok(HypervisorKind::Kvm)
+                } else if probe.devices.kvm.present {
+                    Err(
+                        "preflight refused: vm-backend=kvm requires read/write access to /dev/kvm; run as root or use xnuhost"
+                            .to_owned(),
+                    )
+                } else {
+                    Err(
+                        "preflight refused: vm-backend=kvm requires /dev/kvm, which is not present on this host; use vm-backend=auto or xnuhost"
+                            .to_owned(),
+                    )
+                }
+            }
+            VmBackend::Gunyah => check_gunyah_preflight(self, probe),
+            VmBackend::Auto => {
+                if kvm_rw {
+                    Ok(HypervisorKind::Kvm)
+                } else if probe.devices.gunyah.present {
+                    check_gunyah_preflight(self, probe)
+                } else if self.force && self.dry_run {
+                    Ok(HypervisorKind::Kvm)
+                } else {
+                    Err(format!("preflight refused: {}; use xnuhost (default backend)", probe.reason))
+                }
+            }
+        }
+    }
+
     /// Applies one `KEY=VALUE` setting. When `strict_unknown` is false (reading shared `xnuhost.conf` files),
     /// non-gunyah keys are ignored cleanly while invalid values for gunyah keys fail fast.
     pub fn apply_setting(&mut self, key: &str, value: &str, strict_unknown: bool) -> Result<(), ConfigError> {
@@ -218,31 +301,38 @@ impl RunnerConfig {
             "session" => self.session = require_safe_path(key, value)?,
             "vm-backend" => {
                 self.vm_backend = VmBackend::parse(value).ok_or_else(|| {
-                    ConfigError::new(format!("bad vm-backend {value:?} (expected xnuhost or gunyah)"))
+                    ConfigError::new(format!("bad vm-backend {value:?} (expected xnuhost, auto, kvm, or gunyah)"))
+                })?;
+            }
+            "hw-backend" => {
+                self.hw_backend = HwBackend::parse(value).ok_or_else(|| {
+                    ConfigError::new(format!("bad hw-backend {value:?} (expected auto, treble, or samsung)"))
                 })?;
             }
             "gunyah-mem-mib" => {
-                if value.eq_ignore_ascii_case("auto") {
+                if value.eq_ignore_ascii_case("auto") || value == "0" {
                     self.mem_mib = None;
                 } else {
                     let mib = parse::u64_text(value, 10)
                         .filter(|&v| (MIN_MEM_MIB..=MAX_MEM_MIB).contains(&v))
                         .ok_or_else(|| {
                             ConfigError::new(format!(
-                                "bad gunyah-mem-mib {value:?} (expected auto or {MIN_MEM_MIB}..={MAX_MEM_MIB})"
+                                "bad gunyah-mem-mib {value:?} (expected auto, 0, or {MIN_MEM_MIB}..={MAX_MEM_MIB})"
                             ))
                         })?;
                     self.mem_mib = Some(mib);
                 }
             }
             "gunyah-vcpus" => {
-                if value.eq_ignore_ascii_case("auto") {
+                if value.eq_ignore_ascii_case("auto") || value == "0" {
                     self.vcpus = None;
                 } else {
                     let n = parse::u64_text(value, 10)
                         .filter(|&v| (1..=u64::from(MAX_VCPUS)).contains(&v))
                         .ok_or_else(|| {
-                            ConfigError::new(format!("bad gunyah-vcpus {value:?} (expected auto or 1..={MAX_VCPUS})"))
+                            ConfigError::new(format!(
+                                "bad gunyah-vcpus {value:?} (expected auto, 0, or 1..={MAX_VCPUS})"
+                            ))
                         })?;
                     self.vcpus = Some(n as u32);
                 }
@@ -367,6 +457,8 @@ impl RunnerConfig {
         let base_host_device = self.host_device.clone();
         let base_host_props = self.host_props.clone();
         let base_host_root = self.host_root.clone();
+        let base_vm_backend = self.vm_backend;
+        let base_hw_backend = self.hw_backend;
         let base_force = self.force;
         let base_dry_run = self.dry_run;
         let base_given = self.given.clone();
@@ -411,6 +503,12 @@ impl RunnerConfig {
         if !base_host_root.is_empty() {
             layered.host_root = base_host_root;
         }
+        if base_given.contains("vm-backend") {
+            layered.vm_backend = base_vm_backend;
+        }
+        if base_given.contains("hw-backend") {
+            layered.hw_backend = base_hw_backend;
+        }
         if base_given.contains("gunyah-force") {
             layered.force = base_force;
         }
@@ -430,6 +528,41 @@ impl RunnerConfig {
         }
         *self = layered;
         Ok(())
+    }
+}
+
+fn check_gunyah_preflight(cfg: &RunnerConfig, probe: &GunyahProbe) -> Result<HypervisorKind, String> {
+    let (verdict, reason, _) = probe.gunyah_preflight();
+    match verdict {
+        GunyahVerdict::Ready | GunyahVerdict::NeedsCrosvm => Ok(HypervisorKind::Gunyah),
+        GunyahVerdict::BlockedLockedFirmware => {
+            if cfg.force && cfg.dry_run {
+                Ok(HypervisorKind::Gunyah)
+            } else {
+                Err(format!("preflight refused: {reason}"))
+            }
+        }
+        GunyahVerdict::Unavailable => {
+            if cfg.force {
+                Ok(HypervisorKind::Gunyah)
+            } else {
+                Err(format!("preflight refused: {reason}; use xnuhost (default backend)"))
+            }
+        }
+        GunyahVerdict::NeedsModules => {
+            if cfg.force {
+                Ok(HypervisorKind::Gunyah)
+            } else {
+                Err(format!("preflight refused: {reason}; load required modules or use xnuhost"))
+            }
+        }
+        GunyahVerdict::LowHugepages => {
+            if cfg.force {
+                Ok(HypervisorKind::Gunyah)
+            } else {
+                Err(format!("preflight refused: {reason}; free 2 MiB hugepages or use xnuhost"))
+            }
+        }
     }
 }
 
@@ -529,6 +662,8 @@ fn parse_runner_cli(
         ("ONEIOS_IMAGE", "image"),
         ("ONEIOS_DATA", "data"),
         ("ONEIOS_SESSION", "session"),
+        ("ONEIOS_VM_BACKEND", "vm-backend"),
+        ("ONEIOS_HW_BACKEND", "hw-backend"),
         ("ONEIOS_HOST_DEVICE", "host-device"),
         ("ONEIOS_HOST_PROPS", "host-props"),
         ("ONEIOS_HOST_ROOT", "host-root"),
@@ -576,6 +711,7 @@ fn parse_runner_cli(
                 if matches!(
                     key,
                     "vm-backend"
+                        | "hw-backend"
                         | "gunyah-mem-mib"
                         | "gunyah-vcpus"
                         | "gunyah-crosvm"

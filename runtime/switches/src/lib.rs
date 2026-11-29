@@ -400,16 +400,18 @@ pub const SWITCHES: &[Switch] = &[
     Switch {
         phone: Phone::NotBooted,
         warning: Some(
-            "Experimental opt-in: Gunyah/crosvm requires an unlocked or permissive Snapdragon kernel; locked Galaxy \
-             S24 Ultra firmware refuses unsigned QTVM images (docs/gunyah.md).",
+            "Experimental opt-in: native EL1 VM execution uses /dev/kvm (primary on unlocked Android/Linux) or \
+             /dev/gunyah (Snapdragon workaround); locked Galaxy S24 Ultra firmware refuses unsigned QTVM images \
+             (docs/gunyah.md).",
         ),
         line: false,
         ..text(
-            conf("vm-backend", Kind::Choice(&["xnuhost", "gunyah", "auto"]), "xnuhost", None),
+            conf("vm-backend", Kind::Choice(&["xnuhost", "auto", "kvm", "gunyah"]), "xnuhost", None),
             "VM",
             "VM execution backend",
-            "xnuhost: hosted XNU process (default; required on locked S24 Ultra). gunyah: opt-in Gunyah/crosvm VM \
-             runner on unlocked/permissive Snapdragon devices. auto: probe Gunyah and fall back to xnuhost.",
+            "xnuhost: hosted XNU process (default; required on locked S24 Ultra). auto: prefer /dev/kvm, else \
+             /dev/gunyah, else fall back to xnuhost. kvm: require /dev/kvm with crosvm and Project Treble HALs. \
+             gunyah: require /dev/gunyah on unlocked/permissive Snapdragon devices.",
         )
     },
     Switch {

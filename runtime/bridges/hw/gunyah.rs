@@ -46,7 +46,7 @@ impl ProbeOptions {
     }
 }
 
-/// Overall host readiness classification for opt-in Gunyah / `crosvm` execution.
+/// Overall host readiness classification for opt-in native EL1 (`crosvm`) execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GunyahVerdict {
     Ready,
@@ -66,6 +66,28 @@ impl GunyahVerdict {
             GunyahVerdict::NeedsCrosvm => "needs_crosvm",
             GunyahVerdict::LowHugepages => "low_hugepages",
             GunyahVerdict::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Selected hypervisor backend for native EL1 XNU execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HypervisorKind {
+    /// Generic Linux/Android KVM (`/dev/kvm`) — primary path for unlocked Android (Pixel/Tensor, Exynos, MediaTek) and mainline Linux.
+    Kvm,
+    /// Qualcomm/Samsung Snapdragon Gunyah (`/dev/gunyah`) — workaround when `/dev/kvm` is absent.
+    Gunyah,
+    /// No usable hardware hypervisor present; fall back to hosted `xnuhost`.
+    #[default]
+    None,
+}
+
+impl HypervisorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            HypervisorKind::Kvm => "kvm",
+            HypervisorKind::Gunyah => "gunyah",
+            HypervisorKind::None => "none",
         }
     }
 }
@@ -180,10 +202,11 @@ pub struct BootProps {
     pub hardware_chipname: String,
 }
 
-/// Complete read-only Gunyah readiness probe result.
+/// Complete read-only hypervisor readiness probe result (KVM primary, Gunyah fallback).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GunyahProbe {
     pub verdict: GunyahVerdict,
+    pub selected_hypervisor: HypervisorKind,
     pub reason: String,
     pub host_name: Option<String>,
     pub host_why: String,
@@ -472,37 +495,15 @@ fn missing_modules_for(kernel: &KernelInfo, modules: &ModuleStatus, devices: &De
     missing
 }
 
-/// Runs the full read-only Gunyah / hypervisor readiness probe.
-pub fn probe(opts: &ProbeOptions) -> Result<GunyahProbe, String> {
-    let (matched, host_facts, host_why) = host_choose(&opts.host_device, &opts.host_props, &opts.host_root)?;
-    let boot_props = read_boot_props(opts);
-
-    let devices = DeviceNodes {
-        gunyah: probe_device(&opts.host_root, "/dev/gunyah"),
-        gunyah_share: probe_device(&opts.host_root, "/dev/gunyah_share"),
-        gh_unmovable: probe_device(&opts.host_root, "/dev/gh_unmovable"),
-        udmabuf: probe_device(&opts.host_root, "/dev/udmabuf"),
-        kvm: probe_device(&opts.host_root, "/dev/kvm"),
-    };
-    let udmabuf = UdmabufParams {
-        size_limit_mb: xfs::read_u64(rooted(&opts.host_root, "/sys/module/udmabuf/parameters/size_limit_mb"), 10),
-        list_limit: xfs::read_u64(rooted(&opts.host_root, "/sys/module/udmabuf/parameters/list_limit"), 10),
-    };
-    let kernel =
-        xfs::read_line(rooted(&opts.host_root, "/proc/version")).map(|s| parse_kernel_version(&s)).unwrap_or_default();
-    let modules = xfs::read_bytes(rooted(&opts.host_root, "/proc/modules"), 1 << 20)
-        .ok()
-        .map(|b| parse_proc_modules(&String::from_utf8_lossy(&b)))
-        .unwrap_or_default();
-    let memory = read_memory_info(&opts.host_root);
-    let crosvm = probe_crosvm(opts);
-
-    let locked_bootloader =
-        boot_props.flash_locked == "1" || boot_props.verified_boot_state.eq_ignore_ascii_case("green");
-    let samsung_sm8650 = is_samsung_sm8650(&host_facts, &boot_props, matched);
-    let missing_modules = missing_modules_for(&kernel, &modules, &devices);
-
-    let (verdict, reason) = if locked_bootloader || (samsung_sm8650 && !modules.gunyah_host_share) {
+fn evaluate_gunyah(
+    blocked_firmware: bool,
+    kernel: &KernelInfo,
+    devices: &DeviceNodes,
+    missing_modules: &[String],
+    memory: &MemoryInfo,
+    crosvm: &CrosvmInfo,
+) -> (GunyahVerdict, String) {
+    if blocked_firmware {
         (GunyahVerdict::BlockedLockedFirmware, LOCKED_FIRMWARE_MSG.to_owned())
     } else if !devices.gunyah.present {
         (GunyahVerdict::Unavailable, "/dev/gunyah is not present on this host; use xnuhost".to_owned())
@@ -543,10 +544,91 @@ pub fn probe(opts: &ProbeOptions) -> Result<GunyahProbe, String> {
                 crosvm.path.as_deref().unwrap_or("crosvm")
             ),
         )
+    }
+}
+
+/// Runs the full read-only hypervisor readiness probe (KVM primary, Qualcomm Gunyah fallback).
+pub fn probe(opts: &ProbeOptions) -> Result<GunyahProbe, String> {
+    let (matched, host_facts, host_why) = host_choose(&opts.host_device, &opts.host_props, &opts.host_root)?;
+    let boot_props = read_boot_props(opts);
+
+    let devices = DeviceNodes {
+        gunyah: probe_device(&opts.host_root, "/dev/gunyah"),
+        gunyah_share: probe_device(&opts.host_root, "/dev/gunyah_share"),
+        gh_unmovable: probe_device(&opts.host_root, "/dev/gh_unmovable"),
+        udmabuf: probe_device(&opts.host_root, "/dev/udmabuf"),
+        kvm: probe_device(&opts.host_root, "/dev/kvm"),
+    };
+    let udmabuf = UdmabufParams {
+        size_limit_mb: xfs::read_u64(rooted(&opts.host_root, "/sys/module/udmabuf/parameters/size_limit_mb"), 10),
+        list_limit: xfs::read_u64(rooted(&opts.host_root, "/sys/module/udmabuf/parameters/list_limit"), 10),
+    };
+    let kernel =
+        xfs::read_line(rooted(&opts.host_root, "/proc/version")).map(|s| parse_kernel_version(&s)).unwrap_or_default();
+    let modules = xfs::read_bytes(rooted(&opts.host_root, "/proc/modules"), 1 << 20)
+        .ok()
+        .map(|b| parse_proc_modules(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    let memory = read_memory_info(&opts.host_root);
+    let crosvm = probe_crosvm(opts);
+
+    let locked_bootloader =
+        boot_props.flash_locked == "1" || boot_props.verified_boot_state.eq_ignore_ascii_case("green");
+    let samsung_sm8650 = is_samsung_sm8650(&host_facts, &boot_props, matched);
+
+    // Selection priority:
+    // 1. `/dev/kvm` R/W -> generic KVM (no Gunyah modules or 2 MiB hugepage pool required).
+    // 2. `/dev/gunyah` present -> Qualcomm/Samsung Gunyah workaround (enforces locked-firmware guardrail, GKI modules, hugepages).
+    // 3. Neither -> Unavailable (directs to `xnuhost`).
+    let kvm_rw = devices.kvm.present && devices.kvm.readable && devices.kvm.writable;
+    let (selected_hypervisor, missing_modules, verdict, reason) = if kvm_rw {
+        if crosvm.path.is_none() || !crosvm.executable {
+            (
+                HypervisorKind::Kvm,
+                Vec::new(),
+                GunyahVerdict::NeedsCrosvm,
+                format!(
+                    "KVM (/dev/kvm) available, but no executable crosvm binary found (checked: {})",
+                    crosvm.checked_paths.join(", ")
+                ),
+            )
+        } else {
+            (
+                HypervisorKind::Kvm,
+                Vec::new(),
+                GunyahVerdict::Ready,
+                format!(
+                    "KVM generic native XNU acceleration ready ({} MiB available RAM, crosvm at {}, bridging to Project Treble HALs)",
+                    memory.mem_available_mib,
+                    crosvm.path.as_deref().unwrap_or("crosvm")
+                ),
+            )
+        }
+    } else if devices.gunyah.present {
+        let missing = missing_modules_for(&kernel, &modules, &devices);
+        let blocked = locked_bootloader || (samsung_sm8650 && !modules.gunyah_host_share);
+        let (v, r) = evaluate_gunyah(blocked, &kernel, &devices, &missing, &memory, &crosvm);
+        (HypervisorKind::Gunyah, missing, v, r)
+    } else if devices.kvm.present {
+        (
+            HypervisorKind::None,
+            Vec::new(),
+            GunyahVerdict::Unavailable,
+            "/dev/kvm is present but lacks read/write permission, and /dev/gunyah is absent; run as root or use xnuhost"
+                .to_owned(),
+        )
+    } else {
+        (
+            HypervisorKind::None,
+            Vec::new(),
+            GunyahVerdict::Unavailable,
+            "neither /dev/kvm (rw) nor /dev/gunyah is available on this host; use xnuhost".to_owned(),
+        )
     };
 
     Ok(GunyahProbe {
         verdict,
+        selected_hypervisor,
         reason,
         host_name: matched.map(|d| d.name.to_owned()),
         host_why,
@@ -570,10 +652,24 @@ pub fn probe_env() -> Result<GunyahProbe, String> {
 }
 
 impl GunyahProbe {
+    /// Evaluates Qualcomm Gunyah readiness specifically (even when `/dev/kvm` took priority in `selected_hypervisor`).
+    pub fn gunyah_preflight(&self) -> (GunyahVerdict, String, Vec<String>) {
+        let missing = missing_modules_for(&self.kernel, &self.modules, &self.devices);
+        let blocked = self.locked_bootloader || (self.samsung_sm8650 && !self.modules.gunyah_host_share);
+        let (verdict, reason) =
+            evaluate_gunyah(blocked, &self.kernel, &self.devices, &missing, &self.memory, &self.crosvm);
+        (verdict, reason, missing)
+    }
+
     /// Human-readable multi-line diagnostic report.
     pub fn format_report(&self) -> String {
         let mut out = String::new();
-        out += &format!("gunyah: verdict={} ({})\n", self.verdict.as_str(), self.reason);
+        out += &format!(
+            "gunyah: verdict={} selected_hypervisor={} ({})\n",
+            self.verdict.as_str(),
+            self.selected_hypervisor.name(),
+            self.reason
+        );
         out += &format!(
             "host: {} ({}); {}\n",
             self.host_name.as_deref().unwrap_or("unknown"),
@@ -658,6 +754,7 @@ impl GunyahProbe {
     pub fn format_json(&self) -> String {
         let mut s = String::from("{\n");
         s += &format!("  \"verdict\": {},\n", json_str(self.verdict.as_str()));
+        s += &format!("  \"selected_hypervisor\": {},\n", json_str(self.selected_hypervisor.name()));
         s += &format!("  \"ready\": {},\n", self.verdict == GunyahVerdict::Ready);
         s += &format!("  \"reason\": {},\n", json_str(&self.reason));
         s += "  \"host\": {\n";

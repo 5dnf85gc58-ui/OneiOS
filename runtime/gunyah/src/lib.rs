@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Opt-in Gunyah / `crosvm` hardware-virtualization VM runner for OneiOS (Session ABI 1, clean-room MIT).
+//! Opt-in hypervisor-agnostic (`crosvm` on `/dev/kvm` primary, Qualcomm `/dev/gunyah` workaround) native EL1 XNU
+//! runner for OneiOS bridged to Project Treble host HALs (Session ABI 1, clean-room MIT).
 //!
 //! `xnuhost` remains the untouched default on Galaxy S24 Ultra. `oneios-gunyah` provides read-only host readiness
 //! probing, strict locked-firmware preflight safety, deterministic `crosvm run` command planning, and an event-driven

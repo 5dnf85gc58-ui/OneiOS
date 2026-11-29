@@ -2,7 +2,7 @@
 //! bridgectl (C: tools/bridgectl.c): tries each host bridge on the phone, without xnuhost or a guest. Run as root (su):
 //!   bridgectl host                   the host phone: the properties read, the table entry they match and why, the table
 //!                                    (read only; ONEIOS_HOST_PROPS=FILE: a getprop dump of another phone)
-//!   bridgectl gunyah [--json]        read-only Gunyah / crosvm hypervisor readiness probe (never starts a VM)
+//!   bridgectl gunyah [--json]        read-only hypervisor readiness probe (KVM primary, Gunyah fallback; never starts a VM)
 //!   bridgectl cpu [NVCPU]            the host's cores and the vCPU plan made from them
 //!   bridgectl haptic-inspect              O_RDONLY evdev queries only: name, sine/periodic/gain bits, max effects
 //!   bridgectl haptic-hal-inspect          read-only AIDL getCapabilities/version: never on, off or amplitude

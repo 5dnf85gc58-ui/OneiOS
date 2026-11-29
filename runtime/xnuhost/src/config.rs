@@ -192,9 +192,9 @@ named!(
 );
 named!(
     /// vm-backend= (docs/gunyah.md): xnuhost (default: hosted XNU process, required on locked Galaxy S24 Ultra),
-    /// gunyah (opt-in Gunyah/crosvm VM runner on unlocked/permissive Snapdragon devices), or auto (probe Gunyah and
-    /// fall back to xnuhost).
-    VmBackend { Xnuhost = "xnuhost", Gunyah = "gunyah", Auto = "auto" }
+    /// auto (prefer /dev/kvm, else /dev/gunyah, else fall back to xnuhost), kvm (require /dev/kvm with crosvm and
+    /// Project Treble HALs), or gunyah (opt-in Gunyah/crosvm VM runner on unlocked/permissive Snapdragon devices).
+    VmBackend { Xnuhost = "xnuhost", Auto = "auto", Kvm = "kvm", Gunyah = "gunyah" }
 );
 named!(
     /// display=
@@ -738,7 +738,7 @@ pub struct Config {
     pub brightness_hold_off: bool,
     /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
     pub haptic_min_intensity: u32,
-    /// vm-backend=xnuhost|gunyah|auto (default xnuhost; docs/gunyah.md): opt-in Gunyah/crosvm VM backend selection.
+    /// vm-backend=xnuhost|auto|kvm|gunyah (default xnuhost; docs/gunyah.md): opt-in native EL1 VM backend selection.
     pub vm_backend: VmBackend,
     /// gunyah-mem-mib=0..=65536 (default 0 = auto): guest RAM in MiB for the opt-in Gunyah runner.
     pub gunyah_mem_mib: u32,
@@ -866,7 +866,7 @@ fn text(value: &str, size: usize) -> Result<String, BadSetting> {
 /// Extra validation detail for keys that report expected values on error (preserves existing error text for other keys).
 fn bad_setting_message(prefix: &str, key: &str) -> String {
     match key {
-        "vm-backend" => format!("{prefix} (expected one of: xnuhost, gunyah, auto)"),
+        "vm-backend" => format!("{prefix} (expected one of: xnuhost, auto, kvm, gunyah)"),
         "gunyah-mem-mib" => format!("{prefix} (expected a whole number in 0..=65536 MiB)"),
         "gunyah-vcpus" => format!("{prefix} (expected a whole number in 0..={MAX_CPUS})"),
         "gunyah-crosvm" => format!("{prefix} (expected a path shorter than 512 bytes)"),

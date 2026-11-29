@@ -3,12 +3,12 @@
 //! unlocked S25 Ultra `CrosvmPlan`, hugepage reserve capping, Format 1 image validation, and
 //! event-driven dry-run lifecycle + `return.request` teardown (zero `sleep`).
 
-use crate::config::{parse_cli, Command, GunyahGpu, RunMode, RunnerConfig, VmBackend};
-use crate::crosvm::{build_plan, parse_cpu_list_count, resolve_vcpus, ResolvedGpu};
+use crate::config::{parse_cli, Command, GunyahGpu, HwBackend, RunMode, RunnerConfig, VmBackend};
+use crate::crosvm::{build_plan, discover_treble_helpers, parse_cpu_list_count, resolve_vcpus, ResolvedGpu};
 use crate::imageset;
 use crate::session::{run_session, StopReason};
 use crate::{EXIT_OK, EXIT_REFUSED};
-use onebridges::hw::gunyah::probe;
+use onebridges::hw::gunyah::{probe, HypervisorKind};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
@@ -518,4 +518,189 @@ fn dry_run_lifecycle_and_return_request_teardown() {
     assert!(outcome.plan_text.contains("--hypervisor gunyah"));
     assert!(!pid_path.exists(), "gunyah.pid must be removed on teardown");
     assert!(!Path::new(&plan.socket_path).exists(), "crosvm.sock must be removed on teardown");
+}
+
+fn seed_generic_kvm_host(tmp: &TempDir, root_name: &str, with_udmabuf: bool) -> (String, String) {
+    let props = tmp.put(
+        "pixel.props",
+        "[ro.product.model]: [Pixel 9 Pro]\n\
+         [ro.product.device]: [caiman]\n\
+         [ro.board.platform]: [zuma]\n\
+         [ro.soc.model]: [Tensor G4]\n\
+         [ro.boot.flash.locked]: [0]\n\
+         [ro.boot.verifiedbootstate]: [orange]\n",
+    );
+    let root = tmp.at(root_name);
+    tmp.put(&format!("{root_name}/dev/kvm"), b"");
+    if with_udmabuf {
+        tmp.put(&format!("{root_name}/dev/udmabuf"), b"");
+    }
+    tmp.put(&format!("{root_name}/sys/devices/system/cpu/online"), "0-7\n");
+    tmp.put(&format!("{root_name}/proc/version"), "Linux version 6.6.30-android15-4 #1 SMP\n");
+    // No Gunyah modules and 0 hugepages.
+    tmp.put(&format!("{root_name}/proc/modules"), "mali_kbase 524288 2 - Live 0x0\n");
+    tmp.put(&format!("{root_name}/proc/buddyinfo"), "Node 0, zone   Normal   100 50 20 10 5 2 1 0 0 0 0\n");
+    // MemAvailable = 8192 MiB (8388608 kB)
+    tmp.put(
+        &format!("{root_name}/proc/meminfo"),
+        "MemTotal:       12582912 kB\nMemAvailable:    8388608 kB\nHugePages_Free:        0\nHugepagesize:       2048 kB\n",
+    );
+    tmp.put_exec(&format!("{root_name}/apex/com.android.virt/bin/crosvm"), b"#!/bin/sh\n");
+    (props, root)
+}
+
+#[test]
+fn kvm_primary_plan_with_treble_bridge_and_no_hugepages() {
+    let tmp = TempDir::new("kvm-plan");
+    let img_dir = seed_format1_image(&tmp, "stage/image", true);
+    let runtime_dir = tmp.at("stage/runtime");
+    let session_dir = tmp.at("stage/session");
+    let disp = tmp.put_exec("stage/runtime/bin/oneios-display", b"#!/bin/sh\n");
+    let audio = tmp.put_exec("stage/runtime/bin/oneios-audio", b"#!/bin/sh\n");
+    let cam = tmp.put_exec("stage/runtime/bin/oneios-camera", b"#!/bin/sh\n");
+    let enc = tmp.put_exec("stage/runtime/bin/oneios-encoder", b"#!/bin/sh\n");
+    let (props, root) = seed_generic_kvm_host(&tmp, "root", true);
+
+    let cfg = RunnerConfig {
+        runtime: runtime_dir.clone(),
+        image: img_dir.clone(),
+        session: session_dir.clone(),
+        host_props: props.clone(),
+        host_root: root.clone(),
+        ..RunnerConfig::default()
+    };
+    assert_eq!(cfg.vm_backend, VmBackend::Auto);
+    assert_eq!(cfg.hw_backend, HwBackend::Auto);
+
+    let p = probe(&cfg.probe_options()).unwrap();
+    assert_eq!(p.selected_hypervisor, HypervisorKind::Kvm);
+    let img = imageset::validate(&cfg.image, "", None).unwrap();
+    let plan = build_plan(&cfg, &p, &img).unwrap();
+
+    assert_eq!(plan.hypervisor, HypervisorKind::Kvm);
+    assert_eq!(plan.hw_backend, HwBackend::Auto);
+    // 8192 MiB MemAvailable - 1536 MiB ram-session-reserve = 6656 MiB (0 hugepages ignored on KVM!)
+    assert_eq!(plan.mem_mib, 6656);
+    assert_eq!(plan.vcpus, 8);
+    assert_eq!(plan.gpu, ResolvedGpu::VirtioUdmabuf);
+    assert!(plan.args.windows(2).any(|w| w == ["--hypervisor", "kvm"]));
+    assert!(plan.args.windows(2).any(|w| w[0] == "--gpu" && w[1].contains("udmabuf=true")));
+    assert!(plan.env.iter().any(|(k, v)| k == "ONEIOS_HW_BACKEND" && v == "auto"));
+    assert!(plan.env.iter().any(|(k, v)| k == "ONEIOS_UDMABUF" && v == "/dev/udmabuf"));
+    assert!(!plan.env.iter().any(|(k, _)| k == "ONEIOS_GUNYAH_SHARE"), "KVM must not require gunyah_host_share");
+    assert_eq!(plan.treble_helpers, vec![disp.clone(), audio.clone(), cam.clone(), enc.clone()]);
+
+    let formatted = plan.format_plan();
+    assert!(formatted.contains("hypervisor=kvm hw_backend=auto"));
+    assert!(formatted.contains("oneios-gunyah: treble: hw_backend=auto helpers="));
+    assert!(formatted.contains("oneios-display"));
+    assert!(formatted.contains("oneios-encoder"));
+    assert!(formatted.contains("oneios-gunyah: env: ONEIOS_HW_BACKEND=auto"));
+    assert!(formatted.contains("--hypervisor kvm"));
+
+    // Without /dev/udmabuf, KVM falls back cleanly to standard DRM virtio-gpu (no gunyah_host_share).
+    let (props2, root2) = seed_generic_kvm_host(&tmp, "root-drm", false);
+    let cfg_drm = RunnerConfig {
+        runtime: runtime_dir,
+        image: img_dir,
+        session: session_dir,
+        hw_backend: HwBackend::Treble,
+        host_props: props2,
+        host_root: root2,
+        ..RunnerConfig::default()
+    };
+    let p2 = probe(&cfg_drm.probe_options()).unwrap();
+    let plan2 = build_plan(&cfg_drm, &p2, &img).unwrap();
+    assert_eq!(plan2.hypervisor, HypervisorKind::Kvm);
+    assert_eq!(plan2.gpu, ResolvedGpu::VirtioDrm);
+    assert!(plan2.args.windows(2).any(|w| w == ["--gpu", "backend=virglrenderer,context-types=cross-domain"]));
+    assert!(plan2.env.iter().any(|(k, v)| k == "ONEIOS_HW_BACKEND" && v == "treble"));
+    assert!(!plan2.env.iter().any(|(k, _)| k == "ONEIOS_GUNYAH_SHARE"));
+    assert_eq!(discover_treble_helpers(""), Vec::<String>::new());
+}
+
+#[test]
+fn vm_backend_resolution_auto_kvm_gunyah_xnuhost() {
+    let tmp = TempDir::new("vm-backend-res");
+    let img_dir = seed_format1_image(&tmp, "stage/image", true);
+    let img = imageset::validate(&img_dir, "", None).unwrap();
+
+    // 1. Generic KVM host (no /dev/gunyah)
+    let (kvm_props, kvm_root) = seed_generic_kvm_host(&tmp, "kvm-root", true);
+    let kvm_probe = probe(
+        &RunnerConfig { host_props: kvm_props.clone(), host_root: kvm_root.clone(), ..RunnerConfig::default() }
+            .probe_options(),
+    )
+    .unwrap();
+
+    // vm-backend=xnuhost refuses inside oneios-gunyah with EXIT_REFUSED.
+    let cfg_xnu = RunnerConfig {
+        image: img_dir.clone(),
+        vm_backend: VmBackend::Xnuhost,
+        host_props: kvm_props.clone(),
+        host_root: kvm_root.clone(),
+        ..RunnerConfig::default()
+    };
+    let err = build_plan(&cfg_xnu, &kvm_probe, &img).unwrap_err();
+    assert_eq!(err.code, EXIT_REFUSED);
+    assert!(err.reason.contains("xnuhost"));
+
+    // vm-backend=kvm succeeds on KVM host.
+    let cfg_kvm = RunnerConfig { vm_backend: VmBackend::Kvm, ..cfg_xnu.clone() };
+    assert_eq!(cfg_kvm.resolve_hypervisor(&kvm_probe).unwrap(), HypervisorKind::Kvm);
+    assert_eq!(build_plan(&cfg_kvm, &kvm_probe, &img).unwrap().hypervisor, HypervisorKind::Kvm);
+
+    // vm-backend=gunyah refuses on KVM-only host (no /dev/gunyah).
+    let cfg_gunyah = RunnerConfig { vm_backend: VmBackend::Gunyah, ..cfg_xnu.clone() };
+    let err = build_plan(&cfg_gunyah, &kvm_probe, &img).unwrap_err();
+    assert_eq!(err.code, EXIT_REFUSED);
+    assert!(err.reason.contains("/dev/gunyah"));
+
+    // 2. Gunyah-only host (unlocked S25 Ultra, no /dev/kvm)
+    let (s25_props, s25_root) = seed_unlocked_s25u(&tmp, "s25-root", 2000, 0);
+    let s25_probe = probe(
+        &RunnerConfig { host_props: s25_props.clone(), host_root: s25_root.clone(), ..RunnerConfig::default() }
+            .probe_options(),
+    )
+    .unwrap();
+
+    // vm-backend=kvm refuses with EXIT_REFUSED when /dev/kvm is absent.
+    let cfg_s25_kvm = RunnerConfig {
+        image: img_dir.clone(),
+        vm_backend: VmBackend::Kvm,
+        host_props: s25_props.clone(),
+        host_root: s25_root.clone(),
+        ..RunnerConfig::default()
+    };
+    let err = build_plan(&cfg_s25_kvm, &s25_probe, &img).unwrap_err();
+    assert_eq!(err.code, EXIT_REFUSED);
+    assert!(err.reason.contains("/dev/kvm"));
+
+    // vm-backend=auto falls back to Gunyah on S25 Ultra; vm-backend=gunyah also works.
+    let cfg_s25_auto = RunnerConfig { vm_backend: VmBackend::Auto, ..cfg_s25_kvm.clone() };
+    assert_eq!(cfg_s25_auto.resolve_hypervisor(&s25_probe).unwrap(), HypervisorKind::Gunyah);
+    let cfg_s25_gh = RunnerConfig { vm_backend: VmBackend::Gunyah, ..cfg_s25_kvm };
+    assert_eq!(cfg_s25_gh.resolve_hypervisor(&s25_probe).unwrap(), HypervisorKind::Gunyah);
+
+    // 3. CLI parses all vm-backend and hw-backend values cleanly.
+    for (vb, expected_vb) in [
+        ("xnuhost", VmBackend::Xnuhost),
+        ("auto", VmBackend::Auto),
+        ("kvm", VmBackend::Kvm),
+        ("gunyah", VmBackend::Gunyah),
+    ] {
+        let argv = s(&[
+            "oneios-gunyah",
+            "check",
+            "--image",
+            &img_dir,
+            "--set",
+            &format!("vm-backend={vb}"),
+            "--set",
+            "hw-backend=treble",
+        ]);
+        let Command::Check(c) = parse_cli(&argv, |_| None).unwrap() else { panic!("expected Check") };
+        assert_eq!(c.vm_backend, expected_vb);
+        assert_eq!(c.hw_backend, HwBackend::Treble);
+    }
 }
