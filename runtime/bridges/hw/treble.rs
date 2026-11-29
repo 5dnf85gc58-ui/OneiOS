@@ -844,7 +844,9 @@ impl GpuProbe {
         };
         let routing = match &self.accel {
             GpuAccel::KgslAdreno if self.udmabuf => "3D via drm2kgsl + Turnip".to_owned(),
-            GpuAccel::KgslAdreno => "KGSL present but /dev/udmabuf absent (3D needs udmabuf; 2D fallback)".to_owned(),
+            GpuAccel::KgslAdreno => {
+                "no /dev/udmabuf (4.14 kernel?): falls back to 2D until udmabuf is available".to_owned()
+            }
             GpuAccel::DrmAmdgpu { render_node, driver } => {
                 format!("3D via gpu3d_amdgpu on {render_node} ({driver}) when Radeon Metal gpuaddon is present")
             }
@@ -1069,15 +1071,103 @@ pub fn discover_wifi_iface(root: &str) -> Option<String> {
     None
 }
 
+// ---- CPU ISA / ARMv8.3 PAC probe (read-only /proc/cpuinfo) ----------------------------------------------------------
+
+/// Read-only ARM64 CPU ISA capability summary parsed from `/proc/cpuinfo`'s `Features` line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuIsaInfo {
+    /// Hardware Pointer Authentication (`paca` or `pacg`, ARMv8.3+). Required by stock `arm64e` iOS 27.
+    pub pac: bool,
+    /// Large System Extensions (`atomics`, ARMv8.1+).
+    pub lse: bool,
+    /// Load-Acquire RCpc (`lrcpc` / `ilrcpc`, ARMv8.3+).
+    pub rcpc: bool,
+    /// True when `/proc/cpuinfo` was readable and contained an ARM64 `Features` line.
+    pub readable: bool,
+}
+
+impl CpuIsaInfo {
+    /// Concise diagnostic line for `bridgectl treble` (`cpu isa: ...`).
+    pub fn summary_line(&self) -> String {
+        if !self.readable {
+            return "unknown (/proc/cpuinfo has no arm64 Features)".to_owned();
+        }
+        let yn = |b: bool| if b { "yes" } else { "no" };
+        if self.pac {
+            format!(
+                "armv8.3+ (pac={}, lse={}, rcpc={}) -> arm64e iOS 27 capable",
+                yn(self.pac),
+                yn(self.lse),
+                yn(self.rcpc)
+            )
+        } else {
+            let arch = if self.lse || self.rcpc { "armv8.1/8.2" } else { "armv8.0" };
+            format!(
+                "{arch} (pac={}, lse={}, rcpc={}) -> no hardware PAC; needs arm64 iOS (e.g. iOS 16.5 20F66) or PAC-lowered userland",
+                yn(self.pac),
+                yn(self.lse),
+                yn(self.rcpc)
+            )
+        }
+    }
+}
+
+/// Parses `{root}/proc/cpuinfo` (strictly read-only, zero `unsafe`) for ARM64 `Features` flags.
+///
+/// When multiple `Features` lines appear across cores, intersects them so every reported feature is available across
+/// all CPUs. On x86_64 host PCs (`flags : ...`, no `Features` line) or missing files, returns `readable: false`.
+pub fn probe_cpu_isa(root: &str) -> CpuIsaInfo {
+    const MAX_CPUINFO_BYTES: usize = 64 * 1024;
+    let path = PathBuf::from(format!("{root}/proc/cpuinfo"));
+    let Ok(bytes) = xh_core::fs::read_bytes(&path, MAX_CPUINFO_BYTES) else {
+        return CpuIsaInfo::default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut info = CpuIsaInfo::default();
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once(':') else { continue };
+        if !key.trim().eq_ignore_ascii_case("Features") {
+            continue;
+        }
+        let mut line_pac = false;
+        let mut line_lse = false;
+        let mut line_rcpc = false;
+        for tok in val.split_whitespace() {
+            if tok.eq_ignore_ascii_case("paca") || tok.eq_ignore_ascii_case("pacg") {
+                line_pac = true;
+            } else if tok.eq_ignore_ascii_case("atomics") {
+                line_lse = true;
+            } else if tok.eq_ignore_ascii_case("lrcpc") || tok.eq_ignore_ascii_case("ilrcpc") {
+                line_rcpc = true;
+            }
+        }
+        if !info.readable {
+            info.readable = true;
+            info.pac = line_pac;
+            info.lse = line_lse;
+            info.rcpc = line_rcpc;
+        } else {
+            info.pac &= line_pac;
+            info.lse &= line_lse;
+            info.rcpc &= line_rcpc;
+        }
+    }
+    info
+}
+
 // ---- Auto-backend selection -----------------------------------------------------------------------------------------
 
 /// Resolves `hw-backend=auto` cleanly without altering any Samsung phone's defaults:
-/// - Known host-table entry -> [`Backend::Samsung`] (its table row may still override individual bridges).
+/// - Known host-table entry that declares `hw-backend=treble` or is not a `galaxy-*` row -> [`Backend::Treble`].
+/// - Known `galaxy-*` host-table entry -> [`Backend::Samsung`] (its table row may still override individual bridges).
 /// - Unlisted Samsung device (`SM-*`, `SC-*`, `SCG*`, or `ro.soc.manufacturer=Samsung`) -> [`Backend::Samsung`].
 /// - Any other Android device with properties (`facts.props`) -> [`Backend::Treble`].
 /// - No Android properties (e.g., host PC bench without `host-props`) -> [`Backend::Samsung`].
 pub fn resolve_auto_backend(facts: &HostFacts, matched: Option<&HostDevice>) -> Backend {
-    if matched.is_some() {
+    if let Some(dev) = matched {
+        if dev.config.contains(&"hw-backend=treble") || !dev.name.starts_with("galaxy-") {
+            return Backend::Treble;
+        }
         return Backend::Samsung;
     }
     let is_samsung = facts.model.starts_with("SM-")
@@ -1145,6 +1235,7 @@ pub fn probe_thermal_zones(root: &str) -> ThermalInventory {
 pub struct TrebleProfile {
     pub facts: HostFacts,
     pub recommended_backend: Backend,
+    pub cpu_isa: CpuIsaInfo,
     pub vintf: VintfManifest,
     pub thermal: ThermalInventory,
     pub power_supplies: PowerSupplies,
@@ -1159,6 +1250,7 @@ pub struct TrebleProfile {
 impl TrebleProfile {
     /// Probes all read-only Treble interfaces under `root` (`""` on the phone) with `facts`.
     pub fn probe(root: &str, facts: &HostFacts, matched: Option<&HostDevice>) -> TrebleProfile {
+        let cpu_isa = probe_cpu_isa(root);
         let vintf = read_vintf(root);
         let thermal = probe_thermal_zones(root);
         let power_supplies = discover_power_supplies(&PathBuf::from(format!("{root}/sys/class/power_supply")));
@@ -1173,6 +1265,7 @@ impl TrebleProfile {
         TrebleProfile {
             facts: facts.clone(),
             recommended_backend,
+            cpu_isa,
             vintf,
             thermal,
             power_supplies,
@@ -1193,6 +1286,7 @@ impl TrebleProfile {
             self.recommended_backend.name(),
             self.gpu.accel.recommended_gpu_mode()
         );
+        out += &format!("cpu isa: {}\n", self.cpu_isa.summary_line());
         out += &format!(
             "vintf: {} manifest file(s), {} HAL declaration(s)\n",
             self.vintf.sources.len(),

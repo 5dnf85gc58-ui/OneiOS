@@ -2,12 +2,17 @@
 //! Host unit tests for Project Treble / GSI capability probing, VINTF manifest parsing, multi-SoC thermal/power/
 //! backlight/GPU/DRM/Wi-Fi classifiers, `hw-backend=auto` resolution, and S24 Ultra default invariance.
 
-use super::host_device::{host_choose, host_find, HostFacts};
+use super::host_device::{host_choose, host_find, host_table, HostFacts};
 use super::hw_backend::{Backend, Bridge, HwSettings};
 use super::testdir::TempDir;
 use super::treble::*;
+use super::treble_hal::{HalReadinessMatrix, SubsystemState, TrebleVerdict};
+use super::treble_input::{InputInventory, InputRole};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use xh_core::evdev::codes::{
+    ABS_MT_POSITION_X, ABS_MT_POSITION_Y, BTN_TOUCH, INPUT_PROP_DIRECT, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP,
+};
 
 const QUALCOMM_VINTF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <manifest version="8.0" type="device" target-level="8">
@@ -455,4 +460,302 @@ fn full_treble_profile_report_on_synthetic_pixel() {
     assert!(report.contains("hal bluetooth        aidl"), "{report}");
     assert!(report.contains("leds/lcd-backlight/brightness"), "{report}");
     assert!(report.contains("mali-proprietary"), "{report}");
+    assert!(report.contains("cpu isa: unknown (/proc/cpuinfo has no arm64 Features)"), "{report}");
+}
+
+/// Formats a list of set bit positions as Linux's `input_print_bitmap()` writes them (64-bit MSB word first).
+fn encode_bitmap_64(bits: &[usize]) -> String {
+    let Some(&max_bit) = bits.iter().max() else {
+        return "0".to_owned();
+    };
+    let nwords = max_bit / 64 + 1;
+    let mut words = vec![0u64; nwords];
+    for &b in bits {
+        words[b / 64] |= 1u64 << (b % 64);
+    }
+    words
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, w)| if i == 0 { format!("{w:x}") } else { format!("{w:016x}") })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const LAUREL_SPROUT_HIDL_VINTF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest version="1.0" type="device" target-level="4">
+    <!-- Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket, 4.14 kernel, LineageOS 24 legacy HIDL vendor) -->
+    <hal format="hidl">
+        <name>android.hardware.graphics.composer</name>
+        <transport>hwbinder</transport>
+        <version>2.1</version>
+        <interface>
+            <name>IComposer</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.graphics.allocator</name>
+        <transport>hwbinder</transport>
+        <version>2.0</version>
+        <interface>
+            <name>IAllocator</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.graphics.mapper</name>
+        <transport arch="32+64">passthrough</transport>
+        <version>2.0</version>
+        <interface>
+            <name>IMapper</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.camera.provider</name>
+        <transport>hwbinder</transport>
+        <version>2.4</version>
+        <interface>
+            <name>ICameraProvider</name>
+            <instance>legacy/0</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.bluetooth</name>
+        <transport>hwbinder</transport>
+        <version>1.0</version>
+        <interface>
+            <name>IBluetoothHci</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.thermal</name>
+        <transport>hwbinder</transport>
+        <version>1.0</version>
+        <interface>
+            <name>IThermal</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.vibrator</name>
+        <transport>hwbinder</transport>
+        <version>1.0</version>
+        <interface>
+            <name>IVibrator</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.health</name>
+        <transport>hwbinder</transport>
+        <version>2.0</version>
+        <interface>
+            <name>IHealth</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.audio</name>
+        <transport>hwbinder</transport>
+        <version>4.0</version>
+        <interface>
+            <name>IDevicesFactory</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+    <hal format="hidl">
+        <name>android.hardware.wifi.supplicant</name>
+        <transport>hwbinder</transport>
+        <version>1.2</version>
+        <interface>
+            <name>ISupplicant</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</manifest>
+"#;
+
+#[test]
+fn cpu_isa_probe_distinguishes_armv80_armv83_and_x86() {
+    let tmp = TempDir::new("cpuisa");
+
+    // 1. Xiaomi Mi A3 (Kryo 260, ARMv8.0 only: no paca/pacg, no atomics, no lrcpc)
+    let a3 = tmp.at("a3");
+    tmp.put(
+        "a3/proc/cpuinfo",
+        "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid\n\
+         CPU implementer\t: 0x51\nCPU part\t: 0x805\n",
+    );
+    let isa = probe_cpu_isa(&a3);
+    assert!(isa.readable && !isa.pac && !isa.lse && !isa.rcpc);
+    assert!(
+        isa.summary_line().contains("armv8.0 (pac=no, lse=no, rcpc=no)")
+            && isa.summary_line().contains("no hardware PAC; needs arm64 iOS"),
+        "{}",
+        isa.summary_line()
+    );
+
+    // 2. Galaxy S24 Ultra (SM8650, ARMv8.3+ with PAC/LSE/RCpc)
+    let s24 = tmp.at("s24");
+    tmp.put(
+        "s24/proc/cpuinfo",
+        "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics lrcpc paca pacg\n",
+    );
+    let isa = probe_cpu_isa(&s24);
+    assert!(isa.readable && isa.pac && isa.lse && isa.rcpc);
+    assert_eq!(isa.summary_line(), "armv8.3+ (pac=yes, lse=yes, rcpc=yes) -> arm64e iOS 27 capable");
+
+    // 3. x86_64 host PC (/proc/cpuinfo uses "flags", not "Features")
+    let pc = tmp.at("pc");
+    tmp.put("pc/proc/cpuinfo", "processor\t: 0\nvendor_id\t: GenuineIntel\nflags\t\t: fpu vme de pse\n");
+    let isa = probe_cpu_isa(&pc);
+    assert!(!isa.readable && !isa.pac && !isa.lse && !isa.rcpc);
+    assert_eq!(isa.summary_line(), "unknown (/proc/cpuinfo has no arm64 Features)");
+}
+
+#[test]
+fn synthetic_xiaomi_mi_a3_laurel_sprout_treble_integration() {
+    let tmp = TempDir::new("laurel-sprout");
+    let root = tmp.at("a3");
+
+    // LineageOS 24 / 4.14 vendor props: ro.soc.model omitted (empty), matched by ro.product.device=laurel_sprout.
+    let props = tmp.put(
+        "laurel_sprout.props",
+        "[ro.product.model]: []\n[ro.product.device]: [laurel_sprout]\n[ro.board.platform]: [trinket]\n\
+         [ro.soc.model]: []\n[ro.soc.manufacturer]: []\n",
+    );
+
+    // ARMv8.0 Kryo 260 /proc/cpuinfo (no PAC, no LSE, no RCpc)
+    tmp.put(
+        "a3/proc/cpuinfo",
+        "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid\n\
+         CPU implementer\t: 0x51\nCPU architecture: 8\nCPU part\t: 0x805\n\
+         processor\t: 4\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid\n\
+         CPU implementer\t: 0x51\nCPU architecture: 8\nCPU part\t: 0x804\n",
+    );
+
+    // 4.14 kernel: /dev/kgsl-3d0 present (Adreno 610 v1), /dev/udmabuf absent, /dev/binder + /dev/hwbinder present.
+    tmp.put("a3/dev/kgsl-3d0", "");
+    tmp.put("a3/dev/binder", "");
+    tmp.put("a3/dev/hwbinder", "");
+    tmp.put("a3/vendor/lib64/hw/vulkan.adreno.so", "");
+    tmp.put("a3/system/lib64/libaaudio.so", "");
+    tmp.put("a3/system/lib64/libmediandk.so", "");
+
+    // Legacy HIDL VINTF manifest
+    tmp.put("a3/vendor/etc/vintf/manifest.xml", LAUREL_SPROUT_HIDL_VINTF);
+
+    // AMOLED DCS backlight (Samsung s6e8fco / GVO r692a9, max_brightness = 2047)
+    tmp.put("a3/sys/class/backlight/panel0-backlight/max_brightness", "2047\n");
+
+    // PMI632 smb5 battery + USB charger + thermal zones + WCN3990 wlan0
+    tmp.put("a3/sys/class/power_supply/battery/type", "Battery\n");
+    tmp.put("a3/sys/class/power_supply/battery/capacity", "78\n");
+    tmp.put("a3/sys/class/power_supply/usb/type", "USB_PD\n");
+    tmp.put("a3/sys/class/power_supply/usb/online", "1\n");
+    tmp.put("a3/sys/class/thermal/thermal_zone0/type", "cpu-0-0-usr\n");
+    tmp.put("a3/sys/class/thermal/thermal_zone1/type", "gpuss-0-usr\n");
+    tmp.put("a3/sys/class/thermal/thermal_zone2/type", "xo-therm-adc\n");
+    tmp.put("a3/sys/class/thermal/thermal_zone3/type", "quiet-therm-adc\n");
+    fs::create_dir_all(format!("{root}/sys/class/net/wlan0/phy80211")).unwrap();
+
+    // Input devices: PM6125 PON (KEY_POWER), GPIO side keys (KEY_VOLUMEUP/DOWN), and Goodix GT9883 touchscreen.
+    tmp.put("a3/sys/class/input/event0/device/name", "qpnp_pon\n");
+    tmp.put("a3/sys/class/input/event0/device/capabilities/ev", "3\n");
+    tmp.put(
+        "a3/sys/class/input/event0/device/capabilities/key",
+        format!("{}\n", encode_bitmap_64(&[usize::from(KEY_POWER)])),
+    );
+
+    tmp.put("a3/sys/class/input/event1/device/name", "gpio-keys\n");
+    tmp.put("a3/sys/class/input/event1/device/capabilities/ev", "3\n");
+    tmp.put(
+        "a3/sys/class/input/event1/device/capabilities/key",
+        format!("{}\n", encode_bitmap_64(&[usize::from(KEY_VOLUMEUP), usize::from(KEY_VOLUMEDOWN)])),
+    );
+
+    tmp.put("a3/sys/class/input/event2/device/name", "goodix_ts\n");
+    tmp.put(
+        "a3/sys/class/input/event2/device/properties",
+        format!("{}\n", encode_bitmap_64(&[usize::from(INPUT_PROP_DIRECT)])),
+    );
+    tmp.put("a3/sys/class/input/event2/device/capabilities/ev", "b\n");
+    tmp.put(
+        "a3/sys/class/input/event2/device/capabilities/abs",
+        format!("{}\n", encode_bitmap_64(&[usize::from(ABS_MT_POSITION_X), usize::from(ABS_MT_POSITION_Y)])),
+    );
+    tmp.put(
+        "a3/sys/class/input/event2/device/capabilities/key",
+        format!("{}\n", encode_bitmap_64(&[usize::from(BTN_TOUCH)])),
+    );
+
+    // 1. Host device match + resolve_auto_backend -> Treble (even with empty ro.soc.model)
+    let (entry, facts, why) = host_choose("auto", &props, &root).unwrap();
+    let dev = entry.expect("laurel_sprout must match xiaomi-mi-a3");
+    assert_eq!(dev.name, "xiaomi-mi-a3");
+    assert_eq!(why, "matched by ro.product.device=laurel_sprout");
+    assert_eq!(resolve_auto_backend(&facts, Some(dev)), Backend::Treble);
+
+    // 2. Full TrebleProfile probe & report
+    let profile = TrebleProfile::probe(&root, &facts, Some(dev));
+    assert_eq!(profile.recommended_backend, Backend::Treble);
+    assert!(profile.cpu_isa.readable && !profile.cpu_isa.pac && !profile.cpu_isa.lse && !profile.cpu_isa.rcpc);
+    assert!(profile.gpu.kgsl && !profile.gpu.udmabuf);
+    assert_eq!(profile.gpu.accel, GpuAccel::KgslAdreno);
+    assert!(
+        profile
+            .gpu
+            .summary_line()
+            .contains("no /dev/udmabuf (4.14 kernel?): falls back to 2D until udmabuf is available"),
+        "{}",
+        profile.gpu.summary_line()
+    );
+    let bl = profile.backlight.as_ref().expect("panel0-backlight");
+    assert_eq!(bl.max_brightness, 2047);
+    assert!(bl.brightness_path.ends_with("panel0-backlight/brightness"));
+    assert_eq!(profile.vintf.transport("android.hardware.graphics.composer"), HalTransport::Hidl);
+    assert_eq!(profile.vintf.transport("android.hardware.camera.provider"), HalTransport::Hidl);
+    assert_eq!(profile.vintf.transport("android.hardware.bluetooth"), HalTransport::Hidl);
+    assert_eq!(profile.wifi_iface.as_deref(), Some("wlan0"));
+
+    let report = profile.format_report();
+    assert!(report.contains("treble: recommended hw-backend=treble (gpu=auto)"), "{report}");
+    assert!(report.contains("cpu isa: armv8.0 (pac=no, lse=no, rcpc=no) -> no hardware PAC"), "{report}");
+    assert!(report.contains("no /dev/udmabuf (4.14 kernel?): falls back to 2D until udmabuf is available"), "{report}");
+    assert!(report.contains("max_brightness=2047"), "{report}");
+
+    // 3. Input inventory: Goodix touchscreen + never_grab side keys (way-back safety)
+    let input = InputInventory::probe_in(Path::new(&root));
+    assert_eq!(input.touchscreens().len(), 1);
+    assert_eq!(input.touchscreens()[0].name, "goodix_ts");
+    assert!(!input.touchscreens()[0].never_grab);
+    assert_eq!(input.side_key_devices().len(), 2);
+    assert!(input.side_key_devices().iter().all(|d| d.role == InputRole::SideKeys && d.never_grab));
+
+    // 4. HAL readiness matrix on 4.14 HIDL vendor: Ready with hwbinder + HIDL composer/allocator + Goodix touch
+    let matrix = HalReadinessMatrix::probe_in(Path::new(&root), &profile.vintf, &input);
+    assert_eq!(matrix.graphics.state, SubsystemState::Ready);
+    assert_eq!(matrix.camera.state, SubsystemState::Degraded); // HIDL-only camera provider
+    assert!(matrix.camera.hidl_fallback_only);
+    assert!(matrix.host_hal.has_hidl_hals && matrix.host_hal.has_hwbinder && matrix.host_hal.input_ready);
+    assert_eq!(matrix.host_hal.verdict, TrebleVerdict::Ready);
+
+    // 5. Galaxy S24 Ultra default invariance unchanged
+    assert_eq!(host_table()[0].name, "galaxy-s24-ultra");
+    let s24 = host_find("galaxy-s24-ultra").unwrap();
+    let s24_facts = HostFacts {
+        model: "SM-S928B".into(),
+        device: "e3q".into(),
+        platform: "pineapple".into(),
+        soc_model: "SM8650".into(),
+        soc_manufacturer: "QTI".into(),
+        props: true,
+        ..HostFacts::default()
+    };
+    assert_eq!(resolve_auto_backend(&s24_facts, Some(s24)), Backend::Samsung);
+    assert_eq!(s24.config, ["pen=auto", "encoder=auto"]);
+    assert!(s24.env.is_empty());
 }

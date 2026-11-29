@@ -2432,5 +2432,36 @@ fn hw_backend_auto_and_s24_ultra_default_invariance() {
         assert_eq!(c.hw.backend(Bridge::Backlight, Backend::Unset), Backend::Samsung);
     }
 
+    // 4. Xiaomi Mi A3 (laurel_sprout, SM6125 / trinket, even with empty ro.soc.model):
+    // matches xiaomi-mi-a3 and resolves to Treble defaults without altering S24 Ultra.
+    let mia3_props = dir.join("mia3.props");
+    write(
+        &mia3_props,
+        "[ro.product.model]: [Mi A3]\n[ro.product.device]: [laurel_sprout]\n[ro.board.platform]: [trinket]\n\
+         [ro.soc.model]: []\n[ro.soc.manufacturer]: []\n",
+    );
+    let c = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", mia3_props.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert_eq!(c.host.map(|h| h.0.name), Some("xiaomi-mi-a3"));
+    assert_eq!(c.gpu, Gpu::Auto);
+    assert_eq!(c.panel_fallback, Some(PanelMode { width: 720, height: 1560, hz: 60 }));
+    assert!(c.width == 720 && c.height == 1560 && c.scale == 2 && c.hz == 60);
+    assert_eq!(c.return_graceful_ms, 4000);
+    assert!(!c.astc);
+    assert!(c.hw.fallback_allowed());
+    for b in Bridge::ALL {
+        assert_eq!(c.hw.backend(b, Backend::Unset), Backend::Treble);
+    }
+    assert!(c.host_line.contains("ONEIOS_BRIGHT_MAX=2047"), "{}", c.host_line);
+
     let _ = fs::remove_dir_all(&dir);
 }

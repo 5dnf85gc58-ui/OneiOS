@@ -84,7 +84,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 8] = [
+static TABLE: [HostDevice; 9] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -278,6 +278,36 @@ static TABLE: [HostDevice; 8] = [
             "hw-backend-fallback=1",
         ],
         env: NONE,
+        takeover: false,
+    },
+    // Xiaomi Mi A3 (laurel_sprout, SM6125 / Snapdragon 665 / Trinket; docs/laurel-sprout.md,
+    // profiles/host-xiaomi-mi-a3-sm6125.toml). [F] Mi A3, laurel_sprout, SM6125/Trinket, platform trinket
+    // (akshaynexus/iOSPlus10 laurel-sprout b2ffcac): 4x Kryo 260 Gold (0x51AF8002) + 4x Kryo 260 Silver (0x51AF8014),
+    // ARMv8.0 only (no PAC/LSE/RCpc), 6 GB RAM (MemTotal 5738336 kB), Adreno 610 v1 KGSL (0x06010000; downstream 4.14
+    // LineageOS 24 kernel typically lacks /dev/udmabuf so gpu=auto falls back cleanly to 2D), 720x1560@60 AMOLED
+    // (s6e8fco/r692a9, 320 dpi @2x, DCS backlight max 2047 -> ONEIOS_BRIGHT_MAX=2047), Goodix/FocalTech evdev touch,
+    // legacy 4.14 HIDL vendor HALs. First non-Samsung Project Treble test device: hw-backend=treble with fallback=1.
+    // Host-tested only — not yet booted with OneiOS on the Mi A3.
+    HostDevice {
+        name: "xiaomi-mi-a3",
+        label: "Xiaomi Mi A3 (laurel_sprout, SM6125)",
+        models: &["Mi A3"],
+        devices: &["laurel_sprout"],
+        socs: &["SM6125", "Trinket"],
+        platforms: &["trinket"],
+        config: &[
+            "gpu=auto",
+            "panel-fallback=720x1560@60",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &["ONEIOS_BRIGHT_MAX=2047"],
         takeover: false,
     },
 ];
