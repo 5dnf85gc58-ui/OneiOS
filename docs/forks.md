@@ -8,6 +8,33 @@ Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; 
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
 
+## The follow-up audit of 2026-11-29 (PRs #99, #101–#104, OneOS PR #15)
+
+Follow-up 3-shard audit against `main` after `v0.1.51`/`v0.1.52`, covering `YMGPwcca/OneiOS@feat/sm8850-cpu-hotpath`
+(26 new commits pushed 2026-11-29), `brunostjohn/ios-on-switch-lmao` AirDrop/AWDL/NECP fixes, and OneiOS issue #100.
+All changes are host-tested on the build laptop; **not booted on a phone**, with zero S24 Ultra default flips:
+
+- **PR #99 (AirDrop / AWDL / BT coex, `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`):** `0113-necp-signing-identifier-retry.patch`,
+  `OW_AWDL_TX_DONE = 24`, 1600 B jumbo `0x88b5` AWDL frames (1484 MTU), `oneios_bt_coex.h` LE scan shaping & `0x0c03` reset,
+  and lifecycle/self-echo hardening (shipped in `v0.1.52` hosted kernels).
+- **PR #101 (`YMGPwcca/OneiOS` `5b764230` + `YumikoHayamato/OneiOS` `6b1b1976`):** bit-scan `cpu_set_of(mask)` in
+  `runtime/bridges/cpu/topology.rs` and opt-in `ONEIOS_HAPTIC_MIN_INTENSITY` floor (default `0`, off) in `runtime/bridges/haptics/haptic.rs`.
+- **PR #102 (`YMGPwcca/OneiOS` `5d5ed36b`, `a00b7af7`, `9d0aa6ed`, `3b2406bf`, `81617086`, `43676bb5`, `964c36af` + `YumikoHayamato/OneiOS` `0432e7df`):**
+  clean-checkout Linux UniXNU bootstrap order & input validation (`kernel/build-hosted.sh`, `kernel/linux/unixnu-layout.sh`),
+  opt-in `0080` sparse protect runs (`oneios-protect-runs=0` default + 20,000-case C test), `0101` defensive hardening
+  (`hosted_upgrade_only`, exec/foreign-pmap guard, thread-tagged `hosted_flush_why`), opt-in gate-first diagnostics
+  `oneios-errno-summary=0` (`0034`) and `oneios-cpu-diag=0` (`0114-cpu-madvise-mach-diag.patch`), and lasting 10 s `oneios-disk:` telemetry.
+  Rebuilt and pinned both `ONEIOS_CRYPTO=original` hosted kernels (`24A446` `1202892b058e`, `24B156` `c5d176b4f492`, 198 patches).
+- **PR #103 (`YMGPwcca/OneiOS` `7a239ff7`, `e6457490`, `5b764230`):** scalar ARM64 `ldp`/`stp` trap register copy in
+  `runtime/abi/src/stub.rs` + `stub/src/main.rs` (`PROT_NONE` guard-page tests, `llvm-objdump` verified), prompt
+  `XS_HOST_OPS_ACK` refresh, symmetric `self ⊆ op` map dedup, deferred `tp->tid` Acquire load, skipped redundant `SeqCst`
+  `npending` store, `u32` `epoch`, `cpu.rs` same-thread `SIG_TIMER` exclusion + return check, and contiguous multi-row `rows_into` GPU flush.
+- **PR #104 (Switches UI catalog & docs):** wired opt-in `memory-class`, `brightness-hold-off`, and `haptic-min-intensity`
+  in `xnuhost.conf` (all default off/`0`), added all 16 new runtime switches & kernel/Metal boot-args to `runtime/switches/src/lib.rs`
+  (auto-rendered in OneOS's **Switches** screen via `lib/switches.json`), and documented them in `docs/switches.md` and `docs/booter.md`.
+- **OneOS PR #15 (fixes OneiOS #100):** added `s-ultra-8750` (S25 Ultra), `s-plus-8750` (S25+), `s-8750` (S25), and
+  `s-ultra-8850` (S26 Ultra) to `OneiosSystem.PROFILE_IDS` so the iOS card/page appears on those phones (with non-S24U warnings).
+
 ## The network audit of 2026-11-29 (PRs #91–#97, OneOS PR #14)
 
 Method: full depth-1 and depth-2 fork census of `akshaynexus/OneiOS` (13 forks/subforks) and `akshaynexus/OneOS`
