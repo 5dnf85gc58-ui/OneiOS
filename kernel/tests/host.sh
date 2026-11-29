@@ -12,6 +12,36 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in kernel/*.sh kernel/lib/*.sh kernel/linux/*.sh kernel/prelink/*.sh kernel/tests/*.sh scripts/image/kernel-inputs.sh; do bash -n "$f" || fail "syntax: $f"; done
 ok "script syntax"
 
+# A clean Linux checkout (YMGPwcca/OneiOS 5d5ed36b): build-hosted.sh laid out UniXNU's shims before anything had fetched
+# UniXNU, and unixnu-layout.sh removed the old layout before it found its inputs missing. build-hosted.sh must fetch
+# Droid-VM-UniXNU before it calls the layout, and lay out again when the layout is older than its script (and still
+# when ld is a broken link); the layout must check its inputs before its rm -rf, and keep the old layout when one is
+# missing (run on a made-up toolchain whose UniXNU lacks a shim: nothing fetched, nothing built).
+awk '
+  index($0, "\"$ROOT/kernel/fetch.sh\" Droid-VM-UniXNU") && !fetch { fetch = NR }
+  index($0, "\"$ROOT/kernel/linux/unixnu-layout.sh\"") && !layout { layout = NR }
+  index($0, "[ \"$TOOLCHAIN/unixnu\" -nt \"$ROOT/kernel/linux/unixnu-layout.sh\" ]") { stale = 1 }
+  index($0, "[ -x \"$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/ld\" ]") { ld = 1 }
+  END { exit !(fetch && layout && fetch < layout && stale && ld) }' kernel/build-hosted.sh ||
+  fail "build-hosted.sh: fetch Droid-VM-UniXNU before unixnu-layout.sh, and keep the -nt layout and -x ld checks"
+awk '
+  index($0, "scripts/linux/{cc,codesign,gm4,install,plutil,xcrun,setup-toolchain.py}") && !check { check = NR }
+  index($0, "\"$ROOT/kernel/fetch.sh\" Droid-VM-UniXNU") && !fetch { fetch = NR }
+  $0 == "rm -rf \"$DST\"" && !rm { rm = NR }
+  END { exit !(check && fetch && rm && check < rm && fetch < rm) }' kernel/linux/unixnu-layout.sh ||
+  fail "unixnu-layout.sh: fetch and check its inputs before rm -rf \"\$DST\""
+t=$(mktemp -d)
+mkdir -p "$t/tc/cctools/bin" "$t/tc/bin" "$t/tc/unixnu" "$t/u/scripts/linux"
+for f in "$t/tc/cctools/bin/ld" "$t/tc/bin/migcom"; do printf '#!/bin/sh\n' > "$f"; chmod +x "$f"; done
+for f in cc codesign gm4 install plutil setup-toolchain.py; do : > "$t/u/scripts/linux/$f"; done       # no xcrun
+echo kept > "$t/tc/unixnu/marker"
+! XNU_LINUX_PREFIX="$t/tc" UNIXNU_LAYOUT_SRC="$t/u" kernel/linux/unixnu-layout.sh 2> "$t/err" ||
+  fail "unixnu-layout.sh went on without UniXNU's xcrun shim"
+grep -q 'scripts/linux/xcrun is missing' "$t/err" || fail "unixnu-layout.sh: no line for the missing shim ($(cat "$t/err"))"
+[ "$(cat "$t/tc/unixnu/marker" 2>/dev/null)" = kept ] || fail "unixnu-layout.sh removed the old layout before it checked its inputs"
+rm -rf "$t"
+ok "clean checkout: UniXNU fetched before its shims are laid out, the old layout kept when an input is missing"
+
 # The portable helpers (kernel/lib/host.sh) with this host's tools: GNU on Linux, BSD on macOS.
 . kernel/lib/host.sh
 t=$(mktemp -d)
@@ -134,6 +164,42 @@ grep -qF 'if (hosted_dq_tools_on())' kernel/patches/oneios-hosted/0110-data-queu
 hosted_hook_unguarded_cast kernel/patches/oneios-hosted/*.patch kernel/patches/oneios-hosted/optional/*.patch ||
   fail "a hosted patch casts an IOKit pointer directly in a hosted_*() call argument (above)"
 ok "hosted patches guard diagnostic hooks before IOKit pointer casts"
+# The opt-in CPU diagnostics (0034's oneios-errno-summary, 0114's oneios-cpu-diag) check their gate before a call
+# evaluates its arguments (current_proc(), args[], the trap table, a saved register): every added call of their hooks
+# needs hosted_diag_enabled(), hosted_cpu_diag != 0 or hosted_errno_summary != 0 earlier in the same function (a line
+# "}" at the start ends one; so do a new hunk and a new file). Found: the fork's (YMGPwcca/OneiOS 81617086/964c36af)
+# call sites read args[2], mach_trap_table[] and current_proc() before the hook checked oneios-cpu-diag.
+diag_hook_ungated() {
+  awk '
+    FNR == 1 || /^@@ / || /^.}/ { gate = 0 }
+    /^[+ ]/ && /hosted_diag_enabled\(\)|hosted_cpu_diag != 0|hosted_errno_summary != 0/ { gate = 1 }
+    /^\+/ && /hosted_(cpu_diag_event|mach_diag_return|errno_note|cpu_diag_report)\(/ &&
+        !/extern / && !/^\+(void |static |bool )/ && !/^\+hosted_[a-z_]*\(/ && !gate {
+      print FILENAME ":" FNR ": " $0; bad = 1
+    }
+    END { exit bad }' "$@"
+}
+t=$(mktemp -d)
+printf '%s\n' '@@ -1,1 +1,2 @@' '+	if (code == SYS_madvise && error >= 0 && args != NULL)' \
+  '+		hosted_cpu_diag_event(p, 1, (unsigned)args[2], (uint32_t)error, args[1]);' > "$t/ungated.patch"
+printf '%s\n' '@@ -1,1 +1,1 @@' '+	hosted_mach_diag_return(-call_number, (uint32_t)retval, false);' > "$t/ungated-mach.patch"
+printf '%s\n' '@@ -1,1 +1,3 @@' '+	if (hosted_diag_enabled() && code == SYS_madvise) {' \
+  '+		hosted_cpu_diag_event(p, 1, (unsigned)args[2], (uint32_t)error, args[1]);' '+	}' > "$t/gated.patch"
+printf '%s\n' '@@ -1,1 +1,4 @@' '+	if (hosted_diag_enabled()) {' '+	}' '+}' '+	hosted_cpu_diag_report();' > "$t/after.patch"
+! diag_hook_ungated "$t/ungated.patch" > /dev/null || fail "diag gate check: took an ungated madvise hook"
+! diag_hook_ungated "$t/ungated-mach.patch" > /dev/null || fail "diag gate check: took an ungated Mach hook"
+! diag_hook_ungated "$t/after.patch" > /dev/null || fail "diag gate check: took a gate of the function before"
+diag_hook_ungated "$t/gated.patch" || fail "diag gate check: refused a gated hook"
+rm -rf "$t"
+diag_hook_ungated kernel/patches/oneios-hosted/*.patch kernel/patches/oneios-hosted/optional/*.patch ||
+  fail "a hosted patch calls a CPU diagnostic hook before its gate (above)"
+grep -qF '+static TUNABLE(uint32_t, hosted_errno_summary, "oneios-errno-summary", 0);' kernel/patches/oneios-hosted/0034-syscall-failures.patch ||
+  fail "0034: oneios-errno-summary must default to 0"
+grep -qF '+TUNABLE(uint32_t, hosted_cpu_diag, "oneios-cpu-diag", 0);' kernel/patches/oneios-hosted/0114-cpu-madvise-mach-diag.patch ||
+  fail "0114: oneios-cpu-diag must default to 0"
+grep -qF '+static TUNABLE(uint32_t, hosted_protect_runs, "oneios-protect-runs", 0);' kernel/patches/oneios-hosted/0080-shared-region-protect.patch ||
+  fail "0080: oneios-protect-runs must default to 0 until a phone A/B boot"
+ok "CPU diagnostics: gate before the hooks' arguments, oneios-errno-summary, oneios-cpu-diag and oneios-protect-runs off by default"
 # Hosted 0113 (ported from brunostjohn/ios-on-switch-lmao 0150b66424): NECP SIGNING_IDENTIFIER outside APP_ID with
 # session rewind on DROP flag 0x08 (needed for iOS 27 local-network / AirDrop policies).
 p0113=kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch
@@ -184,6 +250,24 @@ if command -v "${CC:-cc}" > /dev/null; then
   ok "codec transport's wait policy: interrupt and polled"
 else
   echo "skipped: codec transport's wait policy (no ${CC:-cc})"
+fi
+# Hosted 0080's runs (osfmk/arm64/hosted/hosted_protect_ranges.h, the patch's new file as it adds it): every changed
+# page flushed, the runs exact while they fit, the span after a ninth run or out of order; 20,000 random cases
+# (kernel/tests/protect-ranges.c), built as the picture test is.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+\+\+ b\/osfmk\/arm64\/hosted\/hosted_protect_ranges\.h$/ { on = 1; next } on && /^diff --git / { exit }
+       on && /^\+/ { print substr($0, 2) }' kernel/patches/oneios-hosted/0080-shared-region-protect.patch > "$t/hosted_protect_ranges.h"
+  grep -q '^hosted_protect_add(struct hosted_protect_ranges \*r, uint64_t lo, uint64_t hi)$' "$t/hosted_protect_ranges.h" ||
+    fail "0080: hosted_protect_ranges.h not found in the patch"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  ranges=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/tests/protect-ranges.c -o "$t/test_ranges")
+  "${CC:-cc}" -fsanitize=address,undefined "${ranges[@]}" 2> /dev/null || "${CC:-cc}" "${ranges[@]}" || fail "0080 runs: build"
+  "$t/test_ranges" || fail "0080 runs"
+  rm -rf "$t"
+  ok "0080: oneios-protect-runs' runs cover every changed page (20,000 random cases)"
+else
+  echo "skipped: 0080's runs (no ${CC:-cc})"
 fi
 # Hosted 0098's rename of launchd's DisableAllowed marks: the function as the patch adds it (its + lines from
 # "static int" to the closing brace), built with a made-up plist test (kernel/patches/oneios-hosted/tests).

@@ -35,9 +35,15 @@ JOBS=${JOBS:-$(host_jobs)}
 T0=$(date +%s)
 if [ "$HOST" = Linux ]; then
   TOOLCHAIN=${XNU_LINUX_PREFIX:-$ROOT/out/toolchain}
+  # The layout installs UniXNU's pinned Linux shims (external/Droid-VM-UniXNU/scripts/linux): a clean checkout has no
+  # external/ yet, so the pin comes first (stage_sources fetches the others below; "at the pin" when it is there).
+  # Found on a clean Linux checkout (YMGPwcca/OneiOS 5d5ed36b): the layout ran before any fetch and failed.
+  "$ROOT/kernel/fetch.sh" Droid-VM-UniXNU
   "$ROOT/kernel/linux/setup-toolchain.sh"
-  # made again when stale, or when its ld link is broken (a layout written from a worktree that is gone, 2026-11-25)
+  # made again when stale (older than the layout script or the clang wrapper), or when its ld link is broken (a layout
+  # written from a worktree that is gone, 2026-11-25)
   [ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/xnu-host-cc" ] && [ -x "$TOOLCHAIN/unixnu/CommandLineTools/usr/bin/ld" ] &&
+    [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/unixnu-layout.sh" ] &&
     [ "$TOOLCHAIN/unixnu" -nt "$ROOT/kernel/linux/clang-wrapper" ] || "$ROOT/kernel/linux/unixnu-layout.sh"
 else
   xcode_setup build-hosted
