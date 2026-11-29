@@ -31,7 +31,7 @@ window) around a ustar archive of regular files, `runtime.json` first, no top fo
 | In the package | What |
 |---|---|
 | `runtime.json` | manifest, below |
-| `bin/xnuhost`, other `bin/*` | the booter and its helpers, arm64 Android, built from the Rust workspace `runtime/Cargo.toml` by `runtime/build.sh` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without that script: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2 |
+| `bin/xnuhost`, other `bin/*` | the booter and its helpers, arm64 Android, built from the Rust workspace `runtime/Cargo.toml` by `runtime/build.sh` (cargo, linked by NDK 28.2.13676358's clang; [runtime/RUST.md](../runtime/RUST.md)). Without that script: a placeholder (`runtime/package/placeholder-xnuhost.rs`, built by rustc alone, 1104 bytes; the C one was 968) that prints `xnuhost: not built yet ...` and exits 2. Optional `bin/oneios-gunyah` (static, built when `runtime/gunyah/Cargo.toml` is present or required with `runtime/package.sh --with-gunyah`, [gunyah.md](gunyah.md)) is included when staged and recorded as `"gunyah_runner": "bin/oneios-gunyah"` in `runtime.json` (omitted when absent) |
 | `bin/gpuctl`, `bin/bridgectl`, `bin/wifictl`, `bin/brightctl`, `bin/batteryctl`, `bin/thermalctl`, `bin/sensorctl`, `bin/displayctl, `bin/camctl`, `bin/encctl` | the phone checks, each a tool of its own that runs as root with One UI up (`docs/gpu.md`, `runtime/bridges/README.md`, `runtime/bridges/brightness/README.md`, `runtime/bridges/battery/README.md`, `runtime/bridges/thermal/README.md`, `runtime/bridges/sensors/README.md`, `runtime/display/README.md`, `runtime/bridges/camera/README.md`, `runtime/bridges/encoder/README.md`). The fork's **Hardware checks** screen runs them from the staged runtime (`oneios_root.sh check <id>`, the fork's `docs/oneios.md`) |
 | `bin/oneios-tool` | the Rust tools (`tools/oneios-tool`) for `aarch64-linux-android`, linked for API 30 by the NDK's clang and stripped (`runtime/package.sh` step 1b, [building.md](building.md) section 4). The OneOS app runs it as root from the staged runtime, one `oneios-tool serve` per flow (`oneios_root.sh tool`, [../oneos/interface.md](../oneos/interface.md) section 9) |
 | `lib/profiles/*.toml` | this repository's IPSW profiles (`profiles/`: the members' names, sizes and hashes, no Apple file), and its host records (`profiles/host-*.toml`: what is known of each host phone, read by no code; the S24 Ultra's names every model number, the SM-S928W too), for the phone's `oneios-tool serve` `fetch`: the OneOS app's Make iOS image fetches the IPSW's members with `$STAGE/runtime/lib/profiles/ios-27.0.1-iPhone18-2.toml`, and on a Galaxy A56 with `ios-16.5-a56.toml` (iOS 16.5 20F66, Apple's pins since 2026-11-23; docs/a56.md; `runtime/package/test.sh` checks it is packed) (a package path has no comma; `runtime/package.sh` step 1c) |
@@ -54,7 +54,9 @@ builds on their own machine from Apple's restore files (`scripts/image/`), and w
 enforces this on every package, and `runtime/package/test.sh` tests it:
 
 - by name: `kernelcache*`, `*cryptex*`, `.ipsw`, `.dmg`, `.aea`, `.img`, `.im4p`, `.img4`, `.kc`, `.trustcache`,
-  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names;
+  `BuildManifest.plist` and the rest of `.gitignore`'s firmware names; plus Linux kernel modules (`*.ko`, `*.ko.gz`,
+  `*.ko.xz`, `*.ko.zst`), so out-of-tree GPL host modules (such as Gunyah helper modules, [gunyah.md](gunyah.md)) can
+  never be bundled into the MIT runtime package;
 - by content: IMG4/IM4P containers, AEA archives, disk images, dyld caches, and **every Mach-O**;
 - the one Mach-O allowed is our own XNU: an arm64 `MH_EXECUTE` with a build record next to it
   (`<name>.build.json`) written by `oneios-tool kernel build-record`: `builder` is `oneios-kernel`, `sha256` is the file's,
@@ -139,7 +141,7 @@ cannot see is in [building.md](building.md) section 4.
 }
 ```
 
-The first seven keys and `files` are the fork's format 1. Added by this repository: `git` (the commit the
+The first seven keys and `files` are the fork's format 1. When optional `bin/oneios-gunyah` is staged (`runtime/package.sh --with-gunyah`, [gunyah.md](gunyah.md)), `"gunyah_runner": "bin/oneios-gunyah"` is also emitted right after `"xnuhost"` (omitted completely when absent so existing manifests stay backward-compatible). Added by this repository: `git` (the commit the
 package was built from; `dirty` when `runtime/` or `kernel/` had uncommitted changes), `min_oneos_fork`
 (`runtime/package/min-oneos-fork`: the lowest version of the fork that can run this package; the oneos agent
 raises it when the session ABI or the package layout changes), `placeholder` (true while `bin/xnuhost` is the

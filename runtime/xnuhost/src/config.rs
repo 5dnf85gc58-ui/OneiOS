@@ -191,6 +191,12 @@ named!(
     SessionMode { Hosted = "hosted", Takeover = "takeover" }
 );
 named!(
+    /// vm-backend= (docs/gunyah.md): xnuhost (default: hosted XNU process, required on locked Galaxy S24 Ultra),
+    /// gunyah (opt-in Gunyah/crosvm VM runner on unlocked/permissive Snapdragon devices), or auto (probe Gunyah and
+    /// fall back to xnuhost).
+    VmBackend { Xnuhost = "xnuhost", Gunyah = "gunyah", Auto = "auto" }
+);
+named!(
     /// display=
     DisplayBackend { Shm = "shm", Drm = "drm", None = "none" }
 );
@@ -514,6 +520,11 @@ const GIVEN_KEYS: &[&str] = &[
     "memory-class",
     "brightness-hold-off",
     "haptic-min-intensity",
+    "vm-backend",
+    "gunyah-mem-mib",
+    "gunyah-vcpus",
+    "gunyah-crosvm",
+    "gunyah-force",
     "encoder",
     "camera-vm",
     "camera-model",
@@ -727,6 +738,16 @@ pub struct Config {
     pub brightness_hold_off: bool,
     /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
     pub haptic_min_intensity: u32,
+    /// vm-backend=xnuhost|gunyah|auto (default xnuhost; docs/gunyah.md): opt-in Gunyah/crosvm VM backend selection.
+    pub vm_backend: VmBackend,
+    /// gunyah-mem-mib=0..=65536 (default 0 = auto): guest RAM in MiB for the opt-in Gunyah runner.
+    pub gunyah_mem_mib: u32,
+    /// gunyah-vcpus=0..=8 (default 0 = auto): vCPU count for the opt-in Gunyah runner.
+    pub gunyah_vcpus: u32,
+    /// gunyah-crosvm=PATH (default "" = auto-discover): optional path to the crosvm binary.
+    pub gunyah_crosvm: String,
+    /// gunyah-force=0|1 (default 0): explicit override for experimental unlocked-kernel Gunyah testing.
+    pub gunyah_force: bool,
     pub encoder: Encoder,
     pub camera_vm: CameraVm,
     /// camera-model=NAME: /product unique-model with the cameras (MobileGestalt's HWModelDescriptionForCamera;
@@ -839,6 +860,18 @@ fn text(value: &str, size: usize) -> Result<String, BadSetting> {
         Err(BadSetting)
     } else {
         Ok(value.to_owned())
+    }
+}
+
+/// Extra validation detail for keys that report expected values on error (preserves existing error text for other keys).
+fn bad_setting_message(prefix: &str, key: &str) -> String {
+    match key {
+        "vm-backend" => format!("{prefix} (expected one of: xnuhost, gunyah, auto)"),
+        "gunyah-mem-mib" => format!("{prefix} (expected a whole number in 0..=65536 MiB)"),
+        "gunyah-vcpus" => format!("{prefix} (expected a whole number in 0..={MAX_CPUS})"),
+        "gunyah-crosvm" => format!("{prefix} (expected a path shorter than 512 bytes)"),
+        "gunyah-force" => format!("{prefix} (expected 0, 1, no, yes, false, or true)"),
+        _ => prefix.to_owned(),
     }
 }
 
@@ -1036,6 +1069,11 @@ impl Config {
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
             haptic_min_intensity: 0,
+            vm_backend: VmBackend::Xnuhost,
+            gunyah_mem_mib: 0,
+            gunyah_vcpus: 0,
+            gunyah_crosvm: String::new(),
+            gunyah_force: false,
             encoder: Encoder::Off,
             camera_vm: CameraVm::Hide,
             camera_model: CAMERA_MODEL.to_owned(),
@@ -1253,6 +1291,11 @@ impl Config {
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
             "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
+            "vm-backend" => self.vm_backend = named(VmBackend::parse(value))?,
+            "gunyah-mem-mib" => self.gunyah_mem_mib = number(value, 0, 65536)?,
+            "gunyah-vcpus" => self.gunyah_vcpus = number(value, 0, MAX_CPUS as i64)?,
+            "gunyah-crosvm" => self.gunyah_crosvm = text(value, 512)?,
+            "gunyah-force" => self.gunyah_force = flag(value)?,
             "encoder" => self.encoder = named(Encoder::parse(value))?,
             "camera-vm" => self.camera_vm = named(CameraVm::parse(value))?,
             "camera-model" => {
@@ -1380,7 +1423,10 @@ impl Config {
             }
             let (key, value) = line.split_once('=').ok_or_else(ConfigError::silent)?;
             if self.set(key, value).is_err() {
-                return Err(ConfigError::new(format!("{path}:{}: bad setting {key}", index + 1)));
+                return Err(ConfigError::new(bad_setting_message(
+                    &format!("{path}:{}: bad setting {key}", index + 1),
+                    key,
+                )));
             }
         }
         Ok(())
@@ -1417,7 +1463,10 @@ impl Config {
                     self.conf_warnings.push(format!("{path}:{}: ignoring unknown key {key}", index + 1));
                 }
                 Err(SetError::BadValue) => {
-                    return Err(ConfigError::new(format!("{path}:{}: bad setting {key}", index + 1)));
+                    return Err(ConfigError::new(bad_setting_message(
+                        &format!("{path}:{}: bad setting {key}", index + 1),
+                        key,
+                    )));
                 }
             }
         }
@@ -1476,10 +1525,10 @@ impl Config {
                             return Err(ConfigError::new("--set takes KEY=VALUE"));
                         };
                         if self.set(key, value).is_err() {
-                            return Err(ConfigError::new(format!("bad setting {key}")));
+                            return Err(ConfigError::new(bad_setting_message(&format!("bad setting {key}"), key)));
                         }
                     } else if self.set(&a[2..], v).is_err() {
-                        return Err(ConfigError::new(format!("bad value for {a}")));
+                        return Err(ConfigError::new(bad_setting_message(&format!("bad value for {a}"), &a[2..])));
                     }
                 }
             }
@@ -1540,6 +1589,11 @@ impl Config {
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
+        take!(self, image, "vm-backend", vm_backend);
+        take!(self, image, "gunyah-mem-mib", gunyah_mem_mib);
+        take!(self, image, "gunyah-vcpus", gunyah_vcpus);
+        take!(self, image, "gunyah-crosvm", gunyah_crosvm);
+        take!(self, image, "gunyah-force", gunyah_force);
         // encoder= of the image set: the way a phone session turns the video encoder on (the OneOS app passes no --set
         // encoder=). Until 2026-11-22 it was read and then dropped, so encoder=auto in xnuhost.conf did nothing.
         take!(self, image, "encoder", encoder);
@@ -2728,6 +2782,11 @@ impl Config {
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
+            "vm-backend" => self.vm_backend.as_str().to_string(),
+            "gunyah-mem-mib" => self.gunyah_mem_mib.to_string(),
+            "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
+            "gunyah-crosvm" => self.gunyah_crosvm.clone(),
+            "gunyah-force" => on(self.gunyah_force),
             _ => return None,
         })
     }
