@@ -89,6 +89,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
                 // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
+                // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
+                a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

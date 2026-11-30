@@ -136,10 +136,14 @@ no command yet (say so, and add the command).
 
 ## Several agents and helpers
 
+- **Parallelize multi-part work on the same worktree/branch (2026-11-30).** Once the work is figured out and involves
+  more than one independent part, split it across parallel subagents working on the **same worktree and branch** (with
+  disjoint file/module ownership so edits do not collide) instead of doing parts sequentially one by one or creating
+  duplicate worktrees.
 - Commit with a pathspec only (`git commit -- <paths>`), never `git add -A`; never commit another agent's hunks.
   `git pull --rebase origin main` (or fetch and merge) before `git push origin main`.
-- A helper works in its own worktree and branch. Merge it into `main` after its host tests pass (and a phone boot,
-  when it changes what runs on the phone), then remove its worktree and branch.
+- A standalone helper that needs isolation may work in its own worktree and branch, then merge into `main` after host
+  tests pass (and a phone boot, when it changes what runs on the phone) and remove its worktree and branch.
 - **Preserve uncommitted patches before worktree cleanup (2026-11-29).** When a helper or subagent stops early on spend
   or rate limits (or an unexpected error), archive its uncommitted work (`git status`, `git diff`) before removing its
   worktree so follow-up agents do not have to reconstruct patches from transcripts.

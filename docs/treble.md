@@ -158,7 +158,10 @@ without walking sysfs).
 
 ## 6. Verification Status and Phone Proof Lines
 
-- **Status (2026-11-30)**: **Host-tested only — not yet booted on a phone (including the Xiaomi Mi A3).**
+- **Status (2026-12-01)**: **Phone-booted on Xiaomi Mi A3 (`laurel_sprout`, SM6125, Linux 4.14.357)** in
+  zero-LineageOS standalone Project Treble GSI mode (`scripts/treble/build-gsi.sh` on slot `_b`, live root USB `adb`
+  via `configfs=1`, KMS `720x1560@60`, KGSL SVM 3D Metal on Adreno 610v1, iOS 27.2.1 `24B156` to Apple logo /
+  `SpringBoard` -> `PosterBoard`; see [laurel-sprout.md](laurel-sprout.md) section 7).
 - First non-Samsung Treble test device: **Xiaomi Mi A3 (`laurel_sprout`, SM6125)** ([laurel-sprout.md](laurel-sprout.md),
   `profiles/host-xiaomi-mi-a3-sm6125.toml`, `xiaomi-mi-a3` row in `host_device.rs`).
 - Host tests covering this backend:

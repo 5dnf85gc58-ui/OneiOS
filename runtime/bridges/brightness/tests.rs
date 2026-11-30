@@ -697,3 +697,56 @@ fn hold_off_env() {
     assert!(Options::from_env().hold_off);
     std::env::remove_var("ONEIOS_BRIGHTNESS_HOLD_OFF");
 }
+
+/// Treble DRM/KMS takeover (e.g. Xiaomi Mi A3 Qualcomm msm-4.14 SDE + DCS OLED panel):
+/// - `Backend::Treble` unblanks `bl_power` (e.g. 4 -> 0) and re-applies brightness with a real transition (`nudge ->
+///   start`) even when sysfs `brightness` is non-zero (`103`), because stopping HWC and running SETCRTC resets the
+///   OLED hardware's DBV register to 0 while sysfs retains the stale integer.
+/// - `Backend::Samsung` (S24 Ultra default) keeps existing invariance: no open-time write when `saved != 0` and
+///   `bl_power` is untouched.
+#[test]
+fn treble_reapplies_brightness_and_unblanks_bl_power() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("treble-reapply");
+    let qcom = tmp.path("panel0-backlight");
+    mkdir(&qcom);
+    put(&qcom, "max_brightness", "2047\n");
+    put(&qcom, "brightness", "103\n");
+    put(&qcom, "bl_power", "4\n");
+
+    let trace = Trace::default();
+    let o_treble = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("nosec")),
+        no_als: true,
+        backend: Backend::Treble,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&o_treble).unwrap();
+    let i = b.info();
+    assert_eq!(i.saved, 103);
+    assert_eq!(i.start, 103);
+    assert_eq!(get(&qcom, "bl_power"), 0);
+    assert_eq!(get(&qcom, "brightness"), 103);
+    assert!(trace.is("p:102 p:103"));
+    b.close();
+    assert_eq!(get(&qcom, "brightness"), 103);
+
+    // Samsung invariance: no open-time brightness write or bl_power touch when saved != 0.
+    put(&qcom, "brightness", "103\n");
+    put(&qcom, "bl_power", "4\n");
+    trace.clear();
+    let o_samsung = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("nosec")),
+        no_als: true,
+        backend: Backend::Samsung,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&o_samsung).unwrap();
+    assert!(trace.is(""));
+    assert_eq!(get(&qcom, "bl_power"), 4);
+    b.close();
+}

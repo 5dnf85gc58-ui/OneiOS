@@ -838,11 +838,16 @@ mod kms {
     pub const SETCRTC: u32 = iowr(0xa2, std::mem::size_of::<Crtc>());
     pub const GETENCODER: u32 = iowr(0xa6, std::mem::size_of::<Encoder>());
     pub const GETCONNECTOR: u32 = iowr(0xa7, std::mem::size_of::<Connector>());
+    pub const GETPROPERTY: u32 = iowr(0xaa, std::mem::size_of::<GetProperty>());
+    pub const SETPROPERTY: u32 = iowr(0xab, std::mem::size_of::<ConnectorSetProperty>());
     pub const ADDFB: u32 = iowr(0xae, std::mem::size_of::<FbCmd>());
     pub const PAGE_FLIP: u32 = iowr(0xb0, std::mem::size_of::<PageFlip>());
     pub const DIRTYFB: u32 = iowr(0xb1, std::mem::size_of::<FbDirty>());
     pub const CREATE_DUMB: u32 = iowr(0xb2, std::mem::size_of::<CreateDumb>());
     pub const MAP_DUMB: u32 = iowr(0xb3, std::mem::size_of::<MapDumb>());
+    pub const OBJ_GETPROPERTIES: u32 = iowr(0xb9, std::mem::size_of::<ObjGetProperties>());
+    pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+    pub const PROP_RANGE: u32 = 1 << 1;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
     pub const PAGE_FLIP_EVENT: u32 = 0x01;
@@ -1032,12 +1037,126 @@ mod kms {
         pub num_clips: u32,
         pub clips_ptr: u64,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct GetProperty {
+        pub values_ptr: u64,
+        pub enum_blob_ptr: u64,
+        pub prop_id: u32,
+        pub flags: u32,
+        pub name: [u8; 32],
+        pub count_values: u32,
+        pub count_enum_blobs: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct ConnectorSetProperty {
+        pub value: u64,
+        pub prop_id: u32,
+        pub connector_id: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct ObjGetProperties {
+        pub props_ptr: u64,
+        pub prop_values_ptr: u64,
+        pub count_props: u32,
+        pub obj_id: u32,
+        pub obj_type: u32,
+    }
     // drm_mode.h's sizes
     const _: () = assert!(std::mem::size_of::<CardRes>() == 64 && std::mem::size_of::<ModeInfo>() == 68);
     const _: () = assert!(std::mem::size_of::<Connector>() == 80 && std::mem::size_of::<Encoder>() == 20);
     const _: () = assert!(std::mem::size_of::<CreateDumb>() == 32 && std::mem::size_of::<FbCmd>() == 28);
     const _: () = assert!(std::mem::size_of::<MapDumb>() == 16 && std::mem::size_of::<Crtc>() == 104);
     const _: () = assert!(std::mem::size_of::<PageFlip>() == 24 && std::mem::size_of::<FbDirty>() == 24);
+    const _: () =
+        assert!(std::mem::size_of::<GetProperty>() == 64 && std::mem::size_of::<ConnectorSetProperty>() == 16);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
+
+    /// NUL-terminated property name from `GetProperty::name`.
+    pub fn prop_name(raw: &[u8; 32]) -> &str {
+        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        std::str::from_utf8(&raw[..len]).unwrap_or("")
+    }
+
+    /// Desired value to ensure a Treble DRM connector is powered on and unblanked, or `None` if already ok/unrelated:
+    /// - `"DPMS"`: `0` (`DRM_MODE_DPMS_ON`) whenever non-zero (`STANDBY`/`SUSPEND`/`OFF`)
+    /// - `"lp"`: `0` (`SDE_MODE_DPMS_ON`) on Qualcomm SDE (`msm-4.14`+) whenever non-zero (`LP1`/`LP2`/`OFF`)
+    /// - `"bl_scale"` / `"sv_bl_scale"`: range max whenever zeroed on Qualcomm SDE
+    pub fn connector_power_fix(name: &str, value: u64, flags: u32, range_max: Option<u64>) -> Option<u64> {
+        match name {
+            "DPMS" | "lp" if value != 0 => Some(0),
+            "bl_scale" | "sv_bl_scale" if value == 0 && (flags & PROP_RANGE != 0) => range_max.filter(|&m| m > 0),
+            _ => None,
+        }
+    }
+
+    /// Reads connector power properties via `OBJ_GETPROPERTIES` (never triggers `fill_modes`) and forces any off/LP
+    /// power mode back to ON (`0`), returning concise `"name=val"` / `"name old->new (ok|err)"` notes for the log.
+    /// `include_dpms` is false before `SETCRTC` (legacy DPMS is a no-op without a bound CRTC) and true after.
+    pub fn ensure_connector_on(raw: RawFd, connector_id: u32, include_dpms: bool) -> Vec<String> {
+        let mut prop_ids = vec![0u32; 64];
+        let mut prop_vals = vec![0u64; 64];
+        let mut obj = ObjGetProperties {
+            props_ptr: prop_ids.as_mut_ptr() as u64,
+            prop_values_ptr: prop_vals.as_mut_ptr() as u64,
+            count_props: prop_ids.len() as u32,
+            obj_id: connector_id,
+            obj_type: OBJECT_CONNECTOR,
+        };
+        if !call(raw, OBJ_GETPROPERTIES, &mut obj) {
+            return Vec::new();
+        }
+        let n = obj.count_props as usize;
+        if n > prop_ids.len() && n <= 256 {
+            prop_ids.resize(n, 0);
+            prop_vals.resize(n, 0);
+            obj.props_ptr = prop_ids.as_mut_ptr() as u64;
+            obj.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+            obj.count_props = n as u32;
+            if !call(raw, OBJ_GETPROPERTIES, &mut obj) {
+                return Vec::new();
+            }
+        }
+        let count = (obj.count_props as usize).min(prop_ids.len());
+        let mut notes = Vec::new();
+        for i in 0..count {
+            let mut values = [0u64; 2];
+            let mut gp = GetProperty {
+                values_ptr: values.as_mut_ptr() as u64,
+                prop_id: prop_ids[i],
+                count_values: values.len() as u32,
+                ..Default::default()
+            };
+            if !call(raw, GETPROPERTY, &mut gp) {
+                continue;
+            }
+            let name = prop_name(&gp.name);
+            if !matches!(name, "DPMS" | "lp" | "bl_scale" | "sv_bl_scale") {
+                continue;
+            }
+            let cur = prop_vals[i];
+            let range_max = (gp.flags & PROP_RANGE != 0 && gp.count_values == 2).then_some(values[1]);
+            let want = if !include_dpms && name == "DPMS" {
+                None
+            } else {
+                connector_power_fix(name, cur, gp.flags, range_max)
+            };
+            if let Some(target) = want {
+                let mut set = ConnectorSetProperty { value: target, prop_id: prop_ids[i], connector_id };
+                if call(raw, SETPROPERTY, &mut set) {
+                    notes.push(format!("{name} {cur}->{target} (ok)"));
+                } else {
+                    notes.push(format!("{name} {cur}->{target} ({})", std::io::Error::last_os_error()));
+                }
+            } else {
+                notes.push(format!("{name}={cur}"));
+            }
+        }
+        notes
+    }
 
     /// The ioctl, true when it worked.
     pub fn call<T>(fd: RawFd, request: u32, arg: *mut T) -> bool {
@@ -1438,6 +1557,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             pitch = dumb.pitch;
             bufs.push(DrmBuf { fb: fb.fb_id, map: p as *mut u8 });
         }
+        let pre_power = if treble { kms::ensure_connector_on(raw, *connector, false) } else { Vec::new() };
         let mut set = kms::Crtc {
             crtc_id: crtc,
             fb_id: bufs[0].fb,
@@ -1450,6 +1570,17 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         if !kms::call(raw, kms::SETCRTC, &mut set) {
             loge!("display: mode set {}x{}: {}", mode.hdisplay, mode.vdisplay, std::io::Error::last_os_error());
             return Err(());
+        }
+        if treble {
+            let post_power = kms::ensure_connector_on(raw, *connector, true);
+            if !pre_power.is_empty() || !post_power.is_empty() {
+                logi!(
+                    "display: treble: connector {} power: pre=[{}] post=[{}]",
+                    connector,
+                    pre_power.join(", "),
+                    post_power.join(", ")
+                );
+            }
         }
         logi!(
             "display: KMS {}x{}@{} on connector {}, crtc {} ({} buffers: {})",

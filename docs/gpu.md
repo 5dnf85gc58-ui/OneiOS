@@ -43,6 +43,7 @@ line and test case was kept ([runtime/RUST.md](../runtime/RUST.md)); the Rust GP
 | `src/gpu3d.rs` | What the device asks of a renderer (the `Gpu3d` trait), so the tests can put a recording one there; guest physical segments of the RAM memfd as dma-bufs (`UDMABUF_CREATE_LIST`), one where the blob fits udmabuf's limits, several in a row ("chunks") where it does not |
 | `src/gpu3d_kgsl.rs` | The renderer: drm2kgsl, with what virglrenderer.c and crosvm's rutabaga are around it in a DroidVM; the chunk lists of resources made of several udmabufs, the stats, the log lines |
 | `src/gpu3d_kgsl/policy.rs` | The GPU's per-process policy as pure functions: each context's class, its KGSL priority, the level by frame deadline (section 2.2b); tests in `policy/tests.rs` |
+| `src/gpu3d_kgsl_svm.rs`, `src/gpu3d_kgsl_svm/{uapi.rs,fences.rs}` | Automatic pure-Rust KGSL SVM (`USE_CPU_MAP`) fallback renderer for Linux 4.14/4.19 hosts without `/dev/udmabuf` or `KGSL_MEMFLAGS_VBO` (section 2.4e) |
 | `drm2kgsl/` (crate `drm2kgsl-sys`) | `build.rs` builds the renderer's C from `external/virglrenderer` (below) and a small glue; `src/` is the safe Rust front (one lock over the renderer's tables) |
 | `drm2kgsl/config.h` | The `config.h` of the virglrenderer sources `build.rs` compiles (`-imacros`) |
 | `drm2kgsl/patches/*.patch` | This project's changes to `drm2kgsl_renderer.c` (section 2.1) and, from 0010, `drm_context.c`. Each patch names its one file on its `+++ b/` line; `build.rs` applies them, in name order, to a copy of that file in cargo's `OUT_DIR` and compiles the copy; `external/virglrenderer` stays at its pin |
@@ -565,7 +566,8 @@ The guest side is `kernel/patches/oneios-hosted/display/` (its README): iOS's fr
 pages without one (the PC). What the 3D path still needs from the display is listed there.
 
 **Options.** `--gpu auto` (default: 3D when `/dev/kgsl-3d0`, `/dev/udmabuf` and `/dev/dma_heap/system` open and
-KGSL takes the probe), `--gpu 3d` (or do not start), `--gpu 2d`. The reason for 2D is in the log (`gpu: 2D only: ...`).
+KGSL takes the probe, or via the automatic KGSL SVM fallback on Linux 4.14/4.19 hosts where `/dev/kgsl-3d0` opens
+without `/dev/udmabuf` or `KGSL_MEMFLAGS_VBO`, section 2.4e), `--gpu 3d` (or do not start), `--gpu 2d`. The reason for 2D is in the log (`gpu: 2D only: ...`).
 The default is the host phone's when its table entry has one (`docs/hardware.md` 7h: the Galaxy A56, which has no KGSL and no
 Xclipse 3D path here (`docs/a56.md`, "The Xclipse host half": the other fork's AMDGPU renderer left iOS's UI black),
 is `2d`); the command line and the image set's `gpu=` win over it.
@@ -631,6 +633,35 @@ an animation, swipe, or boot burst ended:
 
 Host-tested only (`gpu3d_kgsl::policy::tests::take_step_down_consumes_top_to_governor_transition`,
 `gpu3d_kgsl::tests::idle_releases_vcpu_boost`, all 25 `gpu3d_kgsl` tests green); not yet booted on a phone.
+
+### 2.4e Linux 4.14/4.19 KGSL SVM fallback renderer (2026-11-30)
+
+Older Treble Adreno kernels (Linux 4.14/4.19, such as Xiaomi Mi A3 / SM6125 Adreno 610) lack `/dev/udmabuf`,
+`/dev/dma_heap/system`, and `KGSL_MEMFLAGS_VBO`, so `drm2kgsl` cannot import guest pages or reserve a VBO.
+`gpu3d::kgsl_open` now provides an automatic pure-Rust KGSL SVM fallback (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`,
+`runtime/xnuhost/src/gpu3d_kgsl_svm/uapi.rs`, `runtime/xnuhost/src/gpu3d_kgsl_svm/fences.rs`):
+
+- **S24 / S25 / S26 Ultra unchanged:** `gpu3d::kgsl_open` still tries `gpu3d_kgsl::open` (`drm2kgsl` + zero-copy
+  `/dev/udmabuf` + `KGSL_MEMFLAGS_VBO`) first and returns immediately on success with zero overhead.
+- **Automatic fallback:** only when `gpu3d_kgsl::open` fails (or `drm2kgsl` is absent from the build) and
+  `/dev/kgsl-3d0` exists does `kgsl_open` try `gpu3d_kgsl_svm::open`. On success it logs
+  `gpu: drm2kgsl unavailable (<err>); using KGSL SVM (USE_CPU_MAP) 3D renderer`; if the fallback also fails, both
+  reasons are returned (`<d2k_err>; kgsl-svm fallback: <svm_err>`).
+- **How it works:** allocates per-BO KGSL objects with `IOCTL_KGSL_GPUMEM_ALLOC_ID(KGSL_MEMFLAGS_USE_CPU_MAP)` and
+  places each at its guest-chosen GPU address via fixed-address `mmap` (SVM, `gpuaddr == cpuaddr`), synchronizes guest
+  RAM pages around submits, and retires virtio-gpu fences via KGSL draw-context timestamps/fences without requiring
+  `/dev/udmabuf` or VBOs.
+- **`gpuctl` coverage:** `gpuctl routes` reports a pass when `udmabuf`/VBO is absent but the raw KGSL SVM
+  (`USE_CPU_MAP` + `CP_MEM_WRITE`) probe succeeds; `gpuctl probe`, `gpuctl submit`, and `gpuctl large` automatically
+  exercise the fallback through `gpu3d::kgsl_open`, adapting VA-size formatting and `large`'s buffer offsets for
+  256 MiB SVM context slices while keeping `>= 1 GiB` VBO offsets unchanged.
+
+**Status (2026-12-01):** **phone-booted on Xiaomi Mi A3 (`laurel_sprout`, SM6125 Adreno 610v1, Linux 4.14.357)** in
+zero-LineageOS standalone Project Treble mode (`scripts/treble/build-gsi.sh`, slot `_b`, iOS 27.2.1 `24B156`):
+`gpu: kgsl-svm on /dev/kgsl-3d0: chip 0x6010000 (gpu id 610), SVM 0x700000000 + 4.00 GiB (16 x 256 MiB slices)`,
+`droidvm-gpu: Metal accelerator stage 5 status 0`, `backboardd[65]` and `cameracaptured[63]` loaded
+`NativeAdrenoMetal` + `libvulkan_freedreno.dylib` (`AGXDeviceUserClient`, `0` refusals, `0` fence timeouts;
+`cameracaptured 53+4 MiB, backboardd 82+9 MiB`, `drawn 1`). S24/S25/S26 Ultra `drm2kgsl` path untouched.
 
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 

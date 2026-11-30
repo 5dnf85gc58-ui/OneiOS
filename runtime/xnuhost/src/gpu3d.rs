@@ -91,11 +91,13 @@ pub trait Gpu3d: Send + Sync {
 /// A log line of the renderer: level 0 error, 1 info, 2 debug.
 pub type LogFn = fn(level: u8, line: &str);
 
-/// drm2kgsl on /dev/kgsl-3d0 (gpu3d_kgsl.rs). Guest pages are imported through /dev/udmabuf from the RAM memfd
-/// (`ram_fd`, guest physical `ram_phys` at offset 0, `ram_size` bytes); host blobs (the contexts' shmem) are carved from
-/// the pool, a range of that memfd the kernel does not use: guest physical `pool_pa`, `pool_size` bytes, mapped at
-/// `pool_host` here. The memfd must carry F_SEAL_SHRINK (udmabuf refuses one without). Err(why) when there is no KGSL,
-/// no udmabuf, no dma heap or no drm2kgsl in this build. One per process.
+/// drm2kgsl on /dev/kgsl-3d0 (gpu3d_kgsl.rs), with automatic fallback to the pure-Rust KGSL SVM (`USE_CPU_MAP`)
+/// renderer (gpu3d_kgsl_svm.rs) on 4.14/4.19 kernels without /dev/udmabuf, /dev/dma_heap/system, or
+/// `KGSL_MEMFLAGS_VBO`. Guest pages are imported through /dev/udmabuf from the RAM memfd (`ram_fd`, guest physical
+/// `ram_phys` at offset 0, `ram_size` bytes); host blobs (the contexts' shmem) are carved from the pool, a range of
+/// that memfd the kernel does not use: guest physical `pool_pa`, `pool_size` bytes, mapped at `pool_host` here. The
+/// memfd must carry F_SEAL_SHRINK (udmabuf refuses one without). Err(why) when there is no KGSL, or neither drm2kgsl
+/// nor the KGSL SVM fallback can open. One per process.
 pub fn kgsl_open(
     ram_fd: RawFd,
     ram_phys: u64,
@@ -105,13 +107,25 @@ pub fn kgsl_open(
     pool_size: u64,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
-    if !drm2kgsl_sys::AVAILABLE {
-        return Err(
-            "this build has no drm2kgsl (external/virglrenderer was absent: scripts/setup/get-references.sh virglrenderer)"
-                .into(),
-        );
+    let d2k_err = if drm2kgsl_sys::AVAILABLE {
+        match crate::gpu3d_kgsl::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+            Ok(renderer) => return Ok(renderer),
+            Err(e) => e,
+        }
+    } else {
+        "this build has no drm2kgsl (external/virglrenderer was absent: scripts/setup/get-references.sh virglrenderer)"
+            .to_owned()
+    };
+    if std::path::Path::new("/dev/kgsl-3d0").exists() {
+        match crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+            Ok(renderer) => {
+                log(1, &format!("gpu: drm2kgsl unavailable ({d2k_err}); using KGSL SVM (USE_CPU_MAP) 3D renderer"));
+                return Ok(renderer);
+            }
+            Err(svm_err) => return Err(format!("{d2k_err}; kgsl-svm fallback: {svm_err}")),
+        }
     }
-    crate::gpu3d_kgsl::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)
+    Err(d2k_err)
 }
 
 /// The amdgpu native context on the render node `node` (gpu3d_amdgpu.rs: the Galaxy A56's Xclipse), over the same

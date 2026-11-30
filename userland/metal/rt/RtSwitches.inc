@@ -11,9 +11,15 @@
 //                                         choosing GMEM or sysmem per pass with turnip-gmem-mutable-swap.patch,
 //                                         avoiding sysmem's stale runs and garbled composited layers on Adreno 750;
 //                                         sheng-tu-debug= still overrides).
+//   boot-args-add=oneios-bb-block-mib=N   opt-in backboardd METAL2VULKAN_BLOCK_MIB (clamped 1..=64; unset by default;
+//                                         /private/var/ngpu/debug/block-mib still wins).
+//   boot-args-add=oneios-bb-reserve-ms=N  opt-in backboardd METAL2VULKAN_FREE_RESERVE_MS (>0; unset by default).
+//   boot-args-add=oneios-bb-bo-cache-mb=N opt-in backboardd TU_DARWIN_BO_CACHE_MB (clamped 4..=96; small budget
+//                                         clamp(N/4, 2..=12); default 48/12 when unset).
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <os/log.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -27,6 +33,23 @@ static bool bootWord(const char *args, const char *word) {
     for (const char *at = strstr(args, word); at; at = strstr(at + 1, word)) {
         const char end = at[length];
         if ((at == args || at[-1] == ' ') && (end == 0 || end == ' ')) return true;
+    }
+    return false;
+}
+
+// Parses an unsigned decimal integer from a whole boot-arg word `<key><N>`.
+static bool bootUInt(const char *args, const char *key, unsigned long *out) {
+    const size_t length = strlen(key);
+    for (const char *at = strstr(args, key); at; at = strstr(at + 1, key)) {
+        if (at != args && at[-1] != ' ') continue;
+        const char *val = at + length;
+        if (*val < '0' || *val > '9') continue;
+        char *end = nullptr;
+        const unsigned long parsed = strtoul(val, &end, 10);
+        if (end != val && (*end == 0 || *end == ' ')) {
+            *out = parsed;
+            return true;
+        }
     }
     return false;
 }
@@ -106,8 +129,36 @@ __attribute__((constructor)) static void rtSwitches() {
     // 16 + 8 MiB via NativeAdrenoMetalPlugin.mm) so host KGSL imported_mem (udmabuf) stays bounded during post-boot
     // bursts while keeping hot frame BOs cached. overwrite=0 so explicit overrides still win.
     if (renderServer) {
-        setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
-        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
+        unsigned long v = 0;
+        if (haveArgs && bootUInt(args, "oneios-bb-block-mib=", &v)) {
+            if (v < 1) v = 1;
+            if (v > 64) v = 64;
+            if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) {
+                char buf[24];
+                snprintf(buf, sizeof buf, "%lu", v);
+                setenv("METAL2VULKAN_BLOCK_MIB", buf, 0);
+            }
+        }
+        if (haveArgs && bootUInt(args, "oneios-bb-reserve-ms=", &v) && v > 0) {
+            char buf[24];
+            snprintf(buf, sizeof buf, "%lu", v);
+            setenv("METAL2VULKAN_FREE_RESERVE_MS", buf, 0);
+        }
+        if (haveArgs && bootUInt(args, "oneios-bb-bo-cache-mb=", &v)) {
+            if (v < 4) v = 4;
+            if (v > 96) v = 96;
+            unsigned long small = v / 4;
+            if (small < 2) small = 2;
+            if (small > 12) small = 12;
+            char buf[24], smallBuf[24];
+            snprintf(buf, sizeof buf, "%lu", v);
+            snprintf(smallBuf, sizeof smallBuf, "%lu", small);
+            setenv("TU_DARWIN_BO_CACHE_MB", buf, 0);
+            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", smallBuf, 0);
+        } else {
+            setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
+            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
+        }
     } else if (name && !strcmp(name, "SpringBoard")) {
         // SpringBoard stays resident and draws on every gesture, notification, and transition: 8 MiB units and a
         // 15 s idle reserve keep interactive pauses from freeing and re-allocating Private/Shared/Staging udmabufs

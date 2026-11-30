@@ -1248,6 +1248,9 @@ fn fp16_decode(i: u32) -> Option<Fp16Kind> {
         return None;
     }
     if (i & 0xffe0_fc07) == 0x1ee0_2000 {
+        if bit(i, 3) != 0 && bits(i, 20, 16) != 0 {
+            return None;
+        }
         return Some(Fp16Kind::Cmp);
     }
     if (i & 0xffe0_1fe0) == 0x1ee0_1000 {
@@ -2079,7 +2082,17 @@ fn sys_valid(i: u32) -> bool {
         || i == 0xd503_30ff // SB
 }
 
-/// Emulates A13 (ARMv8.1–v8.4) user instructions not already handled by the PAC/LSE/LDAPR/scalar-FP16 fast paths.
+/// Emulates any scalar or AdvSIMD `FEAT_FP16` instruction on `state` (without advancing `state.pc`).
+/// Returns `true` if `insn` is a valid `FEAT_FP16` encoding, `false` otherwise (leaving `state` untouched).
+pub fn emulate_fp16(state: &mut XhUserState, insn: u32) -> bool {
+    let Some(kind) = fp16_decode(insn) else {
+        return false;
+    };
+    fp16_run(state, insn, kind);
+    true
+}
+
+/// Emulates A13 (ARMv8.1–v8.4) user instructions not already handled by the PAC/LSE/LDAPR fast paths.
 /// Advances `state.pc` by 4 on `EmuResult::Handled(_)`; leaves `state` untouched on `Fault` or `Unhandled`.
 pub fn emulate(state: &mut XhUserState, mem: &mut impl MemoryOps, mode: AddrMode, insn: u32) -> EmuResult {
     if let Some(kind) = fp16_decode(insn) {
@@ -2452,5 +2465,124 @@ mod tests {
         s.x[6] = 0x7777;
         assert_eq!(emulate(&mut s, &mut mem, mode, 0xd53e_f1a6), EmuResult::Handled(EmuClass::A13Ext));
         assert_eq!(s.x[6], 0);
+    }
+
+    #[test]
+    fn scalar_fp16_fmov_general_conversions_and_ieee_edge_cases() {
+        let mut mem = SimpleMem::new();
+        let mode = AddrMode::User { va_limit: 0x7e_0000_0000 };
+        let mut s = XhUserState { pc: 0x5000, ..Default::default() };
+
+        // 1. Exact Mi A3 word 0x1ee60128 = `fmov w8, h9` and all general-register <-> H siblings:
+        //    - Upper 112 bits of V9 ignored; upper 48 bits of X8 zeroed; FPSR untouched.
+        s.v[9] = XhVreg { lo: 0xdead_beef_cafe_3c00, hi: 0x1122_3344_5566_7788 };
+        s.x[8] = u64::MAX;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee6_0128), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.x[8], 0x3c00);
+        assert_eq!(s.pc, 0x5004);
+        assert_eq!(s.fpsr, 0);
+
+        // `fmov x8, h9` (sf=1 -> 0x9ee6_0128): 16-bit half zero-extended to 64 bits (including SNaN bits unmodified)
+        s.v[9].lo = 0xffff_ffff_ffff_7d01;
+        s.x[8] = u64::MAX;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x9ee6_0128), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.x[8], 0x7d01);
+        assert_eq!(s.fpsr, 0);
+
+        // `fmov wzr, h9` (rd=31 -> 0x1ee6_013f): succeeds and discards write
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee6_013f), EmuResult::Handled(EmuClass::Fp16));
+
+        // `fmov h4, w3` (0x1ee7_0064) and `fmov h4, x3` (0x9ee7_0064): low 16 bits, upper 112 bits cleared
+        s.v[4] = XhVreg { lo: u64::MAX, hi: u64::MAX };
+        s.x[3] = 0x1234_5678_9abc_bc00;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee7_0064), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[4], XhVreg { lo: 0xbc00, hi: 0 });
+        s.v[4] = XhVreg { lo: u64::MAX, hi: u64::MAX };
+        s.x[3] = 0xaaaa_bbbb_cccc_4500;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x9ee7_0064), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[4], XhVreg { lo: 0x4500, hi: 0 });
+
+        // `fmov h4, wzr` (rn=31 -> 0x1ee7_03e4): reads 0, clears V4
+        s.v[4] = XhVreg { lo: u64::MAX, hi: u64::MAX };
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee7_03e4), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[4], XhVreg { lo: 0, hi: 0 });
+
+        // Unallocated rmode != 0 with opcode 6/7 (e.g. 0x1ef6_0128, 0x1ef7_0064) must stay Unhandled
+        let pc0 = s.pc;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ef6_0128), EmuResult::Unhandled);
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ef7_0064), EmuResult::Unhandled);
+        assert_eq!(s.pc, pc0);
+
+        // Unallocated FCMP/FCMPE Hn, #0.0 with Rm != 0 (0x1ee1_2008) must stay Unhandled
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee1_2008), EmuResult::Unhandled);
+
+        // 2. Integer & fixed-point conversions + FPSR flags:
+        //    FCVTNS/FCVTPS/FCVTMS/FCVTZS/FCVTAS on 1.5 (0x3e00) and -1.5 (0xbe00)
+        s.v[1].lo = 0x3e00; // +1.5
+        s.fpsr = 0;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee0_0020), EmuResult::Handled(EmuClass::Fp16)); // fcvtns w0, h1 -> 2
+        assert_eq!((s.x[0], s.fpsr), (2, FPSR_IXC));
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee8_0020), EmuResult::Handled(EmuClass::Fp16)); // fcvtps w0, h1 -> 2
+        assert_eq!(s.x[0], 2);
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ef0_0020), EmuResult::Handled(EmuClass::Fp16)); // fcvtms w0, h1 -> 1
+        assert_eq!(s.x[0], 1);
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ef8_0020), EmuResult::Handled(EmuClass::Fp16)); // fcvtzs w0, h1 -> 1
+        assert_eq!(s.x[0], 1);
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee4_0020), EmuResult::Handled(EmuClass::Fp16)); // fcvtas w0, h1 -> 2
+        assert_eq!(s.x[0], 2);
+
+        // Fixed-point SCVTF H0, W1, #4 (sf=0, fbits=4 -> scale=60=0x3c: 0x1ec2_f020): 6 / 16 = 0.375 (0x3600)
+        s.x[1] = 6;
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ec2_f020), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[0].lo, 0x3600);
+        // Fixed-point FCVTZS W2, H0, #4 (0x1ed8_f002): 0.375 * 16 = 6
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ed8_f002), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.x[2], 6);
+        // Fixed-point 32-bit with scale < 32 is unallocated
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ec2_7c20), EmuResult::Unhandled);
+
+        // 3. FMAXNM with SNaN must quiet and raise FPSR.IOC (unlike QNaN which loses to the number without IOC)
+        s.fpsr = 0;
+        s.v[1].lo = 0x7d01; // SNaN
+        s.v[2].lo = 0x4200; // 3.0
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee2_6820), EmuResult::Handled(EmuClass::Fp16)); // fmaxnm h0, h1, h2
+        assert_eq!(s.v[0].lo, 0x7f01); // quieted SNaN
+        assert_eq!(s.fpsr & FPSR_IOC, FPSR_IOC);
+
+        s.fpsr = 0;
+        s.v[1].lo = 0x7e01; // QNaN
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee2_6820), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[0].lo, 0x4200); // number wins over QNaN
+        assert_eq!(s.fpsr & FPSR_IOC, 0);
+
+        // 4. Exact fused FMADD: 64.0 + (2^-24 * 2^-24) under RP (+inf) must round up to 64.0 + 2^-4 (0x5401),
+        //    and QNaN + Inf * 0.0 must raise IOC and return DefaultNaN (0x7e00).
+        s.fpcr = 1 << 22; // RMode::P (+inf)
+        s.fpsr = 0;
+        s.v[1].lo = 0x0001; // 2^-24
+        s.v[2].lo = 0x0001; // 2^-24 -> product = 2^-48
+        s.v[3].lo = 0x5400; // 64.0
+
+        // fmadd h0, h1, h2, h3: 0x1fc0_0000 | (2<<16) | (3<<10) | (1<<5) | 0
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1fc2_0c20), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[0].lo, 0x5401);
+        assert_eq!(s.fpsr & FPSR_IXC, FPSR_IXC);
+
+        s.fpcr = 0;
+        s.fpsr = 0;
+        s.v[1].lo = 0x7c00; // +Inf
+        s.v[2].lo = 0x0000; // +0.0
+        s.v[3].lo = 0x7e55; // QNaN with payload
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1fc2_0c20), EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[0].lo, 0x7e00);
+        assert_eq!(s.fpsr & FPSR_IOC, FPSR_IOC);
+
+        // 5. FPCR.FZ16 flushes subnormals to zero without setting IDC
+        s.fpcr = FPCR_FZ16;
+        s.fpsr = 0;
+        s.v[1].lo = 0x0001; // smallest subnormal
+        assert_eq!(emulate(&mut s, &mut mem, mode, 0x1ee0_2028), EmuResult::Handled(EmuClass::Fp16)); // fcmp h1, #0.0
+        assert_eq!((s.pstate >> 28) & 0xf, 0b0110); // equal to 0.0 under FZ16
+        assert_eq!(s.fpsr & FPSR_IDC, 0);
     }
 }

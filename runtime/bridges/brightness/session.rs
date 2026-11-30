@@ -403,10 +403,14 @@ impl Bright {
         }
         let mut file = None;
         let mut panel_error = io::Error::from_raw_os_error(libc::ENOENT);
+        let mut bl_power_node: Option<PathBuf> = None;
         match found {
             Ok((node, max)) => {
                 info.node = node.display().to_string();
                 info.max_brightness = max;
+                if treble {
+                    bl_power_node = Some(node.with_file_name("bl_power"));
+                }
                 match read_u32(&node).and_then(|saved| Ok((saved, OpenOptions::new().write(true).open(&node)?))) {
                     Ok((saved, f)) => {
                         info.saved = saved;
@@ -462,7 +466,19 @@ impl Bright {
             shut: AtomicBool::new(false),
         };
         let b = &mut bright;
+        let mut bl_unblanked: Option<(PathBuf, u32, Result<(), String>)> = None;
+        let mut bl_reapplied = false;
         if b.panel.file.is_some() {
+            if treble {
+                if let Some(power_path) = bl_power_node.take() {
+                    if let Ok(p) = read_u32(&power_path) {
+                        if p != 0 {
+                            let res = write_text(&power_path, "0\n").map_err(|e| xh_core::sys::error_text(&e));
+                            bl_unblanked = Some((power_path, p, res));
+                        }
+                    }
+                }
+            }
             if b.info.saved == 0 {
                 // One UI left the panel off (the switch blanks it). iOS takes the level it finds as its own, so 0
                 // would be a session at the dimmest setting: start from the middle of the slider, and light the panel
@@ -470,6 +486,19 @@ impl Bright {
                 let percent = if o.start_percent != 0 && o.start_percent <= 100 { o.start_percent } else { 50 };
                 b.info.start = map(FULL * percent / 100, false, b.info.floor, b.info.ceiling);
                 b.panel.write(b.info.start);
+            } else if treble {
+                // On Treble DRM/KMS takeover (e.g. Qualcomm msm-4.14 SDE + DCS OLED panel), stopping HWC and running
+                // SETCRTC resets the panel hardware's DBV register (DCS 0x51 = 0) while sysfs `brightness` still reads
+                // Android's previous non-zero value. Force a real sysfs transition (nudge by 1 then back to `target`)
+                // so drivers that cache `bl_last_level` still push DBV to the freshly enabled panel.
+                b.panel.written.store(u32::MAX, Ordering::Relaxed);
+                let target = b.info.start.clamp(b.info.floor, b.info.ceiling);
+                if b.info.ceiling > b.info.floor {
+                    let nudge = if target > b.info.floor { target - 1 } else { target + 1 };
+                    b.panel.write(nudge);
+                }
+                b.panel.write(target);
+                bl_reapplied = true;
             }
             let level = level_of(b.info.start, b.info.floor, b.info.ceiling);
             {
@@ -546,14 +575,21 @@ impl Bright {
         }
         if b.info.panel {
             br_info!(
-                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared",
+                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}",
                 b.info.node,
                 b.info.floor,
                 b.info.ceiling,
                 b.info.max_brightness,
                 b.info.saved,
-                if b.info.saved != 0 { "" } else { ": iOS starts from the start level" }
+                if b.info.saved != 0 { "" } else { ": iOS starts from the start level" },
+                if bl_reapplied { ", re-applied after modeset" } else { "" }
             );
+            if let Some((path, prev, res)) = bl_unblanked {
+                match res {
+                    Ok(()) => br_info!("brightness: panel unblanked: {} ({prev} -> 0)", path.display()),
+                    Err(why) => br_error!("brightness: panel unblank {} ({prev} -> 0): {why}", path.display()),
+                }
+            }
             if o.hold_off {
                 br_info!(
                     "brightness: ONEIOS_BRIGHTNESS_HOLD_OFF=1: a level iOS sets while its display is off is held for \

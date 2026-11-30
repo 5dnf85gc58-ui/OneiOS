@@ -22,6 +22,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBSD.h>
+#include <IOKit/IOService.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -373,6 +374,28 @@ void OneiOSHostedDisk::identity(IOService *provider)
   setProperty("oneios,verified", verified);
 }
 
+// Wait until IOResources has finished matching "IOBSD" (including com_apple_filesystems_apfs::start) before
+// publishing any disk. Without this, AppleAPFSContainer::start can hold apfs_global_mtx while waiting for
+// IOBSD matching, deadlocking with com_apple_filesystems_apfs::start on IOResources's IOConfigThread.
+// Uses IOResourceMatched (same idiom as IOKitBSDInit.cpp), which IOResources sets only after probeCandidates()
+// finishes matching IOBSD (unlike IOResourceMatch, which matches as soon as publishResource sets the property).
+static void waitForIOBSDMatched()
+{
+  static volatile uint32_t matched = 0;
+  if (__atomic_load_n(&matched, __ATOMIC_ACQUIRE)) return;
+  if (!gIOResourcesKey || !gIOResourceMatchedKey || !gIOBSDKey) return;
+  OSDictionary *matching = IOService::serviceMatching(gIOResourcesKey);
+  if (!matching) return;
+  matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
+  if (IOService *resources = IOService::waitForMatchingService(matching, 30ULL * kSecondScale)) {
+    OSSafeReleaseNULL(resources);
+    __atomic_store_n(&matched, 1, __ATOMIC_RELEASE);
+  } else {
+    printf("OneiOSHostedDisk: timed out waiting for IOBSD matching\n");
+  }
+  matching->release();
+}
+
 bool OneiOSHostedDisk::start(IOService *provider)
 {
   if (!IOBlockStorageDevice::start(provider)) return false;
@@ -394,6 +417,7 @@ bool OneiOSHostedDisk::start(IOService *provider)
   if (slot < maxDisks) disks[slot] = this;
   printf("OneiOSHostedDisk: %s: %llu MiB, role %s%s%s\n", provider->getName(), capacity >> 11, role[0] ? role : "none",
          writable ? ", writable" : ", read-only", verified ? ", verified by xnuhost" : "");
+  waitForIOBSDMatched();
   registerService();
   return true;
 }

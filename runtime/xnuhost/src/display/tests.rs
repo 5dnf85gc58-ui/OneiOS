@@ -600,3 +600,26 @@ fn kms_copy_frame_rect() {
     assert!(copy_frame(&s, &t, (6, 3, 100, 100)));
     assert_eq!(dst[3 * 64 + 7 * 4], src[3 * 32 + 7 * 4]);
 }
+
+/// Treble DRM connector power-on decisions: non-zero DPMS or Qualcomm SDE `lp` (LP1/LP2/OFF) are forced back to 0
+/// (ON), zeroed `bl_scale`/`sv_bl_scale` ranges are restored to range max, and already-ON or unrelated properties are
+/// left untouched.
+#[test]
+fn kms_treble_connector_power_fix() {
+    let mut raw = [0u8; 32];
+    raw[..4].copy_from_slice(b"DPMS");
+    assert_eq!(kms::prop_name(&raw), "DPMS");
+    raw = [b'x'; 32];
+    assert_eq!(kms::prop_name(&raw).len(), 32);
+
+    assert_eq!(kms::connector_power_fix("DPMS", 0, 0, None), None);
+    assert_eq!(kms::connector_power_fix("DPMS", 3, 0, None), Some(0));
+    assert_eq!(kms::connector_power_fix("lp", 0, 0, None), None);
+    assert_eq!(kms::connector_power_fix("lp", 1, 0, None), Some(0));
+    assert_eq!(kms::connector_power_fix("lp", 3, 0, None), Some(0));
+    assert_eq!(kms::connector_power_fix("bl_scale", 0, kms::PROP_RANGE, Some(1024)), Some(1024));
+    assert_eq!(kms::connector_power_fix("bl_scale", 1024, kms::PROP_RANGE, Some(1024)), None);
+    assert_eq!(kms::connector_power_fix("sv_bl_scale", 0, kms::PROP_RANGE, Some(65535)), Some(65535));
+    assert_eq!(kms::connector_power_fix("bl_scale", 0, 0, Some(1024)), None); // not a range prop
+    assert_eq!(kms::connector_power_fix("CRTC_ID", 89, 0, None), None);
+}

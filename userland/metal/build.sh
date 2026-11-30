@@ -14,7 +14,8 @@
 #                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch,
 #                               turnip-idle-bo-cache.patch, turnip-submit-split.patch,
 #                               turnip-clear-unused-sp-xs-bases.patch, turnip-a8xx-no-fs-tex-prefetch.patch,
-#                               turnip-a8xx-bindless-invalidate.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               turnip-a8xx-bindless-invalidate.patch, turnip-gmem-mutable-swap.patch and
+#                               turnip-darwin-lazy-mappable-and-ro.patch) with the darwin virtio-gpu backend, a Mach-O dylib
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
@@ -117,6 +118,7 @@ stage() {
   cp "$HERE/turnip-a8xx-no-fs-tex-prefetch.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-a8xx-bindless-invalidate.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-gmem-mutable-swap.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-darwin-lazy-mappable-and-ro.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
   # Not a trace: spare command pools follow their recent use (docs/gpu.md, "Who keeps a blob"), applied after the trace
@@ -149,6 +151,8 @@ stage() {
   #   turnip-a8xx-bindless-invalidate.patch  A8XX only: emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d
   #   turnip-gmem-mutable-swap.patch     GMEM mutable-view swap fixup, unpadded linear attachment load/store, lazy-BO GMEM
   #                                      preference (needed for TU_DEBUG=nocb)
+  #   turnip-darwin-lazy-mappable-and-ro.patch  lazy BLOB_FLAG_MAPPABLE on BoAlloc + "map"/"idl"/"act" GEM_SET_NAME hints
+  #                                      and MSM_BO_GPU_READONLY propagation (no-op on drm2kgsl; cuts kgsl-svm sync copies)
   # The list and every patch in it are remembered (a checksum in build/mesa-patches.stamp, as the translator's in
   # m2v-patches.stamp below). Until 2026-11-29 each of ours was applied once ("not applied yet": git apply --reverse
   # --check), so a patch edited after the first stage (turnip-gmem-mutable-swap.patch) left the old one in the tree, or
@@ -162,7 +166,7 @@ stage() {
     mpatches+=("$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")")
     i=$((i + 1))
   done
-  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap; do
+  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap turnip-darwin-lazy-mappable-and-ro; do
     mpatches+=("$R/patches/mesa/$p.patch")
   done
   mwant=$(cat "$pins" "${mpatches[@]}" | cksum)

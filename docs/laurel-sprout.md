@@ -290,13 +290,38 @@ No `fp16` traps to `xnuhost`, no `not emulated` words, no `Launch Constraint Vio
 0 MiB guest RAM swapped out (`3,840 MiB` locked). `oneios-tool phone pull-log` in standalone mode reported
 `22756 entries, hangs 0, watchdog 0, xpc-timeouts 0, jetsam 0, audio started 1, haptics server up 1`.
 
-### GPU: 2D is the limit of the stock 4.14 kernel
+### GPU: 3D Metal on stock 4.14 via KGSL SVM (`gpu3d_kgsl_svm`) + Zero-LineageOS Standalone Treble GSI (2026-12-01)
 
-`gpuctl routes` on the Mi A3 (2026-11-30): `/dev/kgsl-3d0` opens (Adreno 610v1), but no route takes guest RAM (a
-memfd) to KGSL: `a 4 GiB VBO (KGSL_MEMFLAGS_VBO): Invalid argument (22)`; `udmabuf of memfd pages FAIL
-UDMABUF_CREATE: No such file or directory`; neither `/dev/dma_heap/system` nor `qcom,system` exists; and the user-memory
-import by address (`SVM import at 0xADDR`, eight addresses, `USE_CPU_MAP` with and without `IOCOHERENT`, then plain)
-answers `EINVAL` everywhere. Only `KGSL GPUOBJ_ALLOC + mmap` passes, KGSL's own memory, which is not where the guest's
-buffers live. So drm2kgsl's design (guest pages imported into KGSL) cannot run on this kernel, and the session is 2D:
-the CPU composites, the display helper shows the frames. A 3D path needs a kernel with `CONFIG_UDMABUF` (or KGSL's
-VBO), i.e. a custom LineageOS kernel for `laurel_sprout`, then `gpuctl routes` again; not done.
+1. **Zero-LineageOS standalone Project Treble GSI (`scripts/treble/build-gsi.sh`, `oneios-treble.rc`, `oneios-treble-init.sh`)**:
+   - Mirrors `boot_a`, `vendor_a`, `dtbo_a`, `vbmeta_a` (`flags=0x03`) to slot `_b` (leaving slot `_a` LineageOS
+     100% untouched and slot `_b` unmarked for A/B rollback), clones `system_a -> system_b`, strips LineageOS
+     framework/UI/apps/non-essential APEXes (**2.5 GiB -> 680 MiB**), removes `odsign.rc`/`netbpfload.rc` and patches
+     their `init.rc` barriers (`odsign.key.done`, `odsign.verification.done`, `load-bpf-programs`, `derive_classpath`,
+     `art_boot`) while preserving `trigger zygote-start` so Qualcomm's `init.qcom.usb.rc` sets up `/config` and USB
+     gadget, stops `vendor.hwcomposer-2-4` and `vendor.usbgadget-hal`, binds `ffs.adb -> 4e00000.dwc3` directly via
+     `sys.usb.configfs=1` for live root `adb` with zero Android framework, and launches `xnuhost` directly over
+     unmodified `/vendor` Treble HALs.
+2. **KGSL SVM 3D GPU fallback (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`, `docs/gpu.md` 2.4e)**:
+   - On 4.14 kernels without `/dev/udmabuf` or `KGSL_MEMFLAGS_VBO`, `gpu3d::kgsl_open` automatically falls back to
+     per-BO `KGSL_MEMFLAGS_USE_CPU_MAP` SVM allocations (`16 x 256 MiB` slices on Adreno 610v1, `chip 0x6010000`),
+     enabling 3D Metal (`metal2vulkan-rt` + `libvulkan_freedreno.dylib`) without a custom kernel.
+3. **24B156 APFS AB-BA deadlock fix (`kernel/patches/oneios-hosted/storage/OneiOSHostedDisk.cpp`, `OneiOSHostedStorage.cpp`)**
+   and **OLED backlight/KMS visibility fix (`runtime/bridges/brightness/session.rs`, `runtime/xnuhost/src/display.rs`,
+   `scripts/phone/treble-standalone.sh`)**:
+   - Re-applies non-zero backlight after KMS modeset (`bl_scale=1024`, `panel0-backlight=1023/2047`) and fixes the
+     `AppleAPFSContainer::start` vs `com_apple_filesystems_apfs::start` deadlock on iOS 27.2.1 (`24B156`).
+
+Verified live on the Mi A3 (`514dc63dc64d`, zero-LineageOS slot `_b`, `ro.oneios.treble.standalone=1`, live root USB
+`adb` at `uid=0`, iOS 27.2.1 `24B156`, `kernel.kc` `c31139639c84`, `A64T` v1 table, AMFI enforcing):
+
+```
+adbd is already running as root (slot=_b, ro.oneios.treble.standalone=1, UDC 4e00000.dwc3 configured)
+xnuhost I memory: ram=auto: host MemTotal 5575 MiB, MemAvailable 5218 MiB; the guest gets 3840 MiB (mlock, 0 swap)
+xnuhost I display: treble: connector 28 power: pre=[DPMS=0, bl_scale=1024] post=[DPMS=0, bl_scale=1024]
+xnuhost I display: KMS 720x1560@60 on connector 28, crtc 89 (59 frames/10s, 0 late flips)
+xnuhost I gpu: kgsl-svm on /dev/kgsl-3d0: chip 0x6010000 (gpu id 610), SVM 0x700000000 + 4.00 GiB (16 x 256 MiB slices)
+guest     droidvm-gpu: Metal accelerator stage 5 status 0
+guest     oneios-gpu-open: backboardd[65] AGXAccelerator type 0x4149 -> 0x0, AGXDeviceUserClient
+guest     oneios-gpu-clients: cameracaptured 53+4 MiB, backboardd 82+9 MiB (0 refusals, 0 fence timeouts)
+ioslog:   62704 entries (803 s), hangs 0, watchdog 0, xpc-timeouts 0, jetsam 0; SpringBoard[32] -> PosterBoard[308]
+```

@@ -2764,11 +2764,6 @@ pub fn emulate_user(pid: i32, va_limit: u64, state: &mut xnuhost_abi::XhUserStat
     if res != EmuResult::Unhandled {
         return res;
     }
-    if emulate_fp16(state, insn) {
-        state.pc = pc.wrapping_add(4);
-        FP16_COUNT.fetch_add(1, Ordering::Relaxed);
-        return EmuResult::Handled(EmuClass::Fp16);
-    }
     match a13::emulate(state, &mut mem, mode, insn) {
         EmuResult::Handled(EmuClass::Fp16) => {
             FP16_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2790,259 +2785,11 @@ pub fn emulate_user(pid: i32, va_limit: u64, state: &mut xnuhost_abi::XhUserStat
     }
 }
 
-/// FEAT_FP16 scalar words an ARMv8.0 CPU (the SM6125's Kryo 260: `Features: fp asimd ...`, no `fphp`) cannot run:
-/// `fmov Hd, #imm8` and `fcmp`/`fcmpe Hn, Hm` / `Hn, #0.0`, the hot ones in iOS 27's QuartzCore (backboardd died of
-/// `fmov h1, #imm` = `0x1eee1001` at its first frames on the Mi A3, 2026-11-30, and chronod then aborted in
-/// `query_displays`); `oneios-tool a64` lowers the same forms. Done on the trapped thread's saved state: the result in
-/// `V[d]` (the rest of the register zeroed, as a scalar write does), NZCV in `pstate`, FPSR.IOC for an invalid compare.
-/// false for any other word.
+/// Emulates any scalar or AdvSIMD `FEAT_FP16` word on `state` (without advancing `state.pc`), delegating to the
+/// spec-exact pure-integer engine in [`a13::emulate_fp16`] (honouring `FPCR` rounding/DN/FZ16 and updating `FPSR`
+/// exception flags). Returns `false` for any non-FP16 or unallocated encoding.
 pub fn emulate_fp16(state: &mut xnuhost_abi::XhUserState, insn: u32) -> bool {
-    // FMOV Hd, #imm8: 0 0 0 11110 11 1 imm8 100 00000 Rd
-    if insn & 0xffe0_1fe0 == 0x1ee0_1000 {
-        let imm8 = (insn >> 13) & 0xff;
-        let rd = (insn & 31) as usize;
-        let b6 = (imm8 >> 6) & 1;
-        let exp = ((b6 ^ 1) << 4) | (if b6 == 1 { 0b11 } else { 0 } << 2) | ((imm8 >> 4) & 3);
-        let half = ((imm8 >> 7) << 15) | (exp << 10) | ((imm8 & 0xf) << 6);
-        state.v[rd] = xnuhost_abi::XhVreg { lo: u64::from(half), hi: 0 };
-        return true;
-    }
-    // FCMP/FCMPE Hn, Hm | #0.0: 0 0 0 11110 11 1 Rm 001000 Rn opc(4:3) 000
-    if insn & 0xffe0_fc07 == 0x1ee0_2000 {
-        let rn = ((insn >> 5) & 31) as usize;
-        let rm = ((insn >> 16) & 31) as usize;
-        let zero = insn & 0x8 != 0;
-        let signal_all = insn & 0x10 != 0; // fcmpe: any NaN is invalid; fcmp: only a signalling one
-        let a = state.v[rn].lo as u16;
-        let b = if zero { 0 } else { state.v[rm].lo as u16 };
-        let (fa, fb) = (f16_to_f32(a), f16_to_f32(b));
-        let nzcv: u64 = if fa.is_nan() || fb.is_nan() {
-            if signal_all || f16_is_snan(a) || (!zero && f16_is_snan(b)) {
-                state.fpsr |= 1; // IOC
-            }
-            0b0011
-        } else if fa == fb {
-            0b0110
-        } else if fa < fb {
-            0b1000
-        } else {
-            0b0010
-        };
-        state.pstate = (state.pstate & !(0xf << 28)) | (nzcv << 28);
-        return true;
-    }
-    emulate_fp16_more(state, insn)
-}
-
-/// The rest of the scalar FP16 family (FEAT_FP16, `ftype` 11), each seen or expected in QuartzCore's render path
-/// (the Mi A3's third boot of 2026-11-30 met `0x1ee60128` = `fmov w8, h9` next): `fmov` between a general register and
-/// a half, `fmov`/`fabs`/`fneg`/`fsqrt` (1 source), `fmul`/`fdiv`/`fadd`/`fsub`/`fmax`/`fmin`/`fmaxnm`/`fminnm`/`fnmul`
-/// (2 sources), `fcsel`, `fmadd`/`fmsub`/`fnmadd`/`fnmsub`, and `scvtf`/`ucvtf`/`fcvtzs`/`fcvtzu` between a half and a
-/// W or X register. Arithmetic is done in f64 (exact for a sum, product or quotient of halves up to the one rounding)
-/// and rounded to the nearest half, ties to even (FPCR's default; its other modes are not read).
-fn emulate_fp16_more(state: &mut xnuhost_abi::XhUserState, insn: u32) -> bool {
-    let (rd, rn, rm) = ((insn & 31) as usize, ((insn >> 5) & 31) as usize, ((insn >> 16) & 31) as usize);
-    let h = |s: &xnuhost_abi::XhUserState, r: usize| s.v[r].lo as u16;
-    let gpr = |s: &xnuhost_abi::XhUserState, r: usize| if r == 31 { 0 } else { s.x[r] };
-    let set_h = |s: &mut xnuhost_abi::XhUserState, r: usize, v: u16| {
-        s.v[r] = xnuhost_abi::XhVreg { lo: u64::from(v), hi: 0 };
-    };
-    let set_gpr = |s: &mut xnuhost_abi::XhUserState, r: usize, v: u64| {
-        if r != 31 {
-            s.x[r] = v;
-        }
-    };
-    // Conversions between a half and a general register: sf 0 11110 11 1 rmode opcode 000000 Rn Rd
-    if insn & 0x7fe0_fc00 == 0x1ee0_0000 {
-        let sf = insn >> 31 != 0;
-        let (rmode, opcode) = ((insn >> 19) & 3, (insn >> 16) & 7);
-        match (rmode, opcode) {
-            (0, 6) => set_gpr(state, rd, u64::from(h(state, rn))), // fmov Wd/Xd, Hn: the 16 bits, zero-extended
-            (0, 7) => {
-                let v = gpr(state, rn) as u16; // fmov Hd, Wn/Xn: the low 16 bits
-                set_h(state, rd, v);
-            }
-            (0, 2) | (0, 3) => {
-                // scvtf / ucvtf Hd, Wn/Xn
-                let x = gpr(state, rn);
-                let v = match (sf, opcode == 3) {
-                    (false, false) => f64::from(x as u32 as i32),
-                    (false, true) => f64::from(x as u32),
-                    (true, false) => x as i64 as f64,
-                    (true, true) => x as f64,
-                };
-                set_h(state, rd, f64_to_f16(v));
-            }
-            (3, 0) | (3, 1) => {
-                // fcvtzs / fcvtzu Wd/Xd, Hn: toward zero, saturating, NaN -> 0
-                let v = f64::from(f16_to_f32(h(state, rn))).trunc();
-                let r = match (sf, opcode == 1) {
-                    (false, false) => {
-                        (if v.is_nan() { 0 } else { v.clamp(i32::MIN as f64, i32::MAX as f64) as i32 }) as u32 as u64
-                    }
-                    (false, true) => (if v.is_nan() { 0 } else { v.clamp(0.0, u32::MAX as f64) as u32 }) as u64,
-                    (true, false) => (if v.is_nan() { 0 } else { v as i64 }) as u64, // `as` saturates
-                    (true, true) => {
-                        if v.is_nan() {
-                            0
-                        } else {
-                            v as u64
-                        }
-                    }
-                };
-                set_gpr(state, rd, r);
-            }
-            _ => return false,
-        }
-        return true;
-    }
-    // 1 source: 0 0 0 11110 11 1 opcode(20:15) 10000 Rn Rd
-    if insn & 0xffe0_7c00 == 0x1ee0_4000 {
-        let a = h(state, rn);
-        let v = match (insn >> 15) & 0x3f {
-            0 => a,                                           // fmov Hd, Hn
-            1 => a & 0x7fff,                                  // fabs
-            2 => a ^ 0x8000,                                  // fneg
-            3 => f64_to_f16(f64::from(f16_to_f32(a)).sqrt()), // fsqrt
-            _ => return false,
-        };
-        set_h(state, rd, v);
-        return true;
-    }
-    // 2 sources: 0 0 0 11110 11 1 Rm opcode(15:12) 10 Rn Rd
-    if insn & 0xffe0_0c00 == 0x1ee0_0800 {
-        let (a, b) = (h(state, rn), h(state, rm));
-        let (fa, fb) = (f64::from(f16_to_f32(a)), f64::from(f16_to_f32(b)));
-        let nan = |x: u16| x | 0x0200; // a NaN operand comes back quieted
-        let v = if (fa.is_nan() || fb.is_nan()) && !matches!((insn >> 12) & 0xf, 6 | 7) {
-            // A64's choice: the first signalling NaN, else the first NaN, quieted
-            let first = if f16_is_snan(a) || (!f16_is_snan(b) && fa.is_nan()) { a } else { b };
-            nan(first)
-        } else {
-            match (insn >> 12) & 0xf {
-                0 => f64_to_f16(fa * fb),
-                1 => f64_to_f16(fa / fb),
-                2 => f64_to_f16(fa + fb),
-                3 => f64_to_f16(fa - fb),
-                4 => f64_to_f16(fa.max(fb)),
-                5 => f64_to_f16(fa.min(fb)),
-                6 | 7 => {
-                    // fmaxnm / fminnm: a quiet NaN loses to a number
-                    let pick_max = (insn >> 12) & 0xf == 6;
-                    match (fa.is_nan(), fb.is_nan()) {
-                        (true, true) => nan(a),
-                        (true, false) => b,
-                        (false, true) => a,
-                        _ => f64_to_f16(if pick_max { fa.max(fb) } else { fa.min(fb) }),
-                    }
-                }
-                8 => f64_to_f16(-(fa * fb)),
-                _ => return false,
-            }
-        };
-        set_h(state, rd, v);
-        return true;
-    }
-    // fcsel Hd, Hn, Hm, cond: 0 0 0 11110 11 1 Rm cond 11 Rn Rd
-    if insn & 0xffe0_0c00 == 0x1ee0_0c00 {
-        let take_n = cond_holds((insn >> 12) & 0xf, (state.pstate >> 28) & 0xf);
-        let v = if take_n { h(state, rn) } else { h(state, rm) };
-        set_h(state, rd, v);
-        return true;
-    }
-    // fmadd / fmsub / fnmadd / fnmsub Hd, Hn, Hm, Ha: 0 0 0 11111 11 o1 Rm o0 Ra Rn Rd
-    if insn & 0xffc0_0000 == 0x1fc0_0000 {
-        let ra = ((insn >> 10) & 31) as usize;
-        let (o1, o0) = (insn & (1 << 21) != 0, insn & (1 << 15) != 0);
-        let (n, m, a) = (
-            f64::from(f16_to_f32(h(state, rn))),
-            f64::from(f16_to_f32(h(state, rm))),
-            f64::from(f16_to_f32(h(state, ra))),
-        );
-        let prod = if o0 { -(n * m) } else { n * m };
-        let v = if o1 { -a - prod } else { a + prod };
-        set_h(state, rd, f64_to_f16(v));
-        return true;
-    }
-    false
-}
-
-/// Whether condition `cond` (A64 encoding) holds for `nzcv`.
-fn cond_holds(cond: u32, nzcv: u64) -> bool {
-    let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
-    let base = match cond >> 1 {
-        0 => z,
-        1 => c,
-        2 => n,
-        3 => v,
-        4 => c && !z,
-        5 => n == v,
-        6 => n == v && !z,
-        _ => true,
-    };
-    if cond & 1 == 1 && cond != 0xf {
-        !base
-    } else {
-        base
-    }
-}
-
-/// `x` rounded to the nearest IEEE half, ties to even (overflow to infinity, underflow through the subnormals to 0).
-fn f64_to_f16(x: f64) -> u16 {
-    let sign: u16 = if x.is_sign_negative() { 0x8000 } else { 0 };
-    let a = x.abs();
-    if a.is_nan() {
-        return 0x7e00;
-    }
-    if a.is_infinite() || a >= 65520.0 {
-        return sign | 0x7c00;
-    }
-    let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-    if a == 0.0 || e < -25 {
-        return sign;
-    }
-    if e >= -14 {
-        // normal: 10 fraction bits; the scaling is exact, so the one rounding is ties-to-even
-        let mut q = (a / 2f64.powi(e) * 1024.0).round_ties_even() as u32;
-        let mut e = e;
-        if q == 2048 {
-            q = 1024;
-            e += 1;
-        }
-        if e > 15 {
-            return sign | 0x7c00;
-        }
-        sign | (((e + 15) as u16) << 10) | (q - 1024) as u16
-    } else {
-        // subnormal: multiples of 2^-24
-        let q = (a * 2f64.powi(24)).round_ties_even() as u16;
-        sign | q // q == 1024 is the smallest normal, the same bits
-    }
-}
-
-/// An IEEE half as a single (exact: every half is a single).
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = u32::from(h >> 15) << 31;
-    let exp = u32::from((h >> 10) & 0x1f);
-    let frac = u32::from(h & 0x3ff);
-    let bits = match (exp, frac) {
-        (0, 0) => sign,
-        (0, f) => {
-            // subnormal: normalise
-            let shift = f.leading_zeros() - 21; // bring the top set bit to bit 10
-            let f = (f << shift) & 0x3ff;
-            sign | ((127 - 15 + 1 - shift) << 23) | (f << 13)
-        }
-        (0x1f, 0) => sign | 0x7f80_0000,
-        (0x1f, f) => sign | 0x7f80_0000 | (f << 13),
-        (e, f) => sign | ((e + 127 - 15) << 23) | (f << 13),
-    };
-    f32::from_bits(bits)
-}
-
-/// A signalling NaN half: all-ones exponent, a fraction whose top bit is clear and that is not zero.
-fn f16_is_snan(h: u16) -> bool {
-    (h >> 10) & 0x1f == 0x1f && h & 0x3ff != 0 && h & 0x200 == 0
+    a13::emulate_fp16(state, insn)
 }
 
 #[cfg(test)]
@@ -3801,15 +3548,27 @@ mod tests {
         s.v[1].lo = 0xbc00;
         assert!(emulate_fp16(&mut s, 0x9ef9_0000 | (1 << 5) | 8));
         assert_eq!(s.x[8], 0);
-        // rounding: 1 + 2^-11 is a tie: to even (1.0); the smallest subnormal survives
-        assert_eq!(f64_to_f16(1.0 + 2f64.powi(-11)), 0x3c00);
-        assert_eq!(f64_to_f16(1.0 + 3.0 * 2f64.powi(-11)), 0x3c02);
-        assert_eq!(f64_to_f16(2f64.powi(-24)), 0x0001);
-        assert_eq!(f64_to_f16(2f64.powi(-26)), 0x0000);
-        assert_eq!(f64_to_f16(65519.0), 0x7bff);
-        // Not FP16 (a single-precision fmov #imm, a plain add): left alone.
+        // rounding: 1 + 2^-11 is a tie: to even (1.0); 1 + 3*2^-11 rounds up to 0x3c02; subnormals and 65519
+        s.v[0].lo = 0x3c00; // 1.0
+        s.v[1].lo = 0x1000; // 2^-11
+        assert!(emulate_fp16(&mut s, two(2, 0, 1)));
+        assert_eq!(s.v[7].lo, 0x3c00);
+        s.v[1].lo = 0x1600; // 3 * 2^-11 (1.5 * 2^-10)
+        assert!(emulate_fp16(&mut s, two(2, 0, 1)));
+        assert_eq!(s.v[7].lo, 0x3c02);
+        s.v[0].lo = 0x0c00; // 2^-12
+        assert!(emulate_fp16(&mut s, two(0, 0, 0))); // 2^-24 = smallest subnormal
+        assert_eq!(s.v[7].lo, 0x0001);
+        s.v[0].lo = 0x0800; // 2^-13
+        assert!(emulate_fp16(&mut s, two(0, 0, 0))); // 2^-26 underflows to +0.0
+        assert_eq!(s.v[7].lo, 0x0000);
+        s.x[3] = 65519; // scvtf h7, w3 -> 65504 (max normal, tie-to-even is 65520 -> inf)
+        assert!(emulate_fp16(&mut s, 0x1ee2_0000 | (3 << 5) | 7));
+        assert_eq!(s.v[7].lo, 0x7bff);
+        // Not FP16 (a single-precision fmov #imm, a plain add, unallocated fcmp #0.0 with Rm!=0): left alone.
         assert!(!emulate_fp16(&mut s, 0x1e2e_1000));
         assert!(!emulate_fp16(&mut s, 0x8b02_0020));
+        assert!(!emulate_fp16(&mut s, 0x1ee1_2008));
     }
 
     // A header page with 4416 bytes of load commands (24A446's usermanagerd): the next three 4 KiB pages mapped

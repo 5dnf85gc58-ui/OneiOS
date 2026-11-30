@@ -1828,6 +1828,26 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        // Xiaomi Mi A3 (Adreno 610 / a6xx_gen1_low) lacks hardware multiview (`has_hw_multiview = false`), so Turnip
+        // caps Vulkan apiVersion to 1.0 unless TU_DEBUG includes `noconform`, which NativeAdrenoMetalPlugin reads from
+        // `sheng-tu-debug=`. On kgsl-svm hosts, also bound `backboardd`'s pooled block size, reserve window, and BO
+        // cache (`oneios-bb-*`, read by `RtSwitches.inc`) to shrink per-submit host sync footprints without affecting
+        // Galaxy S24 Ultra (`drm2kgsl`). Added after user/image boot-args and boot-args-add so any explicit override
+        // wins individually.
+        if self.host.is_some_and(|h| h.0.name == "xiaomi-mi-a3")
+            && self.gpu != Gpu::TwoD
+            && add_boot_args(
+                &mut self.boot_args,
+                BOOT_ARGS_SIZE,
+                "sheng-tu-debug=nocb,noconform oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16",
+            )
+            .is_err()
+        {
+            return Err(ConfigError::new(format!(
+                "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
+                BOOT_ARGS_SIZE - 1
+            )));
+        }
         if self.haptics_native_impacts == Some(true)
             && native_impacts_boot_arg(&mut self.boot_args, BOOT_ARGS_SIZE).is_err()
         {
@@ -3136,3 +3156,123 @@ pub fn meminfo(path: impl AsRef<Path>) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_xiaomi_mi_a3 {
+    use super::*;
+
+    #[test]
+    fn xiaomi_mi_a3_turnip_noconform_boot_arg() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-config-{}-mia3-tu-debug", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = dir.join("image");
+        let root = dir.join("root");
+        fs::create_dir_all(&image).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        for f in ["kernel.kc", "os.img", "systemos.img", "data.seed"] {
+            fs::write(image.join(f), "x").unwrap();
+        }
+        let img = image.to_string_lossy().into_owned();
+        let root_arg = format!("host-root={}", root.display());
+
+        let finish = |extra: &[&str]| -> Config {
+            let mut argv: Vec<String> = vec![
+                "xnuhost".into(),
+                "--image".into(),
+                img.clone(),
+                "--ram".into(),
+                "4G".into(),
+                "--set".into(),
+                root_arg.clone(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let mut c = Config::new();
+            c.args_with_env(&argv, |_| None).unwrap();
+            c.finish_with(&|| false).unwrap();
+            c
+        };
+
+        let mi_a3_defaults = [
+            "sheng-tu-debug=nocb,noconform",
+            "oneios-bb-block-mib=4",
+            "oneios-bb-reserve-ms=5000",
+            "oneios-bb-bo-cache-mb=16",
+        ];
+        let mi_a3_keys = ["sheng-tu-debug", "oneios-bb-block-mib", "oneios-bb-reserve-ms", "oneios-bb-bo-cache-mb"];
+
+        // 1. xiaomi-mi-a3 with default gpu=auto adds all 4 Mi A3 3D boot-args.
+        let c = finish(&["--host-device", "xiaomi-mi-a3"]);
+        assert_eq!(c.host.map(|h| h.0.name), Some("xiaomi-mi-a3"));
+        assert_eq!(c.gpu, Gpu::Auto);
+        for want in mi_a3_defaults {
+            assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
+        }
+
+        // 2. xiaomi-mi-a3 with explicit gpu=3d also adds all 4 Mi A3 3D boot-args.
+        let c = finish(&["--host-device", "xiaomi-mi-a3", "--gpu", "3d"]);
+        for want in mi_a3_defaults {
+            assert!(words(&c.boot_args).any(|w| w == want), "missing {want} in {}", c.boot_args);
+        }
+
+        // 3. xiaomi-mi-a3 with gpu=2d adds none of the 4 Mi A3 3D boot-args.
+        let c = finish(&["--host-device", "xiaomi-mi-a3", "--gpu", "2d"]);
+        for key in mi_a3_keys {
+            assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} in {}", c.boot_args);
+        }
+
+        // 4. Explicit overrides via --boot-args win individually (unoverridden defaults still added).
+        let c = finish(&[
+            "--host-device",
+            "xiaomi-mi-a3",
+            "--boot-args",
+            "debug=0x14e sheng-tu-debug=sysmem oneios-bb-block-mib=8",
+        ]);
+        assert!(words(&c.boot_args).any(|w| w == "sheng-tu-debug=sysmem"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("sheng-tu-debug=nocb,noconform"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=8"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-block-mib=4"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-bo-cache-mb=16"), "{}", c.boot_args);
+
+        // 5. Explicit overrides via --set boot-args-add= win.
+        let c = finish(&[
+            "--host-device",
+            "xiaomi-mi-a3",
+            "--set",
+            "boot-args-add=sheng-tu-debug=sysmem oneios-bb-reserve-ms=10000 oneios-bb-bo-cache-mb=32",
+        ]);
+        assert!(words(&c.boot_args).any(|w| w == "sheng-tu-debug=sysmem"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("sheng-tu-debug=nocb,noconform"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=4"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=10000"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-bo-cache-mb=32"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-bo-cache-mb=16"), "{}", c.boot_args);
+
+        // 6. Explicit overrides via image xnuhost.conf boot-args-add= win.
+        fs::write(image.join("xnuhost.conf"), "boot-args-add=sheng-tu-debug=noconform oneios-bb-bo-cache-mb=24\n")
+            .unwrap();
+        let c = finish(&["--host-device", "xiaomi-mi-a3"]);
+        assert!(words(&c.boot_args).any(|w| w == "sheng-tu-debug=noconform"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("sheng-tu-debug=nocb,noconform"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-bo-cache-mb=24"), "{}", c.boot_args);
+        assert!(!c.boot_args.contains("oneios-bb-bo-cache-mb=16"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-block-mib=4"), "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
+        fs::remove_file(image.join("xnuhost.conf")).unwrap();
+
+        // 7. Galaxy S24 Ultra boot-args are completely unchanged (none of the 4 Mi A3 boot-args added).
+        for extra in
+            [&["--host-device", "galaxy-s24-ultra"][..], &["--host-device", "galaxy-s24-ultra", "--gpu", "3d"][..]]
+        {
+            let c = finish(extra);
+            assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
+            assert_eq!(c.boot_args, DEFAULT_BOOT_ARGS);
+            for key in mi_a3_keys {
+                assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -66,6 +66,11 @@ else
 fi
 echo "DRM card0 holders:"
 ls -la /proc/*/fd/* 2>/dev/null | grep "/dev/dri/card0" || echo "  (none - DRM master free)"
+echo "Backlight:"
+for d in /sys/class/backlight/panel0-backlight /sys/class/backlight/panel1-backlight /sys/class/backlight/backlight /sys/class/backlight/lcd-backlight /sys/class/backlight/panel /sys/class/leds/lcd-backlight; do
+	[ -r "\$d/max_brightness" ] || continue
+	echo "  \$d: brightness=\$(cat "\$d/brightness" 2>/dev/null || echo ?) actual=\$(cat "\$d/actual_brightness" 2>/dev/null || echo ?) max=\$(cat "\$d/max_brightness" 2>/dev/null || echo ?) bl_power=\$(cat "\$d/bl_power" 2>/dev/null || echo ?)"
+done
 echo "Android framework / HWC:"
 getprop | grep -E "init\.svc\.(surfaceflinger|zygote|.*composer)" || true
 EOF
@@ -119,12 +124,59 @@ if [ -n "\$hwc_svcs" ]; then
 	printf '%s\n' "\$hwc_svcs" > "$STAGE/session/stopped-hwc"
 fi
 
+# Wake Android's display before stopping HWC/SurfaceFlinger so the DSI panel, touch IC, and DRM connector are
+# powered on rather than left in sleep/AOD/DPMS-off (never touches /sys/power).
+if pidof system_server >/dev/null 2>&1; then
+	input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+fi
+
 pkill -TERM oneios-display 2>/dev/null || true
 pkill -TERM -f OneiOSDisplay 2>/dev/null || true
-stop
-stop surfaceflinger 2>/dev/null || true
+# Stop HWC composer before SurfaceFlinger/zygote so HWC's SurfaceFlinger death handler does not blank the panel
+# (NullCommit / PowerOff / SDE lp=OFF) right before handing /dev/dri/card0 to xnuhost.
 for svc in \$hwc_svcs; do
 	stop "\$svc" 2>/dev/null || true
+done
+stop surfaceflinger 2>/dev/null || true
+stop
+
+# Save original backlight level (once per standalone session, for 'stop' restore), unblank bl_power if needed,
+# and bump a dark/dim panel (<25% of max_brightness, e.g. 0 or 103/2047) to a visible 50% boot level so xnuhost's
+# brightness bridge starts from a clearly visible level after KMS modeset (after Android stops so auto-brightness
+# cannot overwrite it).
+for bl_dir in \
+	/sys/class/backlight/panel0-backlight \
+	/sys/class/backlight/panel1-backlight \
+	/sys/class/backlight/backlight \
+	/sys/class/backlight/lcd-backlight \
+	/sys/class/backlight/panel \
+	/sys/class/leds/lcd-backlight; do
+	[ -w "\$bl_dir/brightness" ] && [ -r "\$bl_dir/max_brightness" ] || continue
+	bl_max=\$(cat "\$bl_dir/max_brightness" 2>/dev/null || true)
+	bl_cur=\$(cat "\$bl_dir/brightness" 2>/dev/null || true)
+	case "\$bl_max" in ''|*[!0-9]*|0) continue ;; esac
+	if [ ! -f "$STAGE/session/saved-backlight" ]; then
+		case "\$bl_cur" in
+		''|*[!0-9]*) ;;
+		*) printf '%s %s\n' "\$bl_dir/brightness" "\$bl_cur" > "$STAGE/session/saved-backlight" ;;
+		esac
+	fi
+	if [ -w "\$bl_dir/bl_power" ]; then
+		bl_pwr=\$(cat "\$bl_dir/bl_power" 2>/dev/null || true)
+		if [ -n "\$bl_pwr" ] && [ "\$bl_pwr" != "0" ]; then
+			echo 0 > "\$bl_dir/bl_power" 2>/dev/null || true
+		fi
+	fi
+	bl_min=\$((bl_max / 4))
+	bl_boot=\$((bl_max / 2))
+	[ "\$bl_boot" -ge 1 ] || bl_boot=1
+	case "\$bl_cur" in
+	''|*[!0-9]*) bl_cur=0 ;;
+	esac
+	if [ "\$bl_cur" -lt "\$bl_min" ]; then
+		echo "\$bl_boot" > "\$bl_dir/brightness" 2>/dev/null || true
+	fi
+	break
 done
 
 # Unlock full CPU clocks (performance governor on every cluster) and disable Qualcomm core_ctl isolation
@@ -176,7 +228,7 @@ if [ -z "\$ncpu" ]; then
 	ncpu=\$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
 fi
 
-rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/logs/xnuhost.log"
+rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/xnuhost.spawn.pid" "$STAGE/session/ready" "$STAGE/logs/xnuhost.log"
 
 set -- \
 	--image "$STAGE/image" \
@@ -200,8 +252,36 @@ if [ -n "\$table" ]; then
 	set -- "\$@" --set "a64-table=\$table"
 fi
 
-nohup "$STAGE/runtime/bin/xnuhost" "\$@" \
-	> "$STAGE/logs/xnuhost.log" 2>&1 < /dev/null &
+# Detach xnuhost into its own session and reparent it to init (double-fork) with stdin/stdout/stderr redirected
+# and inherited fds 3..9 closed so neither adbd nor su waits for EOF on the shell session.
+(
+	trap '' HUP
+	(
+		if command -v setsid >/dev/null 2>&1; then
+			exec setsid "$STAGE/runtime/bin/xnuhost" "\$@"
+		elif [ -x /data/adb/ksu/bin/busybox ]; then
+			exec /data/adb/ksu/bin/busybox setsid "$STAGE/runtime/bin/xnuhost" "\$@"
+		elif [ -x /data/adb/magisk/busybox ]; then
+			exec /data/adb/magisk/busybox setsid "$STAGE/runtime/bin/xnuhost" "\$@"
+		else
+			exec nohup "$STAGE/runtime/bin/xnuhost" "\$@"
+		fi
+	) </dev/null >"$STAGE/logs/xnuhost.log" 2>&1 &
+	printf '%s\n' "\$!" > "$STAGE/session/xnuhost.spawn.pid"
+) </dev/null >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+
+spawn_pid=\$(cat "$STAGE/session/xnuhost.spawn.pid" 2>/dev/null || true)
+rm -f "$STAGE/session/xnuhost.spawn.pid"
+if [ -z "\$spawn_pid" ]; then
+	echo "treble-standalone: failed to spawn xnuhost" >&2
+	exit 1
+fi
+if ! kill -0 "\$spawn_pid" 2>/dev/null \
+	&& ! [ -s "$STAGE/session/xnuhost.pid" ] \
+	&& ! pidof xnuhost >/dev/null 2>&1; then
+	echo "treble-standalone: xnuhost exited immediately (pid \$spawn_pid); see $STAGE/logs/xnuhost.log" >&2
+	exit 1
+fi
 
 table_note=""
 if [ -n "\$table" ]; then
@@ -209,7 +289,7 @@ if [ -n "\$table" ]; then
 elif [ -f "$STAGE/config/a64-patch-table.bin" ]; then
 	table_note=" (auto a64-table: $STAGE/config/a64-patch-table.bin)"
 fi
-echo "treble-standalone: started xnuhost (--display drm --cpus \$ncpu\${ram:+ --ram \$ram}\$table_note); log at $STAGE/logs/xnuhost.log"
+echo "treble-standalone: started xnuhost (pid \$spawn_pid; --display drm --cpus \$ncpu\${ram:+ --ram \$ram}\$table_note); log at $STAGE/logs/xnuhost.log"
 EOF
 	;;
 
@@ -238,6 +318,17 @@ for saved in "$STAGE/session/saved-cpu-gov" "$STAGE/session/saved-core-ctl" "$ST
 		rm -f "\$saved"
 	fi
 done
+
+# Restore saved backlight if it was non-zero (never blank Android's return screen to 0).
+if [ -f "$STAGE/session/saved-backlight" ]; then
+	while IFS=' ' read -r node val; do
+		case "\$val" in
+		''|*[!0-9]*|0) ;;
+		*) [ -n "\$node" ] && [ -w "\$node" ] && echo "\$val" > "\$node" 2>/dev/null || true ;;
+		esac
+	done < "$STAGE/session/saved-backlight"
+	rm -f "$STAGE/session/saved-backlight"
+fi
 
 if [ -f "$STAGE/session/stopped-hwc" ]; then
 	while IFS= read -r svc; do

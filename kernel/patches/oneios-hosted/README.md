@@ -2712,3 +2712,22 @@ other's requests. Counted under the disk's gate (two `mach_absolute_time` reads 
 report only tries the gate: a disk whose gate is held (a late flush sleeps up to a minute) prints at the next report,
 whose seconds are then the time since its last line, so the report thread never waits for a disk. The GPU archive
 calls `oneios_disk_report` through a weak symbol. Built (`HOSTED_OUT=prb`); **not booted.**
+
+## storage/OneiOSHostedStorage.cpp + OneiOSHostedDisk.cpp: APFS / `IOBSD` AB-BA deadlock fix (2026-11-30)
+
+`OneiOSHostedDisk`'s personality had no `IOResourceMatch`, so `AppleAPFSContainer::start` could finish `nx_mount`,
+acquire `apfs_global_mtx`, see `apfs_iobsd_initialized == 0`, and block in
+`IOService::waitForMatchingService(resourceMatching("IOBSD"), -1)` while holding `apfs_global_mtx`. Meanwhile
+`com_apple_filesystems_apfs::start` ran on `IOResources`'s `IOConfigThread` (blocking `IOResources` from completing
+`doServiceMatch` and delivering `gIOMatchedNotification`) and blocked on `apfs_global_mtx` (AB-BA deadlock).
+
+Fix:
+- `storage/OneiOSHostedStorage.cpp`: add `'IOResourceMatch' = IOBSD;` to `OneiOSHostedDisk`'s personality so
+  `IOService::startCandidate` stalls disk start until `bsd_autoconf()` publishes `IOBSD`.
+- `storage/OneiOSHostedDisk.cpp`: before `registerService()`, wait once for `IOResources` with
+  `gIOResourceMatchedKey = gIOBSDKey` (the same idiom as `IOKitBSDInit.cpp`), closing the remaining window between
+  `publishResource("IOBSD")` setting the property and `IOResources::doServiceMatch` completing
+  `com_apple_filesystems_apfs::start`.
+
+Host-tested (`kernel/tests/host.sh`, `.github/scripts/check-invariants.sh`), built and prelinked for `24B156`
+(`HOSTED_OUT=laurel272-apfsfix`); **not booted** here.
