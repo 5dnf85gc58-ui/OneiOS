@@ -366,6 +366,12 @@ pub trait KgslDev: Send + Sync {
     fn gpu_command(&self, drawctxt_id: u32, timestamp: u32, cmds: &[CmdIb]) -> Result<(), Errno>;
     fn wait_timestamp(&self, drawctxt_id: u32, timestamp: u32, timeout_ms: u32) -> Result<(), Errno>;
     fn reset_stat(&self, drawctxt_id: u32) -> Result<u32, Errno>;
+    /// The host's `MemAvailable` in bytes (`/proc/meminfo`), or `None` when it cannot be read. Every SVM buffer is
+    /// host memory beside the guest's RAM, so the renderer checks it before allocating (fakes return a fixed figure).
+    fn host_available(&self) -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        crate::hostmem::parse_meminfo(&text).into_iter().find(|(k, _)| k == "MemAvailable").map(|(_, v)| v)
+    }
 }
 
 // ---- RealKgsl (/dev/kgsl-3d0) ----------------------------------------------------------------------------------------

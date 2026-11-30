@@ -48,8 +48,13 @@ const SYNC_CHUNK: usize = 4096;
 const SYNC_WORKERS: usize = 4;
 const CHUNK_BYTES: u64 = 1 << 20;
 const COALESCE_GAP: u64 = 64 << 10;
-const FLUSH_WAIT_MS: u32 = 5000;
 const MSM_PREP_NOSYNC: u32 = 0x04;
+/// Host `MemAvailable` kept free of SVM buffers: an allocation that would leave less is refused (`ENOMEM`) so the
+/// guest's client loses its GPU device instead of the host running out of memory (`docs/gpu.md` 2.4e).
+const HOST_FLOOR: u64 = 128 << 20;
+/// `MemAvailable` is read again after this many bytes of SVM allocations, or after [`ROOM_RECHECK_US`].
+const ROOM_RECHECK_BYTES: u64 = 32 << 20;
+const ROOM_RECHECK_US: u64 = 1_000_000;
 
 /// Minimum wire length of each `MSM_CCMD_*` request (indexed by `cmd`).
 const CCMD_REQ_SIZE: [usize; 12] = [
@@ -161,6 +166,8 @@ struct SvmMapping {
     use_writeback: bool,
     use_iocoherent: bool,
     dev: Arc<dyn KgslDev>,
+    /// The renderer's count of KGSL bytes held (`mmapsize` of every live mapping).
+    live: Arc<AtomicU64>,
 }
 
 impl SvmMapping {
@@ -178,6 +185,7 @@ impl Drop for SvmMapping {
         if self.id != 0 {
             self.dev.free_id(self.id);
         }
+        self.live.fetch_sub(self.mmapsize, Ordering::Relaxed);
     }
 }
 
@@ -896,6 +904,8 @@ struct CtxBo {
     cache_idle: bool,
     svm: Option<Arc<SvmMapping>>,
     uploaded_once: bool,
+    /// The GPU address the guest gave this BO when the host could not back it (0: none); see [`Context::unbacked`].
+    failed_iova: u64,
 }
 
 struct PendingSubmit {
@@ -925,6 +935,13 @@ struct Context {
     /// Unmapped BOs held alive until this context's in-flight submits finish.
     retired_mappings: Vec<Arc<SvmMapping>>,
     report_resets: bool,
+    /// GPU ranges `(iova, len)` the guest believes hold a BO that the host failed to allocate or map. While any is
+    /// left, this context's submits never reach KGSL: the GPU would read an unmapped address, and on SM6125 that
+    /// translation fault is an XPU violation and a TrustZone reset of the phone. A range goes when the guest drops
+    /// that BO or maps another BO over it.
+    unbacked: Vec<(u64, u64)>,
+    /// Submits refused for [`Context::unbacked`].
+    refused: u64,
 }
 
 fn iova_in_range(base: u64, slice_size: u64, iova: u64, size: u64) -> bool {
@@ -965,6 +982,38 @@ struct State {
     retired_said: u64,
     submits_period: u64,
     context_lines: u32,
+    /// Mappings of submits whose timestamps KGSL never proved retired: kept mapped for the rest of the session.
+    quarantine: HashMap<u32, Arc<SvmMapping>>,
+    quarantine_bytes: u64,
+    /// Since the start: BOs left without GPU memory, and submits refused for them.
+    unbacked_total: u64,
+    refused_total: u64,
+}
+
+impl State {
+    /// Keeps `maps` mapped for the rest of the session: they belong to a submit whose timestamp KGSL never proved
+    /// retired, so the GPU may still read them. Returns `(buffers, MiB)` kept so far.
+    fn quarantine(&mut self, maps: impl IntoIterator<Item = Arc<SvmMapping>>) -> (usize, u64) {
+        for m in maps {
+            let (id, bytes) = (m.id, m.mmapsize);
+            if self.quarantine.insert(id, m).is_none() {
+                self.quarantine_bytes += bytes;
+            }
+        }
+        (self.quarantine.len(), self.quarantine_bytes >> 20)
+    }
+}
+
+/// The host-memory check before SVM allocations ([`KgslSvm::check_room`]).
+#[derive(Default)]
+struct Room {
+    /// `MemAvailable` at the last read, bytes.
+    avail: u64,
+    checked_us: u64,
+    /// Bytes allocated since that read.
+    since: u64,
+    /// Allocations refused, since the start.
+    refused: u64,
 }
 
 /// Shadow buffer for a `vdrm_ccmd_rsp` response before copying into `drm-host-pool`.
@@ -1035,6 +1084,9 @@ pub struct KgslSvm {
     sync_pool: Arc<SyncPool>,
     retire: Mutex<Option<Retire>>,
     telemetry: Arc<SyncTelemetry>,
+    /// KGSL bytes held by live mappings (all contexts, the quarantine too).
+    live_bytes: Arc<AtomicU64>,
+    room: Mutex<Room>,
 }
 
 /// Opens `/dev/kgsl-3d0` and creates a boxed [`KgslSvm`] renderer implementing [`Gpu3d`].
@@ -1127,11 +1179,17 @@ pub fn open_with_dev(
             retired_said: 0,
             submits_period: 0,
             context_lines: 0,
+            quarantine: HashMap::new(),
+            quarantine_bytes: 0,
+            unbacked_total: 0,
+            refused_total: 0,
         })),
         waiter,
         sync_pool,
         retire: Mutex::new(None),
         telemetry: Arc::new(SyncTelemetry::default()),
+        live_bytes: Arc::new(AtomicU64::new(0)),
+        room: Mutex::new(Room::default()),
     })
 }
 
@@ -1251,7 +1309,22 @@ impl KgslSvm {
         }
         let ram = self.guest_ram();
         for (ctx_id, p) in parked {
-            let _ = self.dev.wait_timestamp(p.drawctxt_id, p.kgsl_ts, FLUSH_WAIT_MS);
+            if let Err(e) = fences::wait_retired(self.dev.as_ref(), p.drawctxt_id, p.kgsl_ts) {
+                // Never free what the GPU may still read: keep this submit's buffers (and the context's retired
+                // ones) mapped for the session, and skip the download of a result that is not there.
+                let (n, mib) = {
+                    let mut st = self.st();
+                    let older = st.ctx.get_mut(&ctx_id).map(|c| std::mem::take(&mut c.retired_mappings));
+                    st.quarantine(p.keep_alive.into_iter().chain(older.into_iter().flatten()))
+                };
+                err!(
+                    self,
+                    "gpu: kgsl-svm: context {ctx_id}: timestamp {} of draw context {} not retired ({e}); {n} buffers ({mib} MiB) stay mapped",
+                    p.kgsl_ts,
+                    p.drawctxt_id
+                );
+                continue;
+            }
             let stats = self.sync_pool.download(p.write_bos, ram);
             if stats.copied_bytes > 0 {
                 self.telemetry.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
@@ -1355,6 +1428,7 @@ impl KgslSvm {
         if gpu_readonly {
             flags |= KGSL_MEMFLAGS_GPUREADONLY;
         }
+        self.check_room(alloc_size)?;
         let alloc = self.dev.alloc_svm(alloc_size, flags)?;
         let mmapsize = alloc.mmapsize.max(alloc_size);
 
@@ -1382,6 +1456,11 @@ impl KgslSvm {
             }
         };
 
+        self.live_bytes.fetch_add(mmapsize, Ordering::Relaxed);
+        // The guest has put a new BO over any range it once believed backed: that BO is gone.
+        if let Some(c) = self.st().ctx.get_mut(&ctx_id) {
+            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, mmapsize));
+        }
         Ok(Arc::new(SvmMapping {
             id: alloc.id,
             iova,
@@ -1391,6 +1470,7 @@ impl KgslSvm {
             use_writeback: self.use_writeback,
             use_iocoherent: self.use_iocoherent,
             dev: self.dev.clone(),
+            live: self.live_bytes.clone(),
         }))
     }
 
@@ -1410,6 +1490,56 @@ impl KgslSvm {
         if need_flush {
             self.flush_ctx(ctx_id);
         }
+    }
+
+    /// Refuses (`ENOMEM`) an SVM allocation of `size` bytes that would leave the host under [`HOST_FLOOR`] of
+    /// `MemAvailable`. Every SVM buffer is host memory beside the guest's locked RAM; past the floor the next KGSL page
+    /// allocation ends in the OOM killer (or, with nothing killable, a kernel panic). `MemAvailable` is read again
+    /// after [`ROOM_RECHECK_BYTES`] of allocations or [`ROOM_RECHECK_US`], and lowered by what was allocated since.
+    fn check_room(&self, size: u64) -> Result<(), Errno> {
+        let mut r = lock(&self.room);
+        let now = now_us();
+        if r.checked_us == 0
+            || now.saturating_sub(r.checked_us) >= ROOM_RECHECK_US
+            || r.since.saturating_add(size) >= ROOM_RECHECK_BYTES
+        {
+            let Some(avail) = self.dev.host_available() else { return Ok(()) };
+            *r = Room { avail, checked_us: now, since: 0, refused: r.refused };
+        }
+        let left = r.avail.saturating_sub(r.since);
+        if left < size.saturating_add(HOST_FLOOR) {
+            r.refused += 1;
+            let n = r.refused;
+            drop(r);
+            err!(
+                self,
+                "gpu: kgsl-svm: host MemAvailable {} MiB: a {} KiB GPU buffer refused (keeps {} MiB free; refusal {n})",
+                left >> 20,
+                size >> 10,
+                HOST_FLOOR >> 20
+            );
+            return Err(Errno(libc::ENOMEM));
+        }
+        r.since += size;
+        Ok(())
+    }
+
+    /// Records that context `ctx_id`'s guest uses `[iova, iova + len)` for a BO the host could not back; its submits
+    /// are refused from now until the range goes ([`Context::unbacked`]).
+    fn note_unbacked(&self, ctx_id: u32, iova: u64, len: u64, what: &str, e: Errno) {
+        let mut st = self.st();
+        st.unbacked_total += 1;
+        let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
+        if iova != 0 && !c.unbacked.contains(&(iova, len)) {
+            c.unbacked.push((iova, len));
+        }
+        self.bump_async_error(c);
+        err!(
+            self,
+            "gpu: kgsl-svm: context {ctx_id} ({}): {what} at 0x{iova:x} + {} KiB has no GPU memory ({e}); its submits are refused until the guest drops it",
+            c.name,
+            len >> 10
+        );
     }
 
     // ---- MSM CCMD handlers (called WITHOUT holding `self.st` so flushes/ioctls never deadlock) -----------------------
@@ -1588,7 +1718,7 @@ impl KgslSvm {
         enum Plan {
             AlreadyMapped,
             Unmap(Option<Arc<SvmMapping>>),
-            OutOfSlice,
+            OutOfSlice(u64),
             Map { alloc_size: u64, gpu_readonly: bool, old_svm: Option<Arc<SvmMapping>> },
         }
 
@@ -1606,6 +1736,11 @@ impl KgslSvm {
                 );
                 return Ok(None);
             };
+            if bo.failed_iova != 0 && bo.failed_iova != iova {
+                // The guest moves or drops a BO the host never backed: its old range is no longer in use.
+                let failed = std::mem::take(&mut bo.failed_iova);
+                c.unbacked.retain(|&(a, _)| a != failed);
+            }
             if iova == 0 {
                 bo.iova = 0;
                 bo.uploaded_once = false;
@@ -1626,8 +1761,8 @@ impl KgslSvm {
                     self,
                     "gpu: kgsl-svm: context {ctx_id}: GEM_SET_IOVA res_id={res_id} iova=0x{iova:x} size=0x{alloc_size:x} outside slice [0x{slice_base:x}, +0x{slice_size:x})"
                 );
-                self.bump_async_error(c);
-                Plan::OutOfSlice
+                bo.failed_iova = iova;
+                Plan::OutOfSlice(alloc_size)
             } else {
                 let alloc_size = bo.alloc_size;
                 let gpu_readonly = bo.gpu_readonly;
@@ -1647,7 +1782,11 @@ impl KgslSvm {
         };
 
         match plan {
-            Plan::AlreadyMapped | Plan::OutOfSlice => Ok(None),
+            Plan::AlreadyMapped => Ok(None),
+            Plan::OutOfSlice(alloc_size) => {
+                self.note_unbacked(ctx_id, iova, alloc_size, &format!("res {res_id}"), Errno(libc::ERANGE));
+                Ok(None)
+            }
             Plan::Unmap(old) => {
                 drop(old);
                 Ok(None)
@@ -1661,6 +1800,7 @@ impl KgslSvm {
                             bo.iova = iova;
                             bo.svm = Some(svm);
                             bo.uploaded_once = false;
+                            bo.failed_iova = 0;
                         }
                         Ok(None)
                     }
@@ -1669,10 +1809,10 @@ impl KgslSvm {
                             self,
                             "gpu: kgsl-svm: context {ctx_id}: GEM_SET_IOVA res_id={res_id} iova=0x{iova:x} map failed: {e}"
                         );
-                        let st = self.st();
-                        if let Some(c) = st.ctx.get(&ctx_id) {
-                            self.bump_async_error(c);
+                        if let Some(bo) = self.st().ctx.get_mut(&ctx_id).and_then(|c| c.objects.get_mut(&res_id)) {
+                            bo.failed_iova = iova;
                         }
+                        self.note_unbacked(ctx_id, iova, alloc_size, &format!("res {res_id}"), e);
                         Ok(None)
                     }
                 }
@@ -1816,12 +1956,32 @@ impl KgslSvm {
         // Validate queue, inspect reset status, build IB list, and gather BOs to sync.
         let (ring_idx, report_resets, kcmds, uploads, write_bos, keep_alive) = {
             let mut st = self.st();
-            let State { ctx, res, .. } = &mut *st;
+            let State { ctx, res, refused_total, .. } = &mut *st;
             let c = ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let Some(&ring_idx) = c.queues.get(&queue_id) else {
                 err!(self, "gpu: kgsl-svm: context {ctx_id}: unknown submitqueue {queue_id}");
                 return Err(Errno(libc::EINVAL));
             };
+            if let Some(&(a, l)) = c.unbacked.first() {
+                // The guest's GPU addresses include a BO the host could not back: on SM6125 the GPU's read of it is
+                // a translation fault, an XPU violation and a TrustZone reset of the phone. The work never reaches
+                // KGSL; the client sees a lost device (faults + async error) and its fence retires at once.
+                c.refused += 1;
+                let (n, ranges) = (c.refused, c.unbacked.len());
+                self.bump_async_error(c);
+                self.bump_global_faults(c);
+                let name = c.name.clone();
+                *refused_total += 1;
+                drop(st);
+                if n == 1 || n % 100 == 0 {
+                    err!(
+                        self,
+                        "gpu: kgsl-svm: context {ctx_id} ({name}): submit {n} refused: {ranges} BOs without GPU memory (first 0x{a:x} + {} KiB)",
+                        l >> 10
+                    );
+                }
+                return Ok(None);
+            }
 
             let mut kcmds = Vec::with_capacity(nr_cmds);
             let mut cmd_bo_res_ids = HashSet::new();
@@ -2047,6 +2207,15 @@ impl KgslSvm {
         let dl_kib = self.telemetry.download_bytes.swap(0, Ordering::Relaxed) >> 10;
         st.retired_said = retired;
         st.since = now;
+        let safety = format!(
+            "kgsl {} MiB held; unbacked BOs {}, submits refused {}, not retired {} ({} MiB kept mapped), buffers refused for host memory {}",
+            self.live_bytes.load(Ordering::Relaxed) >> 20,
+            st.unbacked_total,
+            st.refused_total,
+            figs.not_retired.load(Ordering::Relaxed),
+            st.quarantine_bytes >> 20,
+            lock(&self.room).refused,
+        );
         drop(st);
 
         if fences_n != 0 || submits != 0 {
@@ -2061,7 +2230,7 @@ impl KgslSvm {
                 &format!(
                     "gpu: {secs} s host: kgsl-svm fences {fences_n}, mean {mean_us} us max {max_us} us \
                      (gpu {gpu_mean} us, up {up_mean} us, inv {inv_mean} us, dl {dl_mean} us); \
-                     submits {submits}, scan {scan_kib} KiB, upload {up_kib} KiB, download {dl_kib} KiB"
+                     submits {submits}, scan {scan_kib} KiB, upload {up_kib} KiB, download {dl_kib} KiB; {safety}"
                 ),
             );
         }
@@ -2130,6 +2299,8 @@ impl Gpu3d for KgslSvm {
                 in_flight: 0,
                 retired_mappings: Vec::new(),
                 report_resets: false,
+                unbacked: Vec::new(),
+                refused: 0,
             },
         );
         Ok(())
@@ -2244,7 +2415,7 @@ impl Gpu3d for KgslSvm {
                     virtio_fence: fence,
                     drawctxt_id: 0,
                     kgsl_ts: 0,
-                    on_done: Box::new(|| {}),
+                    on_done: Box::new(|_| {}),
                 });
                 Ok(())
             }
@@ -2255,7 +2426,27 @@ impl Gpu3d for KgslSvm {
                 let ram = self.guest_ram();
                 let PendingSubmit { drawctxt_id, kgsl_ts, write_bos, keep_alive } = pending;
 
-                let on_done = Box::new(move || {
+                let log = self.log;
+                let on_done = Box::new(move |retired: bool| {
+                    if !retired {
+                        // KGSL never said this submit finished: keep its buffers and the context's retired ones mapped
+                        // for the session (a GPU read of a freed address resets SM6125 through TrustZone).
+                        let (n, mib) = {
+                            let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let older = g.ctx.get_mut(&ctx_id).map(|c| {
+                                c.in_flight = c.in_flight.saturating_sub(1);
+                                std::mem::take(&mut c.retired_mappings)
+                            });
+                            g.quarantine(keep_alive.into_iter().chain(older.into_iter().flatten()))
+                        };
+                        log(
+                            0,
+                            &format!(
+                                "gpu: kgsl-svm: context {ctx_id}: timestamp {kgsl_ts} of draw context {drawctxt_id} not retired; {n} buffers ({mib} MiB) stay mapped"
+                            ),
+                        );
+                        return;
+                    }
                     let stats = sync_pool.download(write_bos, ram);
                     if stats.copied_bytes > 0 {
                         telemetry.download_bytes.fetch_add(stats.copied_bytes, Ordering::Relaxed);
@@ -2397,7 +2588,14 @@ impl Gpu3d for KgslSvm {
 
                 // Allocate and map the KGSL SVM object outside `self.st` so overlapping retired VAs can flush cleanly.
                 let svm = if gem.iova != 0 {
-                    Some(self.alloc_and_map_svm(ctx_id, alloc_size, gem.iova, gpu_readonly)?)
+                    match self.alloc_and_map_svm(ctx_id, alloc_size, gem.iova, gpu_readonly) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            // The guest chose `gem.iova` at GEM_NEW and may already name it in command streams.
+                            self.note_unbacked(ctx_id, gem.iova, alloc_size, &format!("blob {res}"), e);
+                            return Err(e);
+                        }
+                    }
                 } else {
                     None
                 };
@@ -2430,6 +2628,7 @@ impl Gpu3d for KgslSvm {
                             cache_idle: false,
                             svm,
                             uploaded_once: false,
+                            failed_iova: 0,
                         },
                     );
                 }
@@ -2481,6 +2680,9 @@ impl Gpu3d for KgslSvm {
                 let mut drop_svm = None;
                 if let Some(bo) = c.objects.remove(&res) {
                     r.attach_count = r.attach_count.saturating_sub(1);
+                    if bo.failed_iova != 0 {
+                        c.unbacked.retain(|&(a, _)| a != bo.failed_iova);
+                    }
                     if let Some(m) = bo.svm {
                         if c.has_busy_work() {
                             c.retired_mappings.push(m);
@@ -2510,6 +2712,7 @@ impl Gpu3d for KgslSvm {
                         cache_idle: false,
                         svm: None,
                         uploaded_once: false,
+                        failed_iova: 0,
                     },
                 );
                 None
@@ -2526,6 +2729,9 @@ impl Gpu3d for KgslSvm {
             let mut drop_svms = Vec::new();
             for c in st.ctx.values_mut() {
                 if let Some(bo) = c.objects.remove(&res) {
+                    if bo.failed_iova != 0 {
+                        c.unbacked.retain(|&(a, _)| a != bo.failed_iova);
+                    }
                     if let Some(m) = bo.svm {
                         if c.has_busy_work() {
                             c.retired_mappings.push(m);
@@ -2596,6 +2802,10 @@ mod tests {
         next_ctxt: StdAtomicU32,
         inner: Mutex<MockInner>,
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        /// `host_available`'s answer (bytes).
+        avail: AtomicU64,
+        /// Errno every `wait_timestamp` returns (0: retired).
+        wait_err: std::sync::atomic::AtomicI32,
     }
 
     struct MockAlloc {
@@ -2631,6 +2841,8 @@ mod tests {
                 next_ctxt: StdAtomicU32::new(1),
                 inner: Mutex::new(MockInner::default()),
                 gate: None,
+                avail: AtomicU64::new(8 << 30),
+                wait_err: std::sync::atomic::AtomicI32::new(0),
             })
         }
 
@@ -2657,6 +2869,8 @@ mod tests {
                 next_ctxt: StdAtomicU32::new(1),
                 inner: Mutex::new(MockInner::default()),
                 gate,
+                avail: AtomicU64::new(8 << 30),
+                wait_err: std::sync::atomic::AtomicI32::new(0),
             })
         }
 
@@ -2748,6 +2962,10 @@ mod tests {
         }
 
         fn wait_timestamp(&self, _drawctxt_id: u32, _timestamp: u32, timeout_ms: u32) -> Result<(), Errno> {
+            let e = self.wait_err.load(Ordering::SeqCst);
+            if e != 0 {
+                return Err(Errno(e));
+            }
             if let Some(gate) = &self.gate {
                 let mut g = gate.0.lock().unwrap();
                 if timeout_ms == 0 {
@@ -2762,6 +2980,10 @@ mod tests {
 
         fn reset_stat(&self, _drawctxt_id: u32) -> Result<u32, Errno> {
             Ok(KGSL_CTX_STAT_NO_ERROR)
+        }
+
+        fn host_available(&self) -> Option<u64> {
+            Some(self.avail.load(Ordering::SeqCst))
         }
     }
 
@@ -3743,5 +3965,167 @@ mod tests {
             ioc_dev.inner.lock().unwrap().sync_calls.is_empty(),
             "use_iocoherent=true must skip all sync_cache ioctls"
         );
+    }
+
+    /// A cmd BO mapped in context 1 at `va + 0x10000` (res 11, guest RAM 0x10000) and its queue.
+    fn ctx_with_cmd_bo(h: &mut Harness) -> (u64, u64, u32) {
+        let sh = h.open_ctx(1, 10);
+        let va = h.get_param(1, sh, 1, MSM_PARAM_VA_START);
+        let q = h.submitqueue_new(1, sh, 2);
+        h.gem_new(1, 3, va + 0x10000, 4096, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x10000, 4096)],
+            )
+            .expect("create cmd BO");
+        (sh, va, q)
+    }
+
+    fn retired_log(h: &Harness) -> Arc<Mutex<Vec<u64>>> {
+        let retired = Arc::new(Mutex::new(Vec::new()));
+        let r = retired.clone();
+        h.gpu.set_retire(Arc::new(move |_, _, fence| r.lock().unwrap().push(fence)));
+        retired
+    }
+
+    #[test]
+    fn a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (sh, va, q) = ctx_with_cmd_bo(&mut h);
+        let retired = retired_log(&h);
+
+        // The host is short of memory: the next BO (the guest already chose its address) is refused, not allocated.
+        dev.avail.store(HOST_FLOOR + 4096, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
+        h.gem_new(1, 4, va + 0x20000, 8192, MSM_BO_CACHED_COHERENT, 2);
+        let made = h.gpu.create_blob(
+            1,
+            12,
+            gpu3d::BLOB_HOST3D_GUEST,
+            gpu3d::BLOB_FLAG_MAPPABLE,
+            2,
+            8192,
+            &[Entry::new(TEST_RAM_PHYS + 0x20000, 8192)],
+        );
+        assert_eq!(made, Err(Errno(libc::ENOMEM)));
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 1, "only the cmd BO holds KGSL memory");
+        assert_eq!(lock(&h.gpu.room).refused, 1);
+
+        // A submit that may read 0x...20000 never reaches KGSL; the client sees a fault and its fence retires.
+        h.gem_submit(1, 5, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+        assert!(dev.inner.lock().unwrap().submits.is_empty(), "no GPU_COMMAND with an unbacked BO");
+        assert_eq!(*retired.lock().unwrap(), vec![70]);
+        assert_eq!(h.get_param(1, sh, 6, MSM_PARAM_FAULTS), 1);
+        assert!(le::u32(h.shmem_slice(sh, 64), SHMEM_ASYNC_ERROR) >= 2);
+
+        // Memory is back and the guest puts a new BO over that range: the old BO is gone, submits flow again.
+        dev.avail.store(8 << 30, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
+        h.gem_new(1, 7, va + 0x20000, 8192, MSM_BO_CACHED_COHERENT, 3);
+        h.gpu
+            .create_blob(
+                1,
+                13,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                3,
+                8192,
+                &[Entry::new(TEST_RAM_PHYS + 0x20000, 8192)],
+            )
+            .expect("create BO again");
+        h.gem_submit(1, 8, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 80).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), 1);
+        assert_eq!(h.gpu.live_bytes.load(Ordering::Relaxed), 4096 + 8192);
+    }
+
+    #[test]
+    fn a_failed_set_iova_refuses_submits_until_the_guest_drops_the_address() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, q) = ctx_with_cmd_bo(&mut h);
+
+        // A BO created without an address, then given one the host cannot map (outside the context's slice).
+        h.gem_new(1, 4, 0, 4096, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                12,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x30000, 4096)],
+            )
+            .expect("create BO");
+        h.gem_set_iova(1, 5, 12, va + TEST_VA_SIZE);
+        h.gem_submit(1, 6, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert!(dev.inner.lock().unwrap().submits.is_empty());
+        assert_eq!(h.gpu.st().ctx[&1].refused, 1);
+
+        // The guest takes the address back (SET_IOVA 0): nothing unbacked is left.
+        h.gem_set_iova(1, 7, 12, 0);
+        h.gem_submit(1, 8, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), 1);
+        h.gpu.submit_fence(1, 1, 80).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+
+        // Same for a detach of a BO whose mapping failed.
+        h.gem_set_iova(1, 9, 12, va + TEST_VA_SIZE);
+        assert_eq!(h.gpu.st().ctx[&1].unbacked.len(), 1);
+        h.gpu.attach(1, 12, false).expect("detach");
+        assert!(h.gpu.st().ctx[&1].unbacked.is_empty());
+    }
+
+    #[test]
+    fn buffers_of_a_submit_that_never_retires_stay_mapped() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, q) = ctx_with_cmd_bo(&mut h);
+        let retired = retired_log(&h);
+
+        // KGSL invalidated the context: the wait never says the timestamp retired.
+        dev.wait_err.store(libc::EDEADLK, Ordering::SeqCst);
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+        assert_eq!(*retired.lock().unwrap(), vec![70], "the guest's fence still retires");
+        assert_eq!(h.gpu.waiter.figures().not_retired.load(Ordering::Relaxed), 1);
+
+        // The guest frees the BO: its KGSL memory stays mapped (the GPU may still read it).
+        h.gpu.unref(11);
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 1);
+        assert_eq!(dev.inner.lock().unwrap().mapped_vas.len(), 1);
+        assert_eq!(h.gpu.st().quarantine_bytes, 4096);
+
+        // The parked path (a submit flushed before its fence arrives) keeps its buffers the same way.
+        dev.wait_err.store(libc::ETIMEDOUT, Ordering::SeqCst);
+        h.gem_new(1, 5, va + 0x40000, 4096, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                14,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x40000, 4096)],
+            )
+            .expect("create cmd BO 2");
+        h.gem_submit(1, 6, q, 8, &[(MSM_SUBMIT_BO_READ, 14)], &[(0, 0, 16)]);
+        h.gpu.ctx_destroy(1);
+        h.gpu.unref(14);
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2);
+        assert_eq!(h.gpu.st().quarantine_bytes, 8192);
     }
 }

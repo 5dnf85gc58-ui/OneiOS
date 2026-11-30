@@ -6,6 +6,11 @@
 //! `dev.wait_timestamp(drawctxt_id, kgsl_ts, 5000)` when `drawctxt_id != 0`, runs `job.on_done` (shadow readback and
 //! cache sync) strictly BEFORE invoking the virtio `retire` callback, records timing statistics in [`Figures`], and
 //! wakes any [`Waiter::flush_context`] or [`Waiter::flush_all`] waiters.
+//!
+//! A wait that ends in `ETIMEDOUT` is retried ([`wait_retired`]: KGSL's own hang detection resets a stuck GPU well
+//! within [`WAIT_ATTEMPTS`] x 5 s). When the timestamp is still not proven retired, `on_done(false)` tells the
+//! renderer to keep every buffer of that submit mapped rather than free memory the GPU may still read: on SM6125 a
+//! GPU translation fault is an XPU violation and a TrustZone reset (`docs/gpu.md` 2.4e).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,11 +18,28 @@ use std::thread::JoinHandle;
 
 use xh_core::thread::lock;
 
-use crate::gpu3d::Retire;
+use crate::gpu3d::{Errno, Retire};
 
 use super::uapi::KgslDev;
 
 const WAIT_TIMEOUT_MS: u32 = 5000;
+/// Waits of 5 s each before a timestamp counts as not retired (60 s in all).
+pub const WAIT_ATTEMPTS: u32 = 12;
+
+/// Waits for `kgsl_ts` on `drawctxt_id`, retrying `ETIMEDOUT` up to [`WAIT_ATTEMPTS`] times. `Ok` only when KGSL says
+/// the timestamp retired; any other answer (every wait timed out, `EDEADLK` of an invalidated context, `ENOENT`, ...)
+/// is returned, so the caller never treats the submit's buffers as idle.
+pub fn wait_retired(dev: &dyn KgslDev, drawctxt_id: u32, kgsl_ts: u32) -> Result<(), Errno> {
+    let mut last = Errno(libc::ETIMEDOUT);
+    for _ in 0..WAIT_ATTEMPTS {
+        match dev.wait_timestamp(drawctxt_id, kgsl_ts, WAIT_TIMEOUT_MS) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.0 == libc::ETIMEDOUT => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
 
 /// Per-interval fence retirement statistics: count, cumulative latency, max latency, and GPU wait time (microseconds).
 #[derive(Default)]
@@ -26,6 +48,8 @@ pub struct Figures {
     pub sum_us: AtomicU64,
     pub max_us: AtomicU64,
     pub gpu_us: AtomicU64,
+    /// Waits that never proved their timestamp retired, since the start (their buffers stay mapped).
+    pub not_retired: AtomicU64,
 }
 
 /// One queued fence wait + post-GPU completion hook.
@@ -35,7 +59,8 @@ pub struct WaitJob {
     pub virtio_fence: u64,
     pub drawctxt_id: u32,
     pub kgsl_ts: u32,
-    pub on_done: Box<dyn FnOnce() + Send>,
+    /// Runs after the wait: `true` when KGSL said the timestamp retired (or there was nothing to wait for).
+    pub on_done: Box<dyn FnOnce(bool) + Send>,
 }
 
 struct QueuedJob {
@@ -171,14 +196,18 @@ fn run(s: &Shared) {
         };
 
         let WaitJob { ctx_id, ring_idx, virtio_fence, drawctxt_id, kgsl_ts, on_done } = item.job;
+        let mut retired = true;
         if drawctxt_id != 0 {
             let t_gpu = now_us();
-            let _ = s.dev.wait_timestamp(drawctxt_id, kgsl_ts, WAIT_TIMEOUT_MS);
+            if wait_retired(s.dev.as_ref(), drawctxt_id, kgsl_ts).is_err() {
+                retired = false;
+                s.figures.not_retired.fetch_add(1, Ordering::Relaxed);
+            }
             s.figures.gpu_us.fetch_add(now_us().saturating_sub(t_gpu), Ordering::Relaxed);
         }
 
         // Shadow readback / cache sync MUST complete before the guest observes the retired fence.
-        on_done();
+        on_done(retired);
 
         let took_us = now_us().saturating_sub(item.enqueued_us);
         s.figures.retired.fetch_add(1, Ordering::Relaxed);
@@ -204,20 +233,26 @@ mod tests {
 
     use super::super::uapi::{AllocResult, CmdIb, ProbeInfo};
     use super::*;
-    use crate::gpu3d::Errno;
-
     struct FakeKgsl {
         waits: Mutex<Vec<(u32, u32, u32)>>,
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        /// Errnos the next waits return, in order (0 = retired); empty: every wait retires.
+        script: Mutex<VecDeque<i32>>,
     }
 
     impl FakeKgsl {
         fn new() -> Self {
-            Self { waits: Mutex::new(Vec::new()), gate: None }
+            Self { waits: Mutex::new(Vec::new()), gate: None, script: Mutex::new(VecDeque::new()) }
         }
 
         fn gated(gate: Arc<(Mutex<bool>, Condvar)>) -> Self {
-            Self { waits: Mutex::new(Vec::new()), gate: Some(gate) }
+            Self { waits: Mutex::new(Vec::new()), gate: Some(gate), script: Mutex::new(VecDeque::new()) }
+        }
+
+        fn scripted(errnos: &[i32]) -> Self {
+            let f = Self::new();
+            lock(&f.script).extend(errnos.iter().copied());
+            f
         }
     }
 
@@ -254,7 +289,10 @@ mod tests {
                 }
             }
             lock(&self.waits).push((drawctxt_id, timestamp, timeout_ms));
-            Ok(())
+            match lock(&self.script).pop_front() {
+                Some(e) if e != 0 => Err(Errno(e)),
+                _ => Ok(()),
+            }
         }
         fn reset_stat(&self, _drawctxt_id: u32) -> Result<u32, Errno> {
             Ok(0)
@@ -280,7 +318,7 @@ mod tests {
                 virtio_fence: i,
                 drawctxt_id: if i == 2 { 0 } else { 7 },
                 kgsl_ts: i as u32,
-                on_done: Box::new(move || {
+                on_done: Box::new(move |_| {
                     lock(&ev_done).push(format!("done:{i}"));
                 }),
             });
@@ -316,7 +354,7 @@ mod tests {
             virtio_fence: 1,
             drawctxt_id: 1,
             kgsl_ts: 1,
-            on_done: Box::new(move || c1.store(true, Ordering::SeqCst)),
+            on_done: Box::new(move |_| c1.store(true, Ordering::SeqCst)),
         });
         let c2 = ctx2_done.clone();
         waiter.enqueue(WaitJob {
@@ -325,7 +363,7 @@ mod tests {
             virtio_fence: 2,
             drawctxt_id: 2,
             kgsl_ts: 2,
-            on_done: Box::new(move || c2.store(true, Ordering::SeqCst)),
+            on_done: Box::new(move |_| c2.store(true, Ordering::SeqCst)),
         });
 
         // Flushing an unrelated context returns immediately even while ctx 10 and 20 are blocked.
@@ -354,5 +392,44 @@ mod tests {
         let dev = Arc::new(FakeKgsl::new());
         let waiter = Waiter::new(dev).expect("spawn waiter");
         drop(waiter);
+    }
+
+    #[test]
+    fn wait_retired_retries_timeouts_and_reports_the_rest() {
+        // Two timeouts, then retired: Ok after three waits.
+        let dev = FakeKgsl::scripted(&[libc::ETIMEDOUT, libc::ETIMEDOUT, 0]);
+        assert!(wait_retired(&dev, 3, 9).is_ok());
+        assert_eq!(lock(&dev.waits).len(), 3);
+
+        // Every wait times out: not retired after WAIT_ATTEMPTS waits.
+        let dev = FakeKgsl::scripted(&[libc::ETIMEDOUT; WAIT_ATTEMPTS as usize + 1]);
+        assert_eq!(wait_retired(&dev, 3, 9), Err(Errno(libc::ETIMEDOUT)));
+        assert_eq!(lock(&dev.waits).len(), WAIT_ATTEMPTS as usize);
+
+        // Any other error (an invalidated context) is reported at once.
+        let dev = FakeKgsl::scripted(&[libc::EDEADLK]);
+        assert_eq!(wait_retired(&dev, 3, 9), Err(Errno(libc::EDEADLK)));
+        assert_eq!(lock(&dev.waits).len(), 1);
+    }
+
+    #[test]
+    fn a_job_that_never_retires_runs_on_done_false() {
+        let dev = Arc::new(FakeKgsl::scripted(&[libc::EDEADLK]));
+        let waiter = Waiter::new(dev).expect("spawn waiter");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for (fence, ts) in [(1u64, 1u32), (2, 2)] {
+            let s = seen.clone();
+            waiter.enqueue(WaitJob {
+                ctx_id: 1,
+                ring_idx: 1,
+                virtio_fence: fence,
+                drawctxt_id: 4,
+                kgsl_ts: ts,
+                on_done: Box::new(move |retired| lock(&s).push((fence, retired))),
+            });
+        }
+        waiter.flush_all();
+        assert_eq!(*lock(&seen), vec![(1, false), (2, true)]);
+        assert_eq!(waiter.figures().not_retired.load(Ordering::Relaxed), 1);
     }
 }

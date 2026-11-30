@@ -663,6 +663,41 @@ zero-LineageOS standalone Project Treble mode (`scripts/treble/build-gsi.sh`, sl
 `NativeAdrenoMetal` + `libvulkan_freedreno.dylib` (`AGXDeviceUserClient`, `0` refusals, `0` fence timeouts;
 `cameracaptured 53+4 MiB, backboardd 82+9 MiB`, `drawn 1`). S24/S25/S26 Ultra `drm2kgsl` path untouched.
 
+**Never let the GPU read an address the host did not back (2026-12-01; host-tested, not booted).** On the Mi A3 a
+GPU translation fault is not recoverable: KGSL printed `GPU PAGE FAULT: addr = 71505A900 ... (read translation
+fault) FAULTING BLOCK: UCHE: SP`, nearby `[0x712EE3000 - 0x7133E3000] <- fault` and, 15 ms later, `77A5A6000` with
+nothing mapped from `0x741C26000` up (slice 7 empty), and TrustZone reset the phone 12 s later
+(`sys.boot.reason=reboot,tz-xpu-uio`). The next boot ended in `kernel_panic,oom` 243 s in (shmem 3.98 GB, page tables
+359 MB, every process at `oom_score_adj -1000`), and the boot after it reached `MemAvailable 182 MiB` with KGSL's
+`page_alloc` at 426 MB by 216 s: every SVM buffer is host memory beside the locked guest RAM (the `ram-gpu-reserve`
+and `oom_score_adj` side is in [treble.md](treble.md)). The renderer's part of the cause: when a KGSL allocation or
+the fixed-address `mmap` of a BO failed (`create_blob`, `GEM_SET_IOVA`, or an address outside the client's slice),
+the guest had already chosen that GPU address (`GEM_NEW`) and kept naming it in command streams, and the next
+`GEM_SUBMIT` still went to KGSL; and a fence wait that ended without KGSL saying the timestamp retired (5 s timeout,
+`EDEADLK`) was treated as retired, freeing BOs the GPU could still read. Now (`gpu3d_kgsl_svm.rs`,
+`gpu3d_kgsl_svm/fences.rs`, this renderer only):
+- A BO the host cannot back is recorded with its range in the client's context (`Context::unbacked`); while any is
+  left, the context's `GEM_SUBMIT`s never reach KGSL: the async error and the fault counter (`MSM_PARAM_FAULTS`) go up
+  so Turnip reports a lost device, and the fence retires at once. A range goes when the guest drops that BO
+  (`GEM_SET_IOVA 0`, a detach, the resource's unref) or maps another BO over it.
+- Before each SVM allocation the host's `MemAvailable` is checked (read again after 32 MiB of allocations or 1 s):
+  an allocation that would leave under 128 MiB is refused with `ENOMEM` (the BO is then unbacked as above), so one
+  client loses its GPU device instead of the host running out of memory.
+- A fence wait retries `ETIMEDOUT` up to 12 x 5 s (`fences::wait_retired`); a timestamp still not proven retired keeps
+  that submit's buffers, and the context's retired ones, mapped for the rest of the session (the quarantine) and skips
+  their download. The parked-submit flush (`ctx_destroy`, `SUBMITQUEUE_CLOSE`, VA reuse) does the same.
+- Lasting log lines: `gpu: kgsl-svm: context N (name): blob R at 0x.. + K KiB has no GPU memory (E); its submits are
+  refused until the guest drops it`, `gpu: kgsl-svm: context N (name): submit K refused: ...` (the 1st and every 100th),
+  `gpu: kgsl-svm: host MemAvailable X MiB: a K KiB GPU buffer refused ...`, `gpu: kgsl-svm: context N: timestamp T
+  of draw context D not retired ...; B buffers (M MiB) stay mapped`, and the 10 s line now ends with `kgsl M MiB held;
+  unbacked BOs U, submits refused R, not retired W (Q MiB kept mapped), buffers refused for host memory F`.
+Host tests: `a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu`,
+`a_failed_set_iova_refuses_submits_until_the_guest_drops_the_address`,
+`buffers_of_a_submit_that_never_retires_stay_mapped`, `fences::tests::wait_retired_retries_timeouts_and_reports_the_rest`,
+`fences::tests::a_job_that_never_retires_runs_on_done_false`. The phone's proof: no `GPU PAGE FAULT` in `dmesg` and no
+`tz-xpu-uio` reset past the home screen, the `kgsl M MiB held` figure in the 10 s line, and, if memory runs short, the
+refusal lines above instead of a reset.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
