@@ -1,766 +1,255 @@
+//! Project Treble / Android One (Mi A3 `laurel_sprout`): probe the hardware, build and stage the
+//! non-PAC A64 table, run the standalone launcher (Treble Boot), and manage the slot `_b` GSI
+//! behind a two-step arm (slot `_a` Android is never written).
+
+use rune::{El, ScrollSpec, col, row, text};
+use rune_kit::{ButtonVariant, Switch};
+use rune_theme_opencode::icons as ic;
+
 use crate::commands;
 use crate::device::DevicePlatform;
-use crate::ui::{OneiOSApp, WorkspaceTab};
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Icon, IconName, Sizable, h_flex, v_flex};
-use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
-};
+use crate::ui::pal::{Pal, UI, kit};
+use crate::ui::widgets::{actions, bar, btn, btn_if, crumbs, field, labeled, mode_badge, section, setup_card, state_badge};
+use crate::ui::{Studio, Tab};
 
-impl OneiOSApp {
-    pub(super) fn render_treble_hub(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id("treble-scroll")
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(1160.0))
-                    .p_5()
-                    .gap_4()
-                    // 1. Live Treble Boot Telemetry Bar
-                    .child(self.render_treble_live_bar(cx))
-                    // 2. Compact 1-line Safety Contract note (not a screaming alert box)
-                    .child(self.render_treble_safety_note())
-                    // 3. Clean 2x2 structured pipeline
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_3()
-                            .items_stretch()
-                            .child(self.render_treble_hw_panel(cx))
-                            .child(self.render_treble_a64_panel(cx)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_3()
-                            .items_stretch()
-                            .child(self.render_treble_standalone_panel(cx))
-                            .child(self.render_treble_gsi_panel(cx)),
-                    ),
-            )
-    }
+pub fn page(s: &Studio, p: &Pal) -> El {
+    let end = s.active_device().map(|d| mode_badge(p, d.platform));
+    let content = col()
+        .key("treble-content")
+        .w_full()
+        .max_w(1056.0)
+        .px(24.0)
+        .pt(8.0)
+        .pb(32.0)
+        .gap(28.0)
+        .child(live(s, p))
+        .child(probe(s, p))
+        .child(table(s, p))
+        .child(standalone(s, p))
+        .child(gsi(s, p));
+    col()
+        .key("treble")
+        .w_full()
+        .h_full()
+        .child(bar("treble-bar", crumbs(p, &["OneiOS", Tab::Treble.title()]), end))
+        .child(
+            col()
+                .key("treble-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().items_center().child(content)),
+        )
+}
 
-    fn render_treble_live_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        let dev = self.active_device().cloned();
-        let is_treble_boot = dev
-            .as_ref()
-            .map(|d| d.platform == DevicePlatform::TrebleBoot)
-            .unwrap_or(false);
-        let xnu_live = dev.as_ref().map(|d| d.xnuhost_running).unwrap_or(false);
-        let status_dot = if is_treble_boot && xnu_live {
-            p.accent_green
-        } else if is_treble_boot {
-            p.accent_amber
-        } else {
-            p.ink_muted
-        };
-        let summary_line = match &dev {
-            Some(d) if d.platform == DevicePlatform::TrebleBoot => format!(
-                "{} · Slot {} · {} · {} phone log(s)",
-                d.display_name(),
-                d.active_slot,
-                if d.xnuhost_running {
-                    format!("xnuhost PID {}", d.xnuhost_pids)
+/// Where the phone is now, in one card: Treble Boot (iOS live), Treble Android, or not a Treble
+/// phone, with its slot and xnuhost.
+fn live(s: &Studio, p: &Pal) -> El {
+    let dev = s.active_device().filter(|d| d.platform.is_treble_family() || d.platform == DevicePlatform::Fastboot);
+    let Some(d) = dev else {
+        return setup_card(
+            p,
+            "treble-live",
+            "No Treble phone selected",
+            "Connect an Android One / Project Treble phone (Mi A3 laurel_sprout) over USB. In Fastboot, only the slot _b GSI tools apply.",
+        );
+    };
+    let (title, desc) = match (d.platform, d.xnuhost_running) {
+        (DevicePlatform::TrebleBoot, true) => ("Treble Boot: iOS is running", "Android is stopped; iOS scans out to /dev/dri/card0. Stop and restore brings Android back."),
+        (DevicePlatform::TrebleBoot, false) => ("Treble Boot GSI is up, xnuhost is not running", "Pull the last log to see why it stopped, then start again."),
+        (DevicePlatform::Fastboot, _) => ("Fastboot", "Flash or switch the slot _b GSI below."),
+        _ => ("Android is running", "Probe, build the table, then Start the standalone launcher."),
+    };
+    let xnu = s.xnuhost_remote();
+    let (follow, pull) = (xnu.clone(), xnu);
+    setup_card(p, "treble-live", title, desc)
+        .child(
+            row()
+                .key("treble-live-meta")
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(mode_badge(p, d.platform))
+                .child(state_badge(p.info, format!("slot {}", if d.active_slot.is_empty() { "-" } else { &d.active_slot })))
+                .child(if d.xnuhost_running {
+                    state_badge(p.success, format!("xnuhost PID {}", d.xnuhost_pids))
                 } else {
-                    "xnuhost idle".to_string()
-                },
-                d.phone_logs.len()
-            ),
-            Some(d) => format!(
-                "{} ({}) · Slot {} · {}",
-                d.display_name(),
-                d.platform.short_badge(),
-                d.active_slot,
-                d.root_status
-            ),
-            None => "No Treble device connected · offline a64 / export tools remain available"
-                .to_string(),
-        };
-        let xnu_remote = dev
-            .as_ref()
-            .and_then(|d| d.preferred_xnuhost_log())
-            .map(|f| f.remote_path.clone())
-            .unwrap_or_else(|| "/data/local/tmp/oneios/logs/xnuhost.log".to_string());
-        let xnu_remote_pull = xnu_remote.clone();
+                    state_badge(crate::ui::pal::State { bg: p.layer1, border: p.border, fg: p.faint }, "xnuhost idle")
+                }),
+        )
+        .child(actions(
+            "treble-live-actions",
+            vec![
+                btn(p, "tl-telemetry", "Live telemetry", ButtonVariant::Contrast, Some(&ic::WINDOW_ANALYTICS)).on_press(|s: &mut Studio| {
+                    let spec = commands::treble_live_telemetry(&s.paths, s.serial().as_deref());
+                    s.run_hub(spec)
+                }),
+                btn(p, "tl-follow", "Follow live xnuhost.log", ButtonVariant::Neutral, Some(&ic::TERMINAL))
+                    .on_press(move |s: &mut Studio| s.follow_path(follow.clone())),
+                btn(p, "tl-pull", "Pull log", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(move |s: &mut Studio| s.pull_remote(pull.clone())),
+            ],
+        ))
+}
 
-        h_flex()
-            .w_full()
-            .px_4()
-            .py_3()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(if is_treble_boot && xnu_live {
-                p.accent_green.opacity(0.45)
-            } else {
-                p.border
-            })
-            .bg(p.rail)
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(div().size(px(8.0)).flex_shrink_0().rounded(px(999.0)).bg(status_dot))
-                    .child(
-                        v_flex()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child(if is_treble_boot {
-                                        "TREBLE BOOT LIVE"
-                                    } else {
-                                        "TREBLE HOST STATUS"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_xs()
-                                    .text_color(p.ink_secondary)
-                                    .truncate()
-                                    .child(summary_line),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("tr-live-telemetry")
-                            .secondary()
-                            .xsmall()
-                            .icon(IconName::Inspector)
-                            .label("Live Telemetry")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let serial = this.selected_serial_opt();
-                                let spec =
-                                    commands::treble_live_telemetry(&this.paths, serial.as_deref());
-                                this.run_hub_command(spec, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tr-follow-xnuhost")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Play)
-                            .label("Follow Live xnuhost.log")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_tab = WorkspaceTab::LogsExplorer;
-                                this.start_live_log_path(xnu_remote.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tr-pull-xnuhost")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ArrowDown)
-                            .label("Pull Log")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pull_remote_phone_log(xnu_remote_pull.clone(), cx);
-                            })),
-                    ),
-            )
-    }
+fn probe(s: &Studio, p: &Pal) -> El {
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(labeled(p, "l-hw", "Output directory", field(p, "in-hw", &s.inputs.hw_out, "out/hw-probe", |s: &mut Studio| &mut s.inputs.hw_out)))
+        .child(actions(
+            "probe-actions",
+            vec![
+                btn(p, "pr-hw", "phone hw", ButtonVariant::Neutral, Some(&ic::MAGNIFYING_GLASS)).on_press(|s: &mut Studio| {
+                    let spec = commands::phone_hw_probe(&s.paths, s.serial().as_deref(), &s.inputs.hw_out.text);
+                    s.run_hub_res(spec)
+                }),
+                btn(p, "pr-bridge", "bridgectl treble", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                    let spec = commands::bridgectl_treble_probe(&s.paths, s.serial().as_deref());
+                    s.run_hub(spec)
+                }),
+                btn(p, "pr-self", "a64 selftest", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                    let spec = commands::a64_selftest(&s.paths);
+                    s.run_hub(spec)
+                }),
+            ],
+        ));
+    section(p, "tr-probe", "1. Probe the hardware", "Device tree, CPU PAC and LSE features, /dev/dri/card0, backlight and the vendor HALs.", body)
+}
 
-    fn render_treble_safety_note(&self) -> impl IntoElement {
-        let p = self.palette();
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_2()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(p.border_subtle)
-            .border_l_2()
-            .bg(p.surface)
-            .gap_2()
-            .items_center()
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size(px(13.0))
-                    .text_color(p.accent_amber),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.ink_secondary)
-                    .child("Safety contract: slot _a Android is never modified; install-slot-b checks ro.boot.slot_suffix == _a and vbmeta_a AVB disabled flags; --reboot stays off unless enabled."),
-            )
-    }
+fn table(s: &Studio, p: &Pal) -> El {
+    let fields = row()
+        .key("table-fields")
+        .w_full()
+        .gap(12.0)
+        .flex_wrap()
+        .child(labeled(p, "l-dsc", "dyld_shared_cache_arm64e", field(p, "in-dsc", &s.inputs.dsc_cache, "out/ios27-cache/...", |s: &mut Studio| &mut s.inputs.dsc_cache)))
+        .child(labeled(p, "l-tbl", "Table output", field(p, "in-tbl", &s.inputs.table_out, "out/treble/a64-patch-table.bin", |s: &mut Studio| &mut s.inputs.table_out)));
+    let body = col().w_full().gap(12.0).child(fields).child(actions(
+        "table-actions",
+        vec![
+            btn(p, "tb-gen", "Build the table", ButtonVariant::Neutral, Some(&ic::CODE)).on_press(|s: &mut Studio| {
+                let spec = commands::a64_lower_runtime_table(&s.paths, &s.inputs.dsc_cache.text, &s.inputs.table_out.text);
+                s.run_hub_res(spec)
+            }),
+            btn(p, "tb-stage", "Stage to the phone", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
+                let out = s.inputs.table_out.text.clone();
+                let spec = commands::stage_a64_table(&s.paths, s.serial().as_deref(), &out);
+                s.run_hub_res(spec)
+            }),
+        ],
+    ));
+    section(
+        p,
+        "tr-table",
+        "2. Non-PAC A64 table",
+        "An A64T v1 sidecar for ARMv8.0-8.2 CPUs (Mi A3), built without touching its inputs, staged to config/a64-patch-table.bin.",
+        body,
+    )
+}
 
-    fn render_treble_hw_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        v_flex()
-            .flex_1()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.rail)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(p.accent_green)
-                            .child("01"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child("HARDWARE PROBE"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(p.canvas)
-                    .flex_1()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.ink_secondary)
-                                    .child("Inspect device tree, CPU PAC/LSE features, /dev/dri/card0 DRM/KMS, backlight, and Treble vendor HALs."),
-                            )
-                            .child(Input::new(&self.treble_hw_out_input).small()),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("treble-phone-hw")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Cpu)
-                                    .label("phone hw")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        let out =
-                                            this.treble_hw_out_input.read(cx).value().to_string();
-                                        match commands::phone_hw_probe(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            &out,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("treble-bridgectl")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("bridgectl treble")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        let spec = commands::bridgectl_treble_probe(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                        );
-                                        this.run_hub_command(spec, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("treble-a64-selftest")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("a64 selftest")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let spec = commands::a64_selftest(&this.paths);
-                                        this.run_hub_command(spec, cx);
-                                    })),
-                            ),
-                    ),
-            )
-    }
+fn standalone(s: &Studio, p: &Pal) -> El {
+    let fields = row()
+        .key("sa-fields")
+        .w_full()
+        .gap(12.0)
+        .flex_wrap()
+        .child(labeled(p, "l-cpus", "CPUs (optional)", field(p, "in-cpus", &s.inputs.cpus, "e.g. 8", |s: &mut Studio| &mut s.inputs.cpus)))
+        .child(labeled(p, "l-ram", "RAM (optional)", field(p, "in-ram", &s.inputs.ram, "e.g. 2560M", |s: &mut Studio| &mut s.inputs.ram)));
+    let body = col().w_full().gap(12.0).child(fields).child(actions(
+        "sa-actions",
+        vec![
+            btn(p, "sa-start", "Start iOS (Treble Boot)", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT)).on_press(|s: &mut Studio| {
+                let (cpus, ram) = (s.inputs.cpus.text.clone(), s.inputs.ram.text.clone());
+                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "start", Some(&cpus), Some(&ram), None);
+                s.run_hub_res(spec)
+            }),
+            btn(p, "sa-stop", "Stop and restore Android", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(|s: &mut Studio| {
+                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "stop", None, None, None);
+                s.run_hub_res(spec)
+            }),
+            btn(p, "sa-status", "Status", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "status", None, None, None);
+                s.run_hub_res(spec)
+            }),
+        ],
+    ));
+    section(
+        p,
+        "tr-standalone",
+        "3. Standalone launcher (Treble Boot)",
+        "Stops Android and its composer so iOS scans out to /dev/dri/card0 (treble-standalone.sh). Stop restores Android.",
+        body,
+    )
+}
 
-    fn render_treble_a64_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        v_flex()
-            .flex_1()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.rail)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(p.accent_purple)
-                            .child("02"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child("NON-PAC A64 TABLE"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(p.canvas)
-                    .flex_1()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.ink_secondary)
-                                    .child("Generate A64T v1 sidecar table for ARMv8.0–8.2 CPUs (e.g. Mi A3) without mutating inputs, then push to config/."),
-                            )
-                            .child(Input::new(&self.treble_cache_input).small())
-                            .child(Input::new(&self.treble_table_out_input).small()),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("treble-gen-a64")
-                                    .primary()
-                                    .xsmall()
-                                    .label("Generate Table")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let cache =
-                                            this.treble_cache_input.read(cx).value().to_string();
-                                        let out = this
-                                            .treble_table_out_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
-                                        match commands::a64_lower_runtime_table(
-                                            &this.paths,
-                                            &cache,
-                                            &out,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("treble-push-a64")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("Stage to Phone")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        let out = this
-                                            .treble_table_out_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
-                                        match commands::stage_a64_table(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            &out,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_treble_standalone_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        v_flex()
-            .flex_1()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.rail)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(p.accent_blue)
-                            .child("03"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child("STANDALONE LAUNCHER"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(p.canvas)
-                    .flex_1()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.ink_secondary)
-                                    .child("Stops Android & HWC so iOS scans out directly to /dev/dri/card0 via treble-standalone.sh. Stop restores Android."),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.treble_cpus_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.treble_ram_input).small()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("treble-standalone-status")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("status")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        match commands::treble_standalone(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            "status",
-                                            None,
-                                            None,
-                                            None,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("treble-standalone-start")
-                                    .primary()
-                                    .xsmall()
-                                    .icon(IconName::Play)
-                                    .label("start")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        let cpus =
-                                            this.treble_cpus_input.read(cx).value().to_string();
-                                        let ram =
-                                            this.treble_ram_input.read(cx).value().to_string();
-                                        match commands::treble_standalone(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            "start",
-                                            Some(&cpus),
-                                            Some(&ram),
-                                            None,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("treble-standalone-stop")
-                                    .warning()
-                                    .xsmall()
-                                    .icon(IconName::Square)
-                                    .label("stop & restore")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        match commands::treble_standalone(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            "stop",
-                                            None,
-                                            None,
-                                            None,
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_treble_gsi_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        let armed = self.treble_gsi_armed;
-
-        v_flex()
-            .flex_1()
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(if armed { p.accent_amber } else { p.border })
-            .bg(p.rail)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_xs()
-                                    .text_color(p.accent_amber)
-                                    .child("04"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink)
-                                    .child("SLOT _b GSI MANAGER (build-gsi.sh)"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(if armed {
-                                p.accent_amber.opacity(0.18)
-                            } else {
-                                p.surface
-                            })
-                            .text_xs()
-                            .text_color(if armed { p.accent_amber } else { p.ink_muted })
-                            .child(if armed { "Armed" } else { "Locked" }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(p.canvas)
-                    .flex_1()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Switch::new("gsi-arm-switch")
-                                            .checked(self.treble_gsi_armed)
-                                            .label("Arm slot _b writes")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.treble_gsi_armed = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new("gsi-reboot-switch")
-                                            .checked(self.treble_gsi_reboot)
-                                            .label("--reboot")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.treble_gsi_reboot = *checked;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("gsi-install-b")
-                                            .warning()
-                                            .xsmall()
-                                            .disabled(!armed)
-                                            .label("install-slot-b")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let serial = this.selected_serial_opt();
-                                                match commands::treble_gsi(
-                                                    &this.paths,
-                                                    serial.as_deref(),
-                                                    "install-slot-b",
-                                                    this.treble_gsi_reboot,
-                                                    None,
-                                                ) {
-                                                    Ok(spec) => this.run_hub_command(spec, cx),
-                                                    Err(e) => this.set_toast(e, true, cx),
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("gsi-switch-ios")
-                                            .primary()
-                                            .xsmall()
-                                            .disabled(!armed)
-                                            .label("switch-ios")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let serial = this.selected_serial_opt();
-                                                match commands::treble_gsi(
-                                                    &this.paths,
-                                                    serial.as_deref(),
-                                                    "switch-ios",
-                                                    this.treble_gsi_reboot,
-                                                    None,
-                                                ) {
-                                                    Ok(spec) => this.run_hub_command(spec, cx),
-                                                    Err(e) => this.set_toast(e, true, cx),
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("gsi-switch-android")
-                                            .secondary()
-                                            .xsmall()
-                                            .disabled(!armed)
-                                            .label("switch-android")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let serial = this.selected_serial_opt();
-                                                match commands::treble_gsi(
-                                                    &this.paths,
-                                                    serial.as_deref(),
-                                                    "switch-android",
-                                                    this.treble_gsi_reboot,
-                                                    None,
-                                                ) {
-                                                    Ok(spec) => this.run_hub_command(spec, cx),
-                                                    Err(e) => this.set_toast(e, true, cx),
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("gsi-mark-good")
-                                            .success()
-                                            .xsmall()
-                                            .disabled(!armed)
-                                            .label("mark-good")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let serial = this.selected_serial_opt();
-                                                match commands::treble_gsi(
-                                                    &this.paths,
-                                                    serial.as_deref(),
-                                                    "mark-good",
-                                                    false,
-                                                    None,
-                                                ) {
-                                                    Ok(spec) => this.run_hub_command(spec, cx),
-                                                    Err(e) => this.set_toast(e, true, cx),
-                                                }
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.treble_export_img_input).small()),
-                            )
-                            .child(
-                                Button::new("gsi-export-img")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("export-img")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let serial = this.selected_serial_opt();
-                                        let out = this
-                                            .treble_export_img_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
-                                        match commands::treble_gsi(
-                                            &this.paths,
-                                            serial.as_deref(),
-                                            "export-img",
-                                            false,
-                                            Some(&out),
-                                        ) {
-                                            Ok(spec) => this.run_hub_command(spec, cx),
-                                            Err(e) => this.set_toast(e, true, cx),
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-    }
+fn gsi(s: &Studio, p: &Pal) -> El {
+    let armed = s.gsi_armed;
+    let gsi_btn = |key: &str, label: &str, action: &'static str, variant: ButtonVariant| {
+        btn_if(p, key, label.to_owned(), variant, None, armed).on_press(move |s: &mut Studio| {
+            if !s.gsi_armed {
+                return;
+            }
+            let spec = commands::treble_gsi(&s.paths, s.serial().as_deref(), action, s.gsi_reboot, None);
+            s.run_hub_res(spec)
+        })
+    };
+    let switches = row()
+        .key("gsi-arm")
+        .gap(20.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Switch::new(armed)
+                .label("Arm slot _b writes")
+                .on_toggle(|s: &mut Studio| {
+                    s.gsi_armed = !s.gsi_armed;
+                    if !s.gsi_armed {
+                        s.gsi_reboot = false;
+                    }
+                })
+                .build(kit(p))
+                .key("gsi-armed"),
+        )
+        .child(
+            Switch::new(s.gsi_reboot)
+                .label("Reboot after")
+                .on_toggle(|s: &mut Studio| s.gsi_reboot = !s.gsi_reboot)
+                .build(kit(p))
+                .key("gsi-reboot"),
+        );
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Slot _a Android is never written. install-slot-b checks ro.boot.slot_suffix is _a and that vbmeta_a has AVB disabled. Reboot stays off unless you turn it on.")
+                .font(UI)
+                .color(p.warning.fg)
+                .wrap(),
+        )
+        .child(switches)
+        .child(actions(
+            "gsi-actions",
+            vec![
+                gsi_btn("gsi-install", "Install to slot _b", "install-slot-b", ButtonVariant::Neutral),
+                gsi_btn("gsi-ios", "Switch to iOS", "switch-ios", ButtonVariant::Neutral),
+                gsi_btn("gsi-android", "Switch to Android", "switch-android", ButtonVariant::Warning),
+                gsi_btn("gsi-good", "Mark boot good", "mark-good", ButtonVariant::GhostMuted),
+            ],
+        ))
+        .child(
+            row()
+                .key("gsi-export")
+                .w_full()
+                .gap(8.0)
+                .items_end()
+                .flex_wrap()
+                .child(labeled(p, "l-exp", "export-img output (read-only, any time)", field(p, "in-exp", &s.inputs.export_img, "out/treble/oneios-gsi.img", |s: &mut Studio| &mut s.inputs.export_img)))
+                .child(btn(p, "gsi-exp", "Export image", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(|s: &mut Studio| {
+                    let out = s.inputs.export_img.text.clone();
+                    let spec = commands::treble_gsi(&s.paths, s.serial().as_deref(), "export-img", false, Some(&out));
+                    s.run_hub_res(spec)
+                })),
+        );
+    section(p, "tr-gsi", "4. Slot _b GSI (build-gsi.sh)", "Install iOS as a GSI on the other A/B slot and switch between them.", body)
 }

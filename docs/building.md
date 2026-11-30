@@ -1642,21 +1642,27 @@ the Linux PC").
 
 ## 11. Desktop GUI (`tools/oneios-gui`)
 
-`tools/oneios-gui` is a standalone GPUI desktop companion (`gpui-kit` / `gpui-component`) for `oneios-tool` and
-OneiOS's host scripts, kept out of `tools/oneios-tool/Cargo.toml` so the headless CLI stays fast. It uses an
-OpenCode-style dark/light chrome (`TitleBar`, collapsible navigation rail `Ctrl+B`, global collapsible Console drawer
-`Ctrl+J`, `StatusBar`, and fuzzy Command Palette `Ctrl+K`) and provides a device dashboard (auto-classifying active
-Treble Boot iOS, Samsung/OneOS, Android One/Project Treble, and Fastboot over ADB & Fastboot), Samsung/OneOS
-staging/switching + filterable `xnuhost.conf` switch table, Project Treble / Android One hub (live Treble Boot
-telemetry bar, HW probe, non-PAC `a64-patch-table.bin`, `treble-standalone.sh`, and safety-gated `build-gsi.sh` slot
-`_b` GSI manager), Build Studio (dense target table requiring a dedicated `HOSTED_OUT` for kernel builds + fast host
-tests), and a split resizable Logs & Diagnostics Workbench with on-phone live log discovery (`logs/` & `session/`),
-1-click root-safe log pull, 120 FPS virtualized `uniform_list` viewport with Shift+click range selection, `oneios-tool
-log`/`ioslog` analyzers, and 1-click clipboard copy / Markdown bug reports
+`tools/oneios-gui` (**OneiOS Studio**) is a standalone desktop companion for `oneios-tool` and OneiOS's host scripts,
+built on Rune (`rune`, `rune-kit`, `rune-theme-opencode` from `github.com/anomalyco/rune` at rev
+`45e2375524e64ba4b45ea3f1800056c8a6774f91`, the rev `anomalyco/opencode-rune` pins) with OpenCode Desktop's tokens,
+components and shell adapted from `anomalyco/opencode-rune` (MIT; credits in its README). It is its own Cargo
+workspace, kept out of `tools/oneios-tool/Cargo.toml`, and carries Rune's required `[patch.crates-io]` entries.
+
+It has five pages (`mod+1`..`mod+5`, `mod` = Ctrl on Linux and Windows, Cmd on macOS): **Home** (the connected phone's
+mode, classified as Treble Boot (iOS), Samsung / OneOS, Treble / Android One or Fastboot, one sentence on what to do
+next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneOS app,
+the `xnuhost.conf` switch table), **Treble / Android One** (live card, hardware probe, non-PAC
+`a64-patch-table.bin`, `treble-standalone.sh`, and the slot `_b` GSI behind an arm switch), **Build** (the targets,
+a non-default `HOSTED_OUT` required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
+on-phone logs from `logs/` and `session/`, pulls, saved sessions, analyzers, a virtualized viewer, copy and Markdown
+bug reports). `mod+k` opens the command palette, `mod+b` the sidebar, `mod+j` the console drawer, `mod+r` rescans,
+`mod+shift+t` switches dark and light. Device scans, file reads, pulls and snapshots run on worker threads; live log
+lines are classified off the UI thread and the filtered view is updated incrementally
 ([tools/oneios-gui/README.md](../tools/oneios-gui/README.md)).
 
 ```sh
-cargo test  --manifest-path tools/oneios-gui/Cargo.toml
-cargo build --manifest-path tools/oneios-gui/Cargo.toml
-cargo run   --manifest-path tools/oneios-gui/Cargo.toml
+cargo test   --manifest-path tools/oneios-gui/Cargo.toml
+cargo clippy --manifest-path tools/oneios-gui/Cargo.toml --all-targets -- -D warnings
+cargo build  --manifest-path tools/oneios-gui/Cargo.toml
+cargo run    --manifest-path tools/oneios-gui/Cargo.toml
 ```

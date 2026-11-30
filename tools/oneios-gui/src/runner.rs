@@ -85,6 +85,11 @@ pub struct CancelHandle {
 }
 
 impl CancelHandle {
+    /// True when both handles control the same spawned process.
+    pub fn same_as(&self, other: &CancelHandle) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }

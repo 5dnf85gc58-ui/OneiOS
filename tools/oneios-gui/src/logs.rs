@@ -1,4 +1,5 @@
 use crate::device::ConnectedDevice;
+use std::sync::Arc;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,32 +74,187 @@ impl CategoryFlags {
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub line_no: usize,
-    pub text: String,
+    /// Shared: a visible row, a snapshot or a copy takes the text by refcount, never a copy.
+    pub text: Arc<str>,
     pub severity: LogSeverity,
     pub flags: CategoryFlags,
 }
 
 impl LogEntry {
     pub fn parse(line_no: usize, text: impl Into<String>) -> Self {
-        let text = text.into();
+        let text: String = text.into();
         let (severity, flags) = classify_log_line(&text);
         Self {
             line_no,
-            text,
+            text: Arc::from(text),
             severity,
             flags,
         }
     }
 
+    /// `search_lower` must already be ASCII-lowercased. Allocates nothing.
     pub fn matches(&self, filter: LogFilter, search_lower: &str) -> bool {
-        if !self.flags.matches(filter) {
-            return false;
-        }
-        if search_lower.is_empty() {
+        self.flags.matches(filter) && contains_ignore_ascii_case(&self.text, search_lower)
+    }
+}
+
+/// `hay` contains `needle_lower` (already ASCII-lowercase), ignoring ASCII case, without
+/// allocating a lowercased copy of `hay` (the old per-line `to_ascii_lowercase()` cost one
+/// allocation per log line per frame).
+pub fn contains_ignore_ascii_case(hay: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = hay.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
             return true;
         }
-        self.text.to_ascii_lowercase().contains(search_lower)
+        i += 1;
     }
+    false
+}
+
+/// Number of filter chips ([`LogFilter::ALL_CHIPS`]).
+pub const CHIP_COUNT: usize = 7;
+
+/// The log viewport's filtered rows and per-chip counts, kept up to date as lines arrive
+/// instead of being recomputed from every entry on every frame.
+///
+/// `indices` holds positions into the entry buffer of the lines that pass the active filter and
+/// search. Appends are folded in incrementally ([`Self::append`]), dropping the oldest lines of a
+/// capped live buffer shifts them ([`Self::drop_front`]), and only a filter or search change
+/// rebuilds from scratch ([`Self::rebuild`]).
+#[derive(Debug, Clone)]
+pub struct LogView {
+    pub indices: Vec<usize>,
+    pub counts: [usize; CHIP_COUNT],
+    filter: LogFilter,
+    query_lower: String,
+}
+
+impl Default for LogView {
+    fn default() -> Self {
+        Self {
+            indices: Vec::new(),
+            counts: [0; CHIP_COUNT],
+            filter: LogFilter::All,
+            query_lower: String::new(),
+        }
+    }
+}
+
+impl LogView {
+    pub fn filter(&self) -> LogFilter {
+        self.filter
+    }
+
+    pub fn query_lower(&self) -> &str {
+        &self.query_lower
+    }
+
+    /// True when `filter` and `query` (raw, any case) are what the view was built for.
+    pub fn is_for(&self, filter: LogFilter, query: &str) -> bool {
+        self.filter == filter
+            && self.query_lower.len() == query.len()
+            && self.query_lower.eq_ignore_ascii_case(query)
+    }
+
+    fn count(&mut self, e: &LogEntry, add: bool) {
+        let f = &e.flags;
+        let hits = [
+            true,
+            f.error_fault,
+            f.gpu_metal,
+            f.display_kms,
+            f.cpu_perf,
+            f.non_pac,
+            f.touch_input,
+        ];
+        for (c, hit) in self.counts.iter_mut().zip(hits) {
+            if hit {
+                if add {
+                    *c += 1;
+                } else {
+                    *c = c.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub fn rebuild(&mut self, entries: &[LogEntry], filter: LogFilter, query: &str) {
+        self.filter = filter;
+        self.query_lower = query.to_ascii_lowercase();
+        self.indices.clear();
+        self.counts = [0; CHIP_COUNT];
+        self.append(entries, 0);
+    }
+
+    /// Fold in `entries[start..]`, just appended to the buffer.
+    pub fn append(&mut self, entries: &[LogEntry], start: usize) {
+        for (i, e) in entries.iter().enumerate().skip(start) {
+            self.count(e, true);
+            if e.matches(self.filter, &self.query_lower) {
+                self.indices.push(i);
+            }
+        }
+    }
+
+    /// Account for `dropped`, the oldest lines, about to be drained from the buffer's front.
+    pub fn drop_front(&mut self, dropped: &[LogEntry]) {
+        let n = dropped.len();
+        for e in dropped {
+            self.count(e, false);
+        }
+        let keep_from = self.indices.partition_point(|&i| i < n);
+        self.indices.drain(..keep_from);
+        for i in &mut self.indices {
+            *i -= n;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.indices.clear();
+        self.counts = [0; CHIP_COUNT];
+    }
+}
+
+/// A log file read and classified off the UI thread.
+pub struct LoadedLog {
+    pub path: PathBuf,
+    pub entries: Vec<LogEntry>,
+    pub total_lines: usize,
+}
+
+/// Read and classify the last `max_lines` lines of `path`. Runs on a worker thread.
+pub fn load_log_file(path: PathBuf, max_lines: usize) -> Result<LoadedLog, String> {
+    let bytes = fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let content = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let start = total_lines.saturating_sub(max_lines);
+    let entries = lines[start..]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| LogEntry::parse(start + i + 1, *line))
+        .collect();
+    Ok(LoadedLog {
+        path,
+        entries,
+        total_lines,
+    })
 }
 
 /// Classify a single OneiOS/xnuhost/iOS log line by severity and subsystem tags.
@@ -580,5 +736,77 @@ mod tests {
         assert!(report.contains("1 errors/faults"));
         assert!(report.contains("panic(cpu 0 caller 0xffff)"));
         assert!(report.contains("boot stages: ok"));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    fn buf(lines: &[&str]) -> Vec<LogEntry> {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| LogEntry::parse(i + 1, *l))
+            .collect()
+    }
+
+    #[test]
+    fn case_insensitive_contains_without_alloc() {
+        assert!(contains_ignore_ascii_case("Metal2Vulkan READY", "vulkan ready"));
+        assert!(contains_ignore_ascii_case("abc", ""));
+        assert!(!contains_ignore_ascii_case("ab", "abc"));
+        assert!(!contains_ignore_ascii_case("frame: 60", "fps"));
+        assert!(contains_ignore_ascii_case("xxFPS", "fps"));
+    }
+
+    #[test]
+    fn incremental_view_matches_full_rebuild() {
+        let mut entries = buf(&[
+            "[1] boot",
+            "[2] metal2vulkan: gpu ready",
+            "[3] panic(cpu 0): fault",
+            "[4] frame: 60 KMS",
+            "[5] GPU hang detected",
+        ]);
+        let mut view = LogView::default();
+        view.rebuild(&entries[..2], LogFilter::GpuMetal, "");
+        view.append(&entries, 2);
+        let mut full = LogView::default();
+        full.rebuild(&entries, LogFilter::GpuMetal, "");
+        assert_eq!(view.indices, full.indices);
+        assert_eq!(view.counts, full.counts);
+        assert_eq!(view.indices, vec![1, 4]);
+        assert_eq!(view.counts[0], 5);
+
+        // Drop the two oldest lines the way a capped live buffer does.
+        view.drop_front(&entries[..2]);
+        entries.drain(..2);
+        full.rebuild(&entries, LogFilter::GpuMetal, "");
+        assert_eq!(view.indices, full.indices);
+        assert_eq!(view.counts, full.counts);
+        assert_eq!(view.indices, vec![2]);
+    }
+
+    #[test]
+    fn view_tracks_query_and_filter() {
+        let entries = buf(&["Touch: down", "touch: up", "frame"]);
+        let mut view = LogView::default();
+        view.rebuild(&entries, LogFilter::All, "TOUCH");
+        assert!(view.is_for(LogFilter::All, "touch"));
+        assert!(!view.is_for(LogFilter::GpuMetal, "touch"));
+        assert_eq!(view.indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn loads_tail_of_log_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("x.log");
+        fs::write(&p, "a\nb\nc\nd\n").unwrap();
+        let loaded = load_log_file(p, 2).unwrap();
+        assert_eq!(loaded.total_lines, 4);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[0].line_no, 3);
+        assert_eq!(&*loaded.entries[1].text, "d");
     }
 }
