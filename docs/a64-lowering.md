@@ -80,6 +80,11 @@ oneios-tool a64 lower \
   --rules all \
   --page-shift 0
 
+# 3b. Emit a compact binary A64T v1 runtime page-patch sidecar table (zero-slack only; sealed APFS images stay untouched)
+oneios-tool a64 lower \
+  --cache out/ios27-cache/dyld_shared_cache_arm64e \
+  --runtime-table out/a64-patch-table-24A446.bin
+
 # 4. Independently verify every changed word, trampoline target, signature page, and slide chain
 oneios-tool a64 verify \
   --orig inputs/dsc/dyld_shared_cache_arm64e \
@@ -106,21 +111,28 @@ Comma-separated subset of:
 
 ## 4. Verification Status
 
-- **Status (2026-11-30)**: **Host-tested only** (not yet booted on a non-PAC phone through OneiOS; Galaxy S24 Ultra
-  defaults are completely untouched).
-- **The other route, without lowering (2026-11-30, phone-booted on the Xiaomi Mi A3):** the stock `arm64e` image set
-  runs with `non-pac-emu` (xnuhost: 1:1 rewrites when a code page is fixed up, the kernel's LSE stub pool, and user
-  traps emulated inside the task stub). It keeps Apple's words where a hash is taken again from RAM: a Mach-O header
-  page and the rest of its signed range (load commands to the end of their 16 KiB signing page; exec re-hashes it at
-  every exec, and a rewritten second page made usermanagerd and keybagd unlaunchable after their first run), and
-  libcorecrypto's FIPS `__TEXT`. [laurel-sprout.md](laurel-sprout.md) 7, `docs/switches.md` `non-pac-emu`.
+- **Offline lowering (`--out DIR`) (2026-11-30)**: **Host-tested only** (not yet booted on a non-PAC phone through
+  OneiOS; Galaxy S24 Ultra defaults are completely untouched).
+- **Runtime `A64T` v1 sidecar table (`--runtime-table FILE` + `non-pac-emu`) (2026-11-30, phone-booted on the Xiaomi Mi
+  A3):** eliminates the need to modify sealed APFS `os.img`/`systemos.img` or weaken AMFI/trust caches. `oneios-tool a64
+  lower --runtime-table` generates a ~24 MiB binary table keyed by SHA-256 of Apple's original 4 KiB pages (plus unslid
+  VA for all-zero trampoline slack pages, reserving 16 KiB-aligned subcache preflight headers, Mach-O headers, and
+  `libcorecrypto` FIPS `__TEXT`). `xnuhost` auto-discovers `<stage>/config/a64-patch-table.bin` (or `--set a64-table=`)
+  when `non-pac-emu` is active and applies LSE/FP16/`objc_msgSend` trampolines inside `user_text_fixup` and
+  `on_user_task_map`, while the task stub (`stub/src/fp16.rs`) handles residual scalar FP16/`FJCVTZS` and
+  `arm64_emu_a13.rs` covers remaining A13 ISA classes (`FCMA`, `FHM`, `DotProd`, `RDM`, `SHA3`, `AdvSIMD FP16`, `RCpc2`,
+  `DIT`/`SB`). Standalone binaries keep their 16 KiB signed header run unrewritten (`note_signed_header_run`, skipping
+  `MH_DYLIB_IN_CACHE` shared-cache dylibs). [laurel-sprout.md](laurel-sprout.md) 7, `docs/switches.md` `non-pac-emu` &
+  `a64-table`.
 - **Host tests (`cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-a64`)**:
   - `a64::tests`: LSE, FP16 compare/move, LDAPR, PAC, hint space, `objc_msgSend` bucket race, control-flow walker, and
     `Rules::parse`.
   - `a64test::tests`: synthetic trampoline generation and full `qemu-aarch64` differential execution (`-cpu max` native
     vs `-cpu cortex-a53` lowered trampolines and x30 stubs across registers, `NZCV`, `FPSR`, 128-byte red zone, and
     memory).
-  - `lower::tests`: RFC 4231 HMAC-SHA256 and FIPS 180-4 SHA-1 vectors, slide info v5 plain conversion, zero-slot
+  - `table::tests` & `lower::tests`: `A64T` v1 binary round-trip, malformed-table rejection, FIPS/Mach-O header
+    exclusion, duplicate-hash deduplication & collision refusal, synthetic cache runtime-table byte-for-byte parity with
+    offline `a64 lower`, RFC 4231 HMAC-SHA256 and FIPS 180-4 SHA-1 vectors, slide info v5 plain conversion, zero-slot
     allocation, dyld header preservation and `preflight` subcache diagnostics,
     `dead_image_with_load_time_code_is_refused`, branch reach limits, and full `llvm-mc`-backed synthetic Mach-O
     lowering + verification + determinism round-trip.

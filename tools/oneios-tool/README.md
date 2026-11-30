@@ -3914,7 +3914,7 @@ Ultra (`arm64e`) defaults completely untouched.
 ```sh
 oneios-tool a64 selftest [--words lse-words.txt] [--out DIR]
 oneios-tool a64 census [--cache DSC] [--root DIR]... --out DIR [--sample N] [--all-slices]
-oneios-tool a64 lower [--cache DSC] [--macho PATH]... --out DIR [--rules all] [--page-shift 0|12] [--dead-image SUBSTR]... [--plan]
+oneios-tool a64 lower [--cache DSC] [--macho PATH]... [--out DIR] [--rules all] [--page-shift 0|12] [--dead-image SUBSTR]... [--plan] [--runtime-table FILE]
 oneios-tool a64 verify --orig DSC --lowered DIR [--dead-image SUBSTR]... [--macho-orig DIR]
 oneios-tool a64 preflight [--cache] DSC
 ```
@@ -3925,5 +3925,9 @@ oneios-tool a64 preflight [--cache] DSC
 - `lower` never writes in place, checks every original instruction word before rewriting, refuses `--dead-image` targets
   that contain load-time initializers (`__mod_init_func`, `__init_offsets`, `+load` sections), reseals corecrypto
   `__fips_hmacs` with pure-Rust HMAC-SHA256, and rehashes CodeDirectories in place (or rebuilds for `--page-shift 12`).
-- **Status**: host-tested only (unit tests, synthetic Mach-O & cache round-trip, and `qemu-aarch64` self-test); not yet
-  booted on a non-PAC phone through OneiOS.
+- `lower --runtime-table FILE` emits a compact binary `A64T` v1 runtime page-patch sidecar table (zero-slack only,
+  excluding FIPS `__TEXT`, Mach-O headers, and 16 KiB-aligned subcache preflight headers) for `xnuhost --set a64-table=FILE`
+  (or auto-discovery at `<stage>/config/a64-patch-table.bin`), lowering LSE/FP16/`objc_msgSend` sites in RAM without
+  modifying sealed APFS `os.img`/`systemos.img`.
+- **Status**: offline lowering is host-tested only; `--runtime-table` (`A64T` v1) is phone-booted on the Xiaomi Mi A3
+  (2026-11-30, [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7).

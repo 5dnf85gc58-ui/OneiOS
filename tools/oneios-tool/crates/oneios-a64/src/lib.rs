@@ -9,6 +9,7 @@ pub mod a64test;
 pub mod census;
 pub mod dsc;
 pub mod lower;
+pub mod table;
 
 use anyhow::{bail, Result};
 use clap::Subcommand;
@@ -42,9 +43,9 @@ pub enum Command {
         /// One Mach-O file or a tree of them (repeatable)
         #[arg(long)]
         macho: Vec<PathBuf>,
-        /// New output folder (must be empty or absent unless --plan)
-        #[arg(long)]
-        out: PathBuf,
+        /// New output folder (must be empty or absent unless --plan; optional when --runtime-table is set)
+        #[arg(long, required_unless_present = "runtime_table")]
+        out: Option<PathBuf>,
         /// Comma list: all, pac, rcpc, lse, sysreg, slide, fp16 (fcmp/fcmpe/fmov-imm on half registers)
         #[arg(long, default_value = "all")]
         rules: String,
@@ -57,6 +58,9 @@ pub enum Command {
         /// Plan only: report the numbers and write no lowered output
         #[arg(long)]
         plan: bool,
+        /// Write a compact binary A64T v1 runtime page-patch sidecar table (zero-slack only; never modifies or copies input files)
+        #[arg(long, value_name = "FILE")]
+        runtime_table: Option<PathBuf>,
     },
     /// Check a lowered copy against the original: only allowed word changes, trampolines valid on cortex-a73, signatures, slide chains
     Verify {
@@ -115,19 +119,34 @@ fn run(command: Command) -> Result<()> {
             page_shift,
             dead_image,
             plan,
+            runtime_table,
         } => {
             if cache.is_none() && macho.is_empty() {
                 bail!("pass --cache FILE and/or --macho PATH");
             }
-            lower::run(
-                cache.as_deref(),
-                &macho,
-                &out,
-                &rules,
-                page_shift,
-                &dead_image,
-                plan,
-            )
+            if let Some(table_path) = runtime_table {
+                lower::run_runtime_table(
+                    cache.as_deref(),
+                    &macho,
+                    &table_path,
+                    out.as_deref(),
+                    &rules,
+                    &dead_image,
+                    plan,
+                )?;
+                Ok(())
+            } else {
+                let out = out.expect("clap requires --out unless --runtime-table is set");
+                lower::run(
+                    cache.as_deref(),
+                    &macho,
+                    &out,
+                    &rules,
+                    page_shift,
+                    &dead_image,
+                    plan,
+                )
+            }
         }
         Command::Verify {
             orig,
@@ -208,8 +227,54 @@ mod tests {
             ])
             .unwrap()
             .cmd,
-            Command::Lower { plan: true, .. }
+            Command::Lower {
+                out: Some(_),
+                plan: true,
+                runtime_table: None,
+                ..
+            }
         ));
+        assert!(matches!(
+            TestCli::try_parse_from([
+                "a64",
+                "lower",
+                "--cache",
+                "/tmp/dsc",
+                "--runtime-table",
+                "/tmp/a64.table"
+            ])
+            .unwrap()
+            .cmd,
+            Command::Lower {
+                cache: Some(_),
+                out: None,
+                runtime_table: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            TestCli::try_parse_from([
+                "a64",
+                "lower",
+                "--cache",
+                "/tmp/dsc",
+                "--macho",
+                "/tmp/bin",
+                "--out",
+                "/tmp/report",
+                "--runtime-table",
+                "/tmp/a64.table"
+            ])
+            .unwrap()
+            .cmd,
+            Command::Lower {
+                cache: Some(_),
+                out: Some(_),
+                runtime_table: Some(_),
+                ..
+            }
+        ));
+        assert!(TestCli::try_parse_from(["a64", "lower", "--cache", "/tmp/dsc"]).is_err());
         assert!(matches!(
             TestCli::try_parse_from([
                 "a64",

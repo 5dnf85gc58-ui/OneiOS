@@ -63,6 +63,8 @@ pub struct HostCpu {
     pub l1i_bytes: u32,
     pub l2_bytes: u32,
     pub l3_bytes: u32,
+    /// Qualcomm `core_ctl` may isolate CPUs in this cluster (`enable == 1 && min_cpus < max_cpus`).
+    pub core_ctl_isolated: bool,
     /// set by [`Topology::read`]
     pub kind: CoreKind,
 }
@@ -169,6 +171,11 @@ fn read_cpu(dir: &str) -> Option<HostCpu> {
         c.part = (midr >> 4) as u32 & 0xfff;
         c.implementer = (midr >> 24) as u32 & 0xff;
     }
+    if number("core_ctl/enable") == Some(1) {
+        if let (Some(min_c), Some(max_c)) = (number("core_ctl/min_cpus"), number("core_ctl/max_cpus")) {
+            c.core_ctl_isolated = min_c < max_c;
+        }
+    }
     read_caches(dir, &mut c);
     Some(c)
 }
@@ -197,8 +204,11 @@ impl Topology {
         let (low, high) = ranks.fold((u32::MAX, 0), |(lo, hi), r| (lo.min(r), hi.max(r)));
         let mut t = Topology { cpu, n_p: 0, n_e: 0 };
         for c in t.cpu.iter_mut().filter(|c| c.present) {
-            // Oryon (Qualcomm, implementer 0x51) has no little cores: the slower cluster is still a P cluster.
-            c.kind = if low != high && c.rank() == low && c.implementer != 0x51 { CoreKind::E } else { CoreKind::P };
+            // Oryon (Qualcomm implementer 0x51, part < 0x800: 0x001/0x002 on SM8750/SM8850) has no little cores: the
+            // slower cluster is still a P cluster. Older Qualcomm Kryo semi-custom big.LITTLE cores (part >= 0x800,
+            // e.g. Kryo 260 Silver 0x801 capacity 572 beside Gold 0x800 capacity 1024 on SM6125) do have E cores.
+            let is_oryon = c.implementer == 0x51 && c.part < 0x800;
+            c.kind = if low != high && c.rank() == low && !is_oryon { CoreKind::E } else { CoreKind::P };
             match c.kind {
                 CoreKind::E => t.n_e += 1,
                 CoreKind::P => t.n_p += 1,
@@ -210,6 +220,26 @@ impl Topology {
     /// The mask of the present CPUs of `kind`.
     pub fn mask_of(&self, kind: CoreKind) -> u64 {
         self.cpu.iter().enumerate().filter(|(_, c)| c.present && c.kind == kind).fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// Mask of present CPUs in frequency domains where Qualcomm `core_ctl` can isolate idle cores (`enable == 1`
+    /// and `min_cpus < max_cpus`). Pinning a thread to a single core in such a domain lets `core_ctl` permanently
+    /// hijack its `cpus_allowed` to CPU 0 when that core idles; using the whole cluster mask avoids the fallback.
+    pub fn core_ctl_mask(&self) -> u64 {
+        let mut isolated_policies = 0u64;
+        for c in self.cpu.iter().filter(|c| c.present && c.core_ctl_isolated) {
+            if (c.policy as usize) < 64 {
+                isolated_policies |= 1u64 << c.policy;
+            }
+        }
+        if isolated_policies == 0 {
+            return 0;
+        }
+        self.cpu
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.present && (c.policy as usize) < 64 && (isolated_policies >> c.policy) & 1 != 0)
+            .fold(0, |m, (i, _)| m | (1u64 << i))
     }
 
     /// The CPUs of the frequency domain with the highest (top = true) or lowest top clock among `mask`.

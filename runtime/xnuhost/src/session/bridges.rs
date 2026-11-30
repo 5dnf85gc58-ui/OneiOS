@@ -45,6 +45,8 @@ struct Placement {
     host: Option<Topology>,
     /// cpu-pin: a vCPU and the iOS thread it runs on one core of its mask
     pin: bool,
+    /// Host CPUs in clusters with active Qualcomm `core_ctl` isolation (use cluster mask instead of single-core pin).
+    core_ctl_mask: u64,
     cpufreq: Option<Arc<Cpufreq>>,
 }
 
@@ -54,10 +56,10 @@ static PLACEMENT: OnceLock<Placement> = OnceLock::new();
 /// the vCPUs of a kind take different CPUs while there are enough). The iOS thread a vCPU runs goes on the same CPU:
 /// the hand-off between them is then a switch on one core, not a wake-up of another (docs/booter.md 2.6a: 3 us for a
 /// system call there and back against 30 us across cores). Otherwise, and whenever a thermal step leaves fewer CPUs
-/// than vCPUs of the kind (pin_mask), the plan's whole mask.
+/// than vCPUs of the kind (pin_mask) or Qualcomm `core_ctl` isolates idle cores in that cluster, the plan's whole mask.
 fn place_mask(p: &Placement, vcpu: usize) -> u64 {
     let mask = p.plan.v[vcpu].affinity(); // the thermal step may narrow it
-    if !p.pin || mask == 0 {
+    if !p.pin || mask == 0 || (p.core_ctl_mask & mask) != 0 {
         return mask;
     }
     p.plan.pin_mask(&p.base, vcpu)
@@ -128,15 +130,18 @@ fn thermal_step(state: &thermal::State) {
 /// The host's cores as read at start (named files only, runtime/bridges/cpu), what each vCPU is described as to iOS,
 /// and the cpuset xnuhost runs in: a cpuset of fewer CPUs (Android's background or system-background) would keep the
 /// vCPUs off the X4 and the A720s whatever cpu-pin asks, so its CPUs are said here (host-overhead, 2026-11-15).
-fn core_name(part: u32) -> &'static str {
-    match part {
-        0xd80 => "Cortex-A520",
-        0xd81 => "Cortex-A720",
-        0xd82 => "Cortex-X4",
-        0xd46 => "Cortex-A510",
-        0xd4d => "Cortex-A715",
-        0xd4e => "Cortex-X3",
-        0 => "unknown",
+fn core_name(implementer: u32, part: u32) -> &'static str {
+    match (implementer, part) {
+        (0x51, 0x001 | 0x002) => "Qualcomm Oryon",
+        (0x51, 0x800 | 0x802 | 0x804) => "Kryo Gold",
+        (0x51, 0x801 | 0x803 | 0x805) => "Kryo Silver",
+        (_, 0xd80) => "Cortex-A520",
+        (_, 0xd81) => "Cortex-A720",
+        (_, 0xd82) => "Cortex-X4",
+        (_, 0xd46) => "Cortex-A510",
+        (_, 0xd4d) => "Cortex-A715",
+        (_, 0xd4e) => "Cortex-X3",
+        (_, 0) => "unknown",
         _ => "an Arm core",
     }
 }
@@ -147,7 +152,7 @@ fn log_cpu_layout(host: &Topology, plan: &CpuPlan) {
         logi!(
             "cpu: host CPU {}: {} (part {:#x}), {}, frequency domain of CPU {}, capacity {}, {}-{} kHz{}{}{}",
             c,
-            core_name(h.part),
+            core_name(h.implementer, h.part),
             h.part,
             h.kind.letter(),
             h.policy,
@@ -253,7 +258,8 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         Err(_) => None,
     };
     let pin = config.cpu_pin != CpuPin::Off;
-    let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, cpufreq };
+    let core_ctl_mask = host.core_ctl_mask();
+    let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
     cpu::set_uclamp(Some(vcpu_uclamp));
@@ -270,6 +276,12 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
             " (cpu-pin=0: a vCPU on any core of its kind)"
         }
     );
+    if pin && core_ctl_mask != 0 {
+        logi!(
+            "cpu: Qualcomm core_ctl isolation active on host CPUs {:#x}: using cluster mask instead of single-core pins there",
+            core_ctl_mask
+        );
+    }
     if pin {
         for i in 0..n {
             logi!("cpu{}: host CPU mask {:#x}", i, place_mask(p, i));
@@ -288,7 +300,7 @@ fn pin_by_index(config: &Config) {
         plan.v.push(v);
     }
     // the masks are single CPUs already: no pinning within them
-    let placement = Placement { base: plan.clone(), plan, host: None, pin: false, cpufreq: None };
+    let placement = Placement { base: plan.clone(), plan, host: None, pin: false, core_ctl_mask: 0, cpufreq: None };
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
     logi!("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");

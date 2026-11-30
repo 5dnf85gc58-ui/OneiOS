@@ -4,10 +4,14 @@
 #
 # First non-Samsung Project Treble test device for OneiOS (docs/laurel-sprout.md, docs/treble.md).
 #
-# Marks: [F] read from akshaynexus/iOSPlus10 laurel-sprout b2ffcac (docs/laurel_sprout/), [I] inferred from SM6125 /
-# 4.14 LineageOS Treble conventions, [U] unknown until measured on the Mi A3 with OneiOS.
+# Marks: [F] read from akshaynexus/iOSPlus10 laurel-sprout b2ffcac (docs/laurel_sprout/) or measured live on the Mi A3
+# with OneiOS (2026-11-30), [I] inferred from SM6125 / 4.14 LineageOS Treble conventions, [U] unknown until measured on
+# the Mi A3 with OneiOS.
 #
-# Status: Host-tested only — not yet booted with OneiOS on the Mi A3.
+# Status: Booted iOS 27.0.1 (24A446) on live Mi A3 (ARMv8.0 software PAC/LSE/RCpc/FP16 emulation, 2D CPU compositing,
+# direct DRM/KMS 720x1560@60 in standalone Treble mode, 4 E + 4 P Kryo 260 cores; see docs/laurel-sprout.md).
+# The Mi A3 RAM-fit defaults below are sized from live Mi A3 measurements (MemTotal 5590 MiB, 219 live tasks) so
+# ram=auto locks fixed guest RAM with mlock and 0 swap.
 
 [host]
 name = "xiaomi-mi-a3"
@@ -36,9 +40,19 @@ rcpc = false
 ios_image_note = "Stock arm64e iOS 27 (24A446) requires hardware PAC; bring up with arm64 iOS 16.5 (profiles/ios-16.5-a56.toml, 20F66) first or PAC-lowered arm64e research."
 
 [memory]
-# [F] 6 GB RAM (MemTotal 5738336 kB). Fixed, locked RAM (ram-giveback=0) via xnuhost ram=auto; never swapped.
+# [F] 6 GB RAM (MemTotal 5738336 kB / ~5590 MiB on live Mi A3). Live steady-state measurement (219 tasks): page tables
+#     116 MiB (~507 KiB/task), kernel stacks 38 MiB, 2D-only without /dev/udmabuf (no KGSL buffer overhead).
+#     Fixed, locked RAM (ram-giveback=0, prefault + mlock, 0 swap) via xnuhost ram=auto using the Mi A3 fit defaults:
+#     tasks_bytes = 100 * 2 MiB + 100 * 1 MiB = 300 MiB, fixed = 512 + 0 + 300 = 812 MiB (preserving
+#     RAM_UNLOCK_MIN + RAM_VALVE_MARGIN headroom). Locks ~2.75-3.0 GiB standalone (MemAvailable ~3800-4200 MiB) or
+#     ~1.5 GiB hosted beside Android (MemAvailable ~2600-2800 MiB).
 mem_total_kb = 5738336
 ram = "auto"
+ram-gpu-reserve = 0
+ram-tasks = 200
+ram-tasks-awake = 100
+ram-task-cost = "2M"
+ram-session-reserve = "512M"
 
 [gpu]
 # [F] Adreno 610 v1 (/dev/kgsl-3d0, chipid 0x06010000, a610, 320-950 MHz, no GMU).

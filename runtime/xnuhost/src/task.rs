@@ -1514,7 +1514,7 @@ mod machine {
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         let Some(offset) = ram_offset(phys, size).filter(|_| user_range(va, size)) else { return neg(libc::EINVAL) };
         if crate::arm64_emu::is_active() {
-            crate::arm64_emu::on_user_task_map(va, phys, size);
+            crate::arm64_emu::on_user_task_map(handle, va, phys, size, prot);
         }
         let op = XsOp { op: XS_OP_MAP, prot, va, size, offset, result: 0 };
         let p = perf::current();

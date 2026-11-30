@@ -17,6 +17,8 @@
 #![no_std]
 #![no_main]
 
+mod fp16;
+
 use core::arch::{asm, global_asm};
 use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -654,8 +656,9 @@ unsafe fn guarded_rmw(fp: *mut u64, addr: u64, arg: u64, op: u32, size: u32) -> 
     }
 }
 
-/// Fast-path ARMv8.3 PAC, ARMv8.1 LSE, and ARMv8.3 RCpc `LDAPR` emulation directly inside the task's `xs_handler`,
-/// eliminating the ~40 us futex + `process_vm_readv/writev` round-trip to `xnuhost` for every mapped userland trap.
+/// Fast-path ARMv8.3 PAC, ARMv8.1 LSE, ARMv8.3 RCpc `LDAPR`, scalar FEAT_FP16, and ARMv8.3 `FJCVTZS` emulation
+/// directly inside the task's `xs_handler`, eliminating the ~40 us futex + `process_vm_readv/writev` round-trip to
+/// `xnuhost` for every mapped userland trap.
 /// Returns `true` when `(*mc)` was updated; returns `false` (leaving `(*mc)` untouched) on any fault, alignment error,
 /// bounds check failure, or unhandled opcode so the regular `XH_TRAP_ILLEGAL` -> `xnuhost` path runs cleanly.
 unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, insn: u32) -> bool {
@@ -840,6 +843,33 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             (*mc).pc = target;
             return true;
         }
+
+        // 10. Scalar FEAT_FP16 + ARMv8.3 FJCVTZS (pure integer arithmetic; no hardware FP/SIMD registers touched).
+        if fp16::is_candidate(insn) {
+            if !find_record(mc, SVE_MAGIC).is_null() {
+                return false;
+            }
+            let fp_rec = find_record(mc, FPSIMD_MAGIC);
+            if fp_rec.is_null() {
+                return false;
+            }
+            let base = addr_of!((*mc).reserved) as usize;
+            let fp_addr = fp_rec as usize;
+            let off = fp_addr.wrapping_sub(base);
+            let rec_size = (fp_rec.add(4) as *const u32).read() as usize;
+            if (fp_addr & 7) != 0 || rec_size < 16 + 32 * 16 || off > 4096 - (16 + 32 * 16) {
+                return false;
+            }
+            let regs = &mut *addr_of_mut!((*mc).regs);
+            let pstate = &mut *addr_of_mut!((*mc).pstate);
+            let fpsr = &mut *(fp_rec.add(8) as *mut u32);
+            let fpcr = (fp_rec.add(12) as *const u32).read();
+            let v = &mut *(fp_rec.add(16) as *mut [[u64; 2]; 32]);
+            if fp16::emulate_scalar_fp16_or_fjcvtzs(regs, v, pstate, fpsr, fpcr, insn) {
+                (*mc).pc = (*mc).pc.wrapping_add(4);
+                return true;
+            }
+        }
     }
     false
 }
@@ -886,8 +916,9 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
                 return;
             }
         }
-        // Fast-path ARMv8.3 PAC / ARMv8.1 LSE / ARMv8.3 RCpc SIGILL traps directly inside the task process
-        // (~2 us vs ~40 us cross-process futex + process_vm round-trip). Zero overhead when `non_pac_emu == 0`.
+        // Fast-path ARMv8.3 PAC / ARMv8.1 LSE / ARMv8.3 RCpc / scalar FEAT_FP16 / FJCVTZS SIGILL traps directly inside
+        // the task process (~2 us vs ~40 us cross-process futex + process_vm round-trip). Zero overhead when
+        // `non_pac_emu == 0`.
         if signo == SIGILL && (*tp).booted != 0 && (*config).non_pac_emu != 0 {
             let insn = read_volatile((*mc).pc as *const u32);
             if emulate_in_stub(mc, addr_of_mut!((*tp).emu_fault_pc), (*config).base, insn) {

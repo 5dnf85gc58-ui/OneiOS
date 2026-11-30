@@ -13,6 +13,11 @@
 //!   addresses remain out of bounds), check natural alignment before accessing memory, and leave all registers and PC
 //!   untouched on fault.
 
+#[path = "arm64_emu_a13.rs"]
+pub mod a13;
+#[path = "arm64_emu_table.rs"]
+pub mod table;
+
 use crate::config::NonPacEmu;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -33,8 +38,28 @@ static HEADER_PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
 /// then on: exec hashes that range from RAM at every exec (2026-11-30, the Mi A3: usermanagerd and keybagd refused after
 /// their first run). A lasting count on the 60 s line.
 static SIGNED_RUN_PAGES: AtomicU64 = AtomicU64::new(0);
-/// User FEAT_FP16 scalar words emulated (`emulate_fp16`).
+/// User FEAT_FP16 scalar/AdvSIMD words emulated (`emulate_fp16` and `a13::emulate`).
 static FP16_COUNT: AtomicU64 = AtomicU64::new(0);
+/// User ARMv8.1–v8.4 (A13) extended words emulated (`a13::emulate`: JSCVT, FCMA, FHM, DotProd, RDM, SHA3/512, RCpc2/LOR, DIT/SB).
+static A13_EXT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// User code pages lowered via the runtime `A64T` patch table (`user_text_fixup`).
+static TABLE_PAGES_LOWERED: AtomicU64 = AtomicU64::new(0);
+/// Zero-slack trampoline pages filled via the runtime `A64T` patch table (`on_user_task_map`).
+static TABLE_ZERO_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Total 32-bit instruction words written from the runtime `A64T` patch table (hash edits + zero-slack words).
+static TABLE_WORDS_LOWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Fast-path atomic guard so hot paths pay zero lock overhead when no runtime `A64T` table is loaded.
+static HAS_PATCH_TABLE: AtomicBool = AtomicBool::new(false);
+static PATCH_TABLE: std::sync::RwLock<Option<std::sync::Arc<table::PatchTable>>> = std::sync::RwLock::new(None);
+/// Detected dyld shared cache slide (`u64::MAX` while unknown).
+static DSC_SLIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Fast-path guard indicating `UserFipsState::pa_to_unslid` holds candidate pages awaiting slide detection.
+static PA_TO_UNSLID_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// Serializes rare first-fault population of zero-slack trampoline pages.
+static ZERO_PAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ZERO_WARNED: AtomicBool = AtomicBool::new(false);
+const MAX_PA_TO_UNSLID: usize = 8192;
 /// At most this many header pages are remembered (by their address in a task); the table starts again when full.
 const MAX_SIGNED_HEADS: usize = 8192;
 /// The distinct unhandled words named so far (a word is named once; at most this many are named).
@@ -82,21 +107,84 @@ fn va_in_user_fips(va: u64) -> bool {
 
 #[derive(Default)]
 struct UserFipsState {
-    /// Physical page address -> list of `(word_index, original_word)` changed by `non_pac_one_word`.
+    /// Physical page address -> list of `(word_index, original_word)` changed by `non_pac_one_word` or table edits.
     non_pac_originals: std::collections::HashMap<u64, Vec<(u16, u32)>>,
     /// Pages mapped before the FIPS Mach-O header was seen: `(page_va, page_pa)` for modified pages only.
     early_mapped: Vec<(u64, u64)>,
-    /// Physical pages belonging to FIPS `__TEXT,__text` that must stay unpatched by `non_pac_one_word`.
-    protected_pas: std::collections::HashSet<u64>,
-    /// Mach-O header pages seen mapped: the page's address in its task -> the end of its signed header range
-    /// (`insn::macho_signed_header_bytes`). A page mapped inside such a range (after the header page) keeps Apple's words.
-    signed_heads: std::collections::HashMap<u64, u64>,
+    /// Physical pages belonging to FIPS `__TEXT,__text` or a standalone executable's signed header run that must stay
+    /// unpatched by `non_pac_one_word` / `A64T`. Maps `aligned_pa -> page_fingerprint(original_words)` so that if XNU
+    /// frees and recycles a physical page frame for a different page (e.g. a dyld shared-cache trampoline page),
+    /// `user_text_fixup` detects the content mismatch and automatically evicts the stale protection.
+    protected_pas: std::collections::HashMap<u64, u64>,
+    /// Mach-O header pages seen mapped: `(task_handle, header_va)` -> end of its signed header range
+    /// (`insn::macho_signed_header_bytes`). Keyed per task so one process's ASLR header address never poisons another
+    /// process's mappings at the same VA.
+    signed_heads: std::collections::HashMap<(u64, u64), u64>,
+    /// Physical page address -> unique dyld shared cache unslid VA (from `FLAG_UNIQUE_DSC_VA` table matches), used as
+    /// Method 2 fallback for DSC slide detection and cleared once `DSC_SLIDE` is found.
+    pa_to_unslid: std::collections::HashMap<u64, u64>,
 }
 
 static USER_FIPS: std::sync::OnceLock<std::sync::Mutex<UserFipsState>> = std::sync::OnceLock::new();
 
 fn user_fips_state() -> &'static std::sync::Mutex<UserFipsState> {
     USER_FIPS.get_or_init(|| std::sync::Mutex::new(UserFipsState::default()))
+}
+
+/// Loads an `A64T` v1 runtime patch table from `path` via read-only `mmap` and installs it for `user_text_fixup` and
+/// `on_user_task_map`. Only called when [`is_active`] is true.
+pub fn load_patch_table(path: impl AsRef<std::path::Path>) -> Result<table::TableSummary, String> {
+    let tbl = table::PatchTable::open(path)?;
+    Ok(install_patch_table(tbl))
+}
+
+/// Installs a pre-validated [`table::PatchTable`] globally (also used by host unit tests).
+pub fn install_patch_table(tbl: table::PatchTable) -> table::TableSummary {
+    let summary = tbl.summary();
+    DSC_SLIDE.store(u64::MAX, Ordering::Release);
+    ZERO_WARNED.store(false, Ordering::Relaxed);
+    {
+        let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.pa_to_unslid.clear();
+    }
+    PA_TO_UNSLID_NONEMPTY.store(false, Ordering::Release);
+    {
+        let mut slot = PATCH_TABLE.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(std::sync::Arc::new(tbl));
+    }
+    HAS_PATCH_TABLE.store(true, Ordering::Release);
+    summary
+}
+
+/// Removes any installed runtime patch table and resets DSC slide detection state (unit tests).
+#[cfg(test)]
+pub(crate) fn clear_patch_table() {
+    HAS_PATCH_TABLE.store(false, Ordering::Release);
+    {
+        let mut slot = PATCH_TABLE.write().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+    DSC_SLIDE.store(u64::MAX, Ordering::Release);
+    ZERO_WARNED.store(false, Ordering::Relaxed);
+    {
+        let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.pa_to_unslid.clear();
+    }
+    PA_TO_UNSLID_NONEMPTY.store(false, Ordering::Release);
+}
+
+#[inline]
+fn current_patch_table() -> Option<std::sync::Arc<table::PatchTable>> {
+    if !HAS_PATCH_TABLE.load(Ordering::Acquire) {
+        return None;
+    }
+    PATCH_TABLE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Returns the detected dyld shared cache slide, or `None` if not yet observed.
+pub fn dsc_slide() -> Option<u64> {
+    let slide = DSC_SLIDE.load(Ordering::Acquire);
+    (slide != u64::MAX).then_some(slide)
 }
 
 /// Parses a 64-bit Mach-O header page (4 KiB) and returns `(text_sect_offset_from_hdr, text_sect_size)` if the
@@ -170,49 +258,173 @@ pub fn find_macho_fips_text(page: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-fn restore_fips_page_locked(st: &mut UserFipsState, pa: u64) -> bool {
-    let page_pa = pa & !0xfff;
-    st.protected_pas.insert(page_pa);
-    let Some(orig) = st.non_pac_originals.remove(&page_pa) else {
-        return false;
-    };
-    let mem = KernelMem::current();
-    if !mem.in_ram(page_pa, 4096) {
-        return false;
+#[inline]
+fn page_fingerprint(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in words {
+        h ^= u64::from(w);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    // SAFETY: `page_pa` is a 4 KiB-aligned page verified inside the mapped RWX guest RAM window.
-    let words = unsafe { std::slice::from_raw_parts_mut(page_pa as usize as *mut u32, 1024) };
-    for (idx, w) in orig {
-        if (idx as usize) < words.len() {
-            words[idx as usize] = w;
-        }
-    }
-    flush_icache_range(page_pa, 4096);
-    true
+    h
 }
 
-/// Applies `xh_core::insn::text_fixup` on a user text page while recording `non_pac_one_word` edits so any page
-/// belonging to `libcorecrypto.dylib`'s FIPS `__TEXT,__text` can be restored cleanly before `cc_fips_test` hashes it.
+fn restore_fips_page_locked(st: &mut UserFipsState, pa: u64, fallback_words: Option<&[u32]>) -> bool {
+    let page_pa = pa & !0xfff;
+    let orig = st.non_pac_originals.remove(&page_pa);
+    let mem = KernelMem::current();
+    if mem.in_ram(page_pa, 4096) {
+        // SAFETY: `page_pa` is a 4 KiB-aligned page verified inside the mapped RWX guest RAM window.
+        let words = unsafe { std::slice::from_raw_parts_mut(page_pa as usize as *mut u32, 1024) };
+        let restored = if let Some(orig) = orig {
+            for (idx, w) in orig {
+                if (idx as usize) < words.len() {
+                    words[idx as usize] = w;
+                }
+            }
+            flush_icache_range(page_pa, 4096);
+            true
+        } else {
+            false
+        };
+        st.protected_pas.insert(page_pa, page_fingerprint(words));
+        return restored;
+    }
+    if let Some(words) = fallback_words {
+        st.protected_pas.insert(page_pa, page_fingerprint(words));
+    }
+    false
+}
+
+#[inline]
+const fn imm19_signed(w: u32) -> i32 {
+    (((w >> 5) & 0x7_ffff) as i32) << 13 >> 13
+}
+
+/// Fallback P0-3 detector for `libobjc.A.dylib`'s `objc_msgSend` bucket-race sequence when not already covered by an
+/// `A64T` table edit: `b.ne next; eor x10, x10, x1; eor x10, x10, x16; brab/autib x17, x10` with `next: cbz x9, miss`.
+/// On hardware PAC a zero bucket IMP fails `autib`/`brab` and jumps to miss; without PAC `br x17` would jump to PC 0.
+/// Rewrites `eor; eor` to `cbz x17, miss; nop` (exact match to `oneios-a64`'s `objc_bucket_race`).
+fn find_objc_bucket_race_edits(orig_words: &[u32], covered_mask: &[u64; 16]) -> Vec<(usize, u32, u32)> {
+    let mut out = Vec::new();
+    let len = orig_words.len();
+    if len < 4 {
+        return out;
+    }
+    for i in 1..len - 2 {
+        if orig_words[i] != 0xca01_014a || orig_words[i + 1] != 0xca10_014a {
+            continue;
+        }
+        if orig_words[i + 2] != 0xd71f_0e2a && orig_words[i + 2] != 0xdac1_1551 {
+            continue;
+        }
+        if i < 1024 && (covered_mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+            continue;
+        }
+        if i + 1 < 1024 && (covered_mask[(i + 1) >> 6] & (1u64 << ((i + 1) & 63))) != 0 {
+            continue;
+        }
+        let bne = orig_words[i - 1];
+        if (bne & 0xff00_001f) != 0x5400_0001 {
+            continue;
+        }
+        let next = (i - 1) as i64 + i64::from(imm19_signed(bne));
+        if next < 0 || next as usize >= len {
+            continue;
+        }
+        let cbz = orig_words[next as usize];
+        if (cbz & 0xff00_001f) != 0xb400_0009 {
+            continue;
+        }
+        let off = next + i64::from(imm19_signed(cbz)) - i as i64;
+        if !(-(1i64 << 18)..(1i64 << 18)).contains(&off) {
+            continue;
+        }
+        let cbz_x17 = 0xb400_0000u32 | (((off as u32) & 0x7_ffff) << 5) | 17;
+        out.push((i, cbz_x17, 0xd503_201f));
+    }
+    out
+}
+
+/// Applies `xh_core::insn::text_fixup` (plus any matching `A64T` runtime patch table edits and the `objc_msgSend`
+/// bucket-race rewrite) on a user text page while recording non-TSD/non-svc edits so any page belonging to
+/// `libcorecrypto.dylib`'s FIPS `__TEXT,__text` or a signed Mach-O header run can be restored cleanly.
 pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
     let aligned_pa = page_pa & !0xfff;
+    let cur_fp = page_fingerprint(words);
     let is_protected = {
-        let st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.protected_pas.contains(&aligned_pa)
+        let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        match st.protected_pas.get(&aligned_pa).copied() {
+            Some(fp) if fp == cur_fp => true,
+            Some(_) => {
+                // Physical frame was freed and recycled by XNU for a different page: drop stale protection.
+                st.protected_pas.remove(&aligned_pa);
+                st.non_pac_originals.remove(&aligned_pa);
+                false
+            }
+            None => false,
+        }
     };
     let svc = xh_core::insn::TEXT_FIXUP_SVC.load(Ordering::Relaxed);
     let header = xh_core::insn::is_macho_header_page(words);
-    if is_protected || header {
-        // FIPS-protected pages and Mach-O header pages keep their PAC/LDAPR words (the stub emulates them); the TSD
-        // (and svc) fixups still apply, as on every host.
+    // Dyld shared-cache header pages (`dyld_v1  arm64e\0`, etc.) are compared byte-for-byte against
+    // `pread` during dyld's preflight `mmap` check and hold no executable code; never modify them.
+    let dsc_header =
+        words.len() >= 4 && words[0] == u32::from_le_bytes(*b"dyld") && words[1] == u32::from_le_bytes(*b"_v1 ");
+    if is_protected || header || dsc_header {
+        // FIPS-protected pages, Mach-O header pages, and dyld shared-cache headers keep their original words (any
+        // traps on Mach-O/FIPS pages are emulated by the stub); TSD (and svc) fixups still apply on non-DSC pages.
+        if dsc_header {
+            return 0;
+        }
         if header && !is_protected {
             HEADER_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
         }
         return xh_core::insn::text_fixup_with(words, false);
     }
 
+    // Lookup the original unmodified 4 KiB page in the runtime A64T patch table (if loaded).
+    let tbl_arc = if words.len() == 1024 { current_patch_table() } else { None };
+    let mut edit_mask = [0u64; 16];
+    let mut table_edits: &[table::WordEdit] = &[];
+    if let Some(tbl) = tbl_arc.as_deref() {
+        // SAFETY: `words` is a valid slice of 1024 `u32`s (4096 bytes) on little-endian.
+        let page_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, 4096) };
+        let hash = table::sha256(page_bytes);
+        if let Some((meta, edits)) = tbl.lookup_hash(&hash) {
+            // Verify EVERY expected_old before applying any table edit so a mismatch never partially corrupts a page.
+            let all_match = edits
+                .iter()
+                .all(|e| (e.word_idx as usize) < words.len() && words[e.word_idx as usize] == e.expected_old);
+            if all_match {
+                if (meta.page_flags & table::FLAG_UNIQUE_DSC_VA) != 0
+                    && meta.unslid_va != 0
+                    && DSC_SLIDE.load(Ordering::Acquire) == u64::MAX
+                {
+                    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                    if st.pa_to_unslid.len() < MAX_PA_TO_UNSLID {
+                        st.pa_to_unslid.insert(aligned_pa, meta.unslid_va);
+                        PA_TO_UNSLID_NONEMPTY.store(true, Ordering::Release);
+                    }
+                }
+                for e in edits {
+                    let idx = e.word_idx as usize;
+                    edit_mask[idx >> 6] |= 1u64 << (idx & 63);
+                }
+                table_edits = edits;
+            }
+        }
+    }
+
+    // Detect the 4-word objc_msgSend bucket-race sequence against the original words (before fixup_word rewrites
+    // brab/autib), skipping any indices already covered by table_edits.
+    let bucket_race_edits = find_objc_bucket_race_edits(words, &edit_mask);
+
     let mut n = 0u32;
     let mut saved: Vec<(u16, u32)> = Vec::new();
     for (i, w) in words.iter_mut().enumerate() {
+        if i < 1024 && (edit_mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+            continue;
+        }
         let v = *w;
         let Some(r) = xh_core::insn::fixup_word(v, svc, true) else { continue };
         if i < 1024 && xh_core::insn::fixup_word(v, svc, false).is_none() {
@@ -221,9 +433,36 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
         *w = r;
         n += 1;
     }
+
+    let mut table_edits_applied = 0u64;
+    for e in table_edits {
+        let idx = e.word_idx as usize;
+        let orig = words[idx];
+        if e.new_word != orig {
+            if xh_core::insn::fixup_word(orig, svc, false).is_none() {
+                saved.push((e.word_idx, orig));
+            }
+            words[idx] = e.new_word;
+            n += 1;
+            table_edits_applied += 1;
+        }
+    }
+
+    for (idx, cbz_x17, nop) in bucket_race_edits {
+        if idx < 1024 {
+            saved.push((idx as u16, words[idx]));
+        }
+        if idx + 1 < 1024 {
+            saved.push(((idx + 1) as u16, words[idx + 1]));
+        }
+        words[idx] = cbz_x17;
+        words[idx + 1] = nop;
+        n += 2;
+    }
+
     if !saved.is_empty() && words.len() == 1024 {
         let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-        if st.protected_pas.contains(&aligned_pa) {
+        if st.protected_pas.get(&aligned_pa).copied() == Some(cur_fp) {
             for (idx, orig) in saved {
                 words[idx as usize] = orig;
             }
@@ -231,7 +470,100 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
         }
         st.non_pac_originals.insert(aligned_pa, saved);
     }
+    if table_edits_applied > 0 {
+        TABLE_PAGES_LOWERED.fetch_add(1, Ordering::Relaxed);
+        TABLE_WORDS_LOWERED.fetch_add(table_edits_applied, Ordering::Relaxed);
+    }
     n
+}
+
+fn publish_dsc_slide(slide: u64, p_va: u64, unslid: u64) -> bool {
+    if DSC_SLIDE.compare_exchange(u64::MAX, slide, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.pa_to_unslid.clear();
+            st.pa_to_unslid.shrink_to_fit();
+        }
+        PA_TO_UNSLID_NONEMPTY.store(false, Ordering::Release);
+        xh_core::logi!("non-pac-emu: dyld shared cache slide {:#x} (va {:#x} -> unslid {:#x})", slide, p_va, unslid);
+        return true;
+    }
+    false
+}
+
+/// Attempts to determine the dyld shared cache ASLR slide from a mapped 4 KiB page using:
+/// 1. The `dyld_v1  arm64e\0` shared-cache header's first mapping `address` (unslid VA), or
+/// 2. A previously recorded unique DSC page physical address (`FLAG_UNIQUE_DSC_VA` in `user_text_fixup`).
+fn try_detect_dsc_slide(tbl: &table::PatchTable, p_va: u64, p_pa: u64, page: &[u8]) -> Option<u64> {
+    if DSC_SLIDE.load(Ordering::Acquire) != u64::MAX {
+        return Some(DSC_SLIDE.load(Ordering::Acquire));
+    }
+    let max_slide = tbl.max_slide().max(0x4000_0000);
+    // Method 1: dyld shared cache header page.
+    if page.len() == 4096 && page.starts_with(b"dyld_v1  arm64e\0") {
+        let map_off = u32::from_le_bytes([page[0x10], page[0x11], page[0x12], page[0x13]]) as usize;
+        if map_off >= 0x40 && map_off + 8 <= 4096 {
+            let unslid = u64::from_le_bytes([
+                page[map_off],
+                page[map_off + 1],
+                page[map_off + 2],
+                page[map_off + 3],
+                page[map_off + 4],
+                page[map_off + 5],
+                page[map_off + 6],
+                page[map_off + 7],
+            ]);
+            let sr_start = tbl.shared_region_start();
+            let sr_end = sr_start.saturating_add(tbl.shared_region_size());
+            if unslid >= sr_start && unslid < sr_end && p_va >= unslid {
+                let slide = p_va - unslid;
+                if (slide & 0xfff) == 0 && slide <= max_slide {
+                    let _ = publish_dsc_slide(slide, p_va, unslid);
+                    return dsc_slide();
+                }
+            }
+        }
+    }
+    // Method 2: fallback via unique DSC page physical address captured in `user_text_fixup`.
+    if PA_TO_UNSLID_NONEMPTY.load(Ordering::Acquire) {
+        let maybe_unslid = {
+            let st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.pa_to_unslid.get(&(p_pa & !0xfff)).copied()
+        };
+        if let Some(unslid) = maybe_unslid {
+            let slide = p_va.wrapping_sub(unslid);
+            if (slide & 0xfff) == 0 && slide <= max_slide {
+                let _ = publish_dsc_slide(slide, p_va, unslid);
+                return dsc_slide();
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroPageOutcome {
+    Patched(usize),
+    AlreadyPatched,
+    NotZero,
+}
+
+/// Writes `zero_words` into a 4 KiB page if it is all-zero, returning `AlreadyPatched` if all target words already
+/// hold their expected instructions, or `NotZero` without mutating the page if unexpected non-zero bytes are present.
+fn apply_zero_page_words(words: &mut [u32], zero_words: &[table::ZeroWord]) -> ZeroPageOutcome {
+    if words.len() != 1024 || zero_words.is_empty() {
+        return ZeroPageOutcome::NotZero;
+    }
+    if zero_words.iter().all(|w| words[w.word_idx as usize] == w.new_word) {
+        return ZeroPageOutcome::AlreadyPatched;
+    }
+    if !words.iter().all(|&w| w == 0) {
+        return ZeroPageOutcome::NotZero;
+    }
+    for w in zero_words {
+        words[w.word_idx as usize] = w.new_word;
+    }
+    ZeroPageOutcome::Patched(zero_words.len())
 }
 
 /// Called from `task::map` when `arm64_emu::is_active()`: detects `libcorecrypto.dylib`'s Mach-O header
@@ -242,33 +574,47 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
 /// 4 KiB pages of a small daemon, where its `__text` begins) gets Apple's words back from the originals
 /// `user_text_fixup` kept, and its physical page is kept unrewritten from then on (`protected_pas`; its PAC/LSE words
 /// trap and the stub emulates them). Pure bookkeeping for a page outside such a range.
-fn note_signed_header_run(va: u64, pa: u64, page: &[u8]) {
+fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_map: bool, in_dsc: bool) {
+    if in_dsc {
+        return;
+    }
     // SAFETY: `page` is 4096 bytes of guest RAM, 4-aligned (a page).
     let words = unsafe { std::slice::from_raw_parts(page.as_ptr() as *const u32, page.len() / 4) };
     if let Some(bytes) = xh_core::insn::macho_signed_header_bytes(words) {
+        // Dyld shared-cache dylibs (`MH_DYLIB_IN_CACHE` = 0x8000_0000 in `mach_header_64.flags`, `words[6]`) are never
+        // re-hashed by `exec`, and trailing zero slack after their load commands can host `A64T` trampolines.
+        if words.len() >= 7 && (words[6] & 0x8000_0000) != 0 {
+            return;
+        }
         if bytes > 4096 {
             let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
             if st.signed_heads.len() >= MAX_SIGNED_HEADS {
                 st.signed_heads.clear();
             }
-            st.signed_heads.insert(va, va.wrapping_add(bytes));
+            st.signed_heads.insert((task_handle, va), va.wrapping_add(bytes));
         }
+        return;
+    }
+    if !exec_map {
         return;
     }
     let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
     if st.signed_heads.is_empty() {
         return;
     }
-    let in_run = (1..(xh_core::insn::CS_PAGE_BYTES * 4 / 4096))
-        .any(|k| va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&head)).is_some_and(|&end| va < end));
-    if in_run && !st.protected_pas.contains(&(pa & !0xfff)) {
-        restore_fips_page_locked(&mut st, pa);
+    let in_run = (1..(xh_core::insn::CS_PAGE_BYTES * 4 / 4096)).any(|k| {
+        va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&(task_handle, head))).is_some_and(|&end| va < end)
+    });
+    if in_run && !st.protected_pas.contains_key(&(pa & !0xfff)) {
+        restore_fips_page_locked(&mut st, pa, Some(words));
         SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-pub fn on_user_task_map(va: u64, phys: u64, size: u64) {
+pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u32) {
     let mem = KernelMem::current();
+    let tbl_arc = current_patch_table();
+    let exec_map = (prot & xnuhost_abi::XH_PROT_EXEC) != 0;
     let mut off = 0u64;
     while off + 4096 <= size {
         let p_va = va.wrapping_add(off);
@@ -277,59 +623,115 @@ pub fn on_user_task_map(va: u64, phys: u64, size: u64) {
         if !mem.in_ram(p_pa, 4096) {
             continue;
         }
-        // Fast check: 4-byte Mach-O 64-bit magic check (only inspect pages starting with MH_MAGIC_64).
-        // SAFETY: `p_pa` is verified inside the mapped guest RAM window (4096 bytes).
-        let page = unsafe { std::slice::from_raw_parts(p_pa as usize as *const u8, 4096) };
-        note_signed_header_run(p_va, p_pa, page);
-        if u32::from_le_bytes([page[0], page[1], page[2], page[3]]) == 0xfeed_facf {
-            if let Some((rel, text_size)) = find_macho_fips_text(page) {
-                let lo = p_va.wrapping_add(rel) & !0xfff;
-                let hi = p_va.wrapping_add(rel).wrapping_add(text_size).wrapping_add(0xfff) & !0xfff;
-                let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-                let cur_n = (USER_FIPS_COUNT.load(Ordering::Relaxed) as usize).min(MAX_USER_FIPS);
-                let mut exists = false;
-                for i in 0..cur_n {
-                    if USER_FIPS_LO[i].load(Ordering::Relaxed) == lo && USER_FIPS_HI[i].load(Ordering::Relaxed) == hi {
-                        exists = true;
-                        break;
-                    }
-                }
-                if !exists && cur_n < MAX_USER_FIPS {
-                    USER_FIPS_LO[cur_n].store(lo, Ordering::Relaxed);
-                    USER_FIPS_HI[cur_n].store(hi, Ordering::Relaxed);
-                    USER_FIPS_COUNT.store((cur_n + 1) as u64, Ordering::Release);
-                    let mut restored = 0u32;
-                    let mut kept = Vec::new();
-                    for (eva, epa) in std::mem::take(&mut st.early_mapped) {
-                        if eva >= lo && eva < hi {
-                            if restore_fips_page_locked(&mut st, epa) {
-                                restored += 1;
-                            }
-                        } else {
-                            kept.push((eva, epa));
+        let in_dsc = tbl_arc.as_deref().is_some_and(|tbl| {
+            let slide = DSC_SLIDE.load(Ordering::Acquire);
+            if slide == u64::MAX {
+                return false;
+            }
+            let sr_lo = tbl.shared_region_start().wrapping_add(slide);
+            let sr_hi = sr_lo.saturating_add(tbl.shared_region_size());
+            p_va >= sr_lo && p_va < sr_hi
+        });
+        // Read-only page inspection scope (kept separate from mutable zero-slack patching below).
+        {
+            // SAFETY: `p_pa` is verified inside the mapped guest RAM window (4096 bytes).
+            let page = unsafe { std::slice::from_raw_parts(p_pa as usize as *const u8, 4096) };
+            note_signed_header_run(task_handle, p_va, p_pa, page, exec_map, in_dsc);
+            // Fast check: 4-byte Mach-O 64-bit magic check (only inspect pages starting with MH_MAGIC_64).
+            if u32::from_le_bytes([page[0], page[1], page[2], page[3]]) == 0xfeed_facf {
+                if let Some((rel, text_size)) = find_macho_fips_text(page) {
+                    let lo = p_va.wrapping_add(rel) & !0xfff;
+                    let hi = p_va.wrapping_add(rel).wrapping_add(text_size).wrapping_add(0xfff) & !0xfff;
+                    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_n = (USER_FIPS_COUNT.load(Ordering::Relaxed) as usize).min(MAX_USER_FIPS);
+                    let mut exists = false;
+                    for i in 0..cur_n {
+                        if USER_FIPS_LO[i].load(Ordering::Relaxed) == lo
+                            && USER_FIPS_HI[i].load(Ordering::Relaxed) == hi
+                        {
+                            exists = true;
+                            break;
                         }
                     }
-                    st.early_mapped = kept;
-                    if p_va >= lo && p_va < hi && restore_fips_page_locked(&mut st, p_pa) {
-                        restored += 1;
+                    if !exists && cur_n < MAX_USER_FIPS {
+                        USER_FIPS_LO[cur_n].store(lo, Ordering::Relaxed);
+                        USER_FIPS_HI[cur_n].store(hi, Ordering::Relaxed);
+                        USER_FIPS_COUNT.store((cur_n + 1) as u64, Ordering::Release);
+                        let mut restored = 0u32;
+                        let mut kept = Vec::new();
+                        for (eva, epa) in std::mem::take(&mut st.early_mapped) {
+                            if eva >= lo && eva < hi {
+                                if restore_fips_page_locked(&mut st, epa, None) {
+                                    restored += 1;
+                                }
+                            } else {
+                                kept.push((eva, epa));
+                            }
+                        }
+                        st.early_mapped = kept;
+                        if p_va >= lo && p_va < hi && restore_fips_page_locked(&mut st, p_pa, None) {
+                            restored += 1;
+                        }
+                        xh_core::logi!(
+                            "non-pac-emu: preserving userland FIPS __TEXT {:#x}..{:#x} ({} pages, {} restored)",
+                            lo,
+                            hi,
+                            (hi - lo) >> 12,
+                            restored
+                        );
                     }
-                    xh_core::logi!(
-                        "non-pac-emu: preserving userland FIPS __TEXT {:#x}..{:#x} ({} pages, {} restored)",
-                        lo,
-                        hi,
-                        (hi - lo) >> 12,
-                        restored
-                    );
+                }
+            }
+            if let Some(tbl) = tbl_arc.as_deref() {
+                if DSC_SLIDE.load(Ordering::Acquire) == u64::MAX {
+                    let _ = try_detect_dsc_slide(tbl, p_va, p_pa, page);
                 }
             }
         }
         if va_in_user_fips(p_va) {
             let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-            restore_fips_page_locked(&mut st, p_pa);
-        } else if USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64 {
-            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
-            if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < 16384 {
-                st.early_mapped.push((p_va, p_pa));
+            restore_fips_page_locked(&mut st, p_pa, None);
+        } else {
+            if USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64 {
+                let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < 16384 {
+                    st.early_mapped.push((p_va, p_pa));
+                }
+            }
+            // Zero-slack trampoline page population for executable shared-cache mappings.
+            if exec_map {
+                if let Some(tbl) = tbl_arc.as_deref() {
+                    let slide = DSC_SLIDE.load(Ordering::Acquire);
+                    if slide != u64::MAX {
+                        let unslid_va = p_va.wrapping_sub(slide);
+                        if let Some(zero_words) = tbl.lookup_zero(unslid_va) {
+                            if !zero_words.is_empty() {
+                                let _guard = ZERO_PAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                // SAFETY: `p_pa` is a 4 KiB-aligned page verified inside the mapped RWX guest RAM
+                                // window, with no overlapping borrows and serialized under `ZERO_PAGE_LOCK`.
+                                let words = unsafe { std::slice::from_raw_parts_mut(p_pa as usize as *mut u32, 1024) };
+                                match apply_zero_page_words(words, zero_words) {
+                                    ZeroPageOutcome::Patched(written) => {
+                                        flush_icache_range(p_pa, 4096);
+                                        TABLE_ZERO_PAGES.fetch_add(1, Ordering::Relaxed);
+                                        TABLE_WORDS_LOWERED.fetch_add(written as u64, Ordering::Relaxed);
+                                    }
+                                    ZeroPageOutcome::AlreadyPatched => {}
+                                    ZeroPageOutcome::NotZero => {
+                                        if !ZERO_WARNED.swap(true, Ordering::Relaxed) {
+                                            xh_core::loge!(
+                                                "non-pac-emu: refusing to overwrite non-zero trampoline page at va \
+                                                 {:#x} (unslid {:#x})",
+                                                p_va,
+                                                unslid_va
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -392,14 +794,34 @@ pub struct Stats {
     pub header_pages: u64,
     /// Pages inside a header's signed range given Apple's words back (`note_signed_header_run`).
     pub signed_pages: u64,
-    /// User FEAT_FP16 scalar words emulated.
+    /// User FEAT_FP16 scalar/AdvSIMD words emulated.
     pub fp16: u64,
+    /// User ARMv8.1–v8.4 (A13) extended words emulated (`a13::emulate`).
+    pub a13_ext: u64,
+    /// User code pages lowered via the runtime `A64T` patch table (`user_text_fixup`).
+    pub table_pages: u64,
+    /// Zero-slack trampoline pages filled via the runtime `A64T` patch table (`on_user_task_map`).
+    pub table_zero_pages: u64,
+    /// Total 32-bit instruction words written from the runtime `A64T` patch table (hash edits + zero-slack words).
+    pub table_words: u64,
 }
 
 impl Stats {
     /// All zero (a `const` for statics).
-    pub const ZERO: Stats =
-        Stats { pac: 0, lse: 0, rcpc: 0, faults: 0, unhandled: 0, header_pages: 0, signed_pages: 0, fp16: 0 };
+    pub const ZERO: Stats = Stats {
+        pac: 0,
+        lse: 0,
+        rcpc: 0,
+        faults: 0,
+        unhandled: 0,
+        header_pages: 0,
+        signed_pages: 0,
+        fp16: 0,
+        a13_ext: 0,
+        table_pages: 0,
+        table_zero_pages: 0,
+        table_words: 0,
+    };
 
     #[inline]
     pub const fn total_emulated(self) -> u64 {
@@ -408,7 +830,16 @@ impl Stats {
 
     #[inline]
     pub const fn any(self) -> bool {
-        self.pac != 0 || self.lse != 0 || self.rcpc != 0 || self.faults != 0 || self.unhandled != 0 || self.fp16 != 0
+        self.pac != 0
+            || self.lse != 0
+            || self.rcpc != 0
+            || self.faults != 0
+            || self.unhandled != 0
+            || self.fp16 != 0
+            || self.a13_ext != 0
+            || self.table_pages != 0
+            || self.table_zero_pages != 0
+            || self.table_words != 0
     }
 }
 
@@ -423,14 +854,38 @@ pub fn stats() -> Stats {
         header_pages: HEADER_PAGES_KEPT.load(Ordering::Relaxed),
         signed_pages: SIGNED_RUN_PAGES.load(Ordering::Relaxed),
         fp16: FP16_COUNT.load(Ordering::Relaxed),
+        a13_ext: A13_EXT_COUNT.load(Ordering::Relaxed),
+        table_pages: TABLE_PAGES_LOWERED.load(Ordering::Relaxed),
+        table_zero_pages: TABLE_ZERO_PAGES.load(Ordering::Relaxed),
+        table_words: TABLE_WORDS_LOWERED.load(Ordering::Relaxed),
     }
 }
 
-/// The tail of the lines below for the counts that are not zero: what iOS got as undefined, header pages kept.
-fn extra_counts(unhandled: u64, header_pages: u64, signed_pages: u64, fp16: u64, sign: &str) -> String {
+/// The tail of the lines below for the counts that are not zero: fp16, A13 extensions, runtime patch table stats,
+/// what iOS got as undefined, and header pages kept.
+#[allow(clippy::too_many_arguments)]
+fn extra_counts(
+    unhandled: u64,
+    header_pages: u64,
+    signed_pages: u64,
+    fp16: u64,
+    a13_ext: u64,
+    table_pages: u64,
+    table_words: u64,
+    table_zero_pages: u64,
+    sign: &str,
+) -> String {
     let mut s = String::new();
     if fp16 != 0 {
         s.push_str(&format!(", {sign}{fp16} fp16"));
+    }
+    if a13_ext != 0 {
+        s.push_str(&format!(", {sign}{a13_ext} a13-ext"));
+    }
+    if table_pages != 0 || table_words != 0 || table_zero_pages != 0 {
+        s.push_str(&format!(
+            ", {sign}{table_pages} pages lowered from table ({sign}{table_words} words, {sign}{table_zero_pages} zero-slack pages)"
+        ));
     }
     if unhandled != 0 {
         s.push_str(&format!(", {sign}{unhandled} not emulated (iOS got an undefined instruction)"));
@@ -456,7 +911,17 @@ pub fn format_summary_for(s: Stats) -> Option<String> {
         s.lse,
         s.rcpc,
         s.faults,
-        extra_counts(s.unhandled, s.header_pages, s.signed_pages, s.fp16, "")
+        extra_counts(
+            s.unhandled,
+            s.header_pages,
+            s.signed_pages,
+            s.fp16,
+            s.a13_ext,
+            s.table_pages,
+            s.table_words,
+            s.table_zero_pages,
+            ""
+        )
     ))
 }
 
@@ -475,6 +940,10 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
     let header_pages = now.header_pages.saturating_sub(before.header_pages);
     let signed_pages = now.signed_pages.saturating_sub(before.signed_pages);
     let fp16 = now.fp16.saturating_sub(before.fp16);
+    let a13_ext = now.a13_ext.saturating_sub(before.a13_ext);
+    let table_pages = now.table_pages.saturating_sub(before.table_pages);
+    let table_zero_pages = now.table_zero_pages.saturating_sub(before.table_zero_pages);
+    let table_words = now.table_words.saturating_sub(before.table_words);
     if pac == 0
         && lse == 0
         && rcpc == 0
@@ -483,6 +952,10 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
         && header_pages == 0
         && signed_pages == 0
         && fp16 == 0
+        && a13_ext == 0
+        && table_pages == 0
+        && table_zero_pages == 0
+        && table_words == 0
     {
         return None;
     }
@@ -490,7 +963,17 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
         "non-pac-emu: {seconds} s: +{} emulated (+{pac} pac, +{lse} lse, +{rcpc} rcpc, +{faults} faults; total {}){}",
         pac + lse + rcpc,
         now.total_emulated(),
-        extra_counts(unhandled, header_pages, signed_pages, fp16, "+")
+        extra_counts(
+            unhandled,
+            header_pages,
+            signed_pages,
+            fp16,
+            a13_ext,
+            table_pages,
+            table_words,
+            table_zero_pages,
+            "+"
+        )
     ))
 }
 
@@ -586,14 +1069,16 @@ pub struct MemFault {
     pub write: bool,
 }
 
-/// Instruction family handled by [`emulate_insn`].
+/// Instruction family handled by [`emulate_insn`] or [`a13::emulate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmuClass {
     Pac,
     Lse,
     Rcpc,
-    /// FEAT_FP16 scalar (`emulate_fp16`): user traps only, counted in `FP16_COUNT`.
+    /// FEAT_FP16 scalar/AdvSIMD (`emulate_fp16` / `a13::emulate`): user traps only, counted in `FP16_COUNT`.
     Fp16,
+    /// ARMv8.1–v8.4 A13 extended user traps (`a13::emulate`): JSCVT, FCMA, FHM, DotProd, RDM, SHA3/512, RCpc2/LOR, DIT/SB.
+    A13Ext,
 }
 
 /// Outcome of emulating a single AArch64 instruction.
@@ -1100,7 +1585,7 @@ pub fn emulate_and_record(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mod
         EmuResult::Handled(EmuClass::Rcpc) => {
             RCPC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        EmuResult::Handled(EmuClass::Fp16) => {}
+        EmuResult::Handled(EmuClass::Fp16 | EmuClass::A13Ext) => {}
         EmuResult::Fault(_) => {
             FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
         }
@@ -2270,18 +2755,39 @@ pub fn emulate_kernel(regs: &mut xh_core::regs::Regs, insn: u32) -> bool {
 /// On [`EmuResult::Handled`], `state` has updated registers and PC; on fault or unhandled, `state` is untouched.
 pub fn emulate_user(pid: i32, va_limit: u64, state: &mut xnuhost_abi::XhUserState, insn: u32) -> EmuResult {
     let pc = state.pc;
-    let mut view = TrapRegs::from_user(state);
+    let mode = AddrMode::User { va_limit };
     let mut mem = UserMem { pid };
-    let res = emulate_and_record(&mut view, &mut mem, AddrMode::User { va_limit }, insn);
-    if res == EmuResult::Unhandled {
-        if emulate_fp16(state, insn) {
-            state.pc = pc.wrapping_add(4);
-            FP16_COUNT.fetch_add(1, Ordering::Relaxed);
-            return EmuResult::Handled(EmuClass::Fp16);
-        }
-        note_unhandled(pid, pc, insn);
+    let res = {
+        let mut view = TrapRegs::from_user(state);
+        emulate_and_record(&mut view, &mut mem, mode, insn)
+    };
+    if res != EmuResult::Unhandled {
+        return res;
     }
-    res
+    if emulate_fp16(state, insn) {
+        state.pc = pc.wrapping_add(4);
+        FP16_COUNT.fetch_add(1, Ordering::Relaxed);
+        return EmuResult::Handled(EmuClass::Fp16);
+    }
+    match a13::emulate(state, &mut mem, mode, insn) {
+        EmuResult::Handled(EmuClass::Fp16) => {
+            FP16_COUNT.fetch_add(1, Ordering::Relaxed);
+            EmuResult::Handled(EmuClass::Fp16)
+        }
+        EmuResult::Handled(EmuClass::A13Ext) => {
+            A13_EXT_COUNT.fetch_add(1, Ordering::Relaxed);
+            EmuResult::Handled(EmuClass::A13Ext)
+        }
+        EmuResult::Handled(other) => EmuResult::Handled(other),
+        EmuResult::Fault(f) => {
+            FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+            EmuResult::Fault(f)
+        }
+        EmuResult::Unhandled => {
+            note_unhandled(pid, pc, insn);
+            EmuResult::Unhandled
+        }
+    }
 }
 
 /// FEAT_FP16 scalar words an ARMv8.0 CPU (the SM6125's Kryo 260: `Features: fp asimd ...`, no `fphp`) cannot run:
@@ -3315,26 +3821,298 @@ mod tests {
         for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, 2, 31, 4416].iter().enumerate() {
             head[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        let code = vec![0u8; 4096];
+        let mut code_words = [0xd503_201fu32; 1024];
+        code_words[0] = 0xd65f_0bff; // retaa
+        code_words[1] = 0xd53b_d060; // mrs x0, tpidrro_el0
+        let code: Vec<u8> = code_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let va = 0x7_7700_0000u64; // an address no other test uses
         let pa = 0x7_7000_0000u64;
-        note_signed_header_run(va, pa, &head);
+        let task1 = 0x1111u64;
+        let task2 = 0x2222u64;
+        note_signed_header_run(task1, va, pa, &head, true, false);
         for k in 1..4u64 {
-            note_signed_header_run(va + k * 4096, pa + k * 0x10_000, &code);
+            note_signed_header_run(task1, va + k * 4096, pa + k * 0x10_000, &code, true, false);
         }
-        note_signed_header_run(va + 4 * 4096, pa + 4 * 0x10_000, &code);
-        note_signed_header_run(0x7_7800_1000, pa + 5 * 0x10_000, &code);
+        note_signed_header_run(task1, va + 4 * 4096, pa + 4 * 0x10_000, &code, true, false);
+        note_signed_header_run(task1, 0x7_7800_1000, pa + 5 * 0x10_000, &code, true, false);
+        // A non-exec (heap/data) page in the same task or an exec page in a DIFFERENT task must NOT poison protected_pas.
+        note_signed_header_run(task1, va + 4096, pa + 6 * 0x10_000, &code, false, false);
+        note_signed_header_run(task2, va + 4096, pa + 7 * 0x10_000, &code, true, false);
         let st = user_fips_state().lock().unwrap();
         for k in 1..4u64 {
-            assert!(st.protected_pas.contains(&(pa + k * 0x10_000)), "page {k}");
+            assert!(st.protected_pas.contains_key(&(pa + k * 0x10_000)), "page {k}");
         }
-        assert!(!st.protected_pas.contains(&(pa + 4 * 0x10_000)));
-        assert!(!st.protected_pas.contains(&(pa + 5 * 0x10_000)));
-        assert!(!st.protected_pas.contains(&pa), "the header page itself is kept by is_macho_header_page");
+        assert!(!st.protected_pas.contains_key(&(pa + 4 * 0x10_000)));
+        assert!(!st.protected_pas.contains_key(&(pa + 5 * 0x10_000)));
+        assert!(!st.protected_pas.contains_key(&(pa + 6 * 0x10_000)), "non-exec mapping must not protect PA");
+        assert!(!st.protected_pas.contains_key(&(pa + 7 * 0x10_000)), "other task VA collision must not protect PA");
+        assert!(!st.protected_pas.contains_key(&pa), "the header page itself is kept by is_macho_header_page");
         drop(st);
-        // A protected page gets only the TSD fixup from then on.
-        let mut words = [0xd65f_0bffu32, 0xd53b_d060];
-        let n = user_text_fixup(pa + 0x10_000, &mut words);
-        assert_eq!((n, words), (1, [0xd65f_0bff, 0xd53b_d040]));
+        // A protected page with matching content gets only the TSD fixup from then on.
+        let mut same_words = code_words;
+        let n = user_text_fixup(pa + 0x10_000, &mut same_words);
+        assert_eq!((n, same_words[0], same_words[1]), (1, 0xd65f_0bff, 0xd53b_d040));
+
+        // If XNU frees and recycles that same physical frame for a different page (different content),
+        // stale protection is evicted and non-PAC lowering applies normally.
+        let mut recycled_words = [0xd503_201fu32; 1024];
+        recycled_words[0] = 0xd65f_0bff; // retaa -> ret
+        recycled_words[1] = 0xd53b_d060; // TSD
+        recycled_words[2] = 0xaa00_03e0; // distinguishes content fingerprint from `code_words`
+        let n_recycled = user_text_fixup(pa + 0x10_000, &mut recycled_words);
+        assert_eq!((n_recycled, recycled_words[0], recycled_words[1]), (2, 0xd65f_03c0, 0xd53b_d040));
+        assert!(!user_fips_state().lock().unwrap().protected_pas.contains_key(&(pa + 0x10_000)));
+
+        // A dyld shared-cache dylib (`MH_DYLIB_IN_CACHE` = 0x8000_0000 in `words[6]`) is never re-hashed by exec and
+        // must NOT register a signed header run that would roll back A64T trampolines on following pages.
+        let mut dsc_dylib = vec![0u8; 4096];
+        for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, 6, 21, 5192, 0x8200_0085].iter().enumerate() {
+            dsc_dylib[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let dsc_va = 0x7_7900_0000u64;
+        let dsc_pa = 0x7_7100_0000u64;
+        note_signed_header_run(task1, dsc_va, dsc_pa, &dsc_dylib, true, false);
+        note_signed_header_run(task1, dsc_va + 4096, dsc_pa + 0x10_000, &code, true, false);
+        assert!(!user_fips_state().lock().unwrap().protected_pas.contains_key(&(dsc_pa + 0x10_000)));
+
+        // A dyld shared-cache header page (`dyld_v1  arm64e\0`) is left completely untouched by `user_text_fixup`.
+        let mut dsc_hdr = [0u32; 16];
+        dsc_hdr[0] = u32::from_le_bytes(*b"dyld");
+        dsc_hdr[1] = u32::from_le_bytes(*b"_v1 ");
+        dsc_hdr[2] = u32::from_le_bytes(*b" arm");
+        dsc_hdr[3] = u32::from_le_bytes(*b"64e\0");
+        dsc_hdr[4] = 0xd65f_0bff;
+        let orig_hdr = dsc_hdr;
+        assert_eq!(user_text_fixup(0x7_7200_0000, &mut dsc_hdr), 0);
+        assert_eq!(dsc_hdr, orig_hdr);
+    }
+
+    static TABLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn telemetry_formats_table_and_a13_ext_counts() {
+        let base = Stats { pac: 1, ..Stats::ZERO };
+        let after =
+            Stats { pac: 1, a13_ext: 17, table_pages: 42, table_words: 310, table_zero_pages: 3, ..Stats::ZERO };
+        assert_eq!(
+            format_delta(after, base, 60).as_deref(),
+            Some(
+                "non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +0 faults; total 1), +17 a13-ext, \
+                 +42 pages lowered from table (+310 words, +3 zero-slack pages)"
+            )
+        );
+        let only_table = Stats { table_pages: 5, table_words: 20, table_zero_pages: 1, ..Stats::ZERO };
+        assert!(only_table.any());
+        assert_eq!(
+            format_summary_for(only_table).as_deref(),
+            Some(
+                "non-pac-emu: emulated 0 traps (pac 0, lse 0, rcpc 0, faults 0), \
+                 5 pages lowered from table (20 words, 1 zero-slack pages)"
+            )
+        );
+    }
+
+    #[test]
+    fn user_text_fixup_applies_table_edits_with_fixup_word_and_aborts_on_mismatch() {
+        let _guard = TABLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_patch_table();
+
+        // Build a synthetic 4 KiB page containing:
+        // - word 0: TSD `mrs x0, tpidrro_el0` (0xd53b_d060) -> rewritten by fixup_word to 0xd53b_d040
+        // - word 1: `retaa` (0xd65f_0bff) -> rewritten by fixup_word to `ret` (0xd65f_03c0)
+        // - word 10: ARMv8.1 LSE `ldaddal w1, w2, [x3]` (0xb8e1_0062) -> patched by table to `b +0x200` (0x1400_0080)
+        // - word 11: `fjcvtzs w0, d1` (0x1e7e_0020) -> patched by table to `b +0x300` (0x1400_00c0)
+        let mut page = [0xd503_201fu32; 1024]; // NOP fill
+        page[0] = 0xd53b_d060;
+        page[1] = 0xd65f_0bff;
+        page[10] = 0xb8e1_0062;
+        page[11] = 0x1e7e_0020;
+        let orig_bytes: Vec<u8> = page.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let hash = table::sha256(&orig_bytes);
+
+        // Also build a second page whose table entry intentionally has a mismatched expected_old on edit #2.
+        let mut bad_page = [0xd503_201fu32; 1024];
+        bad_page[2] = 0xd65f_0bff; // retaa
+        bad_page[20] = 0xb8e1_0062;
+        bad_page[21] = 0x1e7e_0020;
+        let bad_bytes: Vec<u8> = bad_page.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bad_hash = table::sha256(&bad_bytes);
+
+        let edits_ok = [
+            table::WordEdit { word_idx: 10, reserved: 0, expected_old: 0xb8e1_0062, new_word: 0x1400_0080 },
+            table::WordEdit { word_idx: 11, reserved: 0, expected_old: 0x1e7e_0020, new_word: 0x1400_00c0 },
+        ];
+        let edits_bad = [
+            table::WordEdit { word_idx: 20, reserved: 0, expected_old: 0xb8e1_0062, new_word: 0x1400_0080 },
+            table::WordEdit { word_idx: 21, reserved: 0, expected_old: 0xdead_beef, new_word: 0x1400_00c0 },
+        ];
+        let unslid_va = 0x1_8123_4000u64;
+        let bytes = table::encode_test_table(
+            0x1_8000_0000,
+            0x1_0000_0000,
+            0x4000_0000,
+            &[
+                (hash, unslid_va, table::FLAG_UNIQUE_DSC_VA | table::FLAG_HAS_TRAMPOLINE, &edits_ok),
+                (bad_hash, 0x1_8123_5000, 0, &edits_bad),
+            ],
+            &[],
+        );
+        let tbl = table::PatchTable::from_bytes(bytes).unwrap();
+        install_patch_table(tbl);
+
+        let before = stats();
+        let pa = 0x8_8100_0000u64;
+        let changed = user_text_fixup(pa, &mut page);
+        assert_eq!(changed, 4);
+        assert_eq!(page[0], 0xd53b_d040); // TSD fixup applied
+        assert_eq!(page[1], 0xd65f_03c0); // non-table PAC word lowered by fixup_word
+        assert_eq!(page[10], 0x1400_0080); // table edit 0 applied
+        assert_eq!(page[11], 0x1400_00c0); // table edit 1 applied
+
+        let after = stats();
+        assert_eq!(after.table_pages - before.table_pages, 1);
+        assert_eq!(after.table_words - before.table_words, 2);
+
+        // Unique DSC VA was recorded for Method 2 slide detection, and non-TSD originals were saved for FIPS restore.
+        {
+            let st = user_fips_state().lock().unwrap();
+            assert_eq!(st.pa_to_unslid.get(&pa), Some(&unslid_va));
+            let origs = st.non_pac_originals.get(&pa).expect("originals saved");
+            assert!(origs.contains(&(1, 0xd65f_0bff)));
+            assert!(origs.contains(&(10, 0xb8e1_0062)));
+            assert!(origs.contains(&(11, 0x1e7e_0020)));
+            assert!(!origs.iter().any(|&(idx, _)| idx == 0), "TSD fixup stays across FIPS restore");
+        }
+
+        // Mismatched expected_old aborts ALL table edits on bad_page without partial corruption,
+        // while still applying normal fixup_word on word 2!
+        let before2 = stats();
+        let changed2 = user_text_fixup(0x8_8200_0000, &mut bad_page);
+        assert_eq!(changed2, 1);
+        assert_eq!(bad_page[2], 0xd65f_03c0);
+        assert_eq!(bad_page[20], 0xb8e1_0062, "first edit must NOT be partially applied on second-edit mismatch");
+        assert_eq!(bad_page[21], 0x1e7e_0020);
+        let after2 = stats();
+        assert_eq!(after2.table_pages, before2.table_pages);
+        assert_eq!(after2.table_words, before2.table_words);
+
+        clear_patch_table();
+    }
+
+    #[test]
+    fn objc_msgsend_bucket_race_fallback_rewrites_without_table() {
+        let _guard = TABLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_patch_table();
+
+        // Construct exact 4-word objc_msgSend bucket-race sequence:
+        // [4]: b.ne [10]    (+6 words)
+        // [5]: eor x10, x10, x1   (0xca01_014a)
+        // [6]: eor x10, x10, x16  (0xca10_014a)
+        // [7]: brab x17, x10      (0xd71f_0e2a)
+        // [10]: cbz x9, [30]      (+20 words -> miss at word 30)
+        let mut page = [0xd503_201fu32; 1024];
+        page[4] = 0x5400_0001 | (6u32 << 5); // b.ne +6
+        page[5] = 0xca01_014a;
+        page[6] = 0xca10_014a;
+        page[7] = 0xd71f_0e2a; // brab x17, x10
+        page[10] = 0xb400_0009 | (20u32 << 5); // cbz x9, +20 (miss = 30)
+
+        let changed = user_text_fixup(0x8_8300_0000, &mut page);
+        assert_eq!(changed, 3); // brab -> br + two bucket-race words
+                                // miss = 30, site = 5 -> offset = +25 words -> cbz x17, +25
+        assert_eq!(page[5], 0xb400_0000 | (25u32 << 5) | 17);
+        assert_eq!(page[6], 0xd503_201f); // nop
+        assert_eq!(page[7], 0xd61f_0220); // br x17
+    }
+
+    #[test]
+    fn dsc_slide_detection_both_methods_and_zero_slack_patching() {
+        let _guard = TABLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_patch_table();
+
+        let sr_start = 0x1_8000_0000u64;
+        let sr_size = 0x1_0000_0000u64;
+        let zero_unslid = 0x1_8050_0000u64;
+        let zero_words = vec![
+            table::ZeroWord { word_idx: 0, reserved: 0, new_word: 0xc85f_7c20 }, // ldxr x0, [x1]
+            table::ZeroWord { word_idx: 1, reserved: 0, new_word: 0x1400_0004 }, // b +16
+        ];
+        let bytes =
+            table::encode_test_table(sr_start, sr_size, 0x4000_0000, &[], &[(zero_unslid, zero_words.as_slice())]);
+        let tbl = table::PatchTable::from_bytes(bytes).unwrap();
+        install_patch_table(tbl);
+        assert_eq!(dsc_slide(), None);
+
+        // Method 1: dyld_v1  arm64e\0 header page with mappingOffset = 0x200, first mapping address = sr_start.
+        let mut hdr = [0u8; 4096];
+        hdr[0..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        hdr[0x10..0x14].copy_from_slice(&0x200u32.to_le_bytes());
+        hdr[0x200..0x208].copy_from_slice(&sr_start.to_le_bytes());
+        let expected_slide = 0x0840_0000u64;
+        {
+            let tbl_ref = current_patch_table().unwrap();
+            assert_eq!(
+                try_detect_dsc_slide(&tbl_ref, sr_start + expected_slide, 0x9_0000_0000, &hdr),
+                Some(expected_slide)
+            );
+            assert_eq!(dsc_slide(), Some(expected_slide));
+        }
+
+        // Method 2: reset slide and detect from pa_to_unslid recorded by FLAG_UNIQUE_DSC_VA.
+        DSC_SLIDE.store(u64::MAX, Ordering::Release);
+        let unique_pa = 0x9_1234_0000u64;
+        let unique_unslid = 0x1_8090_0000u64;
+        {
+            let mut st = user_fips_state().lock().unwrap();
+            st.pa_to_unslid.insert(unique_pa, unique_unslid);
+            PA_TO_UNSLID_NONEMPTY.store(true, Ordering::Release);
+        }
+        {
+            let tbl_ref = current_patch_table().unwrap();
+            let blank = [0u8; 4096];
+            let slide2 = 0x0c00_0000u64;
+            assert_eq!(try_detect_dsc_slide(&tbl_ref, unique_unslid + slide2, unique_pa, &blank), Some(slide2));
+            assert_eq!(dsc_slide(), Some(slide2));
+            assert!(!PA_TO_UNSLID_NONEMPTY.load(Ordering::Acquire));
+            assert!(user_fips_state().lock().unwrap().pa_to_unslid.is_empty());
+        }
+
+        // Zero-slack trampoline patching: first map patches, second is idempotent, non-zero page refuses cleanly.
+        let mut zpage = [0u32; 1024];
+        assert_eq!(apply_zero_page_words(&mut zpage, &zero_words), ZeroPageOutcome::Patched(2));
+        assert_eq!((zpage[0], zpage[1], zpage[2]), (0xc85f_7c20, 0x1400_0004, 0));
+        assert_eq!(apply_zero_page_words(&mut zpage, &zero_words), ZeroPageOutcome::AlreadyPatched);
+
+        let mut dirty = [0u32; 1024];
+        dirty[512] = 0xdead_beef;
+        assert_eq!(apply_zero_page_words(&mut dirty, &zero_words), ZeroPageOutcome::NotZero);
+        assert_eq!((dirty[0], dirty[1], dirty[512]), (0, 0, 0xdead_beef));
+
+        clear_patch_table();
+    }
+
+    #[test]
+    fn emulate_user_dispatches_to_a13_fallback_and_updates_counters() {
+        let before = stats();
+        let mut s = xnuhost_abi::XhUserState { pc: 0x4000, ..Default::default() };
+        s.v[1].lo = (-7.0f64).to_bits();
+        // FJCVTZS W0, D1 -> A13Ext
+        let res = emulate_user(0, 0x7e_0000_0000, &mut s, 0x1e7e_0020);
+        assert_eq!(res, EmuResult::Handled(EmuClass::A13Ext));
+        assert_eq!(s.x[0], u64::from((-7i32) as u32));
+        assert_eq!(s.pc, 0x4004);
+        assert_eq!((s.pstate >> 28) & 0xf, 0b0100);
+
+        // AdvSIMD FP16 FADD V0.4H, V1.4H, V2.4H (0x0e42_1420) -> Fp16 via a13 fallback
+        s.v[1] = xnuhost_abi::XhVreg { lo: 0x3c00_3c00_3c00_3c00, hi: 0 }; // 4 x 1.0h
+        s.v[2] = xnuhost_abi::XhVreg { lo: 0x4000_4000_4000_4000, hi: 0 }; // 4 x 2.0h
+        let res2 = emulate_user(0, 0x7e_0000_0000, &mut s, 0x0e42_1420);
+        assert_eq!(res2, EmuResult::Handled(EmuClass::Fp16));
+        assert_eq!(s.v[0].lo, 0x4200_4200_4200_4200); // 4 x 3.0h
+        assert_eq!(s.pc, 0x4008);
+
+        let after = stats();
+        assert!(after.a13_ext > before.a13_ext);
+        assert!(after.fp16 > before.fp16);
     }
 }

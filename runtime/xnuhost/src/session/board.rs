@@ -260,6 +260,25 @@ impl Session {
                 "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps with 1:1 ARMv8.0 text/kernel patching)",
                 if has_hw_pac { "forced via non-pac-emu=1" } else { "host lacks hardware PAC" }
             );
+            if let Some((table_path, explicit)) = discover_a64_table(&config.a64_table, &config.image, &config.data) {
+                match crate::arm64_emu::load_patch_table(&table_path) {
+                    Ok(summary) => logi!(
+                        "non-pac-emu: loaded A64T patch table {} ({} hash pages, {} edits, {} zero-slack pages, {} zero words)",
+                        table_path,
+                        summary.hash_pages,
+                        summary.total_edits,
+                        summary.zero_pages,
+                        summary.total_zero_words
+                    ),
+                    Err(e) if explicit => {
+                        loge!("a64-table {}: {}", table_path, e);
+                        return Err(BootFailed);
+                    }
+                    Err(e) => {
+                        loge!("non-pac-emu: ignoring auto-discovered A64T patch table {}: {}", table_path, e);
+                    }
+                }
+            }
         }
 
         // RAM: the kernel's window, then the GPU's pool (the memory of the renderer's that the guest maps: each 3D
@@ -1108,6 +1127,31 @@ impl Session {
     }
 }
 
+/// Resolves the runtime `A64T` patch table path when `non-pac-emu` is active:
+/// 1. Explicit `a64-table=PATH` (`explicit = true`; load failure aborts boot).
+/// 2. `<stage>/config/a64-patch-table.bin` beside `image/` (via `config::separate_config_path`).
+/// 3. `<image>/a64-patch-table.bin`.
+fn discover_a64_table(explicit: &str, image: &str, data: &str) -> Option<(String, bool)> {
+    if !explicit.is_empty() {
+        return Some((explicit.to_owned(), true));
+    }
+    if let Some(conf_path) = config::separate_config_path(image, data) {
+        if let Some(parent) = std::path::Path::new(&conf_path).parent() {
+            let cand = parent.join("a64-patch-table.bin");
+            if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+                return Some((cand.to_string_lossy().into_owned(), false));
+            }
+        }
+    }
+    if !image.is_empty() {
+        let cand = std::path::Path::new(image).join("a64-patch-table.bin");
+        if std::fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+            return Some((cand.to_string_lossy().into_owned(), false));
+        }
+    }
+    None
+}
+
 /// The GPU path's lines into the log (0 error, 1 info, 2 debug).
 fn gpu_log(level: u8, line: &str) {
     xh_core::xh_log!(xh_core::log::Level::from_index(level as i64), "{}", line);
@@ -1196,5 +1240,32 @@ mod tests {
         assert_eq!(s.next(), (xm::BOARD_VIRTIO + xm::BOARD_VIRTIO_SIZE, xm::BOARD_VIRTIO_SPI + 1));
         let mut args = "a=1 b".to_owned();
         assert!(add_boot_arg(&mut args, "oneios-pen=1").is_ok() && args == "a=1 b oneios-pen=1");
+    }
+
+    #[test]
+    fn discover_a64_table_precedence() {
+        let base = std::env::temp_dir().join(format!("oneios-board-a64t-{}", std::process::id()));
+        let stage = base.join("stage");
+        let img = stage.join("image");
+        let cfg = stage.join("config");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&img).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        let img_s = img.to_string_lossy();
+        // Nothing present -> None
+        assert_eq!(discover_a64_table("", &img_s, ""), None);
+        // Explicit path always wins with explicit = true (even if non-existent so boot fails fast).
+        assert_eq!(discover_a64_table("/explicit/t.bin", &img_s, ""), Some(("/explicit/t.bin".to_owned(), true)));
+        // Image fallback when only <image>/a64-patch-table.bin exists.
+        let img_tbl = img.join("a64-patch-table.bin");
+        std::fs::write(&img_tbl, b"x").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((img_tbl.to_string_lossy().into_owned(), false)));
+        // Stage config overrides image fallback when <stage>/config/a64-patch-table.bin exists.
+        let cfg_tbl = cfg.join("a64-patch-table.bin");
+        std::fs::write(&cfg_tbl, b"y").unwrap();
+        assert_eq!(discover_a64_table("", &img_s, ""), Some((cfg_tbl.to_string_lossy().into_owned(), false)));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -75,7 +75,8 @@ const NONE: &[&str] = &[];
 // ---- the table ------------------------------------------------------------------------------------------------------
 // The one place that says what differs per host phone. Rules (docs/hardware.md, "The host device"):
 //   - an entry holds only settings that already exist as options: an xnuhost setting that the config merges as a device
-//     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder, hw-backend*), or an
+//     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder,
+//     ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or an
 //     environment variable a bridge reads;
 //   - the home device (the S24 Ultra) has only pen=auto and encoder=auto (its S Pen and its hardware codecs, 2026-11-28);
 //   - takeover: true allows session-mode=takeover there (the opt-in Android takeover, docs/booter.md 2.9d): only on a
@@ -298,7 +299,10 @@ static TABLE: [HostDevice; 9] = [
     // LineageOS 24 kernel typically lacks /dev/udmabuf so gpu=auto falls back cleanly to 2D), 720x1560@60 AMOLED
     // (s6e8fco/r692a9, 320 dpi @2x, DCS backlight max 2047 -> ONEIOS_BRIGHT_MAX=2047), Goodix/FocalTech evdev touch,
     // legacy 4.14 HIDL vendor HALs. First non-Samsung Project Treble test device: hw-backend=treble with fallback=1.
-    // Host-tested only — not yet booted with OneiOS on the Mi A3.
+    // RAM fit terms [F] (2026-11-30, live Mi A3 MemTotal 5590 MiB, 219 live tasks, page tables 116 MiB / 507 KiB/task,
+    // kernel stacks 38 MiB, 2D-only without /dev/udmabuf): ram-gpu-reserve=0, ram-tasks=200, ram-tasks-awake=100,
+    // ram-task-cost=2M, ram-session-reserve=512M so ram=auto locks fixed RAM with mlock and 0 swap (~2.75-3.0 GiB
+    // standalone, ~1.5 GiB beside Android) while keeping RAM_UNLOCK_MIN + RAM_VALVE_MARGIN headroom.
     HostDevice {
         name: "xiaomi-mi-a3",
         label: "Xiaomi Mi A3 (laurel_sprout, SM6125)",
@@ -317,6 +321,11 @@ static TABLE: [HostDevice; 9] = [
             "astc=0",
             "hw-backend=treble",
             "hw-backend-fallback=1",
+            "ram-gpu-reserve=0",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=512M",
         ],
         env: &["ONEIOS_BRIGHT_MAX=2047"],
         takeover: false,

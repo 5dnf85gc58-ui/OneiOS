@@ -45,7 +45,8 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // hw-backend*), its environment ones only
+    // pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), its
+    // environment ones only
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
@@ -72,6 +73,11 @@ fn host_device() {
                     | "astc"
                     | "pen"
                     | "encoder"
+                    | "ram-gpu-reserve"
+                    | "ram-tasks"
+                    | "ram-tasks-awake"
+                    | "ram-task-cost"
+                    | "ram-session-reserve"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -142,6 +148,13 @@ fn host_device() {
     let mia3 = host_find("xiaomi-mi-a3").unwrap();
     assert!(mia3.config.contains(&"hw-backend=treble") && mia3.config.contains(&"hw-backend-fallback=1"));
     assert!(mia3.config.contains(&"panel-fallback=720x1560@60") && mia3.env == ["ONEIOS_BRIGHT_MAX=2047"]);
+    assert!(
+        mia3.config.contains(&"ram-gpu-reserve=0")
+            && mia3.config.contains(&"ram-tasks=200")
+            && mia3.config.contains(&"ram-tasks-awake=100")
+            && mia3.config.contains(&"ram-task-cost=2M")
+            && mia3.config.contains(&"ram-session-reserve=512M")
+    );
     assert!(!mia3.takeover);
     // Then the codename, then the SoC (a phone of the same SoC gets its entry: the S24 on SM8650 the home device's).
     let p = phone(&tmp, "codename", "", "pa1q", "", "", "");

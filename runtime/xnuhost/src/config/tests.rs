@@ -1495,6 +1495,14 @@ fn host_device() {
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
                 "pen" => assert_eq!(c.pen, want.pen),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
+                "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),
+                "ram-tasks" => assert_eq!(c.ram_tasks, want.ram_tasks),
+                "ram-tasks-awake" => assert_eq!(c.ram_tasks_awake, want.ram_tasks_awake),
+                "ram-task-cost" => assert_eq!(c.ram_task_cost, want.ram_task_cost),
+                "ram-session-reserve" => {
+                    let min = if c.ram_lock || c.ram_ondemand { c.ram_unlock_below + RAM_VALVE_MARGIN } else { 0 };
+                    assert_eq!(c.ram_session_reserve, want.ram_session_reserve.max(min));
+                }
                 _ => assert_eq!(c.hw, hw.hw),
             }
         }
@@ -2653,4 +2661,116 @@ fn two_d_metal_off_adds_once_and_keeps_an_explicit_value() {
     let kept = full.clone();
     assert!(two_d_metal_off(&mut full, BOOT_ARGS_SIZE).is_err());
     assert_eq!(full, kept);
+}
+
+#[test]
+fn a64_table_setting_and_precedence() {
+    let mut c = Config::default();
+    assert!(c.a64_table.is_empty());
+    assert!(c.set("a64-table", "/data/local/tmp/oneios/config/a64-patch-table.bin").is_ok());
+    assert_eq!(c.a64_table, "/data/local/tmp/oneios/config/a64-patch-table.bin");
+    assert!(c.given("a64-table"));
+    // Path >= 512 bytes is refused without mutating state.
+    let too_long = "a".repeat(512);
+    assert!(c.set("a64-table", &too_long).is_err());
+    assert_eq!(c.a64_table, "/data/local/tmp/oneios/config/a64-patch-table.bin");
+
+    // Image xnuhost.conf sets a64-table, and CLI --set overrides it.
+    let dir = testdir("a64-table");
+    let image = image_set(&dir, "image");
+    write(format!("{image}/xnuhost.conf"), "a64-table=/img/table.bin\n");
+    let c = run(&["--image", &image, "--ram", "4G"]).unwrap();
+    assert_eq!(c.a64_table, "/img/table.bin");
+    let c = run(&["--image", &image, "--ram", "4G", "--set", "a64-table=/cli/table.bin"]).unwrap();
+    assert_eq!(c.a64_table, "/cli/table.bin");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ram_fit_device_table_overrides_and_s24u_invariance() {
+    for key in ["ram-gpu-reserve", "ram-tasks", "ram-tasks-awake", "ram-task-cost", "ram-session-reserve"] {
+        assert!(device_key(key), "{key} must be accepted by device_key()");
+    }
+    let dir = testdir("ram-device-layer");
+    let meminfo_path = dir.join("meminfo");
+    write(&meminfo_path, "MemTotal: 4194304 kB\nMemAvailable: 2621440 kB\n");
+    let meminfo_str = meminfo_path.to_string_lossy().into_owned();
+
+    // Synthetic device layer overriding all 5 RAM fit keys (simulating a 4 GiB phone like Mi A3).
+    let mut device = Config::new();
+    device.set("ram-gpu-reserve", "0").unwrap();
+    device.set("ram-tasks", "240").unwrap();
+    device.set("ram-tasks-awake", "80").unwrap();
+    device.set("ram-task-cost", "2M").unwrap();
+    device.set("ram-session-reserve", "640M").unwrap();
+
+    // 1. Device layer beats built-in defaults when neither CLI nor image sets the keys.
+    let mut c = Config::new();
+    c.set("ram-meminfo", &meminfo_str).unwrap();
+    let image = Config::new();
+    c.finish_ram(&image, &device, &|| true).unwrap();
+    assert_eq!(c.ram_gpu_reserve, 0);
+    assert_eq!(c.ram_tasks, 240);
+    assert_eq!(c.ram_tasks_awake, 80);
+    assert_eq!(c.ram_task_cost, 2 << 20);
+    assert_eq!(c.ram_session_reserve, 640 << 20);
+    assert!(c.ram_bytes >= (1 << 30), "4 GiB phone with tuned fit terms fits >= 1 GiB locked RAM");
+
+    // 2. Image conf beats device layer, and CLI beats image conf.
+    let mut image2 = Config::new();
+    image2.set("ram-gpu-reserve", "64M").unwrap();
+    image2.set("ram-tasks", "300").unwrap();
+    image2.set("ram-session-reserve", "768M").unwrap();
+    let mut c2 = Config::new();
+    c2.set("ram-meminfo", &meminfo_str).unwrap();
+    c2.set("ram-tasks", "200").unwrap();
+    c2.set("ram-task-cost", "3M").unwrap();
+    assert!(c2.given_above(&image2, &HwSettings::default(), "ram-tasks", "240"));
+    assert!(c2.given_above(&image2, &HwSettings::default(), "ram-gpu-reserve", "0"));
+    assert!(!c2.given_above(&image2, &HwSettings::default(), "ram-tasks-awake", "80"));
+    c2.finish_ram(&image2, &device, &|| true).unwrap();
+    assert_eq!(c2.ram_gpu_reserve, 64 << 20);
+    assert_eq!(c2.ram_tasks, 200);
+    assert_eq!(c2.ram_tasks_awake, 80);
+    assert_eq!(c2.ram_task_cost, 3 << 20);
+    assert_eq!(c2.ram_session_reserve, 768 << 20);
+
+    // 3. Valve safety floor still applies to device-supplied ram-session-reserve when locked.
+    let mut low_device = Config::new();
+    low_device.set("ram-session-reserve", "256M").unwrap();
+    let mut c3 = Config::new();
+    c3.set("ram", "2G").unwrap();
+    c3.set("ram-meminfo", &meminfo_str).unwrap();
+    c3.finish_ram(&Config::new(), &low_device, &|| true).unwrap();
+    assert_eq!(c3.ram_session_reserve, RAM_UNLOCK_BELOW + RAM_VALVE_MARGIN);
+
+    // 4. Galaxy S24 Ultra host row has no RAM overrides: every RAM default stays 100% unchanged.
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let mut s24 = Config::new();
+    args(
+        &mut s24,
+        &[
+            "--image",
+            &img,
+            "--ram",
+            "4G",
+            "--set",
+            &format!("ram-meminfo={meminfo_str}"),
+            "--set",
+            &format!("host-root={}", root.display()),
+            "--set",
+            "host-device=galaxy-s24-ultra",
+        ],
+    )
+    .unwrap();
+    s24.finish_with(&|| true).unwrap();
+    assert_eq!(s24.ram_gpu_reserve, RAM_GPU_RESERVE);
+    assert_eq!(s24.ram_tasks, RAM_TASKS);
+    assert_eq!(s24.ram_tasks_awake, RAM_TASKS_AWAKE);
+    assert_eq!(s24.ram_task_cost, RAM_TASK_COST);
+    assert_eq!(s24.ram_session_reserve, RAM_SESSION_RESERVE_LOCKED);
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -20,10 +20,11 @@
 use crate::a64::{self, enc, Rules};
 use crate::census::{self, Range, Unit, WordSet};
 use crate::dsc::{self, Cache, Macho, Map};
+use crate::table::{self, BuildStats, TableBuilder, WordEdit, ZeroWord};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write as _};
@@ -650,6 +651,7 @@ fn hmac_sha256(data: &[u8]) -> [u8; 32] {
 }
 
 struct FipsSeal {
+    image_addr: u64,
     file: usize,
     field: usize,
     text: usize,
@@ -694,6 +696,7 @@ fn fips_seals(cache: &Cache) -> Result<Vec<FipsSeal>> {
             continue;
         }
         out.push(FipsSeal {
+            image_addr: *address,
             file: tf,
             field: fo,
             text: to,
@@ -1355,6 +1358,994 @@ fn lower_machos(
             }
             Ok(())
         })?;
+    Ok(())
+}
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p)?;
+        Ok(TempDir(p))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges.drain(..) {
+        if lo >= hi {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    *ranges = merged;
+}
+
+fn range_contains(sorted_merged: &[(u64, u64)], addr: u64) -> bool {
+    let i = sorted_merged.partition_point(|r| r.1 <= addr);
+    sorted_merged.get(i).is_some_and(|r| r.0 <= addr)
+}
+
+#[derive(Default)]
+struct PendingPage {
+    edits: BTreeMap<u16, (u32, u32)>,
+    has_trampoline: bool,
+}
+
+fn insert_pending_edit(
+    pages: &mut BTreeMap<u64, PendingPage>,
+    page_key: u64,
+    word_idx: u16,
+    expected_old: u32,
+    new_word: u32,
+    is_trampoline: bool,
+    loc_desc: &str,
+) -> Result<()> {
+    let entry = pages.entry(page_key).or_default();
+    if let Some(&(prev_old, prev_new)) = entry.edits.get(&word_idx) {
+        if prev_old != expected_old || prev_new != new_word {
+            bail!(
+                "conflicting edits at {loc_desc}: ({prev_old:#x} -> {prev_new:#x}) vs ({expected_old:#x} -> {new_word:#x})"
+            );
+        }
+    } else {
+        entry.edits.insert(word_idx, (expected_old, new_word));
+    }
+    if is_trampoline {
+        entry.has_trampoline = true;
+    }
+    Ok(())
+}
+
+/// `a64 lower --runtime-table`: build a compact, deterministic `A64T` v1 runtime page-patch sidecar table
+/// using only zero slack (never modifies input files, never copies cache files to disk).
+pub fn run_runtime_table(
+    cache_path: Option<&Path>,
+    machos: &[PathBuf],
+    table_path: &Path,
+    report_dir: Option<&Path>,
+    rules_str: &str,
+    dead: &[String],
+    plan_only: bool,
+) -> Result<BuildStats> {
+    let rules = Rules::parse(rules_str).map_err(|e| anyhow!(e))?;
+    if !dead.is_empty() {
+        bail!("--dead-image is not supported with --runtime-table (runtime tables use only zero slack)");
+    }
+    let tmp = TempDir::new("oneios-a64-table")?;
+    let mut builder = TableBuilder::new();
+    let mut report = String::from("# a64-lower runtime table report\n\n");
+    let _ = writeln!(
+        report,
+        "Rules: {rules:?}. Output: `{}`{}.\n",
+        table_path.display(),
+        if plan_only { " (plan only)" } else { "" }
+    );
+
+    let (dsc_exec_shas, dsc_mod_shas) = if let Some(c) = cache_path {
+        lower_cache_runtime_table(c, tmp.path(), &rules, &mut builder, &mut report)?
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+    if !machos.is_empty() {
+        lower_machos_runtime_table(
+            machos,
+            tmp.path(),
+            &rules,
+            &dsc_exec_shas,
+            &dsc_mod_shas,
+            &mut builder,
+            &mut report,
+        )?;
+    }
+    drop(tmp);
+
+    let (rt_table, mut stats) = builder.build()?;
+    if stats.dropped_trampoline_pages != 0 {
+        bail!(
+            "{} trampoline/stub page(s) collided on SHA-256 with differing edits; refusing to emit table with dangling branch targets",
+            stats.dropped_trampoline_pages
+        );
+    }
+    stats.output_bytes = rt_table.encoded_size() as u64;
+    if !plan_only {
+        let written = rt_table.write_file(table_path)?;
+        debug_assert_eq!(written, stats.output_bytes);
+    }
+
+    let _ = writeln!(report, "\n## Runtime table (`A64T` v1)\n");
+    let _ = writeln!(report, "| Metric | Value |");
+    let _ = writeln!(report, "|---|---:|");
+    let _ = writeln!(report, "| hash pages | {} |", stats.hash_pages);
+    let _ = writeln!(report, "| zero-slack pages | {} |", stats.zero_pages);
+    let _ = writeln!(report, "| edits | {} |", stats.total_edits);
+    let _ = writeln!(
+        report,
+        "| zero-slack trampoline words | {} |",
+        stats.total_zero_words
+    );
+    let _ = writeln!(
+        report,
+        "| page-safe one-word edits omitted | {} |",
+        stats.filtered_page_safe_edits
+    );
+    let _ = writeln!(
+        report,
+        "| FIPS pages excluded | {} |",
+        stats.fips_pages_excluded
+    );
+    let _ = writeln!(
+        report,
+        "| header pages excluded | {} |",
+        stats.header_pages_excluded
+    );
+    let _ = writeln!(
+        report,
+        "| duplicate hash pages merged | {} |",
+        stats.dedup_hash_pages
+    );
+    let _ = writeln!(
+        report,
+        "| hash collisions skipped | {} |",
+        stats.skipped_hash_collisions
+    );
+    let _ = writeln!(report, "| output bytes | {} |", stats.output_bytes);
+
+    if let Some(dir) = report_dir {
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("lower-report.md"), &report)?;
+    }
+    print!("{report}");
+    Ok(stats)
+}
+
+type ShaCounts = HashMap<[u8; 32], u32>;
+
+fn lower_cache_runtime_table(
+    main: &Path,
+    tmp: &Path,
+    rules: &Rules,
+    builder: &mut TableBuilder,
+    report: &mut String,
+) -> Result<(ShaCounts, ShaCounts)> {
+    let started = std::time::Instant::now();
+    let cache = Cache::open(main)?;
+    builder.set_shared_region(
+        cache.shared_region_start,
+        cache.shared_region_size,
+        cache.max_slide,
+    );
+
+    let units = census::cache_units(&cache)?;
+    eprintln!("[{:?}] {} units", started.elapsed(), units.len());
+    let invalid = census::undecodable_words(&units, tmp)?;
+    eprintln!("[{:?}] decoded", started.elapsed());
+    let plans: Vec<UnitPlan> = units
+        .par_iter()
+        .map(|u| plan_unit(u, &invalid, rules))
+        .collect();
+    drop(invalid);
+
+    let mut totals = Totals::default();
+    let mut raw_edits = Vec::new();
+    let mut raw_sites = Vec::new();
+    for p in plans {
+        totals.add(&p.counts);
+        raw_edits.extend(p.edits);
+        raw_sites.extend(p.sites);
+    }
+    eprintln!(
+        "[{:?}] planned {} one-word edits, {} LSE/FP16 sites",
+        started.elapsed(),
+        raw_edits.len(),
+        raw_sites.len()
+    );
+
+    // Collect verified FIPS seals and all FIPS __TEXT segment page ranges (4 KiB-aligned),
+    // plus section/header occupancy for zero-slack allocation.
+    let seals = fips_seals(&cache)?;
+    let seal_addrs: BTreeSet<u64> = seals.iter().map(|s| s.image_addr).collect();
+    let mut fips_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut fips_images: Vec<String> = Vec::new();
+    let mut taken: Vec<(u64, u64)> = Vec::new();
+    for (address, path) in &cache.images {
+        let head = cache.read(*address, 32)?;
+        let size = dsc::u32_at(head, 20)? as u64;
+        let m = Macho::parse(cache.read(*address, 32 + size as usize)?)?;
+        taken.push((*address, *address + 32 + size));
+        for s in &m.sections {
+            taken.push((s.addr, s.addr + s.size));
+        }
+        let has_fips_section = m
+            .sections
+            .iter()
+            .any(|s| s.name == "__fips_hmacs" && s.size != 0);
+        if seal_addrs.contains(address) || has_fips_section {
+            let mut added = false;
+            for seg in &m.segments {
+                if (seg.name == "__TEXT" || seg.name == "__TEXT_EXEC") && seg.vmsize > 0 {
+                    let lo = seg.vmaddr & !0xfff;
+                    let hi = seg
+                        .vmaddr
+                        .saturating_add(seg.vmsize)
+                        .div_ceil(u64::from(table::PAGE_SIZE))
+                        .saturating_mul(u64::from(table::PAGE_SIZE));
+                    fips_ranges.push((lo, hi));
+                    added = true;
+                }
+            }
+            for s in &m.sections {
+                if s.name == "__text"
+                    && (s.segment == "__TEXT" || s.segment == "__TEXT_EXEC")
+                    && s.size > 0
+                {
+                    let lo = s.addr & !0xfff;
+                    let hi = s
+                        .addr
+                        .saturating_add(s.size)
+                        .div_ceil(u64::from(table::PAGE_SIZE))
+                        .saturating_mul(u64::from(table::PAGE_SIZE));
+                    fips_ranges.push((lo, hi));
+                    added = true;
+                }
+            }
+            if added {
+                fips_images.push(path.clone());
+            }
+        }
+    }
+    merge_ranges(&mut fips_ranges);
+    taken.extend(cache.reserved_ranges()?);
+    // In runtime-table mode, dyld preflights every subcache by comparing `pread(16 KiB)` of the
+    // sealed on-disk file against `mmap` (which runs XNU's `user_text_fixup`). Reserve the full
+    // 16 KiB-aligned header prefix of every cache file so no trampoline/stub lands in any preflight
+    // header page (otherwise `mmap` sees patched bytes while `pread` sees zeros).
+    for f in &cache.files {
+        if let Some(m) = f.mappings.first() {
+            let hdr_end = f
+                .header_end()?
+                .max(0x4000)
+                .div_ceil(0x4000)
+                .saturating_mul(0x4000);
+            taken.push((m.address, m.address.saturating_add(hdr_end.min(m.size))));
+        }
+    }
+    taken.extend_from_slice(&fips_ranges);
+
+    // Scan executable regions once in parallel to detect all Mach-O header pages and duplicate
+    // non-zero 4 KiB pages across the cache.
+    let exec_regions = cache.executable_regions();
+    let page_hashes: Vec<(u64, bool, [u8; 32])> = exec_regions
+        .par_iter()
+        .flat_map(|&(start, size, file, fileoff)| {
+            let d = cache.files[file].data();
+            let end_off = (fileoff + size) as usize;
+            let region = d.get(fileoff as usize..end_off).unwrap_or(&[]);
+            let page_len = table::PAGE_SIZE as usize;
+            let n_pages = region.len() / page_len;
+            (0..n_pages).into_par_iter().filter_map(move |p| {
+                let off = p * page_len;
+                let page = &region[off..off + page_len];
+                if table::is_all_zero(page) {
+                    return None;
+                }
+                let page_va = start + off as u64;
+                let is_hdr = table::is_macho_header_page(page);
+                let sha: [u8; 32] = Sha256::digest(page).into();
+                Some((page_va, is_hdr, sha))
+            })
+        })
+        .collect();
+
+    let mut exec_sha_counts: HashMap<[u8; 32], u32> = HashMap::with_capacity(page_hashes.len());
+    let mut header_ranges: Vec<(u64, u64)> = Vec::new();
+    for &(page_va, is_hdr, sha) in &page_hashes {
+        *exec_sha_counts.entry(sha).or_default() += 1;
+        if is_hdr {
+            header_ranges.push((page_va, page_va + u64::from(table::PAGE_SIZE)));
+        }
+    }
+    merge_ranges(&mut header_ranges);
+    taken.extend_from_slice(&header_ranges);
+    // Keep zero-slack trampoline placement off any non-unique non-zero page so a trampoline page
+    // can never be dropped due to a SHA-256 collision.
+    for &(page_va, _, sha) in &page_hashes {
+        if exec_sha_counts.get(&sha).copied().unwrap_or(0) > 1 {
+            taken.push((page_va, page_va + u64::from(table::PAGE_SIZE)));
+        }
+    }
+    drop(page_hashes);
+    taken.sort_unstable();
+
+    // Filter out FIPS __TEXT pages, Mach-O header pages, and page-safe 1-word edits BEFORE plan_lse
+    // so excluded sites never consume zero-slack trampolines or stubs.
+    let mut excluded_fips_pages: BTreeSet<u64> = BTreeSet::new();
+    let mut excluded_header_pages: BTreeSet<u64> = BTreeSet::new();
+    let mut filtered_page_safe_edits = 0u64;
+    let mut kept_edits = Vec::new();
+    for e in raw_edits {
+        if e.old == e.new {
+            continue;
+        }
+        let page_va = e.addr & !0xfff;
+        if range_contains(&fips_ranges, page_va) {
+            excluded_fips_pages.insert(page_va);
+            continue;
+        }
+        if range_contains(&header_ranges, page_va) {
+            excluded_header_pages.insert(page_va);
+            continue;
+        }
+        if table::is_page_safe_one_word(e.old, e.new) {
+            filtered_page_safe_edits += 1;
+            continue;
+        }
+        kept_edits.push(e);
+    }
+    let mut sites = Vec::with_capacity(raw_sites.len());
+    for s in raw_sites {
+        let page_va = s.addr & !0xfff;
+        if range_contains(&fips_ranges, page_va) {
+            excluded_fips_pages.insert(page_va);
+            continue;
+        }
+        if range_contains(&header_ranges, page_va) {
+            excluded_header_pages.insert(page_va);
+            continue;
+        }
+        sites.push(s);
+    }
+
+    // Zero slack only (never overwrites any section or dead image).
+    let mut slots = Vec::new();
+    for &(start, size, file, fileoff) in &exec_regions {
+        let d = cache.files[file].data();
+        if let Some(b) = d.get(fileoff as usize..(fileoff + size) as usize) {
+            zero_slots(b, start, &taken, &mut slots);
+        }
+    }
+    let slot_total: u64 = slots.iter().map(|s| s.1).sum();
+    let lp = plan_lse(sites, slots);
+    eprintln!(
+        "[{:?}] LSE plan: {} bl, {} stub, {} no space, {} trampolines, {} + {} bytes",
+        started.elapsed(),
+        lp.bl_sites,
+        lp.stub_sites,
+        lp.left_no_space,
+        lp.trampolines,
+        lp.tramp_bytes,
+        lp.stub_bytes
+    );
+
+    // Group kept edits + LSE/FP16 branch edits + trampoline/stub code words by 4 KiB page.
+    let mut dsc_pages: BTreeMap<u64, PendingPage> = BTreeMap::new();
+    for e in kept_edits.iter().chain(lp.edits.iter()) {
+        if (e.addr & 3) != 0 {
+            bail!("unaligned edit address {:#x}", e.addr);
+        }
+        let orig = dsc::u32_at(cache.read(e.addr, 4)?, 0)?;
+        if orig != e.old {
+            bail!("{:#x}: expected {:#x}, found {:#x}", e.addr, e.old, orig);
+        }
+        let page_va = e.addr & !0xfff;
+        if range_contains(&fips_ranges, page_va) || range_contains(&header_ranges, page_va) {
+            bail!(
+                "internal error: edit at {:#x} landed on excluded page",
+                e.addr
+            );
+        }
+        let word_idx = ((e.addr & 0xfff) / 4) as u16;
+        insert_pending_edit(
+            &mut dsc_pages,
+            page_va,
+            word_idx,
+            e.old,
+            e.new,
+            false,
+            &format!("{:#x}", e.addr),
+        )?;
+    }
+    for &(addr, w) in &lp.code {
+        if (addr & 3) != 0 {
+            bail!("unaligned trampoline address {addr:#x}");
+        }
+        if w == 0 {
+            continue;
+        }
+        let orig = dsc::u32_at(cache.read(addr, 4)?, 0)?;
+        if orig != 0 {
+            bail!("trampoline at {addr:#x} lands on nonzero word {orig:#x}");
+        }
+        let page_va = addr & !0xfff;
+        if range_contains(&fips_ranges, page_va) || range_contains(&header_ranges, page_va) {
+            bail!("internal error: trampoline at {addr:#x} landed on excluded page");
+        }
+        let word_idx = ((addr & 0xfff) / 4) as u16;
+        insert_pending_edit(
+            &mut dsc_pages,
+            page_va,
+            word_idx,
+            0,
+            w,
+            true,
+            &format!("{addr:#x}"),
+        )?;
+    }
+
+    // Classify every modified 4 KiB page as all-zero slack vs non-zero hashed page.
+    let page_vas: Vec<u64> = dsc_pages.keys().copied().collect();
+    let classified: Vec<(u64, Option<[u8; 32]>)> = page_vas
+        .par_iter()
+        .map(|&page_va| -> Result<(u64, Option<[u8; 32]>)> {
+            let orig = cache.read(page_va, table::PAGE_SIZE as usize)?;
+            if table::is_all_zero(orig) {
+                Ok((page_va, None))
+            } else {
+                Ok((page_va, Some(Sha256::digest(orig).into())))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut mod_dsc_sha_counts: HashMap<[u8; 32], u32> = HashMap::new();
+    for &(_, sha_opt) in &classified {
+        if let Some(sha) = sha_opt {
+            *mod_dsc_sha_counts.entry(sha).or_default() += 1;
+        }
+    }
+
+    for (page_va, sha_opt) in classified {
+        let pending = dsc_pages.remove(&page_va).unwrap();
+        match sha_opt {
+            None => {
+                let mut zero_words = Vec::with_capacity(pending.edits.len());
+                for (word_idx, (expected_old, new_word)) in pending.edits {
+                    if expected_old != 0 {
+                        bail!(
+                            "all-zero page {page_va:#x} word {word_idx}: non-zero expected_old {expected_old:#x}"
+                        );
+                    }
+                    zero_words.push(ZeroWord { word_idx, new_word });
+                }
+                builder.add_zero_page(page_va, zero_words)?;
+            }
+            Some(sha) => {
+                let total_in_cache = exec_sha_counts.get(&sha).copied().unwrap_or(1);
+                let mod_in_cache = mod_dsc_sha_counts.get(&sha).copied().unwrap_or(0);
+                if total_in_cache > mod_in_cache {
+                    builder.record_unmodified_collision(sha, pending.has_trampoline);
+                } else {
+                    let word_edits: Vec<WordEdit> = pending
+                        .edits
+                        .into_iter()
+                        .map(|(word_idx, (expected_old, new_word))| WordEdit {
+                            word_idx,
+                            expected_old,
+                            new_word,
+                        })
+                        .collect();
+                    builder.add_hash_page(
+                        sha,
+                        Some(page_va),
+                        word_edits,
+                        pending.has_trampoline,
+                    )?;
+                }
+            }
+        }
+    }
+
+    builder.add_excluded_counts(
+        excluded_fips_pages.len() as u64,
+        excluded_header_pages.len() as u64,
+        filtered_page_safe_edits,
+    );
+
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "## Cache `{}`\n\n| What | Count |\n|---|---:|",
+        main.display()
+    );
+    for (k, v) in &totals.counts {
+        let _ = writeln!(s, "| {k} | {v} |");
+    }
+    lse_summary(&mut s, &lp, slot_total);
+    for img in &fips_images {
+        let _ = writeln!(s, "| FIPS __TEXT excluded | {img} |");
+    }
+    report.push_str(&s);
+    eprintln!(
+        "[{:?}] runtime table cache pass done ({} hash/zero pages collected)",
+        started.elapsed(),
+        page_vas.len()
+    );
+    Ok((exec_sha_counts, mod_dsc_sha_counts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_machos_runtime_table(
+    paths: &[PathBuf],
+    tmp: &Path,
+    rules: &Rules,
+    dsc_exec_shas: &ShaCounts,
+    dsc_mod_shas: &ShaCounts,
+    builder: &mut TableBuilder,
+    report: &mut String,
+) -> Result<()> {
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for p in paths {
+        if p.is_dir() {
+            let mut list = Vec::new();
+            census::walk(p, &mut list)?;
+            list.sort();
+            for f in list {
+                let rel = f.strip_prefix(p)?.to_path_buf();
+                files.push((f, rel));
+            }
+        } else {
+            let name = p
+                .file_name()
+                .ok_or_else(|| anyhow!("no file name in {}", p.display()))?;
+            files.push((p.clone(), PathBuf::from(name)));
+        }
+    }
+    let maps = files
+        .iter()
+        .map(|(f, _)| Map::open(f))
+        .collect::<Result<Vec<_>>>()?;
+
+    struct Slice<'a> {
+        file: usize,
+        off: usize,
+        len: usize,
+        macho: Macho,
+        unit: Unit<'a>,
+    }
+    let mut slices = Vec::new();
+    for (i, m) in maps.iter().enumerate() {
+        let d = m.bytes();
+        let all = dsc::macho_slices(d);
+        let plain_too = all
+            .iter()
+            .any(|(o, l)| Macho::parse(&d[*o..*o + *l]).is_ok_and(|x| x.cpusubtype & 0xff != 2));
+        if plain_too {
+            continue;
+        }
+        for (off, len) in all {
+            let s = &d[off..off + len];
+            let Ok(macho) = Macho::parse(s) else { continue };
+            if macho.cpusubtype & 0xff != 2 {
+                continue;
+            }
+            let unit = census::macho_unit(files[i].1.display().to_string(), s, &macho);
+            slices.push(Slice {
+                file: i,
+                off,
+                len,
+                macho,
+                unit,
+            });
+        }
+    }
+    if slices.is_empty() {
+        return Ok(());
+    }
+
+    let invalid = {
+        let owned: Vec<Unit> = slices
+            .iter()
+            .map(|sl| Unit {
+                name: sl.unit.name.clone(),
+                root: true,
+                file: None,
+                ranges: sl.unit.ranges.clone(),
+                starts: Vec::new(),
+                symbols: Vec::new(),
+            })
+            .collect();
+        census::undecodable_words(&owned, tmp)?
+    };
+
+    // Count SHA-256 frequencies across all non-zero 4 KiB pages of executable segments in standalone Mach-Os.
+    let page_len = table::PAGE_SIZE as usize;
+    let slice_page_shas: Vec<Vec<[u8; 32]>> = slices
+        .par_iter()
+        .map(|sl| {
+            let s = &maps[sl.file].bytes()[sl.off..sl.off + sl.len];
+            let mut shas = Vec::new();
+            for seg in &sl.macho.segments {
+                if seg.name != "__TEXT" && seg.name != "__TEXT_EXEC" {
+                    continue;
+                }
+                let start_off = (seg.fileoff as usize) & !0xfff;
+                let end_off = (seg.fileoff.saturating_add(seg.filesize) as usize).min(s.len());
+                let mut off = start_off;
+                while off < end_off {
+                    let mut buf = [0u8; table::PAGE_SIZE as usize];
+                    let avail = (s.len() - off).min(page_len);
+                    buf[..avail].copy_from_slice(&s[off..off + avail]);
+                    if !table::is_all_zero(&buf) {
+                        shas.push(Sha256::digest(buf).into());
+                    }
+                    off += page_len;
+                }
+            }
+            shas
+        })
+        .collect();
+    let mut macho_sha_counts: HashMap<[u8; 32], u32> = HashMap::new();
+    for v in slice_page_shas {
+        for sha in v {
+            *macho_sha_counts.entry(sha).or_default() += 1;
+        }
+    }
+
+    struct SliceDone {
+        pages: Vec<([u8; 32], PendingPage)>,
+        counts: BTreeMap<String, u64>,
+        fips_excluded: u64,
+        header_excluded: u64,
+        filtered_page_safe: u64,
+        lp_bl: u64,
+        lp_stub: u64,
+        lp_left: u64,
+        lp_bytes: u64,
+        slot_total: u64,
+    }
+
+    let done: Vec<SliceDone> = slices
+        .par_iter()
+        .map(|sl| -> Result<SliceDone> {
+            let s = &maps[sl.file].bytes()[sl.off..sl.off + sl.len];
+            let plan = plan_unit(&sl.unit, &invalid, rules);
+            let signed_header_bytes =
+                table::macho_signed_header_bytes(s).unwrap_or(table::CS_PAGE_BYTES);
+            let is_fips = sl
+                .macho
+                .sections
+                .iter()
+                .any(|sec| sec.name == "__fips_hmacs" && sec.size != 0);
+            let mut fips_file_ranges: Vec<(u64, u64)> = Vec::new();
+            if is_fips {
+                for seg in &sl.macho.segments {
+                    if (seg.name == "__TEXT" || seg.name == "__TEXT_EXEC") && seg.filesize > 0 {
+                        let lo = seg.fileoff & !0xfff;
+                        let hi = seg
+                            .fileoff
+                            .saturating_add(seg.filesize)
+                            .div_ceil(u64::from(table::PAGE_SIZE))
+                            .saturating_mul(u64::from(table::PAGE_SIZE));
+                        fips_file_ranges.push((lo, hi));
+                    }
+                }
+                merge_ranges(&mut fips_file_ranges);
+            }
+
+            let map_off = |addr: u64| -> Option<usize> {
+                sl.macho
+                    .segments
+                    .iter()
+                    .find(|g| addr >= g.vmaddr && addr < g.vmaddr + g.vmsize)
+                    .map(|g| (addr - g.vmaddr + g.fileoff) as usize)
+            };
+            let is_header_off = |page_off: usize| -> bool {
+                (page_off as u64) < signed_header_bytes
+                    || s.get(page_off..page_off + 8)
+                        .is_some_and(table::is_macho_header_page)
+            };
+
+            let mut excluded_fips: BTreeSet<usize> = BTreeSet::new();
+            let mut excluded_hdr: BTreeSet<usize> = BTreeSet::new();
+            let mut filtered_safe = 0u64;
+            let mut kept_edits: Vec<(usize, u32, u32)> = Vec::new();
+            for e in plan.edits {
+                if e.old == e.new {
+                    continue;
+                }
+                let Some(off) = map_off(e.addr) else { continue };
+                let page_off = off & !0xfff;
+                if range_contains(&fips_file_ranges, page_off as u64) {
+                    excluded_fips.insert(page_off);
+                    continue;
+                }
+                if is_header_off(page_off) {
+                    excluded_hdr.insert(page_off);
+                    continue;
+                }
+                if table::is_page_safe_one_word(e.old, e.new) {
+                    filtered_safe += 1;
+                    continue;
+                }
+                kept_edits.push((off, e.old, e.new));
+            }
+            let mut kept_sites: Vec<LseSite> = Vec::new();
+            for site in plan.sites {
+                let Some(off) = map_off(site.addr) else {
+                    continue;
+                };
+                let page_off = off & !0xfff;
+                if range_contains(&fips_file_ranges, page_off as u64) {
+                    excluded_fips.insert(page_off);
+                    continue;
+                }
+                if is_header_off(page_off) {
+                    excluded_hdr.insert(page_off);
+                    continue;
+                }
+                kept_sites.push(site);
+            }
+
+            // For standalone Mach-Os, trampolines can only go into non-zero, unique 4 KiB pages
+            // outside signed_header_bytes and FIPS __TEXT (standalone Mach-Os cannot use ZeroPageEntry).
+            let mut slots = Vec::new();
+            if let Some(t) = sl.macho.segment("__TEXT") {
+                let mut taken: Vec<(u64, u64)> =
+                    vec![(t.vmaddr, t.vmaddr + 32 + sl.macho.sizeofcmds as u64)];
+                for x in &sl.macho.sections {
+                    taken.push((x.addr, x.addr + x.size));
+                }
+                if signed_header_bytes > t.fileoff {
+                    taken.push((t.vmaddr, t.vmaddr + (signed_header_bytes - t.fileoff)));
+                }
+                for &(flo, fhi) in &fips_file_ranges {
+                    if fhi > t.fileoff && flo < t.fileoff + t.filesize {
+                        let a = t.vmaddr + flo.saturating_sub(t.fileoff);
+                        let b = t.vmaddr + fhi.saturating_sub(t.fileoff).min(t.filesize);
+                        taken.push((a, b));
+                    }
+                }
+                let start_off = t.fileoff as usize;
+                let end_off = (t.fileoff + t.filesize) as usize;
+                let mut off = start_off & !0xfff;
+                while off < end_off {
+                    let page_va = t.vmaddr.wrapping_add((off as u64).saturating_sub(t.fileoff));
+                    let page_end_va = page_va.saturating_add(u64::from(table::PAGE_SIZE));
+                    let unusable = if off + page_len > s.len() || is_header_off(off) {
+                        true
+                    } else {
+                        let page = &s[off..off + page_len];
+                        if table::is_all_zero(page) {
+                            true
+                        } else {
+                            let sha: [u8; 32] = Sha256::digest(page).into();
+                            macho_sha_counts.get(&sha).copied().unwrap_or(0) > 1
+                                || dsc_exec_shas.contains_key(&sha)
+                        }
+                    };
+                    if unusable {
+                        taken.push((page_va, page_end_va));
+                    }
+                    off += page_len;
+                }
+                taken.sort_unstable();
+                if let Some(b) = s.get(start_off..end_off) {
+                    zero_slots(b, t.vmaddr, &taken, &mut slots);
+                }
+            }
+            let slot_total: u64 = slots.iter().map(|x| x.1).sum();
+            let lp = plan_lse(kept_sites, slots);
+
+            let mut pending_pages: BTreeMap<u64, PendingPage> = BTreeMap::new();
+            for (off, old, new) in kept_edits {
+                if (off & 3) != 0 {
+                    bail!("{}: unaligned edit offset {off:#x}", sl.unit.name);
+                }
+                let orig = dsc::u32_at(s, off)?;
+                if orig != old {
+                    bail!(
+                        "{}+{off:#x}: expected {old:#x}, found {orig:#x}",
+                        sl.unit.name
+                    );
+                }
+                let page_off = (off & !0xfff) as u64;
+                let word_idx = ((off & 0xfff) / 4) as u16;
+                insert_pending_edit(
+                    &mut pending_pages,
+                    page_off,
+                    word_idx,
+                    old,
+                    new,
+                    false,
+                    &format!("{}+{off:#x}", sl.unit.name),
+                )?;
+            }
+            for e in &lp.edits {
+                let Some(off) = map_off(e.addr) else { continue };
+                if (off & 3) != 0 {
+                    bail!("{}: unaligned LSE edit offset {off:#x}", sl.unit.name);
+                }
+                let orig = dsc::u32_at(s, off)?;
+                if orig != e.old {
+                    bail!(
+                        "{}+{off:#x}: expected {:#x}, found {orig:#x}",
+                        sl.unit.name,
+                        e.old
+                    );
+                }
+                let page_off = (off & !0xfff) as u64;
+                let word_idx = ((off & 0xfff) / 4) as u16;
+                insert_pending_edit(
+                    &mut pending_pages,
+                    page_off,
+                    word_idx,
+                    e.old,
+                    e.new,
+                    false,
+                    &format!("{}+{off:#x}", sl.unit.name),
+                )?;
+            }
+            for &(addr, w) in &lp.code {
+                if w == 0 {
+                    continue;
+                }
+                let Some(off) = map_off(addr) else { continue };
+                if (off & 3) != 0 {
+                    bail!("{}: unaligned trampoline offset {off:#x}", sl.unit.name);
+                }
+                let orig = dsc::u32_at(s, off)?;
+                if orig != 0 {
+                    bail!(
+                        "{}+{off:#x}: trampoline lands on nonzero word {orig:#x}",
+                        sl.unit.name
+                    );
+                }
+                let page_off = (off & !0xfff) as u64;
+                let word_idx = ((off & 0xfff) / 4) as u16;
+                insert_pending_edit(
+                    &mut pending_pages,
+                    page_off,
+                    word_idx,
+                    0,
+                    w,
+                    true,
+                    &format!("{}+{off:#x}", sl.unit.name),
+                )?;
+            }
+
+            let mut pages = Vec::with_capacity(pending_pages.len());
+            for (page_off, pending) in pending_pages {
+                let off = page_off as usize;
+                let mut buf = [0u8; table::PAGE_SIZE as usize];
+                let avail = s.len().saturating_sub(off).min(page_len);
+                buf[..avail].copy_from_slice(&s[off..off + avail]);
+                if table::is_all_zero(&buf) {
+                    bail!(
+                        "{}+{off:#x}: internal error: standalone Mach-O edit landed on all-zero page",
+                        sl.unit.name
+                    );
+                }
+                let sha: [u8; 32] = Sha256::digest(buf).into();
+                pages.push((sha, pending));
+            }
+
+            Ok(SliceDone {
+                pages,
+                counts: plan.counts,
+                fips_excluded: excluded_fips.len() as u64,
+                header_excluded: excluded_hdr.len() as u64,
+                filtered_page_safe: filtered_safe,
+                lp_bl: lp.bl_sites,
+                lp_stub: lp.stub_sites,
+                lp_left: lp.left_no_space,
+                lp_bytes: lp.tramp_bytes + lp.stub_bytes,
+                slot_total,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut mod_macho_sha_counts: HashMap<[u8; 32], u32> = HashMap::new();
+    for x in &done {
+        for (sha, _) in &x.pages {
+            *mod_macho_sha_counts.entry(*sha).or_default() += 1;
+        }
+    }
+
+    // If a standalone Mach-O contains an unmodified page that matches a modified DSC page's SHA-256,
+    // drop that DSC hash entry as an unmodified collision.
+    for sha in dsc_mod_shas.keys() {
+        let total_m = macho_sha_counts.get(sha).copied().unwrap_or(0);
+        let mod_m = mod_macho_sha_counts.get(sha).copied().unwrap_or(0);
+        if total_m > mod_m {
+            builder.record_unmodified_collision(*sha, false);
+        }
+    }
+
+    let mut totals = Totals::default();
+    let (mut bl, mut stub, mut left, mut bytes, mut slot_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut fips_excl = 0u64;
+    let mut hdr_excl = 0u64;
+    let mut filtered_safe = 0u64;
+    for x in done {
+        totals.add(&x.counts);
+        bl += x.lp_bl;
+        stub += x.lp_stub;
+        left += x.lp_left;
+        bytes += x.lp_bytes;
+        slot_bytes += x.slot_total;
+        fips_excl += x.fips_excluded;
+        hdr_excl += x.header_excluded;
+        filtered_safe += x.filtered_page_safe;
+        for (sha, pending) in x.pages {
+            let unmod_in_macho = macho_sha_counts.get(&sha).copied().unwrap_or(1)
+                > mod_macho_sha_counts.get(&sha).copied().unwrap_or(0);
+            let unmod_in_dsc = dsc_exec_shas.get(&sha).copied().unwrap_or(0)
+                > dsc_mod_shas.get(&sha).copied().unwrap_or(0);
+            if unmod_in_macho || unmod_in_dsc {
+                builder.record_unmodified_collision(sha, pending.has_trampoline);
+            } else {
+                let word_edits: Vec<WordEdit> = pending
+                    .edits
+                    .into_iter()
+                    .map(|(word_idx, (expected_old, new_word))| WordEdit {
+                        word_idx,
+                        expected_old,
+                        new_word,
+                    })
+                    .collect();
+                builder.add_hash_page(sha, None, word_edits, pending.has_trampoline)?;
+            }
+        }
+    }
+    builder.add_excluded_counts(fips_excl, hdr_excl, filtered_safe);
+
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "\n## Mach-O files\n\nFiles {}; arm64e slices scanned {}.\n\n| What | Count |\n|---|---:|",
+        files.len(),
+        slices.len()
+    );
+    for (k, v) in &totals.counts {
+        let _ = writeln!(s, "| {k} | {v} |");
+    }
+    let _ = writeln!(s, "| LSE sites: bl / stub | {bl} / {stub} |");
+    let _ = writeln!(
+        s,
+        "| LSE sites left, no free space (for the kernel) | {left} |"
+    );
+    let _ = writeln!(
+        s,
+        "| trampoline + stub bytes / usable __TEXT bytes | {bytes} / {slot_bytes} |"
+    );
+    report.push_str(&s);
     Ok(())
 }
 
@@ -2472,5 +3463,823 @@ mod tests {
         run(None, &[input], &out2, "all", 0, &[], false).unwrap();
         assert_eq!(got, fs::read(out2.join("macho/bin")).unwrap());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct SynthCacheImage<'a> {
+        path: &'a str,
+        /// Offset inside the cache's r-x mapping (must be 4 KiB-aligned).
+        img_off: usize,
+        /// `__TEXT` segment size (must be 4 KiB-aligned).
+        text_seg_size: usize,
+        /// Offset of `__text` relative to `img_off`.
+        text_rel_off: usize,
+        code: &'a [u32],
+        /// Function starts as word indices into `code`.
+        start_words: &'a [usize],
+        /// Fill unused bytes of page 0 of the image with non-zero bytes so `zero_slots` won't use page 0.
+        fill_header_page: bool,
+        /// Add a real verified 32-byte `__TEXT,__fips_hmacs` section.
+        with_fips_seal: bool,
+    }
+
+    /// Build a self-contained synthetic dyld shared cache file with images, function starts, optional verified FIPS seal,
+    /// and a valid CodeDirectory so both `lower::run` and `lower::run_runtime_table` can process it end-to-end.
+    fn synth_cache_with_images(
+        base_va: u64,
+        code_size: usize,
+        images: &[SynthCacheImage<'_>],
+        slack_pages: &[usize],
+    ) -> Vec<u8> {
+        let linkedit_size = 0x4000usize;
+        let sig_off = code_size + linkedit_size;
+        let pages = sig_off.div_ceil(4096);
+        let cd_header = 44usize;
+        let ident_off = cd_header;
+        let hash_off = ident_off + 2;
+        let cd_len = hash_off + pages * 32;
+        let sig_len = align(20 + cd_len, SIGNATURE_ALIGN);
+        let mut buf = vec![0u8; sig_off + sig_len];
+
+        let put32 =
+            |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Pre-fill r-x region past header_end (0x2e0) with non-zero filler (0xcc), then zero out explicitly
+        // requested slack pages so test placement is completely controlled.
+        for b in &mut buf[0x2e0..code_size] {
+            *b = 0xcc;
+        }
+        for &sp in slack_pages {
+            buf[sp..sp + 4096].fill(0);
+        }
+
+        // Cache header
+        buf[..16].copy_from_slice(DYLD_MAGIC);
+        put32(&mut buf, 0x10, 0x228); // mappingOffset
+        put32(&mut buf, 0x14, 2); // mappingCount
+        put64(&mut buf, 0x28, sig_off as u64);
+        put64(&mut buf, 0x30, sig_len as u64);
+        put32(&mut buf, 0xd8, 2); // platform iOS
+        put64(&mut buf, 224, base_va); // sharedRegionStart
+        put64(&mut buf, 232, 0x1_0000_0000); // sharedRegionSize
+        put64(&mut buf, 240, 0x2000_0000); // maxSlide
+        put32(&mut buf, 0x138, 0x270); // mappingWithSlideOffset
+        put32(&mut buf, 0x13c, 2); // mappingWithSlideCount
+        put32(&mut buf, 0x1c0, 0x400); // imagesOffset
+        put32(&mut buf, 0x1c4, images.len() as u32);
+
+        // Mapping 0 (r-x) and Mapping 1 (r-- LINKEDIT)
+        put64(&mut buf, 0x228, base_va);
+        put64(&mut buf, 0x230, code_size as u64);
+        put64(&mut buf, 0x238, 0);
+        put32(&mut buf, 0x240, 5);
+        put32(&mut buf, 0x244, 5);
+        put64(&mut buf, 0x248, base_va + code_size as u64);
+        put64(&mut buf, 0x250, linkedit_size as u64);
+        put64(&mut buf, 0x258, code_size as u64);
+        put32(&mut buf, 0x260, 1);
+        put32(&mut buf, 0x264, 1);
+
+        // MappingWithSlide 0 and 1 (no slide info)
+        put64(&mut buf, 0x270, base_va);
+        put64(&mut buf, 0x278, code_size as u64);
+        put64(&mut buf, 0x280, 0);
+        put32(&mut buf, 0x2a0, 5);
+        put32(&mut buf, 0x2a4, 5);
+        put64(&mut buf, 0x2a8, base_va + code_size as u64);
+        put64(&mut buf, 0x2b0, linkedit_size as u64);
+        put64(&mut buf, 0x2b8, code_size as u64);
+        put32(&mut buf, 0x2d8, 1);
+        put32(&mut buf, 0x2dc, 1);
+
+        let mut str_cursor = 0x600usize;
+        let mut le_cursor = code_size;
+        for (idx, img) in images.iter().enumerate() {
+            let img_va = base_va + img.img_off as u64;
+            let e = 0x400 + 32 * idx;
+            put64(&mut buf, e, img_va);
+            put32(&mut buf, e + 24, str_cursor as u32);
+            buf[str_cursor..str_cursor + img.path.len()].copy_from_slice(img.path.as_bytes());
+            buf[str_cursor + img.path.len()] = 0;
+            str_cursor += img.path.len() + 1;
+
+            // Clear image's __TEXT pages first, then optionally keep non-zero filler in header page.
+            buf[img.img_off..img.img_off + img.text_seg_size].fill(0);
+            if img.fill_header_page {
+                buf[img.img_off..img.img_off + 4096].fill(0xcc);
+            }
+
+            let text_va = img_va + img.text_rel_off as u64;
+            let text_size = img.code.len() * 4;
+            let text_file_pos = img.img_off + img.text_rel_off;
+            for (k, &w) in img.code.iter().enumerate() {
+                put32(&mut buf, text_file_pos + k * 4, w);
+            }
+
+            // Encode LC_FUNCTION_STARTS in __LINKEDIT
+            let fs_off = le_cursor;
+            let mut last = img_va;
+            for &wi in img.start_words {
+                let target = text_va + wi as u64 * 4;
+                let mut d = target - last;
+                last = target;
+                loop {
+                    let b = (d & 0x7f) as u8;
+                    d >>= 7;
+                    buf[le_cursor] = if d == 0 { b } else { b | 0x80 };
+                    le_cursor += 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            buf[le_cursor] = 0;
+            le_cursor = align(le_cursor + 1, 16);
+            let fs_size = le_cursor - fs_off;
+
+            // Optional FIPS HMAC section inside page 0 right after load commands (at +0x380).
+            let fips_rel_off = 0x380usize;
+            if img.with_fips_seal {
+                let mac = hmac_sha256(&buf[text_file_pos..text_file_pos + text_size]);
+                buf[img.img_off + fips_rel_off..img.img_off + fips_rel_off + 32]
+                    .copy_from_slice(&mac);
+            }
+
+            // Mach-O 64-bit header & load commands at img.img_off
+            let mut sects: Vec<(&str, u64, u64, u32, u32)> = vec![(
+                "__text",
+                text_va,
+                text_size as u64,
+                img.text_rel_off as u32,
+                dsc::SECTION_INSTRUCTIONS,
+            )];
+            if img.with_fips_seal {
+                sects.push((
+                    "__fips_hmacs",
+                    img_va + fips_rel_off as u64,
+                    32,
+                    fips_rel_off as u32,
+                    0,
+                ));
+            }
+            let mut lc = Vec::new();
+            // __TEXT segment
+            lc.extend_from_slice(&dsc::LC_SEGMENT_64.to_le_bytes());
+            lc.extend_from_slice(&((72 + 80 * sects.len()) as u32).to_le_bytes());
+            let mut segname = [0u8; 16];
+            segname[..6].copy_from_slice(b"__TEXT");
+            lc.extend_from_slice(&segname);
+            for v in [
+                img_va,
+                img.text_seg_size as u64,
+                img.img_off as u64,
+                img.text_seg_size as u64,
+            ] {
+                lc.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [5u32, 5, sects.len() as u32, 0] {
+                lc.extend_from_slice(&v.to_le_bytes());
+            }
+            for (sn, addr, size, fo, flags) in &sects {
+                let mut a = [0u8; 16];
+                a[..sn.len()].copy_from_slice(sn.as_bytes());
+                lc.extend_from_slice(&a);
+                lc.extend_from_slice(&segname);
+                lc.extend_from_slice(&addr.to_le_bytes());
+                lc.extend_from_slice(&size.to_le_bytes());
+                for v in [*fo, 2, 0, 0, *flags, 0, 0, 0] {
+                    lc.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            // __LINKEDIT segment
+            lc.extend_from_slice(&dsc::LC_SEGMENT_64.to_le_bytes());
+            lc.extend_from_slice(&72u32.to_le_bytes());
+            let mut le_name = [0u8; 16];
+            le_name[..10].copy_from_slice(b"__LINKEDIT");
+            lc.extend_from_slice(&le_name);
+            for v in [
+                base_va + code_size as u64,
+                linkedit_size as u64,
+                code_size as u64,
+                linkedit_size as u64,
+            ] {
+                lc.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [1u32, 1, 0, 0] {
+                lc.extend_from_slice(&v.to_le_bytes());
+            }
+            // LC_FUNCTION_STARTS
+            lc.extend_from_slice(&dsc::LC_FUNCTION_STARTS.to_le_bytes());
+            lc.extend_from_slice(&16u32.to_le_bytes());
+            lc.extend_from_slice(&(fs_off as u32).to_le_bytes());
+            lc.extend_from_slice(&(fs_size as u32).to_le_bytes());
+
+            let h = img.img_off;
+            put32(&mut buf, h, table::MH_MAGIC_64);
+            put32(&mut buf, h + 4, table::CPU_TYPE_ARM64);
+            put32(&mut buf, h + 8, 0x8000_0002); // arm64e
+            put32(&mut buf, h + 12, 6); // MH_DYLIB
+            put32(&mut buf, h + 16, 3); // ncmds
+            put32(&mut buf, h + 20, lc.len() as u32);
+            put32(&mut buf, h + 24, 0);
+            put32(&mut buf, h + 28, 0);
+            buf[h + 32..h + 32 + lc.len()].copy_from_slice(&lc);
+        }
+
+        // Embedded CodeDirectory at sig_off
+        let s = sig_off;
+        buf[s..s + 4].copy_from_slice(&CSMAGIC_EMBEDDED.to_be_bytes());
+        buf[s + 4..s + 8].copy_from_slice(&((20 + cd_len) as u32).to_be_bytes());
+        buf[s + 8..s + 12].copy_from_slice(&1u32.to_be_bytes());
+        buf[s + 16..s + 20].copy_from_slice(&20u32.to_be_bytes());
+        let c = s + 20;
+        buf[c..c + 4].copy_from_slice(&CSMAGIC_CD.to_be_bytes());
+        buf[c + 4..c + 8].copy_from_slice(&(cd_len as u32).to_be_bytes());
+        buf[c + 8..c + 12].copy_from_slice(&0x20100u32.to_be_bytes());
+        buf[c + 16..c + 20].copy_from_slice(&(hash_off as u32).to_be_bytes());
+        buf[c + 20..c + 24].copy_from_slice(&(ident_off as u32).to_be_bytes());
+        buf[c + 28..c + 32].copy_from_slice(&(pages as u32).to_be_bytes());
+        buf[c + 32..c + 36].copy_from_slice(&(sig_off as u32).to_be_bytes());
+        buf[c + 36] = 32;
+        buf[c + 37] = 2;
+        buf[c + 39] = 12;
+        buf[c + ident_off] = b'c';
+        buf
+    }
+
+    fn apply_runtime_table_and_page_safe(
+        rt: &table::RuntimeTable,
+        orig_page: &[u8],
+        unslid_va: Option<u64>,
+    ) -> Vec<u8> {
+        let mut words = [0u32; table::WORDS_PER_PAGE];
+        for (i, chunk) in orig_page.as_chunks::<4>().0.iter().enumerate() {
+            words[i] = u32::from_le_bytes(*chunk);
+        }
+        let is_hdr = table::is_macho_header_page(orig_page);
+        rt.apply_to_page(&mut words, unslid_va).unwrap();
+        if !is_hdr {
+            for w in &mut words {
+                if let Some(repl) = table::non_pac_one_word_page_safe(*w) {
+                    *w = repl;
+                }
+            }
+        }
+        let mut out = vec![0u8; table::PAGE_SIZE as usize];
+        for (i, &w) in words.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn runtime_table_synthetic_cache_matches_lower_exact_bytes() {
+        if std::process::Command::new("llvm-mc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: no llvm-mc");
+            return;
+        }
+        let tmp = TempDir::new("oneios-a64-rt-equiv").unwrap();
+        let base_va = 0x1_8000_0000u64;
+        // Comprehensive mix of every instruction class on page 1 (0x5000):
+        let code = [
+            0xd503_237fu32, // 0: pacibsp (hint, stays)
+            0xa9bf_7bfd,    // 1: stp x29, x30, [sp, #-16]!
+            0xdac1_0c11,    // 2: pacdb x17, x0 -> NOP (filtered page-safe)
+            0xf820_2420,    // 3: ldraa x0, [x1, #16] -> ldr (KEPT)
+            0x9ac0_3020,    // 4: pacga x0, x1, x0 -> movz x0, #0 (KEPT)
+            0xd503_30ff,    // 5: sb -> isb (KEPT)
+            0xd940_0020,    // 6: ldapur x0, [x1] -> ldar (KEPT)
+            0xb8bf_c020,    // 7: ldapr w0, [x1] -> ldar (filtered page-safe)
+            0xd503_415f,    // 8: msr DIT, #1 -> NOP (filtered page-safe)
+            0xd53b_42a3,    // 9: mrs x3, DIT -> mov x3, #0 (filtered page-safe)
+            0x88e0_fc41,    // 10: casal w0, w1, [x2] (LSE, x30 dead -> bl)
+            0x1ee0_2040,    // 11: fcmp h2, h0 (FP16, x30 dead -> bl)
+            0x1eee_1001,    // 12: fmov h1, #1.0 (FP16, x30 dead -> bl)
+            0xd73f_0a11,    // 13: blraa x16, x17 -> blr x16 (filtered page-safe)
+            0xa8c1_7bfd,    // 14: ldp x29, x30, [sp], #16
+            0xd65f_0fff,    // 15: retab -> ret (filtered page-safe)
+            // Function 2 (leaf, x30 live):
+            0xf8e0_0041, // 16: ldaddal x0, x1, [x2] (LSE, x30 live -> b stub)
+            0xd65f_03c0, // 17: ret
+            // Function 3 (objc_msgSend bucket-race hit path):
+            0x5400_0081,       // 18: b.ne +16 (to idx 22)
+            a64::OBJC_EOR_SEL, // 19: eor x10, x10, x1 -> cbz x17, miss (KEPT)
+            a64::OBJC_EOR_CLS, // 20: eor x10, x10, x16 -> nop (KEPT)
+            0xd71f_0e2a,       // 21: brab x17, x10 -> br x17 (filtered page-safe)
+            0xb400_0049,       // 22: cbz x9, +8 (miss at idx 24)
+            0xd65f_03c0,       // 23: ret
+            0xd65f_03c0,       // 24: ret (miss target)
+            // Data island after undecodable word:
+            0xffff_ffff, // 25: undecodable
+            0x88e0_fc41, // 26: unproven LSE (must stay untouched)
+        ];
+        // Place image at 0x4000, __TEXT size 0x2000 (header on 0x4000, code on 0x5000).
+        // Put non-zero filler in header page 0x4000 AND trailing bytes of 0x5000 so zero_slots uses 0x6000..0x8000.
+        let mut cache_bytes = synth_cache_with_images(
+            base_va,
+            0x8000,
+            &[SynthCacheImage {
+                path: "/usr/lib/libtest.dylib",
+                img_off: 0x4000,
+                text_seg_size: 0x2000,
+                text_rel_off: 0x1000,
+                code: &code,
+                start_words: &[0, 16, 18],
+                fill_header_page: true,
+                with_fips_seal: false,
+            }],
+            &[0x6000, 0x7000],
+        );
+        // Fill unused tail of page 0x5000 with 0xcc so trampolines go into all-zero pages 0x6000..0x8000.
+        cache_bytes[0x5000 + code.len() * 4..0x6000].fill(0xcc);
+
+        let cache_path = tmp.path().join("dyld_shared_cache_arm64e");
+        fs::write(&cache_path, &cache_bytes).unwrap();
+
+        let lower_out = tmp.path().join("lowered");
+        run(Some(&cache_path), &[], &lower_out, "all", 0, &[], false).unwrap();
+
+        let table_path = tmp.path().join("laurel.a64t");
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
+            .unwrap();
+
+        // Input cache file was never modified.
+        assert_eq!(fs::read(&cache_path).unwrap(), cache_bytes);
+
+        let raw_table = fs::read(&table_path).unwrap();
+        let rt = table::RuntimeTable::from_bytes(&raw_table).unwrap();
+        assert_eq!(rt.shared_region_start, base_va);
+        assert_eq!(rt.shared_region_size, 0x1_0000_0000);
+        assert_eq!(rt.max_slide, 0x2000_0000);
+        assert_eq!(stats.hash_pages, 1);
+        assert!(stats.zero_pages >= 1);
+        assert!(stats.filtered_page_safe_edits >= 7);
+        assert_eq!(stats.fips_pages_excluded, 0);
+        assert_eq!(stats.header_pages_excluded, 0);
+        assert_eq!(stats.skipped_hash_collisions, 0);
+        assert_eq!(
+            rt.hash_pages[0].page_flags & table::FLAG_UNIQUE_DSC_VA,
+            table::FLAG_UNIQUE_DSC_VA
+        );
+        assert_eq!(rt.hash_pages[0].unslid_va, base_va + 0x5000);
+
+        // Compare EVERY executable 4 KiB page against `a64 lower` byte-for-byte!
+        let lowered_cache = fs::read(lower_out.join("dyld_shared_cache_arm64e")).unwrap();
+        for page_off in (0..0x8000usize).step_by(4096) {
+            let va = base_va + page_off as u64;
+            let got = apply_runtime_table_and_page_safe(
+                &rt,
+                &cache_bytes[page_off..page_off + 4096],
+                Some(va),
+            );
+            let want = &lowered_cache[page_off..page_off + 4096];
+            assert_eq!(
+                got.as_slice(),
+                want,
+                "page {va:#x} (fileoff {page_off:#x}) differs from a64 lower"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_table_excludes_fips_text_and_macho_headers() {
+        if std::process::Command::new("llvm-mc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: no llvm-mc");
+            return;
+        }
+        let tmp = TempDir::new("oneios-a64-rt-excl").unwrap();
+        let base_va = 0x1_8000_0000u64;
+
+        // Image 1: __text starts inside its Mach-O header page (0x4000 + 0x400) and continues into page 0x5000.
+        let mut img1_code = vec![a64::NOP; 1024];
+        // In header page (0x4000): function starting at word 0 (offset 0x400)
+        img1_code[0] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        img1_code[1] = 0x88e0_fc41; // casal (inside header page -> MUST be excluded)
+        img1_code[2] = 0xf820_2420; // ldraa (inside header page -> MUST be excluded)
+        img1_code[3] = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
+        img1_code[4] = 0xd65f_03c0; // ret
+                                    // In page 1 (0x5000, word index (0x1000 - 0x400)/4 = 768):
+        let p1_idx = (0x1000 - 0x400) / 4;
+        img1_code[p1_idx] = 0xa9bf_7bfd;
+        img1_code[p1_idx + 1] = 0x88e0_fc41; // casal -> bl trampoline
+        img1_code[p1_idx + 2] = 0xf820_2420; // ldraa -> ldr
+        img1_code[p1_idx + 3] = 0xd503_30ff; // sb -> isb
+        img1_code[p1_idx + 4] = 0xa8c1_7bfd;
+        img1_code[p1_idx + 5] = 0xd65f_03c0;
+
+        // Image 2: verified FIPS libcorecrypto.dylib at 0x8000 (header 0x8000, __text 0x9000, zero tail in 0x9000..0xa000).
+        let fips_code = [
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0x88e0_fc41, // casal (in FIPS __TEXT -> MUST be excluded)
+            0xf820_2420, // ldraa (in FIPS __TEXT -> MUST be excluded)
+            0x9ac0_3020, // pacga (in FIPS __TEXT -> MUST be excluded)
+            0xd503_30ff, // sb (in FIPS __TEXT -> MUST be excluded)
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ];
+
+        let cache_bytes = synth_cache_with_images(
+            base_va,
+            0xc000,
+            &[
+                SynthCacheImage {
+                    path: "/usr/lib/libnormal.dylib",
+                    img_off: 0x4000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x400,
+                    code: &img1_code,
+                    start_words: &[0, p1_idx],
+                    fill_header_page: false, // leave zeros in header page to verify no trampoline lands there!
+                    with_fips_seal: false,
+                },
+                SynthCacheImage {
+                    path: "/usr/lib/system/libcorecrypto.dylib",
+                    img_off: 0x8000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &fips_code,
+                    start_words: &[0],
+                    fill_header_page: false,
+                    with_fips_seal: true,
+                },
+            ],
+            &[0xa000, 0xb000],
+        );
+        let cache_path = tmp.path().join("dyld_shared_cache_arm64e");
+        fs::write(&cache_path, &cache_bytes).unwrap();
+
+        let table_path = tmp.path().join("excl.a64t");
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
+            .unwrap();
+        let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
+
+        assert!(stats.fips_pages_excluded >= 1);
+        assert!(stats.header_pages_excluded >= 1);
+
+        // Verify neither header page (0x4000, 0x8000) nor FIPS __TEXT page (0x9000) appears anywhere in the table!
+        for forbidden_va in [base_va + 0x4000, base_va + 0x8000, base_va + 0x9000] {
+            let off = (forbidden_va - base_va) as usize;
+            let sha: [u8; 32] = Sha256::digest(&cache_bytes[off..off + 4096]).into();
+            assert!(
+                rt.lookup_hash(&sha).is_none(),
+                "forbidden page {forbidden_va:#x} must not appear in hash_pages"
+            );
+            assert!(
+                rt.lookup_zero(forbidden_va).is_none(),
+                "forbidden page {forbidden_va:#x} must not appear in zero_pages"
+            );
+            assert!(
+                rt.hash_pages.iter().all(|p| p.unslid_va != forbidden_va),
+                "forbidden page {forbidden_va:#x} must not appear by unslid_va"
+            );
+        }
+
+        // Verify Image 1 page 1 (0x5000) IS present with FLAG_UNIQUE_DSC_VA | FLAG_HAS_TRAMPOLINE,
+        // and its LSE branch lands outside FIPS (0x8000..0xa000) and header (0x4000..0x5000).
+        let p1_sha: [u8; 32] = Sha256::digest(&cache_bytes[0x5000..0x6000]).into();
+        let hp = rt
+            .lookup_hash(&p1_sha)
+            .expect("page 0x5000 must be patched");
+        assert_eq!(hp.unslid_va, base_va + 0x5000);
+        assert_eq!(
+            hp.page_flags,
+            table::FLAG_UNIQUE_DSC_VA | table::FLAG_HAS_TRAMPOLINE
+        );
+        assert!(hp.edits.iter().any(|e| e.expected_old == 0xf820_2420));
+        assert!(hp.edits.iter().any(|e| e.expected_old == 0xd503_30ff));
+        let bl = hp
+            .edits
+            .iter()
+            .find(|e| e.expected_old == 0x88e0_fc41)
+            .expect("casal must be lowered to bl");
+        assert_eq!(bl.new_word & 0xfc00_0000, 0x9400_0000);
+        let imm = (((bl.new_word & 0x3ff_ffff) as i64) << 38) >> 38;
+        let site_va = base_va + 0x5000 + u64::from(bl.word_idx) * 4;
+        let target_va = (site_va as i64 + imm * 4) as u64;
+        assert!(
+            !(base_va + 0x4000..base_va + 0x5000).contains(&target_va),
+            "trampoline target {target_va:#x} must not land in Mach-O header page"
+        );
+        assert!(
+            !(base_va + 0x8000..base_va + 0xa000).contains(&target_va),
+            "trampoline target {target_va:#x} must not land in FIPS __TEXT"
+        );
+        assert_eq!(target_va, base_va + 0x5400);
+    }
+
+    #[test]
+    fn runtime_table_dedup_and_collision_in_synthetic_cache() {
+        if std::process::Command::new("llvm-mc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: no llvm-mc");
+            return;
+        }
+        let tmp = TempDir::new("oneios-a64-rt-dedup").unwrap();
+        let base_va = 0x1_8000_0000u64;
+
+        // Identical non-PC-relative code (deduplicates cleanly with FLAG_UNIQUE_DSC_VA cleared).
+        let ident_code = [
+            0xa9bf_7bfdu32,
+            0xf820_2420, // ldraa
+            0x9ac0_3020, // pacga
+            0xd503_30ff, // sb
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ];
+        // Identical LSE code placed at two different VAs -> different PC-relative `bl` offsets -> collision skipped!
+        let lse_collide_code = [
+            0xa9bf_7bfdu32,
+            0x88e0_fc41, // casal -> bl (different offset at 0x9000 vs 0xb000)
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ];
+        // Unique LSE code -> kept with FLAG_UNIQUE_DSC_VA set.
+        let uniq_code = [
+            0xa9bf_7bfdu32,
+            0x88e0_fc41, // casal -> bl
+            0xd503_30ff, // sb (makes page SHA-256 distinct from lse_collide_code)
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ];
+
+        let cache_bytes = synth_cache_with_images(
+            base_va,
+            0x1_0000,
+            &[
+                SynthCacheImage {
+                    path: "/usr/lib/libdup1.dylib",
+                    img_off: 0x4000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &ident_code,
+                    start_words: &[0],
+                    fill_header_page: true,
+                    with_fips_seal: false,
+                },
+                SynthCacheImage {
+                    path: "/usr/lib/libdup2.dylib",
+                    img_off: 0x6000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &ident_code,
+                    start_words: &[0],
+                    fill_header_page: true,
+                    with_fips_seal: false,
+                },
+                SynthCacheImage {
+                    path: "/usr/lib/libcol1.dylib",
+                    img_off: 0x8000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &lse_collide_code,
+                    start_words: &[0],
+                    fill_header_page: true,
+                    with_fips_seal: false,
+                },
+                SynthCacheImage {
+                    path: "/usr/lib/libcol2.dylib",
+                    img_off: 0xa000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &lse_collide_code,
+                    start_words: &[0],
+                    fill_header_page: true,
+                    with_fips_seal: false,
+                },
+                SynthCacheImage {
+                    path: "/usr/lib/libuniq.dylib",
+                    img_off: 0xc000,
+                    text_seg_size: 0x2000,
+                    text_rel_off: 0x1000,
+                    code: &uniq_code,
+                    start_words: &[0],
+                    fill_header_page: true,
+                    with_fips_seal: false,
+                },
+            ],
+            &[0xe000, 0xf000],
+        );
+        // Make unique page 0xd000 have non-zero tail so the trampoline lands in all-zero slack page 0xe000
+        // (while duplicate pages 0x5000, 0x7000, 0x9000, 0xb000 keep zero tails to also prove dup_nonzero_pages
+        // prevented any trampoline from landing on a duplicate non-zero page!).
+        let mut cache_bytes = cache_bytes;
+        cache_bytes[0xd000 + uniq_code.len() * 4..0xe000].fill(0xcc);
+
+        let cache_path = tmp.path().join("dyld_shared_cache_arm64e");
+        fs::write(&cache_path, &cache_bytes).unwrap();
+
+        let table_path = tmp.path().join("dedup.a64t");
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
+            .unwrap();
+        let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
+
+        assert_eq!(stats.dedup_hash_pages, 1);
+        assert_eq!(stats.skipped_hash_collisions, 2);
+        assert_eq!(stats.dropped_trampoline_pages, 0);
+        assert_eq!(stats.hash_pages, 2); // 1 merged dup + 1 unique
+        assert_eq!(stats.zero_pages, 1); // 0xe000 trampoline page
+
+        // Merged duplicate page: present once, unslid_va == 0, FLAG_UNIQUE_DSC_VA cleared.
+        let dup_sha: [u8; 32] = Sha256::digest(&cache_bytes[0x5000..0x6000]).into();
+        let dup_hp = rt
+            .lookup_hash(&dup_sha)
+            .expect("merged duplicate must exist");
+        assert_eq!(dup_hp.unslid_va, 0);
+        assert_eq!(dup_hp.page_flags & table::FLAG_UNIQUE_DSC_VA, 0);
+
+        // Colliding LSE pages: both dropped.
+        let col_sha: [u8; 32] = Sha256::digest(&cache_bytes[0x9000..0xa000]).into();
+        assert!(rt.lookup_hash(&col_sha).is_none());
+
+        // Unique LSE page: present with FLAG_UNIQUE_DSC_VA set.
+        let uniq_sha: [u8; 32] = Sha256::digest(&cache_bytes[0xd000..0xe000]).into();
+        let uniq_hp = rt.lookup_hash(&uniq_sha).expect("unique page must exist");
+        assert_eq!(uniq_hp.unslid_va, base_va + 0xd000);
+        assert_ne!(uniq_hp.page_flags & table::FLAG_UNIQUE_DSC_VA, 0);
+
+        // Trampoline landed in all-zero slack page 0xe000, NOT on any duplicate non-zero page!
+        assert!(rt.lookup_zero(base_va + 0xe000).is_some());
+    }
+
+    #[test]
+    fn runtime_table_standalone_macho_header_exclusion_and_nonzero_slack() {
+        if std::process::Command::new("llvm-mc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: no llvm-mc");
+            return;
+        }
+        let tmp = TempDir::new("oneios-a64-rt-macho").unwrap();
+
+        // Part 1: small Mach-O whose __text is entirely inside macho_signed_header_bytes (16 KiB).
+        let base = 0x1_0000_0400u64;
+        let small_code = [
+            0xa9bf_7bfd,
+            0x88e0_fc41, // casal
+            0xf820_2420, // ldraa
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ];
+        let small_bin = tmp.path().join("small_bin");
+        fs::write(&small_bin, synth_macho(&small_code, &[base])).unwrap();
+        let small_tbl = tmp.path().join("small.a64t");
+        let small_stats = run_runtime_table(
+            None,
+            std::slice::from_ref(&small_bin),
+            &small_tbl,
+            None,
+            "all",
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(small_stats.header_pages_excluded, 1);
+        assert_eq!(small_stats.hash_pages, 0);
+        assert_eq!(small_stats.zero_pages, 0);
+
+        // Part 2: 32 KiB __TEXT Mach-O with __text at fileoff 0x4000 (past 16 KiB signed header),
+        // tail zero-slack in page 0x4000, and all-zero pages at 0x5000..0x8000.
+        let text_off = 0x4000usize;
+        let text_seg_size = 0x8000usize;
+        let le_off = text_seg_size;
+        let code = [
+            0xa9bf_7bfdu32, // 0: stp x29, x30, [sp, #-16]!
+            0x88e0_fc41,    // 1: casal -> bl to trampoline in page 0x4000 tail zero slack!
+            0xf820_2420,    // 2: ldraa -> ldr
+            0xd503_30ff,    // 3: sb -> isb
+            0xb8bf_c020,    // 4: ldapr -> filtered page-safe
+            0xa8c1_7bfd,    // 5: ldp x29, x30, [sp], #16
+            0xd65f_0fff,    // 6: retab -> filtered page-safe
+        ];
+        let text_size = code.len() * 4;
+        let mut linkedit = Vec::new();
+        // function start at offset 0x4000 from __TEXT base
+        let mut d = text_off as u64;
+        loop {
+            let b = (d & 0x7f) as u8;
+            d >>= 7;
+            linkedit.push(if d == 0 { b } else { b | 0x80 });
+            if d == 0 {
+                break;
+            }
+        }
+        linkedit.push(0);
+        linkedit.resize(align(linkedit.len(), 16), 0);
+        let mut f = vec![0u8; le_off + linkedit.len()];
+        f[0..4].copy_from_slice(&table::MH_MAGIC_64.to_le_bytes());
+        f[4..8].copy_from_slice(&table::CPU_TYPE_ARM64.to_le_bytes());
+        f[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        f[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let mut lc = Vec::new();
+        // __TEXT segment (0x8000 bytes) with __text at 0x4000
+        lc.extend_from_slice(&dsc::LC_SEGMENT_64.to_le_bytes());
+        lc.extend_from_slice(&(72u32 + 80).to_le_bytes());
+        let mut segname = [0u8; 16];
+        segname[..6].copy_from_slice(b"__TEXT");
+        lc.extend_from_slice(&segname);
+        for v in [
+            0x1_0000_0000u64,
+            text_seg_size as u64,
+            0,
+            text_seg_size as u64,
+        ] {
+            lc.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [5u32, 5, 1, 0] {
+            lc.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut sectname = [0u8; 16];
+        sectname[..6].copy_from_slice(b"__text");
+        lc.extend_from_slice(&sectname);
+        lc.extend_from_slice(&segname);
+        lc.extend_from_slice(&(0x1_0000_0000u64 + text_off as u64).to_le_bytes());
+        lc.extend_from_slice(&(text_size as u64).to_le_bytes());
+        for v in [text_off as u32, 2, 0, 0, dsc::SECTION_INSTRUCTIONS, 0, 0, 0] {
+            lc.extend_from_slice(&v.to_le_bytes());
+        }
+        // __LINKEDIT segment
+        lc.extend_from_slice(&dsc::LC_SEGMENT_64.to_le_bytes());
+        lc.extend_from_slice(&72u32.to_le_bytes());
+        let mut lename = [0u8; 16];
+        lename[..10].copy_from_slice(b"__LINKEDIT");
+        lc.extend_from_slice(&lename);
+        for v in [
+            0x1_0000_0000u64 + le_off as u64,
+            0x4000,
+            le_off as u64,
+            linkedit.len() as u64,
+        ] {
+            lc.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u32, 1, 0, 0] {
+            lc.extend_from_slice(&v.to_le_bytes());
+        }
+        // LC_FUNCTION_STARTS
+        lc.extend_from_slice(&dsc::LC_FUNCTION_STARTS.to_le_bytes());
+        lc.extend_from_slice(&16u32.to_le_bytes());
+        lc.extend_from_slice(&(le_off as u32).to_le_bytes());
+        lc.extend_from_slice(&(linkedit.len() as u32).to_le_bytes());
+        f[16..20].copy_from_slice(&3u32.to_le_bytes());
+        f[20..24].copy_from_slice(&(lc.len() as u32).to_le_bytes());
+        f[32..32 + lc.len()].copy_from_slice(&lc);
+        for (i, w) in code.iter().enumerate() {
+            f[text_off + i * 4..text_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        f[le_off..le_off + linkedit.len()].copy_from_slice(&linkedit);
+
+        let large_bin = tmp.path().join("large_bin");
+        fs::write(&large_bin, &f).unwrap();
+        let large_tbl = tmp.path().join("large.a64t");
+        let stats = run_runtime_table(
+            None,
+            std::slice::from_ref(&large_bin),
+            &large_tbl,
+            None,
+            "all",
+            &[],
+            false,
+        )
+        .unwrap();
+        let rt = table::RuntimeTable::from_bytes(&fs::read(&large_tbl).unwrap()).unwrap();
+        assert_eq!(stats.hash_pages, 1);
+        assert_eq!(stats.zero_pages, 0);
+        assert_eq!(stats.filtered_page_safe_edits, 2);
+
+        let p4_sha: [u8; 32] = Sha256::digest(&f[text_off..text_off + 4096]).into();
+        let hp = rt
+            .lookup_hash(&p4_sha)
+            .expect("page 0x4000 must be in table");
+        assert_eq!(hp.unslid_va, 0);
+        assert_eq!(hp.page_flags & table::FLAG_UNIQUE_DSC_VA, 0);
+        assert_ne!(hp.page_flags & table::FLAG_HAS_TRAMPOLINE, 0);
+
+        let patched = apply_runtime_table_and_page_safe(&rt, &f[text_off..text_off + 4096], None);
+        let word = |idx: usize| -> u32 {
+            u32::from_le_bytes(patched[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+        assert_eq!(word(1) & 0xfc00_0000, 0x9400_0000, "casal -> bl");
+        assert_eq!(word(2), 0xf940_0820, "ldraa -> ldr");
+        assert_eq!(word(3), 0xd503_3fdf, "sb -> isb");
+        assert_eq!(word(4), 0x88df_fc20, "ldapr -> ldar (via page-safe)");
+        assert_eq!(word(6), a64::RET, "retab -> ret (via page-safe)");
+        // Verify trampoline sits inside page 0x4000 (not in all-zero page 0x5000).
+        let imm = (((word(1) & 0x3ff_ffff) as i64) << 38) >> 38;
+        let tramp_idx = (1i64 + imm) as usize;
+        assert!(tramp_idx < table::WORDS_PER_PAGE);
+        assert_eq!(word(tramp_idx), enc::sub_sp(a64::TRAMP_FRAME));
     }
 }

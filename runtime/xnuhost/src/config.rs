@@ -567,6 +567,7 @@ const GIVEN_KEYS: &[&str] = &[
     "task-trim-idle",
     "timer-coalesce",
     "non-pac-emu",
+    "a64-table",
     "thermal-cap",
     "ram-tasks-awake",
     "ram-task-idle-cost",
@@ -826,6 +827,9 @@ pub struct Config {
     pub timer_coalesce: bool,
     /// non-pac-emu (auto): ARMv8.0 software PAC/LSE/RCpc SIGILL emulation (arm64_emu.rs); inactive when XH_FEATURE_PAC != 0
     pub non_pac_emu: NonPacEmu,
+    /// a64-table=PATH ("" = auto-discover `<stage>/config/a64-patch-table.bin` or `<image>/a64-patch-table.bin` when
+    /// non-pac-emu is active): runtime `A64T` v1 patch table for ARMv8.0 hosts. Ignored when non-pac-emu is inactive.
+    pub a64_table: String,
     /// thermal-cap= (on by default): at the cell's critical temperature, narrow the vCPUs to fewer host cores.
     /// Set to 0 to keep every core while still reporting the thermal level to iOS (NoNameBuilder/OneiOS 23cb7469).
     pub thermal_cap: bool,
@@ -1118,6 +1122,7 @@ impl Config {
             task_trim_idle: TASK_TRIM_IDLE,
             timer_coalesce: true,
             non_pac_emu: NonPacEmu::Auto,
+            a64_table: String::new(),
             thermal_cap: true,
             selftest: false,
             bridges: true,
@@ -1368,6 +1373,7 @@ impl Config {
             "task-trim-idle" => self.task_trim_idle = number(value, 1, 86400)?,
             "timer-coalesce" => self.timer_coalesce = flag(value)?,
             "non-pac-emu" => self.non_pac_emu = named(NonPacEmu::parse(value))?,
+            "a64-table" => self.a64_table = text(value, 512)?,
             "thermal-cap" => self.thermal_cap = flag(value)?,
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
@@ -1706,6 +1712,7 @@ impl Config {
         take!(self, image, "task-trim-idle", task_trim_idle);
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
+        take!(self, image, "a64-table", a64_table);
         take!(self, image, "thermal-cap", thermal_cap);
         if !self.given("thermal-cap") && !image.given("thermal-cap") && device.given("thermal-cap") {
             self.thermal_cap = device.thermal_cap;
@@ -1843,7 +1850,7 @@ impl Config {
         if self.disks.is_empty() {
             self.image_disks()?;
         }
-        self.finish_ram(&image, can_lock)
+        self.finish_ram(&image, &device, can_lock)
     }
 
     /// The image set's volumes (scripts/image/build.sh): read-only APFS containers, in this order; the Data store; the
@@ -1877,7 +1884,7 @@ impl Config {
     }
 
     /// The guest's RAM: the command line's ram=, else the image set's, else auto; the lock, the valve, what fits.
-    fn finish_ram(&mut self, image: &Config, can_lock: &dyn Fn() -> bool) -> Result<(), ConfigError> {
+    fn finish_ram(&mut self, image: &Config, device: &Config, can_lock: &dyn Fn() -> bool) -> Result<(), ConfigError> {
         take!(self, image, "ram", ram_bytes);
         take!(self, image, "ram-view", ram_view); // docs/booter.md 2.2 "The memory view"
         take!(self, image, "ram-percent", ram_percent);
@@ -1939,6 +1946,8 @@ impl Config {
         if !self.given("ram-session-reserve") {
             self.ram_session_reserve = if image.given("ram-session-reserve") {
                 image.ram_session_reserve
+            } else if device.given("ram-session-reserve") && !self.ram_fit_terms_old {
+                device.ram_session_reserve
             } else {
                 match (self.ram_lock_expected, self.ram_fit_terms_old) {
                     (true, false) => RAM_SESSION_RESERVE_LOCKED,
@@ -1956,11 +1965,23 @@ impl Config {
         take!(self, image, "ram-fit", ram_fit_on);
         take!(self, image, "ram-huge", ram_huge);
         take!(self, image, "ram-gpu-reserve", ram_gpu_reserve);
+        if !self.given("ram-gpu-reserve") && !image.given("ram-gpu-reserve") && device.given("ram-gpu-reserve") {
+            self.ram_gpu_reserve = device.ram_gpu_reserve;
+        }
         take!(self, image, "ram-pagetable-percent", ram_pagetable_percent);
         take!(self, image, "ram-hold-percent", ram_hold_percent);
         take!(self, image, "ram-tasks", ram_tasks);
+        if !self.given("ram-tasks") && !image.given("ram-tasks") && device.given("ram-tasks") {
+            self.ram_tasks = device.ram_tasks;
+        }
         take!(self, image, "ram-task-cost", ram_task_cost);
+        if !self.given("ram-task-cost") && !image.given("ram-task-cost") && device.given("ram-task-cost") {
+            self.ram_task_cost = device.ram_task_cost;
+        }
         take!(self, image, "ram-tasks-awake", ram_tasks_awake);
+        if !self.given("ram-tasks-awake") && !image.given("ram-tasks-awake") && device.given("ram-tasks-awake") {
+            self.ram_tasks_awake = device.ram_tasks_awake;
+        }
         take!(self, image, "ram-task-idle-cost", ram_task_idle_cost);
         // ram-fit-terms=old: the terms before 2026-11-23 for each one neither the command line nor the image gives.
         if self.ram_fit_terms_old {
@@ -2187,9 +2208,18 @@ impl Config {
                     || image.height != 0
                     || (key == "scale" && self.given("scale"))
             }
-            "return-graceful-ms" | "astc" | "corner-radius" | "artwork-subtype" | "thermal-cap" | "pen" | "encoder" => {
-                self.given(key) || image.given(key)
-            }
+            "return-graceful-ms"
+            | "astc"
+            | "corner-radius"
+            | "artwork-subtype"
+            | "thermal-cap"
+            | "pen"
+            | "encoder"
+            | "ram-gpu-reserve"
+            | "ram-tasks"
+            | "ram-tasks-awake"
+            | "ram-task-cost"
+            | "ram-session-reserve" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -2261,6 +2291,11 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "pen"
             | "encoder"
+            | "ram-gpu-reserve"
+            | "ram-tasks"
+            | "ram-tasks-awake"
+            | "ram-task-cost"
+            | "ram-session-reserve"
     ) || key.starts_with("hw-backend")
 }
 

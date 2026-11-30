@@ -1,10 +1,14 @@
 # Xiaomi Mi A3 (`laurel_sprout`, Qualcomm SM6125) — Project Treble Bring-Up
 
-> **Status (2026-11-30): phone-booted.** The stock iOS 27.0.1 (`24A446`, arm64e) image set boots on the Mi A3 through
-> `non-pac-emu` and the Treble bridges to backboardd's first frames on the panel (iOS's Apple-logo boot screen, CPU
-> composition, `guest ready: first frame (it has content)` at +484 s), with AMFI enforcing. Not yet: the lock screen
-> (still on the boot screen after a further 2+ minutes in the boot of 17:31, the guest CPU-bound), 3D (the stock 4.14
-> kernel has no udmabuf or KGSL VBO), locked RAM. Section 7 has the boots, the faults and the fixes.
+> **Status (2026-11-30): phone-booted (standalone Treble, full CPU + 3,840 MiB locked RAM + `A64T` v1 runtime table).**
+> The stock iOS 27.0.1 (`24A446`, arm64e) image set boots on the Mi A3 in standalone Project Treble mode (Android
+> framework + HWC stopped via `scripts/phone/treble-standalone.sh`) through `non-pac-emu`, the `A64T` v1 runtime patch
+> table (`oneios-tool a64 lower --runtime-table`), in-stub scalar FP16/LSE emulation, and direct DRM/KMS scanout
+> (`720x1560@60`) to backboardd's first frames (`guest ready: first frame (it has content)` at **+234 s**, down from
+> +484 s), with **3,840 MiB fixed locked RAM (`mlock`, 0 MiB swapped)**, all **8 Kryo 260 cores (`4 E + 4 P`)** at top
+> clocks, and AMFI enforcing. Not yet: the lock screen (still on the boot screen while first-boot daemons settle under
+> CPU composition), and 3D Metal (the stock 4.14.357 kernel has no `/dev/udmabuf` or `KGSL_MEMFLAGS_VBO`). Section 7
+> records every boot, fault, and verified fix.
 
 The **Xiaomi Mi A3** (`laurel_sprout`, Snapdragon 665 / `SM6125` / `trinket`) is OneiOS's **first non-Samsung Project
 Treble test device**. Its hardware facts come from the `laurel-sprout` branch of `akshaynexus/iOSPlus10` (`b2ffcac`,
@@ -167,6 +171,9 @@ When first run on the physical Mi A3, verify these proof lines:
   range), `fp16_fmov_immediate_and_compare` (FEAT_FP16 scalar emulation).
 - `runtime/xnuhost/src/config/tests.rs` `two_d_metal_off_adds_once_and_keeps_an_explicit_value` (no Metal accelerator
   in a 2D session); `runtime/xnuhost/src/sysreg.rs` `gic_and_sysreg` (PAC words are left to `emulate_kernel`).
+- `runtime/bridges/cpu/test_cpu.rs` `cpu`: Xiaomi Mi A3 Kryo 260 Silver (`0x51af8014`, `part 0x801`, capacity `572`) +
+  Kryo 260 Gold (`0x51af8002`, `part 0x800`, capacity `1024`) -> `4 E + 4 P` (preserving Oryon `part < 0x800` as all-P),
+  and `Topology::core_ctl_mask()` detecting active Qualcomm `core_ctl` isolation (`enable=1`, `min_cpus < max_cpus`).
 
 ## 7. Phone bring-up of iOS 27 (`24A446`, arm64e) on the Mi A3 (2026-11-30)
 
@@ -213,6 +220,75 @@ shows iOS's Apple-logo boot screen on the panel. Open, in order:
 - **RAM:** `ram=2G` is held, not locked (`memory: ram=2048 MiB is more than this host can hold without swapping it
   (677 MiB fit)`): the row's headroom terms leave 677 MiB on this 6 GB phone. Owner rule: locked RAM; a fit for the
   Mi A3 is still to be worked out.
+
+### Standalone Treble Boot + `A64T` v1 Runtime Table + Full CPU / Locked RAM (2026-11-30)
+
+Running beside LineageOS (`oneios-display` + `--cpus 4`) leaves Android (`zygote`, `system_server`, `surfaceflinger`,
+`vendor.hwcomposer-2-4`) holding ~2.5 GiB of RAM and `/dev/dri/card0`. To give iOS 27 the full Mi A3 hardware without
+the OneOS app, use [`scripts/phone/treble-standalone.sh`](../scripts/phone/treble-standalone.sh):
+
+```sh
+# 1. Generate the A64T v1 runtime patch table from the extracted dyld shared cache (once, on build host):
+oneios-tool a64 lower --cache out/ios27-cache/dyld_shared_cache_arm64e --runtime-table out/a64-patch-table-24A446.bin
+adb push out/a64-patch-table-24A446.bin /data/local/tmp/oneios/config/a64-patch-table.bin
+
+# 2. Stop Android framework + HWC, unlock all 8 CPU cores + KGSL clocks, reclaim cache, and boot iOS 27:
+scripts/phone/treble-standalone.sh --serial <SER> start
+
+# 3. Gracefully stop iOS (waiting for DRM release), restore CPU/GPU governors, core_ctl, HWC, and Android:
+scripts/phone/treble-standalone.sh --serial <SER> stop
+```
+
+Fixes implemented from the `akshaynexus/iOSPlus10` (`laurel-sprout`) audit and live Mi A3 boots (all Treble-compliant
+and scoped strictly to `non-pac-emu` / `xiaomi-mi-a3`, leaving Galaxy S24 Ultra and all Samsung defaults untouched):
+
+1. **Runtime `A64T` v1 patch table (`oneios-a64` + `runtime/xnuhost/src/arm64_emu_table.rs`, `arm64_emu.rs`)**:
+   precomputes 1,523,740 ARMv8.0 edits across 86,852 SHA-256-keyed code pages + 349 all-zero trampoline pages
+   (353,248 words) covering LSE `bl`/stub sites, FP16 `fcmp`/`fcmpe`/`fmov-imm`, and `objc_msgSend` bucket-race guards
+   without modifying Apple's sealed `os.img`/`systemos.img` or disabling AMFI. Reserving every subcache's 16 KiB-aligned
+   header prefix (`lower.rs`) and skipping `dyld_v1 ` header pages (`user_text_fixup`) keeps dyld's `pread`/`mmap`
+   preflight intact; skipping `MH_DYLIB_IN_CACHE` (`words[6] & 0x8000_0000`) and keying `signed_heads` per
+   `(task_handle, va)` on `exec_map` only (with content-fingerprinted `protected_pas` eviction on recycled physical
+   frames) prevents shared-cache trampoline pages from ever being rolled back or skipped.
+2. **In-stub fast-path scalar FP16 + `FJCVTZS` (`runtime/xnuhost/stub/src/fp16.rs`, `main.rs`)**: freestanding
+   integer-only scalar FP16 and `FJCVTZS` emulation inside the task stub's `SIGILL` handler (0 `fp16` traps reaching
+   `xnuhost`), backed by ARMv8.1–v8.4 A13 ISA fallbacks (`runtime/xnuhost/src/arm64_emu_a13.rs`: `FCMA`, `FHM`,
+   `DotProd`, `RDM`, `SHA3`, AdvSIMD FP16, `RCpc2`, `DIT`/`SB`).
+3. **Kryo big.LITTLE classification (`runtime/bridges/cpu/topology.rs`)**: `Topology::read` previously treated every
+   Qualcomm `implementer == 0x51` core as Oryon (no E cores), classifying Kryo 260 Silver (`part 0x801`, capacity `572`)
+   as P cores beside Kryo 260 Gold (`part 0x800`, capacity `1024`). Only `part < 0x800` is Oryon; `part >= 0x800`
+   (Kryo semi-custom cores) now resolves to `4 E + 4 P`.
+4. **Qualcomm `core_ctl` single-core pin hijacking (`topology.rs` `core_ctl_mask`, `session/bridges.rs`)**: on 4.14
+   Qualcomm kernels with `core_ctl/enable=1` and `min_cpus < max_cpus`, single-core `sched_setaffinity` pins get
+   rewritten to `cpu0` by `core_ctl` isolation. `xnuhost` falls back to the cluster mask automatically when isolation is
+   active, and `treble-standalone.sh start` also unlocks `min_cpus = max_cpus` (`4/4`) and `performance` governors
+   (`1,804.8` / `2,016 MHz`), restoring them cleanly on `stop`.
+5. **Mi A3 locked-RAM host defaults (`host_device.rs`, `profiles/host-xiaomi-mi-a3-sm6125.toml`)**:
+   `ram-gpu-reserve=0`, `ram-tasks=200`, `ram-tasks-awake=100`, `ram-task-cost=2M`, `ram-session-reserve=512M`
+   (`384M` in standalone mode), enabling fixed, locked `mlock` RAM with 0 MiB swapped out.
+
+Verified live on the Mi A3 (`514dc63dc64d`, Android + `vendor.hwcomposer-2-4` stopped, `--display drm --cpus 8`,
+`A64T` v1 table staged, `xnuhost` with all fixes above, AMFI enforcing):
+
+```
+xnuhost I memory: ram=auto: host MemTotal 5590 MiB, MemAvailable 4924 MiB; the guest gets 3840 MiB
+xnuhost I memory: fixed RAM: held and locked; prefaulted 3840 of 3840 MiB, locked 3840 MiB (VmLck; host Mlocked 3844 MiB)
+xnuhost I display: KMS 720x1560@60 on connector 28, crtc 89 (3 buffers: a frame is copied while the flip before it waits for its vblank)
+xnuhost I non-pac-emu: loaded A64T patch table /data/local/tmp/oneios/config/a64-patch-table.bin (86852 hash pages, 1523740 edits, 349 zero-slack pages, 353248 zero words)
+xnuhost I cpu: 4 E + 4 P vCPUs on the host's 4 E + 4 P cores; each vCPU and the iOS thread it runs on one core (cpu-pin=1)
+guest     FIPSPOST_USER ... all tests PASSED (6842 ms)
+guest     [Event: boot] Early boot complete. Continuing system boot.                      (+154 s, down from +292 s)
+guest     oneios-display: framebuffer opened by backboardd[63], type 0: status 0          (+199 s, down from +438 s)
+guest     oneios-display: swap 1 accepted / swap 2 accepted / swap 3 accepted
+xnuhost I guest ready: first frame (it has content)                                       (+234 s, down from +484 s)
+xnuhost I display: 10 s: KMS 56 frames by page flip, 0 flips later than 50 ms
+xnuhost I tasks: 60 s: +127 made, +75 ended by the kernel, +0 died on their own, +0 fatal traps, +0 refused; live 147 (most 156)
+xnuhost I non-pac-emu: 60 s: +2394 emulated (+2326 pac, +61 lse, +7 rcpc, +99 faults; total 739001), +1625 pages lowered from table (+56048 words, +8 zero-slack pages), +922 Mach-O header pages kept as signed, +208 pages of signed headers given Apple's words back
+```
+
+No `fp16` traps to `xnuhost`, no `not emulated` words, no `Launch Constraint Violation (enforcing)`, 0 jetsam kills,
+0 MiB guest RAM swapped out (`3,840 MiB` locked). `oneios-tool phone pull-log` in standalone mode reported
+`22756 entries, hangs 0, watchdog 0, xpc-timeouts 0, jetsam 0, audio started 1, haptics server up 1`.
 
 ### GPU: 2D is the limit of the stock 4.14 kernel
 

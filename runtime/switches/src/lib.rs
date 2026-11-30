@@ -890,6 +890,7 @@ pub const KEYS: &[Key] = &[
     flag("display-direct"),
     flag("touch-exclusive"),
     path("input-script"),
+    path("a64-table"),
     flag("tasks"),
     atoi("task-uid"),
     flag("touch-sleep"),
