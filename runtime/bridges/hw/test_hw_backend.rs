@@ -150,7 +150,7 @@ fn host_device() {
     assert!(mia3.config.contains(&"hw-backend=treble") && mia3.config.contains(&"hw-backend-fallback=1"));
     assert!(mia3.config.contains(&"panel-fallback=720x1560@60") && mia3.env == ["ONEIOS_BRIGHT_MAX=2047"]);
     assert!(
-        mia3.config.contains(&"ram-gpu-reserve=0")
+        mia3.config.contains(&"ram-gpu-reserve=1024M")
             && mia3.config.contains(&"ram-tasks=200")
             && mia3.config.contains(&"ram-tasks-awake=100")
             && mia3.config.contains(&"ram-task-cost=2M")

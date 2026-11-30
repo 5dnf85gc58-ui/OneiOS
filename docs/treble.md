@@ -167,6 +167,23 @@ without walking sysfs).
   in-stub emulation. The fix lowers shared-cache dylib page 0 past its load commands, in xnuhost and in the `A64T` table,
   and adds `stub-fast` / `dsc-header pages lowered` counters to the `non-pac-emu:` line. It is host-tested only, not
   booted: see [laurel-sprout.md](laurel-sprout.md) section 7, last part.
+- **Mi A3 resets at the home screen (2026-12-01, phone-booted):** with that fix the boot reached SpringBoard in about
+  89 s (was about 188 s), but Linux reset twice about 4 minutes in, while the home screen's GPU buffers grew:
+  `reboot,tz-xpu-uio`, after `kgsl ... GPU PAGE FAULT ... name=xnuhost` (UCHE: SP) in the pstore console; then
+  `kernel_panic,oom`: `xnu-cpu4 invoked oom-killer ... oom_score_adj=-1000`, `Out of memory and no killable
+  processes`. Causes and fixes:
+  - The KGSL SVM 3D renderer's buffers are host memory outside the guest (a 256 MiB SVM slice per client), but the
+    Mi A3 row had `ram-gpu-reserve=0` (set when the phone ran 2D only), so `ram=auto` locked 3840 MiB. The row now
+    has `ram-gpu-reserve=1024M` (guest about 2.75 GiB); `ram-gpu-reserve=1024M` was also added to the phone's
+    `xnuhost.conf` for the running image.
+  - xnuhost, started by `init`'s `oneios_treble` service, inherited `oom_score_adj=-1000`, so the kernel panicked
+    instead of ending xnuhost. On `hw-backend=treble` xnuhost now raises it to 0 at the start
+    (`session/memory.rs` `treble_oom_adj`; it only raises, never lowers). Proof line: `memory: oom_score_adj -1000
+    inherited from init raised to 0 (hw-backend=treble)`.
+  - The GPU page fault itself is being looked at separately (`gpu3d_kgsl_svm.rs`).
+  - A hard reset loses the unsynced `xnuhost.log`. Stream it to the build machine while testing (`adb shell 'tail -n
+    +1 -F /data/local/tmp/oneios/logs/xnuhost.log' > FILE`), and read the last console from
+    `/sys/fs/pstore/console-ramoops-0` and the reason from `getprop sys.boot.reason`.
 - First non-Samsung Treble test device: **Xiaomi Mi A3 (`laurel_sprout`, SM6125)** ([laurel-sprout.md](laurel-sprout.md),
   `profiles/host-xiaomi-mi-a3-sm6125.toml`, `xiaomi-mi-a3` row in `host_device.rs`).
 - Host tests covering this backend:

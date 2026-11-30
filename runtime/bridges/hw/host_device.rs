@@ -303,6 +303,11 @@ static TABLE: [HostDevice; 9] = [
     // kernel stacks 38 MiB, 2D-only without /dev/udmabuf): ram-gpu-reserve=0, ram-tasks=200, ram-tasks-awake=100,
     // ram-task-cost=2M, ram-session-reserve=512M so ram=auto locks fixed RAM with mlock and 0 swap (~2.75-3.0 GiB
     // standalone, ~1.5 GiB beside Android) while keeping RAM_UNLOCK_MIN + RAM_VALVE_MARGIN headroom.
+    // ram-gpu-reserve=1024M [F] (2026-12-01): since the KGSL SVM 3D renderer (gpu3d_kgsl_svm.rs) the GPU's buffers are
+    // host memory outside the guest (one 256 MiB SVM slice per client, USE_CPU_MAP), not udmabufs over the guest's RAM
+    // as RAM_GPU_RESERVE assumes; with 0 the standalone session locked 3840 MiB and the host hit `kernel_panic,oom`
+    // 243 s in, as the home screen's GPU buffers grew (the earlier `tz-xpu-uio` reset followed GPU page faults in
+    // the same phase). 1 GiB leaves the guest about 2.75 GiB.
     // sensors-hz=25 [F] (2026-12-01, session of 2026-11-30 19:33): the BMI160's 50 Hz frames became 150 HID reports a
     // second (accelerometer, gyroscope, compass) that no client asked for (`SPU channel opens 0`); backboardd woke once
     // per report and held 60% of an A73 with the display on. 25 Hz halves that; rotation uses the guest's orientation,
@@ -325,7 +330,7 @@ static TABLE: [HostDevice; 9] = [
             "astc=0",
             "hw-backend=treble",
             "hw-backend-fallback=1",
-            "ram-gpu-reserve=0",
+            "ram-gpu-reserve=1024M",
             "ram-tasks=200",
             "ram-tasks-awake=100",
             "ram-task-cost=2M",

@@ -622,8 +622,33 @@ impl MemoryWatch {
     }
 }
 
+/// On a Project Treble standalone host (hw-backend=treble, e.g. the Mi A3), xnuhost is started by Android's `init`
+/// (`oneios_treble` service) and inherits init's `oom_score_adj` of -1000: when the host runs out of memory the kernel
+/// then finds "no killable processes" and panics the phone (`kernel_panic,oom`, Mi A3 2026-12-01 04:36, 243 s after the
+/// start, while the home screen's GPU buffers grew). Raise it to 0 so the OOM killer ends xnuhost instead and the phone
+/// stays up. Raising only (CLAUDE.md: xnuhost never lowers its own score); other hosts are untouched.
+pub fn treble_oom_adj(config: &Config) {
+    let treble = config.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
+        == onebridges::hw::Backend::Treble;
+    if !treble {
+        return;
+    }
+    let (_, adj) = ramfix::oom_score();
+    match adj {
+        Some(a) if a < 0 => match std::fs::write("/proc/self/oom_score_adj", "0") {
+            Ok(()) => logi!(
+                "memory: oom_score_adj {} inherited from init raised to 0 (hw-backend=treble): out of memory ends xnuhost, not the phone",
+                a
+            ),
+            Err(e) => loge!("memory: oom_score_adj {} inherited from init, raising it to 0 failed: {}", a, e),
+        },
+        _ => {}
+    }
+}
+
 /// The guest's RAM as chosen (config.rs, ram=auto), once at the start.
 pub fn ram_choice_log(config: &Config) {
+    treble_oom_adj(config);
     // What fits beside the session's needs at its peak (config.rs ram_fit, 2026-11-14, the terms of 2026-11-23):
     // MemAvailable at the start, less the headroom, the GPU's allowance, the tasks' page tables and kernel memory, and
     // the share of the guest that holding it costs; and what that leaves the host at the peak with the size chosen.
