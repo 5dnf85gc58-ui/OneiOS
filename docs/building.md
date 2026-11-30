@@ -1639,3 +1639,24 @@ with one thread and 0.59 s with four (the same tree); the stage's SHA-256 check 
 1.53 s (the sums are `sha256sum`'s); `prelink build` 11.65 s where `build.sh` takes 13.71 s (the same `kernel.kc`,
 `ffbe95f7...`, and the same 24 files). The disk and one large file's SHA-256 bound the rest (README "Measured on
 the Linux PC").
+
+## 11. Desktop GUI (`tools/oneios-gui`)
+
+`tools/oneios-gui` is a standalone GPUI desktop companion (`gpui-kit` / `gpui-component`) for `oneios-tool` and
+OneiOS's host scripts, kept out of `tools/oneios-tool/Cargo.toml` so the headless CLI stays fast. It uses an
+OpenCode-style dark/light chrome (`TitleBar`, collapsible navigation rail `Ctrl+B`, global collapsible Console drawer
+`Ctrl+J`, `StatusBar`, and fuzzy Command Palette `Ctrl+K`) and provides a device dashboard (auto-classifying active
+Treble Boot iOS, Samsung/OneOS, Android One/Project Treble, and Fastboot over ADB & Fastboot), Samsung/OneOS
+staging/switching + filterable `xnuhost.conf` switch table, Project Treble / Android One hub (live Treble Boot
+telemetry bar, HW probe, non-PAC `a64-patch-table.bin`, `treble-standalone.sh`, and safety-gated `build-gsi.sh` slot
+`_b` GSI manager), Build Studio (dense target table requiring a dedicated `HOSTED_OUT` for kernel builds + fast host
+tests), and a split resizable Logs & Diagnostics Workbench with on-phone live log discovery (`logs/` & `session/`),
+1-click root-safe log pull, 120 FPS virtualized `uniform_list` viewport with Shift+click range selection, `oneios-tool
+log`/`ioslog` analyzers, and 1-click clipboard copy / Markdown bug reports
+([tools/oneios-gui/README.md](../tools/oneios-gui/README.md)).
+
+```sh
+cargo test  --manifest-path tools/oneios-gui/Cargo.toml
+cargo build --manifest-path tools/oneios-gui/Cargo.toml
+cargo run   --manifest-path tools/oneios-gui/Cargo.toml
+```

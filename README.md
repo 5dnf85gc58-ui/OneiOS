@@ -9,7 +9,7 @@ Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra**
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
 ---
 
@@ -129,6 +129,20 @@ runtime/build.sh STAGE   # -> STAGE/bin/xnuhost and helpers
 
 Long jobs run in tmux via `scripts/bg.sh NAME COMMAND...` (check status with `scripts/bg.sh -s NAME`).
 
+### Desktop GUI (optional)
+
+If you prefer a desktop companion over the CLI, [`tools/oneios-gui`](tools/oneios-gui/README.md) (**OneiOS Studio**) is a standalone GPU-accelerated Rust app built with GPUI (`gpui-kit` / `gpui-component`) for both **Samsung / OneOS** and **Android One / Project Treble** phones:
+
+- **Auto-detects connected phones** over ADB & Fastboot (`Treble Boot (iOS)`, `Samsung / OneOS`, `Treble / Android One`, and `Fastboot`).
+- **One-click workflows** for installing/updating the OneOS app, staging runtimes/kernels, editing `xnuhost.conf`, running Treble standalone or slot `_b` GSI setup, and kicking off source builds or fast host tests.
+- **Live & saved log workbench:** discovers on-phone logs in both `/data/local/tmp/oneios/logs/` and `session/`, streams `xnuhost.log` / `treble-init.log` / `dmesg` in real time, pulls root-owned logs for `oneios-tool log` / `ioslog` analysis, and provides 1-click copy / Markdown bug reports.
+
+```sh
+cargo run --manifest-path tools/oneios-gui/Cargo.toml
+```
+
+Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/oneios-gui/README.md) · [docs/building.md §11](docs/building.md#11-desktop-gui-toolsoneios-gui).
+
 ---
 
 ## Known issues
@@ -154,7 +168,7 @@ Resolved historical bringup issues and per-release test notes are tracked in [do
 | [`kernel/`](kernel) | Hosted XNU 12377 build, `oneios-hosted/` patch series, device profiles, and `kernel.kc` prelink scripts |
 | [`drivers/`](drivers) | iOS-side kernel drivers for the host bridges (CPU, Wi-Fi/AWDL, Bluetooth, haptics, audio, brightness, camera) |
 | [`userland/`](userland) | iOS 27 root/Data tweaks, guest helpers, Metal (`metal2vulkan-rt` / Xclipse) and camera plug-ins |
-| [`tools/`](tools) | `oneios-tool` Rust CLI (`phone`, `log`, `ioslog`, `kernel`, `image`, `switches`, `json`) and hardware probes |
+| [`tools/`](tools) | `oneios-tool` Rust CLI (`phone`, `log`, `ioslog`, `kernel`, `image`, `switches`, `json`), standalone GPUI desktop app [`oneios-gui`](tools/oneios-gui/README.md), and hardware probes |
 | [`profiles/`](profiles) | Pinned IPSW manifests and per-device host profiles (`host-*.toml`) |
 | [`scripts/`](scripts) | Apple CDN fetchers, image assembly, release pipeline, and `tracker/sync-readme.sh` |
 | [`oneos/`](oneos) & [`app/`](app) | ABI contract and submodule for the OneOS companion app (`akshaynexus/OneOS`, branch `oneios`) |
