@@ -1780,6 +1780,14 @@ impl Config {
         if !self.given("encoder") && !image.given("encoder") && device.given("encoder") {
             self.encoder = device.encoder;
         }
+        // sensors-hz: the command line's, else the image set's (the take above), else the host phone's (the Xiaomi Mi A3:
+        // 25, 2026-12-01). Each motion frame becomes an accelerometer, a gyroscope and a compass HID report that
+        // backboardd's event system takes whether or not a client asked (`SPU channel opens 0` on the Mi A3): at 50 Hz,
+        // 150 reports a second and one kevent_id wake-up each (`oneios-top: backboardd ... 375 4775` per 30 s), 60% of a
+        // Cortex-A73 with the display on. Rotation needs the orientation only, which the guest computes per frame.
+        if !self.given("sensors-hz") && !image.given("sensors-hz") && device.given("sensors-hz") {
+            self.sensors_hz = device.sensors_hz;
+        }
         if self.width == 0 && self.height == 0 && device.width != 0 && device.height != 0 {
             self.width = device.width;
             self.height = device.height;
@@ -1842,6 +1850,18 @@ impl Config {
                 "sheng-tu-debug=nocb,noconform oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16",
             )
             .is_err()
+        {
+            return Err(ConfigError::new(format!(
+                "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
+                BOOT_ARGS_SIZE - 1
+            )));
+        }
+        // Xiaomi Mi A3, any gpu=: default-class (non-UI) and user-initiated threads start on the P cluster (the four
+        // Kryo 260 Gold, A73) instead of the four Silver (A53, capacity 572 of 1024), hosted 0115. In the session of
+        // 2026-11-30 lsd's first-boot LaunchServices seeding (a default-class thread) ran on the A53s for 2.3 h without
+        // finishing while the A73s were 34-77% idle (`perf: qos:`). Added after the boot-args-add so an explicit one wins.
+        if self.host.is_some_and(|h| h.0.name == "xiaomi-mi-a3")
+            && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, MI_A3_CPUFREQ_CLASSES).is_err()
         {
             return Err(ConfigError::new(format!(
                 "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
@@ -2239,7 +2259,8 @@ impl Config {
             | "ram-tasks"
             | "ram-tasks-awake"
             | "ram-task-cost"
-            | "ram-session-reserve" => self.given(key) || image.given(key),
+            | "ram-session-reserve"
+            | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -2294,6 +2315,11 @@ sheng-smp=1 armcpu-self-ipi=1 armcpu-spi-ipi=1 use_contiguous_hint=0 interrupt-m
 sched_preemption_disable_debug_mode=0 wdt=-1 native-source-storage=1 vgpu-3d=1 droidvm-gpu-metal=1";
 
 /// The keys a host table entry may give as device defaults.
+/// The Xiaomi Mi A3's DroidVMCpufreq class mask (hosted 0115, `oneios-cpufreq-classes=`): bit N is perfcontrol class N;
+/// 0x3c8 = realtime (3), non-UI/default (6), UI (7), above-UI (8), user-initiated (9) on the P cluster and boosted. The
+/// kernel's own mask without the argument is 0x188 (realtime, UI, above-UI).
+pub const MI_A3_CPUFREQ_CLASSES: &str = "oneios-cpufreq-classes=0x3c8";
+
 fn device_key(key: &str) -> bool {
     matches!(
         key,
@@ -2316,6 +2342,7 @@ fn device_key(key: &str) -> bool {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }
 
@@ -3272,6 +3299,72 @@ mod tests_xiaomi_mi_a3 {
                 assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The Mi A3's CPU class mask (hosted 0115) and motion rate: on that phone only, whatever gpu=, and an explicit
+    /// value wins; the S24 Ultra's boot arguments and sensors-hz stay as they were.
+    #[test]
+    fn xiaomi_mi_a3_cpufreq_classes_and_sensors_hz() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-config-{}-mia3-cpufreq", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = dir.join("image");
+        let root = dir.join("root");
+        fs::create_dir_all(&image).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        for f in ["kernel.kc", "os.img", "systemos.img", "data.seed"] {
+            fs::write(image.join(f), "x").unwrap();
+        }
+        let img = image.to_string_lossy().into_owned();
+        let root_arg = format!("host-root={}", root.display());
+        let finish = |extra: &[&str]| -> Config {
+            let mut argv: Vec<String> = vec![
+                "xnuhost".into(),
+                "--image".into(),
+                img.clone(),
+                "--ram".into(),
+                "4G".into(),
+                "--set".into(),
+                root_arg.clone(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let mut c = Config::new();
+            c.args_with_env(&argv, |_| None).unwrap();
+            c.finish_with(&|| false).unwrap();
+            c
+        };
+        let classes = |c: &Config| words(&c.boot_args).filter(|w| w.starts_with("oneios-cpufreq-classes=")).count();
+
+        for gpu in ["auto", "2d", "3d"] {
+            let c = finish(&["--host-device", "xiaomi-mi-a3", "--gpu", gpu]);
+            assert!(words(&c.boot_args).any(|w| w == MI_A3_CPUFREQ_CLASSES), "gpu={gpu}: {}", c.boot_args);
+            assert_eq!(classes(&c), 1, "{}", c.boot_args);
+            assert_eq!(c.sensors_hz, 25, "gpu={gpu}");
+            assert!(c.host_line.contains("sensors-hz=25"), "{}", c.host_line);
+        }
+        // an explicit mask and rate win
+        let c = finish(&[
+            "--host-device",
+            "xiaomi-mi-a3",
+            "--set",
+            "boot-args-add=oneios-cpufreq-classes=0x188",
+            "--set",
+            "sensors-hz=50",
+        ]);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-cpufreq-classes=0x188"), "{}", c.boot_args);
+        assert_eq!(classes(&c), 1, "{}", c.boot_args);
+        assert_eq!(c.sensors_hz, 50);
+        assert!(c.host_line.contains("sensors-hz=25 not taken"), "{}", c.host_line);
+        // the image set's sensors-hz wins over the phone's row
+        fs::write(image.join("xnuhost.conf"), "sensors-hz=40\n").unwrap();
+        assert_eq!(finish(&["--host-device", "xiaomi-mi-a3"]).sensors_hz, 40);
+        fs::remove_file(image.join("xnuhost.conf")).unwrap();
+        // the S24 Ultra: neither
+        let c = finish(&["--host-device", "galaxy-s24-ultra"]);
+        assert_eq!(classes(&c), 0, "{}", c.boot_args);
+        assert_eq!(c.boot_args, DEFAULT_BOOT_ARGS);
+        assert_eq!(c.sensors_hz, 50);
 
         let _ = fs::remove_dir_all(&dir);
     }

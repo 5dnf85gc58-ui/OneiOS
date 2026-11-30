@@ -628,3 +628,13 @@
 # (kernel/tests/host.sh checks the call sites). Applies after 0113 (systemcalls.c is 0034's, hosted_user.c 0101's).
 # README.md, "0114". Not booted.
 0114-cpu-madvise-mach-diag.patch
+# fix-mia3-lsd-backboardd (2026-12-01): which performance-control classes DroidVMCpufreq puts on the P cluster.
+# DroidVMCpufreq gives every thread group the E cluster and only realtime, UI and above-UI threads P (0x188); 0085's
+# E -> P edges move a thread only when E is loaded. On the Xiaomi Mi A3 the E vCPUs are the four Cortex-A53 (capacity
+# 572 of 1024): the session of 2026-11-30 ran lsd's first-boot LaunchServices seeding (default class, 842 of about 1274
+# apps and plug-ins in 2.3 h, so it never saved and began again at the next boot) on the A53s while the A73s were 34-77%
+# idle. oneios-cpufreq-classes=MASK (bit N: perfcontrol class N; xnuhost adds 0x3c8 for host-device=xiaomi-mi-a3 only)
+# replaces the mask in oneios_board_late_start before droidvm_cpufreq_attach; realtime stays in it. Without the boot
+# argument nothing changes (the S24 Ultra's boot arguments do not carry it). `oneios-cpufreq:` line. README.md,
+# "0115". Not booted.
+0115-cpufreq-classes.patch

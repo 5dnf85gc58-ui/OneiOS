@@ -696,3 +696,38 @@ of `os.img`). The cache's keys are obfuscated: a key is the first 22 characters 
 | cfprefsd `Couldn't open ... No such file or directory` | 4287 in the first 11 minutes of the boot, from 791 a minute down to 16 | first reads of absent plists | nothing to do |
 | Most threads on the two E vCPUs (s9, 2026-11-22) | `perf: cpuN:` vCPU 0-1 0% idle, vCPU 2-7 85-99% idle in every period; the render server at 20-32 frames a second with 1.4-5.6 ms of GPU time; iOS's log (`s9b-ioslog`): SpringBoard 90 hangs (214.9 s), chronod 126 watchdog kills of widget extensions (`getAllDescriptors`, timelines) | launch and Control Center lag, blank widgets | Hosted `0085`: the Edge scheduler's E -> P edges opened (kernel/patches/oneios-hosted/README.md, "0085") |
 | Fitness's first screen is black for about 80-90 s with no network | SpringBoard `scene content state changed: ready` (a first frame), Fitness `Waiting to show onboarding until initial queries complete`; fitcored's Fitness+ queries through AppleMediaServices fail slowly with no network and no storefront (`queryActiveWorkoutPlan ended in 82.3 s`, `fetchServiceSubscription ended in 93.3 s`, `AMSErrorDomain Code=205`), then `is presenting onboarding: 1`. Its failed lookups (amsengagementd, itunescloudd's in-app messages, fairplayd: groups base and hardware) end at once (`error = 3`) | the app looks dead at first launch | Not a render or policy fault. `0085` takes the CPU part out (fitcored and healthd at default and utility QoS were on the E vCPUs); with Wi-Fi the bag loads can answer (not tested) |
+
+### 11.1 LaunchServices' first-boot seeding on a slow phone (Xiaomi Mi A3, 2026-12-01)
+
+Inputs: `out/logs/treble-mia3-0320` (not in git): the Mi A3's Treble standalone session of 2026-11-30 19:33 (24B156,
+2.3 h), its `xnuhost.log` and iOS's log (219733 entries), and the earlier `treble-slotb-*` and `laurel*` pulls.
+
+- **What looked like a loop is the first registration, never finished.** lsd ran at 100-155% for the whole session.
+  No session on the Mi A3 has ever saved a LaunchServices database (every `oneios-ls-state:` line: the app protection
+  store only, or `no LaunchServices database`), so each boot starts lsd's seeding from nothing (`Seeding database with
+  UID: 501`): every system app and plug-in is inspected, given its data container (`container_recreate_structure`,
+  `container_set_code_signing_info_for_identifier`) and registered. By 21:25 it had 347 apps and 495 extensions,
+  about 6 s each; the PC's 24A446 count was 346 apps and 928 plug-ins (kernel/patches/oneios-hosted/README.md "0060"),
+  so it needs about 3 h, and a session that ends sooner leaves nothing (lsd saves at the end). Once one session
+  finishes, hosted `0043` and `0060` keep the database and the next boots load it.
+- **`set_data_protection ... 3→(72) UNSUPPORTED` is not the cause.** It comes once per new container (843 lines for 843
+  different containers), from containermanagerd's own check of the volume (`Data protection not supported for
+  containers at [/private/var/mobile/Containers/Data/Application]`): the Data volume is mounted without `MNT_CPROTECT`,
+  as on the S24 Ultra (the same reason as sqlite's `volume does not support data protection`). MobileInstallation logs
+  it and goes on (`Registered bundle status = success`). Per-file classes are kept as an attribute by hosted `0022`
+  (`owner-dataprotect`). `Failed to enable fast disk stats ... Code=45` beside it is the same kind (ENOTSUP), once per
+  container. No change.
+- **The lsd "crash" is a diagnostic.** The corpse at 19:40:38 follows `process lsd [124] crossed memory high watermark
+  (16 MB); EXC_RESOURCE`: a report, not a death (lsd kept pid 124). `caught burning CPU` lines (lsd, and spindump
+  sampling it) come from the same seeding.
+- **Where it ran (the fix).** The seeding is one default-class thread: it ran on the E vCPUs (the A53s, capacity 572)
+  while the A73s were 34-77% idle. Since 2026-12-01 xnuhost adds hosted `0115`'s `oneios-cpufreq-classes=0x3c8` on
+  this phone only: default and user-initiated threads start on the P cluster (`docs/hardware.md` 1). Proof on the
+  phone: `oneios-cpufreq: classes on the P cluster and boosted 0x3c8`, `perf: qos:` default work on cpu4-7, lsd's
+  `registered app bundle` lines closer together, and in a later boot `oneios-ls-state:` naming a
+  `com.apple.LaunchServices-*.csstore`. Not booted.
+- **backboardd at 60% all session** was the motion stream (`docs/hardware.md` 7i): the Mi A3 row now says `sensors-hz=25`.
+- Left: the seeding still has to finish once on each new Data store; keep the first session on a new store up until
+  iOS's log has lsd's `Noting rebuild statistics` (or `oneios-ls-state:` shows a `.csstore`), and do not return or
+  stop it before. Why each bundle costs about 6 s of a core (3 s inspect, 3 s after `Generating identifiers for
+  vendor`) is not known; a stack sample of lsd during the seeding (`oneios-tool log stacks --proc lsd`) would say.

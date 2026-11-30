@@ -2696,6 +2696,46 @@ this switch is not taken: `oneios-errno-summary` is 0034's own switch.
 Applies after 0113 (`systemcalls.c` is 0034's, `hosted_user.c`'s report block 0101's; `git apply` with no offset).
 Built (`HOSTED_OUT=prb`); **not booted.**
 
+## 0115-cpufreq-classes.patch (fix-mia3-lsd-backboardd, 2026-12-01)
+
+**What the Mi A3 showed** (`out/logs/treble-mia3-0320`, the Treble standalone session of 2026-11-30 19:33, 24B156,
+2.3 h): lsd at 100-155% (`oneios-cpu`, 2.3 h), almost all of it user time (`oneios-cpu-sys` lsd 0-3%). iOS's log:
+lsd found no LaunchServices database (`oneios-ls-state:` only the app protection store; `_CSStoreCreateWithURL ...
+no such file`, `result: (null) options: 7`), ran `_LSDatabaseClean` for 4.5 minutes and from 19:40:57 `Seeding database
+with UID: 501`: by 21:25, 347 apps and 495 extensions (`TransactionLog ... registered app bundle|app extension`), each
+about 6 s (`begin inspect` to `registered` about 3 s, then about 3 s to the next). The PC's count on 24A446 was 346 apps
+and 928 plug-ins (above, "0060"), so the seeding needs about 3 h, longer than any Mi A3 session so far; a session that
+ends before it saves leaves no database, and the next boot seeds again from the start (every `treble-slotb-*` and
+`laurel*` log: `no LaunchServices database`). It is not a retry loop: each container's `set_data_protection ... 3→(72)
+UNSUPPORTED` comes once (843 lines, 843 different containers), from containermanagerd's own check (`Data protection not
+supported for containers at [...]`: the Data volume has no `MNT_CPROTECT`, as on the S24 Ultra; the class itself is kept
+by 0022's `owner-dataprotect`), and MobileInstallation goes on (`registered app bundle`, `status = success`). The lsd
+"crash" at 19:40:38 is a diagnostic corpse (`crossed memory high watermark (16 MB); EXC_RESOURCE`), not a death: lsd
+kept pid 124.
+
+**Where it ran.** xnuhost's `perf: qos:` (the iOS threads' turns by class per vCPU): default-class work 15-27% on each
+E vCPU (cpu0-3, host CPUs 0-3: Kryo 260 Silver, Cortex-A53, capacity 572), 0-1% on the P vCPUs (cpu4-7, the Gold
+A73s, capacity 1024), which were 34-77% idle. DroidVMCpufreq gives every thread group the E cluster and only the
+realtime, UI and above-UI classes (`droidvm_cpufreq_classes`, 0x188) the P cluster; 0085's E -> P edges move a
+thread only when E is loaded, and one lsd thread never loads four E vCPUs.
+
+**The change** (`osfmk/arm64/oneios_host.c`, `XNU_HOSTED`): `oneios-cpufreq-classes=MASK` (bit N: perfcontrol class
+N) replaces DroidVMCpufreq's mask in `oneios_board_late_start`, before `droidvm_cpufreq_attach` and the first thread
+group; realtime (bit 3) always stays in it, bits 0-2 are dropped. The mask decides both the preferred cluster and the
+frequency boost of a class. Without the boot argument nothing is read or written (the S24 Ultra's boot arguments do
+not carry it); the variable is DroidVMCpufreq's (a weak reference: a kernel without the board archive logs that
+nothing changed). xnuhost adds `oneios-cpufreq-classes=0x3c8` (realtime, non-UI (default), UI, above-UI and
+user-initiated) for `host-device=xiaomi-mi-a3` only, after the boot-args-add (an explicit value wins). XNU's P -> E
+spill takes what the P cluster cannot run. On the Mi A3 the host's governor already held both clusters at the top
+(`thermal: 30 s clocks: ... at the top 100%`), so the boost costs no more frequency there.
+
+Log: `oneios-cpufreq: classes on the P cluster and boosted 0x3c8 (was 0x188; oneios-cpufreq-classes)`, then
+DroidVMCpufreq's own `thread groups prefer cluster 0 (E), classes 0x3c8 cluster 1 (P)`. What proves it on the phone:
+`perf: qos:` default work on cpu4-7 instead of cpu0-3, and lsd's `registered app bundle` lines closer than 6 s apart.
+
+Checked: `git apply --check` on `oneios_host.c` as 0026 leaves it, and the file compiled with the recorded DEVELOPMENT
+compile command (`-fsyntax-only`, the `HOSTED_OUT=v0155-24b` tree's record). No kernel built; **not booted.**
+
 ## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
 
 After `YumikoHayamato/OneiOS` `0432e7df`'s disk counters (its disk part only; its chunk-hash timing has no

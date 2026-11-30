@@ -78,6 +78,7 @@ fn host_device() {
                     | "ram-tasks-awake"
                     | "ram-task-cost"
                     | "ram-session-reserve"
+                    | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
