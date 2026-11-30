@@ -461,6 +461,26 @@ struct UploadBo {
 struct DownloadBo {
     svm: Arc<SvmMapping>,
     entries: Arc<[Entry]>,
+    /// The guest's ownership of `entries` for this BO; the write-back is skipped once it has ended.
+    life: Arc<BoLife>,
+}
+
+/// Whether a context's BO still owns its guest pages. A write-back (SVM -> guest RAM) holds the read lock while it
+/// copies, and [`BoLife::end`] takes the write lock, so once `end` returns no write-back of this BO runs or starts.
+/// It ends when the guest unrefs the resource, detaches it, moves its GPU address, or destroys the context: after
+/// an unref the guest frees those pages and reuses them (a kernel zone, a heap), and a late write-back of GPU
+/// pixels into them corrupted the guest (`panic: Invalid ticket lock ... <0xff000000 ...>`, `docs/gpu.md` 2.4e).
+struct BoLife(std::sync::RwLock<bool>);
+
+impl BoLife {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::RwLock::new(true)))
+    }
+
+    /// Ends the ownership, waiting for a write-back that is copying now. Never called with `KgslSvm::st` held.
+    fn end(&self) {
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
 }
 
 enum SyncOp {
@@ -475,6 +495,9 @@ struct SyncStats {
     total_us: u64,
     inv_us: u64,
     dl_us: u64,
+    /// Write-backs skipped because the BO no longer owned its guest pages: BOs and their bytes.
+    gone_bos: u64,
+    gone_bytes: u64,
 }
 
 #[derive(Default)]
@@ -485,6 +508,18 @@ struct SyncTelemetry {
     up_us: AtomicU64,
     inv_us: AtomicU64,
     dl_us: AtomicU64,
+    /// Since the start: write-backs skipped because the BO no longer owned its guest pages ([`BoLife`]).
+    gone_bos: AtomicU64,
+    gone_bytes: AtomicU64,
+}
+
+impl SyncTelemetry {
+    fn note_gone(&self, stats: &SyncStats) {
+        if stats.gone_bos > 0 {
+            self.gone_bos.fetch_add(stats.gone_bos, Ordering::Relaxed);
+            self.gone_bytes.fetch_add(stats.gone_bytes, Ordering::Relaxed);
+        }
+    }
 }
 
 struct SyncBatch {
@@ -694,6 +729,7 @@ impl SyncPool {
                 total_us: now_us().saturating_sub(t_start),
                 inv_us: 0,
                 dl_us: 0,
+                ..SyncStats::default()
             };
         }
 
@@ -719,6 +755,7 @@ impl SyncPool {
                 total_us: now_us().saturating_sub(t_start),
                 inv_us: 0,
                 dl_us: 0,
+                ..SyncStats::default()
             };
         }
 
@@ -739,10 +776,31 @@ impl SyncPool {
             total_us: now_us().saturating_sub(t_start),
             inv_us: 0,
             dl_us: 0,
+            ..SyncStats::default()
         }
     }
 
+    /// Writes GPU results back into guest RAM for every BO that still owns its guest pages ([`BoLife`]); the others
+    /// are skipped and counted (`gone_bos`, `gone_bytes`). The read locks are taken in address order (no deadlock
+    /// with another write-back) and held until every copy is done.
     fn download(&self, bos: Vec<DownloadBo>, ram: GuestRam) -> SyncStats {
+        let mut lives: Vec<Arc<BoLife>> = bos.iter().map(|b| b.life.clone()).collect();
+        lives.sort_by_key(|l| Arc::as_ptr(l) as usize);
+        lives.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let guards: Vec<_> =
+            lives.iter().map(|l| l.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)).collect();
+        let gone: HashSet<usize> =
+            lives.iter().zip(&guards).filter(|(_, g)| !***g).map(|(l, _)| Arc::as_ptr(l) as usize).collect();
+        let (live, dropped): (Vec<DownloadBo>, Vec<DownloadBo>) =
+            bos.into_iter().partition(|b| !gone.contains(&(Arc::as_ptr(&b.life) as usize)));
+        let mut stats = self.download_owned(live, ram);
+        drop(guards);
+        stats.gone_bos = dropped.len() as u64;
+        stats.gone_bytes = dropped.iter().map(|b| b.svm.size).sum();
+        stats
+    }
+
+    fn download_owned(&self, bos: Vec<DownloadBo>, ram: GuestRam) -> SyncStats {
         let total_bytes: u64 = bos.iter().filter(|b| b.svm.ptr != 0).map(|b| b.svm.size).sum();
         if total_bytes == 0 {
             return SyncStats::default();
@@ -768,6 +826,7 @@ impl SyncPool {
                 total_us: now_us().saturating_sub(t_start),
                 inv_us,
                 dl_us,
+                ..SyncStats::default()
             };
         }
 
@@ -797,6 +856,7 @@ impl SyncPool {
                 total_us: now_us().saturating_sub(t_start),
                 inv_us,
                 dl_us,
+                ..SyncStats::default()
             };
         }
 
@@ -828,6 +888,7 @@ impl SyncPool {
             total_us: wall_us,
             inv_us: wall_inv_us,
             dl_us: wall_dl_us,
+            ..SyncStats::default()
         }
     }
 }
@@ -906,6 +967,8 @@ struct CtxBo {
     uploaded_once: bool,
     /// The GPU address the guest gave this BO when the host could not back it (0: none); see [`Context::unbacked`].
     failed_iova: u64,
+    /// This context's ownership of the BO's guest pages for write-backs ([`BoLife`]).
+    life: Arc<BoLife>,
 }
 
 struct PendingSubmit {
@@ -1338,6 +1401,7 @@ impl KgslSvm {
             if stats.dl_us > 0 {
                 self.telemetry.dl_us.fetch_add(stats.dl_us, Ordering::Relaxed);
             }
+            self.telemetry.note_gone(&stats);
             let retired_drop = {
                 let mut st = self.st();
                 if let Some(c) = st.ctx.get_mut(&ctx_id) {
@@ -1722,6 +1786,8 @@ impl KgslSvm {
             Map { alloc_size: u64, gpu_readonly: bool, old_svm: Option<Arc<SvmMapping>> },
         }
 
+        // The BO's old write-back ownership, ended (outside `st`) when its mapping goes or moves.
+        let mut ended: Option<Arc<BoLife>> = None;
         let plan = {
             let mut st = self.st();
             let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
@@ -1745,6 +1811,7 @@ impl KgslSvm {
                 bo.iova = 0;
                 bo.uploaded_once = false;
                 let old = bo.svm.take();
+                ended = Some(std::mem::replace(&mut bo.life, BoLife::new()));
                 if busy {
                     if let Some(m) = old {
                         c.retired_mappings.push(m);
@@ -1767,6 +1834,7 @@ impl KgslSvm {
                 let alloc_size = bo.alloc_size;
                 let gpu_readonly = bo.gpu_readonly;
                 let old = bo.svm.take();
+                ended = Some(std::mem::replace(&mut bo.life, BoLife::new()));
                 bo.iova = 0;
                 bo.uploaded_once = false;
                 let drop_old = if busy {
@@ -1780,6 +1848,9 @@ impl KgslSvm {
                 Plan::Map { alloc_size, gpu_readonly, old_svm: drop_old }
             }
         };
+        if let Some(life) = ended {
+            life.end();
+        }
 
         match plan {
             Plan::AlreadyMapped => Ok(None),
@@ -2060,7 +2131,7 @@ impl KgslSvm {
                     bo.uploaded_once = true;
                 }
                 if (bo.mappable || r.shared) && !bo.gpu_readonly {
-                    write_bos.push(DownloadBo { svm, entries: entries.clone() });
+                    write_bos.push(DownloadBo { svm, entries: entries.clone(), life: bo.life.clone() });
                 }
             }
 
@@ -2208,13 +2279,15 @@ impl KgslSvm {
         st.retired_said = retired;
         st.since = now;
         let safety = format!(
-            "kgsl {} MiB held; unbacked BOs {}, submits refused {}, not retired {} ({} MiB kept mapped), buffers refused for host memory {}",
+            "kgsl {} MiB held; unbacked BOs {}, submits refused {}, not retired {} ({} MiB kept mapped), buffers refused for host memory {}, write-backs skipped for dropped BOs {} ({} KiB)",
             self.live_bytes.load(Ordering::Relaxed) >> 20,
             st.unbacked_total,
             st.refused_total,
             figs.not_retired.load(Ordering::Relaxed),
             st.quarantine_bytes >> 20,
             lock(&self.room).refused,
+            self.telemetry.gone_bos.load(Ordering::Relaxed),
+            self.telemetry.gone_bytes.load(Ordering::Relaxed) >> 10,
         );
         drop(st);
 
@@ -2327,6 +2400,9 @@ impl Gpu3d for KgslSvm {
         // Destroy draw contexts and drop all SvmMappings outside `self.st`.
         for drawctxt_id in queues {
             self.dev.drawctxt_destroy(drawctxt_id);
+        }
+        for bo in gone.objects.values() {
+            bo.life.end();
         }
         drop(gone);
     }
@@ -2460,6 +2536,7 @@ impl Gpu3d for KgslSvm {
                     if stats.dl_us > 0 {
                         telemetry.dl_us.fetch_add(stats.dl_us, Ordering::Relaxed);
                     }
+                    telemetry.note_gone(&stats);
                     let dropped_retired = {
                         let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(c) = g.ctx.get_mut(&ctx_id) {
@@ -2629,6 +2706,7 @@ impl Gpu3d for KgslSvm {
                             svm,
                             uploaded_once: false,
                             failed_iova: 0,
+                            life: BoLife::new(),
                         },
                     );
                 }
@@ -2667,6 +2745,7 @@ impl Gpu3d for KgslSvm {
     }
 
     fn attach(&self, ctx_id: u32, res: u32, on: bool) -> Result<(), Errno> {
+        let mut ended: Option<Arc<BoLife>> = None;
         let drop_svm = {
             let mut st = self.st();
             let State { ctx, res: res_map, .. } = &mut *st;
@@ -2680,6 +2759,7 @@ impl Gpu3d for KgslSvm {
                 let mut drop_svm = None;
                 if let Some(bo) = c.objects.remove(&res) {
                     r.attach_count = r.attach_count.saturating_sub(1);
+                    ended = Some(bo.life.clone());
                     if bo.failed_iova != 0 {
                         c.unbacked.retain(|&(a, _)| a != bo.failed_iova);
                     }
@@ -2713,22 +2793,28 @@ impl Gpu3d for KgslSvm {
                         svm: None,
                         uploaded_once: false,
                         failed_iova: 0,
+                        life: BoLife::new(),
                     },
                 );
                 None
             }
         };
+        if let Some(life) = ended {
+            life.end();
+        }
         drop(drop_svm);
         Ok(())
     }
 
     fn unref(&self, res: u32) {
+        let mut ended: Vec<Arc<BoLife>> = Vec::new();
         let drop_svms = {
             let mut st = self.st();
             let Some(r) = st.res.remove(&res) else { return };
             let mut drop_svms = Vec::new();
             for c in st.ctx.values_mut() {
                 if let Some(bo) = c.objects.remove(&res) {
+                    ended.push(bo.life.clone());
                     if bo.failed_iova != 0 {
                         c.unbacked.retain(|&(a, _)| a != bo.failed_iova);
                     }
@@ -2749,6 +2835,10 @@ impl Gpu3d for KgslSvm {
             }
             drop_svms
         };
+        // The guest frees the pages once this returns: no write-back may reach them after it.
+        for life in ended {
+            life.end();
+        }
         drop(drop_svms);
     }
 
@@ -4127,5 +4217,76 @@ mod tests {
         h.gpu.unref(14);
         assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2);
         assert_eq!(h.gpu.st().quarantine_bytes, 8192);
+    }
+
+    #[test]
+    fn no_write_back_into_guest_pages_of_a_bo_the_guest_dropped() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, q) = ctx_with_cmd_bo(&mut h);
+
+        // A second mappable BO (a render target) at guest RAM 0x20000, and one that stays (0x30000).
+        for (seq, blob, res, off) in [(4u32, 2u32, 12u32, 0x20000u64), (5, 3, 13, 0x30000)] {
+            h.gem_new(1, seq, va + off, 4096, MSM_BO_CACHED_COHERENT, blob);
+            h.gpu
+                .create_blob(
+                    1,
+                    res,
+                    gpu3d::BLOB_HOST3D_GUEST,
+                    gpu3d::BLOB_FLAG_MAPPABLE,
+                    u64::from(blob),
+                    4096,
+                    &[Entry::new(TEST_RAM_PHYS + off, 4096)],
+                )
+                .expect("create BO");
+        }
+        // The GPU fills both with opaque-black pixels.
+        let svm_ids: Vec<u32> = {
+            let st = h.gpu.st();
+            [12u32, 13].iter().map(|r| st.ctx[&1].objects[r].svm.as_ref().unwrap().id).collect()
+        };
+        dev.set_on_submit(move |_, allocs| {
+            for id in &svm_ids {
+                for px in allocs.get_mut(id).unwrap().data.chunks_mut(4) {
+                    px.copy_from_slice(&0xff00_0000u32.to_le_bytes());
+                }
+            }
+        });
+        h.gem_submit(1, 6, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+
+        // While the submit runs, the guest drops BO 12 and its kernel reuses the pages (a zone's lock word).
+        h.gpu.unref(12);
+        le::put_u32(h.guest_slice_mut(0x20000, 4), 0, 0x1234_5678);
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+
+        assert_eq!(le::u32(h.guest_slice(0x20000, 4), 0), 0x1234_5678, "a dropped BO's pages are not written");
+        assert_eq!(le::u32(h.guest_slice(0x30000, 4), 0), 0xff00_0000, "a live BO still gets the GPU's pixels");
+        assert_eq!(h.gpu.telemetry.gone_bos.load(Ordering::Relaxed), 1);
+        assert_eq!(h.gpu.telemetry.gone_bytes.load(Ordering::Relaxed), 4096);
+    }
+
+    #[test]
+    fn bo_life_end_waits_for_a_write_back_in_progress() {
+        let life = BoLife::new();
+        let reader = life.0.read().unwrap();
+        let l2 = life.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let e2 = ended.clone();
+        let t = std::thread::spawn(move || {
+            l2.end();
+            e2.store(true, Ordering::SeqCst);
+        });
+        // The writer cannot finish while a write-back holds the read lock.
+        std::thread::yield_now();
+        assert!(!ended.load(Ordering::SeqCst));
+        drop(reader);
+        t.join().unwrap();
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(!*life.0.read().unwrap());
     }
 }

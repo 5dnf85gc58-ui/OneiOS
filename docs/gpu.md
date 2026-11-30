@@ -698,6 +698,31 @@ Host tests: `a_blob_the_host_cannot_back_keeps_the_context_off_the_gpu`,
 `tz-xpu-uio` reset past the home screen, the `kgsl M MiB held` figure in the 10 s line, and, if memory runs short, the
 refusal lines above instead of a reset.
 
+**No write-back into guest pages a BO no longer owns (2026-12-01; host-tested, not booted).** The boot after that
+(`mia3fix-boot3`, xnuhost `48ff85a4`, without the change above) ran 4 min past the lock screen, then a user task
+faulted at `far 0xff000008` with `x0 0xf000000ff000000`, `x8 0xff000000ff000000`, and 4 ms later iOS panicked: `Invalid
+ticket lock 0x2236d8f850 <0xff000000 0xff000000 0xff000000 0xff000000>`. Guest RAM (a zone's lock, a heap) held
+opaque-black ARGB pixels. The 10 s lines before it show many BOs freed during GPU work (`made +67 unref'd +47`, `download
+55533 KiB`). The cause: after a submit retires, the renderer writes back (SVM -> guest RAM, page diff) every mappable
+or shared BO of the context, because Darwin Turnip names only the IB1 BOs in `GEM_SUBMIT`. That includes BOs this
+submit never used, which the guest may unref while the submit is still running. The write-back then copied the
+BO's stale GPU pixels into the page list it captured at submit time, after the guest had freed those pages and reused
+them. Now each context's BO has a write-back ownership (`BoLife`, an `RwLock<bool>`):
+- A write-back holds the read lock while it copies.
+- The unref, the detach, a `GEM_SET_IOVA` that moves or drops the mapping, and `ctx_destroy` end the ownership (they
+  take the write lock, so they wait for a write-back that is copying). The guest gets its unref answered, and frees
+  the pages, only after that.
+- Write-backs of ended BOs are skipped and counted. The 10 s line ends with `write-backs skipped for dropped BOs N
+  (K KiB)`.
+
+Host tests: `no_write_back_into_guest_pages_of_a_bo_the_guest_dropped` (a BO unref'd mid-submit whose pages the
+guest reuses keeps the guest's word; a live BO still gets the GPU's pixels) and
+`bo_life_end_waits_for_a_write_back_in_progress`. The phone's proof: no `Invalid ticket lock` or other guest panic
+with `0xff000000` words, and a non-zero `write-backs skipped for dropped BOs` once the home screen frees BOs. Left as
+is: a CPU write to a mappable BO while an unrelated submit runs is still reverted by that submit's page-diff
+write-back. The BO still owns those pages, so this is not memory corruption but a lost update. The fix is to write
+back only pages the GPU changed, which needs a per-page record of what was uploaded.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
