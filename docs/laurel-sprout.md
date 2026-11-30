@@ -152,6 +152,8 @@ When first run on the physical Mi A3, verify these proof lines:
     `Launch Constraint Violation (enforcing)` line
   - with the 2026-12-01 runtime (not booted yet): also `+N stub-fast (+P pac, +L lse, +R rcpc, +F fp16; sample pc ..
     insn ..)` (traps the task stub answered itself) and `+D dsc-header pages lowered` (section 7, last part)
+  - with the second 2026-12-01 runtime (not booted yet): `stub-fast` ends with `; by last pc +A fips, +B dsc, +C exec
+    header, +D other)`, and `pages of signed headers given Apple's words back` is a few a minute (section 7, last part)
   - `oneios-hid: touch screen: 1 user client(s) on the event service: IOHIDEventServiceUserClient (pid N, backboardd)`
     and `oneios-display: framebuffer opened by backboardd[N]`
 
@@ -169,8 +171,8 @@ When first run on the physical Mi A3, verify these proof lines:
 - `scripts/port/test-verify-host.sh`: `Mi A3` / `laurel_sprout` with `SM6125`, `Trinket`, and empty `ro.soc.model` +
   `board=trinket`, plus refusal of mismatched SoC/board/device.
 - `runtime/core/src/insn.rs` `signed_header_bytes_cover_load_commands_past_the_first_page` and
-  `runtime/xnuhost/src/arm64_emu.rs` `pages_of_a_signed_header_range_keep_apples_words` (section 7: the signed header
-  range), `fp16_fmov_immediate_and_compare` (FEAT_FP16 scalar emulation).
+  `runtime/xnuhost/src/arm64_emu.rs` `pages_of_a_signed_header_range_keep_apples_words` and
+  `code_past_a_one_page_header_is_lowered_and_named_in_the_stub_split` (section 7: the signed header range), `fp16_fmov_immediate_and_compare` (FEAT_FP16 scalar emulation).
 - `runtime/xnuhost/src/config/tests.rs` `two_d_metal_off_adds_once_and_keeps_an_explicit_value` (no Metal accelerator
   in a 2D session); `runtime/xnuhost/src/sysreg.rs` `gic_and_sysreg` (PAC words are left to `emulate_kernel`).
 - `runtime/bridges/cpu/test_cpu.rs` `cpu`: Xiaomi Mi A3 Kryo 260 Silver (`0x51af8014`, `part 0x801`, capacity `572`) +
@@ -397,7 +399,65 @@ sha256 `350a1d6bc401...`. The runtime change itself needs a new `xnuhost` and st
 
 **Not covered yet: standalone executables.** `lsd` (`/usr/libexec/lsd`) and `backboardd` are not in the shared
 cache. The table only covers them if `a64 lower --runtime-table` is also given `--macho PATH`, and the table on the
-phone was built from `--cache` alone. Their 1-word PAC sites outside the signed header run are still lowered by
-xnuhost at fixup time. Their LSE/FP16 sites, and every word in their first signed 16 KiB (`note_signed_header_run`:
+phone was built from `--cache` alone. Their 1-word PAC sites outside the header range exec hashes are still lowered
+by xnuhost at fixup time. Their LSE/FP16 sites, and every word in that header range (`note_signed_header_run`:
 `exec` hashes it again), still trap to the stub. There is no extracted `24B156` OS tree under `out/` on the build
 laptop yet to pass as `--macho`.
+
+### Standalone executables' `__text` kept as if exec hashed 16 KiB (2026-12-01, host-tested only, not booted)
+
+**Seen** (boot of 2026-12-01 with the runtime above, `xnuhost.log`): SpringBoard and the first frame came twice as
+fast, but the in-stub traps grew to 36-62 k a second, nearly all PAC, with host `thermal: sys` about 325% of 800:
+
+```
+non-pac-emu: 60 s: ... +2182050 stub-fast (+2027627 pac, +146656 lse, +7755 rcpc, +12 fp16; sample pc 0x102b02828 insn 0xd71f0a11), ... +194 Mach-O header pages kept as signed, +353 pages of signed headers given Apple's words back
+non-pac-emu: 60 s: ... +3714752 stub-fast (+3590909 pac, ...; sample pc 0x1f294abe0 insn 0xd65f0fff), ... +90 Mach-O header pages kept as signed, +212 pages of signed headers given Apple's words back
+non-pac-emu: 60 s: ... +3117612 stub-fast (+2856118 pac, ...; sample pc 0x10052afc4 insn 0xd65f0fff), ... +83 Mach-O header pages kept as signed, +163 pages of signed headers given Apple's words back
+```
+
+- `0x102b02828` (`braa x16, x17`, an `__auth_stubs` entry) and `0x10052afc4` (`retab`) are main-executable addresses
+  at `+0x2828` and `+0x2fc4` of a 16 KiB-aligned image: the third 4 KiB page of the image, inside the 16 KiB "signed
+  header run" that `note_signed_header_run` gave Apple's words back (`+163`..`+353` such pages a minute).
+- `0x1f294abe0` is inside `preserving userland FIPS __TEXT 0x1f2948000..0x1f29fd000`: libcorecrypto, kept unrewritten
+  on purpose for `cc_fips_test` (not changed here).
+
+**Cause.** `insn::macho_signed_header_bytes` rounded `32 + sizeofcmds` up to 16 KiB (the code directory's page), on
+the guess that exec hashes whole 16 KiB signing pages. The hosted kernel has 4 KiB pages and the native 4 KiB hash
+cache (`CONFIG_XNU_NATIVE_CS_HASH_CACHE=y`): `parse_machfile` reads `round_page(32 + sizeofcmds)` bytes with
+`vn_rdwr` and `cs_validate_range` checks each 4 KiB page of that buffer on its own (`cs_validate_hash`,
+`PAGE_SHIFT == 12` with a 16 KiB directory: the native 4 KiB hashes). Pages past `round_page(32 + sizeofcmds)` are
+hashed only at their fault, through `0025`'s `hosted_text_original()`. So for an executable whose load commands fit in
+page 0 (most), pages 1..3 of its `__text`, often its `__auth_stubs` (`braa` on every call into a dylib) and the
+start of its code, were left unlowered for nothing. usermanagerd (load commands to 4448) still needs page 1: that is
+what `round_page` in 4 KiB gives.
+
+**Fix** (`runtime/core/src/insn.rs` `macho_signed_header_bytes`, `EXEC_HASH_PAGE_BYTES`,
+`MAX_SIGNED_HEADER_PAGES`): the range is `32 + sizeofcmds` rounded up to 4 KiB. `note_signed_header_run` now records a
+header only when its range passes page 0, and gives back only the pages exec hashes. Header page 0 is still kept whole
+(exec hashes all of it), so `Mach-O header pages kept as signed` does not change. Only with `non-pac-emu` active; the
+S24 Ultra never runs this code.
+
+**Lasting tool** (`arm64_emu::stub_pc_region`, `note_stub_hits_at`, `task.rs` `collect_live_stub_stats`): the
+`stub-fast` group of the 60 s line now ends with `; by last pc +A fips, +B dsc, +C exec header, +D other`. Each live
+thread's in-stub traps of the minute are counted at the region of the `pc` it last trapped at: libcorecrypto's FIPS
+`__TEXT`, the shared cache, a standalone image's exec-hashed header range, or anything else. It is a sample (a thread's
+whole minute goes to its last `pc`; exited threads' traps are banked without a region), cheap (once a minute per live
+thread). The `sample pc` is now the thread with the most traps in that minute, not the most since it started.
+
+**Tests:** `insn::tests::signed_header_bytes_cover_load_commands_past_the_first_page` (4416 -> 8 KiB, 2000 -> 4 KiB,
+4064/4065 at the edge), `arm64_emu::tests::pages_of_a_signed_header_range_keep_apples_words` (usermanagerd: page 1
+kept, pages 2-3 lowered), `code_past_a_one_page_header_is_lowered_and_named_in_the_stub_split` (pages 1..3 of a
+one-page header lowered: `braa x16, x17` -> `br x16`, `retab` -> `ret`; the region split),
+`telemetry_formats_stub_fast_and_dsc_header_counts` (the line).
+
+**What proves it on the phone** (not booted yet): `+S pages of signed headers given Apple's words back` falls from
+`+163`..`+353` a minute to a few (only executables whose load commands pass 4 KiB); `stub-fast` falls well below
+`+2`..`+3.7 M` a minute during SpringBoard's start, and `thermal:` `sys` with it; no `Launch Constraint Violation`,
+no `OS_REASON_EXEC`, no `hosted cs: ... fails its hash` line (usermanagerd, keybagd and searchd still start again and
+again). `by last pc` then says what is left: a large `fips` share is libcorecrypto (kept for `cc_fips_test`), a large
+`exec header` share is code on header page 0 (would need the kernel to hash exec's header buffer with
+`hosted_text_original()`'s words, a numbered kernel patch), a large `other` share is standalone LSE/FP16 words (the
+table built with `--macho`).
+
+**Not changed:** the table builder (`oneios-a64` `table::macho_signed_header_bytes`) still leaves 16 KiB of a
+standalone Mach-O out of a `--macho` table, which is conservative (fewer edits, no wrong ones) and not on the phone.

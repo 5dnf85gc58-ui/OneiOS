@@ -672,25 +672,36 @@ mod machine {
             fp16: word64!(tp, emu_stub_fp16).load(Relaxed),
             sample_pc: word64!(tp, emu_stub_last_pc).load(Relaxed),
             sample_insn: word!(tp, emu_stub_last_insn).load(Relaxed),
+            by_pc: [0; 4],
         }
     }
+
+    /// Each thread slot's in-stub trap count at the last 60 s line (per-minute counts for the `by last pc` split).
+    static STUB_SEEN: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
     /// Banks a thread's in-stub `SIGILL` fast-path counters before its trap slot is released.
     /// Zero work on hardware-PAC hosts (`arm64_emu::is_active() == false`).
     fn bank_thread_stub_stats(slot: u32) {
         if crate::arm64_emu::is_active() {
             crate::arm64_emu::bank_stub_stats(read_thread_stub_stats(slot));
+            if let Some(seen) = STUB_SEEN.get(slot as usize) {
+                seen.store(0, Relaxed);
+            }
         }
     }
 
-    /// Sums in-stub `SIGILL` fast-path counters across all currently active iOS threads (TABLES held).
-    /// Picks the `(pc, insn)` sample from the thread with the largest stub hit count so hot loops surface first.
-    fn collect_live_stub_stats(_tb: &Tables) -> crate::arm64_emu::StubFastStats {
+    /// Sums in-stub `SIGILL` fast-path counters across all currently active iOS threads (TABLES held), and lists each
+    /// thread's traps since the last call as `(task handle, last trapping pc, count)` for `arm64_emu::note_stub_hits_at`
+    /// (the 60 s line's `by last pc` split; classified after TABLES is let go). Picks the `(pc, insn)` sample from the
+    /// thread with the most traps since the last call, so the loop that is hot now surfaces, not the oldest thread.
+    /// Called once a minute (`tick`).
+    fn collect_live_stub_stats(_tb: &Tables) -> (crate::arm64_emu::StubFastStats, Vec<(u64, u64, u64)>) {
         if !crate::arm64_emu::is_active() || TRAP.load(Relaxed) == 0 {
-            return crate::arm64_emu::StubFastStats::ZERO;
+            return (crate::arm64_emu::StubFastStats::ZERO, Vec::new());
         }
         let mut total = crate::arm64_emu::StubFastStats::ZERO;
-        let mut best_hits = 0u64;
+        let mut recent = Vec::new();
+        let mut best_recent = 0u64;
         for (s, th) in THREADS.iter().enumerate() {
             if !th.used.load(Relaxed) {
                 continue;
@@ -704,13 +715,18 @@ mod machine {
             total.lse = total.lse.saturating_add(st.lse);
             total.rcpc = total.rcpc.saturating_add(st.rcpc);
             total.fp16 = total.fp16.saturating_add(st.fp16);
-            if st.sample_pc != 0 && hits >= best_hits {
-                best_hits = hits;
-                total.sample_pc = st.sample_pc;
-                total.sample_insn = st.sample_insn;
+            let seen = STUB_SEEN[s].swap(hits, Relaxed);
+            let since = if hits >= seen { hits - seen } else { hits };
+            if since != 0 && st.sample_pc != 0 {
+                recent.push((u64::from(th.task.load(Relaxed)) + 1, st.sample_pc, since));
+                if since >= best_recent {
+                    best_recent = since;
+                    total.sample_pc = st.sample_pc;
+                    total.sample_insn = st.sample_insn;
+                }
             }
         }
-        total
+        (total, recent)
     }
 
     /// The task's slots go back to the pool. Only when its Linux process is gone: a slot is a page of the trap memfd
@@ -1008,10 +1024,13 @@ mod machine {
             return;
         }
         let elapsed = now - last.0;
-        let (mut c, live_stub) = {
+        let (mut c, (live_stub, recent_stub)) = {
             let tb = tables();
             (tb.counts, collect_live_stub_stats(&tb))
         };
+        for (task, pc, hits) in recent_stub {
+            crate::arm64_emu::note_stub_hits_at(task, pc, hits);
+        }
         c.fatal = FATAL.load(Relaxed);
         if let Some(line) = health_line(&c, &last.1, elapsed) {
             logi!("{}", line);

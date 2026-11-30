@@ -43,6 +43,8 @@ static STUB_RCPC_BANKED: AtomicU64 = AtomicU64::new(0);
 static STUB_FP16_BANKED: AtomicU64 = AtomicU64::new(0);
 static STUB_SAMPLE_PC: AtomicU64 = AtomicU64::new(0);
 static STUB_SAMPLE_INSN: AtomicU32 = AtomicU32::new(0);
+/// In-stub traps split by where the trapping thread last trapped (`StubFastStats::by_pc`, [`StubPcRegion`]).
+static STUB_BY_PC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Pages after a Mach-O header page, inside the header's signed range (`insn::macho_signed_header_bytes`: the load
 /// commands and the rest of their 16 KiB signing page), given Apple's words back when mapped and kept unrewritten from
 /// then on: exec hashes that range from RAM at every exec (2026-11-30, the Mi A3: usermanagerd and keybagd refused after
@@ -130,6 +132,9 @@ struct UserFipsState {
     /// (`insn::macho_signed_header_bytes`). Keyed per task so one process's ASLR header address never poisons another
     /// process's mappings at the same VA.
     signed_heads: std::collections::HashMap<(u64, u64), u64>,
+    /// Every standalone Mach-O header seen mapped, `(task_handle, header_va)` -> end of its hashed range, also when
+    /// that range is page 0 alone. Telemetry only: [`stub_pc_region`] names a trapping `pc` in a kept header range.
+    exec_heads: std::collections::HashMap<(u64, u64), u64>,
     /// Physical page address -> unique dyld shared cache unslid VA (from `FLAG_UNIQUE_DSC_VA` table matches), used as
     /// Method 2 fallback for DSC slide detection and cleared once `DSC_SLIDE` is found.
     pa_to_unslid: std::collections::HashMap<u64, u64>,
@@ -632,13 +637,18 @@ fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_
         if words.len() >= 7 && (words[6] & 0x8000_0000) != 0 {
             return;
         }
+        let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
         if bytes > 4096 {
-            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
             if st.signed_heads.len() >= MAX_SIGNED_HEADS {
                 st.signed_heads.clear();
             }
             st.signed_heads.insert((task_handle, va), va.wrapping_add(bytes));
         }
+        // Telemetry only (`stub_pc_region`): where every standalone header's kept range is.
+        if st.exec_heads.len() >= MAX_SIGNED_HEADS {
+            st.exec_heads.clear();
+        }
+        st.exec_heads.insert((task_handle, va), va.wrapping_add(bytes));
         return;
     }
     if !exec_map {
@@ -648,7 +658,7 @@ fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_
     if st.signed_heads.is_empty() {
         return;
     }
-    let in_run = (1..(xh_core::insn::CS_PAGE_BYTES * 4 / 4096)).any(|k| {
+    let in_run = (1..xh_core::insn::MAX_SIGNED_HEADER_PAGES).any(|k| {
         va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&(task_handle, head))).is_some_and(|&end| va < end)
     });
     if in_run && !st.protected_pas.contains_key(&(pa & !0xfff)) {
@@ -667,6 +677,57 @@ pub fn forget_task(task_handle: u64) {
     if !st.signed_heads.is_empty() {
         st.signed_heads.retain(|&(t, _), _| t != task_handle);
     }
+    if !st.exec_heads.is_empty() {
+        st.exec_heads.retain(|&(t, _), _| t != task_handle);
+    }
+}
+
+/// Where a `pc` the task stub answered a trap at lies, for the 60 s line's `by last pc` split (index into
+/// [`StubFastStats::by_pc`]): what is kept unrewritten on purpose (libcorecrypto's FIPS `__TEXT`, a standalone image's
+/// header range that exec hashes) or what should have been lowered (the shared cache, other image code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StubPcRegion {
+    /// libcorecrypto's FIPS `__TEXT` (kept for `cc_fips_test`'s HMAC).
+    Fips = 0,
+    /// The dyld shared cache, past its FIPS range.
+    SharedCache = 1,
+    /// A standalone image's header range that exec hashes (`insn::macho_signed_header_bytes`), kept unrewritten.
+    ExecHeader = 2,
+    /// Any other code: a standalone image past its header range, JIT, or the shared cache before its slide is known.
+    Other = 3,
+}
+
+/// Names the region of a trapping user `pc` in task `task_handle` (see [`StubPcRegion`]). Takes the FIPS state lock;
+/// called once a minute per live thread.
+pub fn stub_pc_region(task_handle: u64, pc: u64) -> StubPcRegion {
+    let pc = strip_pac(pc);
+    if va_in_user_fips(pc) {
+        return StubPcRegion::Fips;
+    }
+    if let (Some(tbl), Some(slide)) = (current_patch_table(), dsc_slide()) {
+        let lo = tbl.shared_region_start().wrapping_add(slide);
+        if pc >= lo && pc < lo.saturating_add(tbl.shared_region_size()) {
+            return StubPcRegion::SharedCache;
+        }
+    }
+    let page = pc & !0xfff;
+    let st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+    let kept = (0..xh_core::insn::MAX_SIGNED_HEADER_PAGES).any(|k| {
+        page.checked_sub(k * 4096).and_then(|head| st.exec_heads.get(&(task_handle, head))).is_some_and(|&end| pc < end)
+    });
+    if kept {
+        StubPcRegion::ExecHeader
+    } else {
+        StubPcRegion::Other
+    }
+}
+
+/// Adds `hits` in-stub traps of one thread, last seen at `pc` in task `task_handle`, to the `by last pc` split.
+pub fn note_stub_hits_at(task_handle: u64, pc: u64, hits: u64) {
+    if hits == 0 || pc == 0 {
+        return;
+    }
+    STUB_BY_PC[stub_pc_region(task_handle, pc) as usize].fetch_add(hits, Ordering::Relaxed);
 }
 
 pub fn on_user_task_map(task_handle: u64, va: u64, phys: u64, size: u64, prot: u32) {
@@ -850,10 +911,14 @@ pub struct StubFastStats {
     pub fp16: u64,
     pub sample_pc: u64,
     pub sample_insn: u32,
+    /// In-stub traps by the region of the trapping thread's last `pc` ([`StubPcRegion`]: fips, shared cache, exec header,
+    /// other), cumulative; filled once a minute from the live threads' per-minute counts (`note_stub_hits_at`).
+    pub by_pc: [u64; 4],
 }
 
 impl StubFastStats {
-    pub const ZERO: StubFastStats = StubFastStats { pac: 0, lse: 0, rcpc: 0, fp16: 0, sample_pc: 0, sample_insn: 0 };
+    pub const ZERO: StubFastStats =
+        StubFastStats { pac: 0, lse: 0, rcpc: 0, fp16: 0, sample_pc: 0, sample_insn: 0, by_pc: [0; 4] };
 
     #[inline]
     pub const fn total(self) -> u64 {
@@ -977,6 +1042,7 @@ pub fn stats_with_live_stub(live_stub: StubFastStats) -> Stats {
             fp16: STUB_FP16_BANKED.load(Ordering::Relaxed).saturating_add(live_stub.fp16),
             sample_pc,
             sample_insn,
+            by_pc: [0, 1, 2, 3].map(|i| STUB_BY_PC[i].load(Ordering::Relaxed)),
         },
     }
 }
@@ -1011,6 +1077,12 @@ fn extra_counts(
         ));
         if stub_fast.sample_pc != 0 {
             s.push_str(&format!("; sample pc {:#x} insn {:#010x}", stub_fast.sample_pc, stub_fast.sample_insn));
+        }
+        let [fips, dsc, exec_header, other] = stub_fast.by_pc;
+        if fips | dsc | exec_header | other != 0 {
+            s.push_str(&format!(
+                "; by last pc {sign}{fips} fips, {sign}{dsc} dsc, {sign}{exec_header} exec header, {sign}{other} other"
+            ));
         }
         s.push(')');
     }
@@ -1095,6 +1167,7 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
         fp16: now.stub_fast.fp16.saturating_sub(before.stub_fast.fp16),
         sample_pc: now.stub_fast.sample_pc,
         sample_insn: now.stub_fast.sample_insn,
+        by_pc: [0, 1, 2, 3].map(|i| now.stub_fast.by_pc[i].saturating_sub(before.stub_fast.by_pc[i])),
     };
     if pac == 0
         && lse == 0
@@ -3727,9 +3800,10 @@ mod tests {
         assert!(!emulate_fp16(&mut s, 0x1ee1_2008));
     }
 
-    // A header page with 4416 bytes of load commands (24A446's usermanagerd): the next three 4 KiB pages mapped
-    // after it are kept unrewritten (protected), the page after its 16 KiB signing page is not; a page that only
-    // looks like it (another task's address with no header) is not either.
+    // A header page with 4416 bytes of load commands (24A446's usermanagerd): exec hashes round_page(4448) = 8 KiB on
+    // the 4 KiB kernel, so the next 4 KiB page mapped after it is kept unrewritten (protected), the pages after that
+    // are not (2026-12-01: they were, to 16 KiB); a page that only looks like it (another task's address with no
+    // header) is not either.
     #[test]
     fn pages_of_a_signed_header_range_keep_apples_words() {
         let mut head = vec![0u8; 4096];
@@ -3754,8 +3828,9 @@ mod tests {
         note_signed_header_run(task1, va + 4096, pa + 6 * 0x10_000, &code, false, false);
         note_signed_header_run(task2, va + 4096, pa + 7 * 0x10_000, &code, true, false);
         let st = user_fips_state().lock().unwrap();
-        for k in 1..4u64 {
-            assert!(st.protected_pas.contains_key(&(pa + k * 0x10_000)), "page {k}");
+        assert!(st.protected_pas.contains_key(&(pa + 0x10_000)), "page 1 holds load commands: hashed at exec");
+        for k in 2..4u64 {
+            assert!(!st.protected_pas.contains_key(&(pa + k * 0x10_000)), "page {k} is past the hashed range");
         }
         assert!(!st.protected_pas.contains_key(&(pa + 4 * 0x10_000)));
         assert!(!st.protected_pas.contains_key(&(pa + 5 * 0x10_000)));
@@ -3800,6 +3875,47 @@ mod tests {
         let orig_hdr = dsc_hdr;
         assert_eq!(user_text_fixup(0x7_7200_0000, &mut dsc_hdr), 0);
         assert_eq!(dsc_hdr, orig_hdr);
+    }
+
+    // The Mi A3, 2026-12-01: an executable whose load commands fit in page 0 (most of them) had pages 1..3 of its
+    // `__text` given Apple's words back (the 16 KiB rounding): its `__auth_stubs` `braa x16, x17` and `retab`s trapped
+    // to the stub on every call, 2-3.7 M traps a minute (`sample pc 0x102b02828 insn 0xd71f0a11`, `+353 pages of signed
+    // headers given Apple's words back`). Exec hashes only page 0 of such a file: pages 1..3 are lowered.
+    #[test]
+    fn code_past_a_one_page_header_is_lowered_and_named_in_the_stub_split() {
+        let mut head = vec![0u8; 4096];
+        for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, 2, 18, 2000].iter().enumerate() {
+            head[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut stub_words = [0xd503_201fu32; 1024];
+        stub_words[0] = 0xd71f_0a11; // braa x16, x17 (an __auth_stubs entry)
+        stub_words[1] = 0xd65f_0fff; // retab
+        let stubs: Vec<u8> = stub_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (task, va, pa) = (0x4444u64, 0x7_7b00_0000u64, 0x7_7400_0000u64); // addresses no other test uses
+        note_signed_header_run(task, va, pa, &head, true, false);
+        for k in 1..4u64 {
+            note_signed_header_run(task, va + k * 4096, pa + k * 0x10_000, &stubs, true, false);
+        }
+        {
+            let st = user_fips_state().lock().unwrap();
+            for k in 1..4u64 {
+                assert!(!st.protected_pas.contains_key(&(pa + k * 0x10_000)), "page {k} must be lowered");
+            }
+            assert!(!st.signed_heads.contains_key(&(task, va)), "a one-page range needs no give-back record");
+        }
+        let mut words = stub_words;
+        let n = user_text_fixup(pa + 0x2_0000, &mut words);
+        assert_eq!((n, words[0], words[1]), (2, 0xd61f_0200, 0xd65f_03c0)); // br x16; ret
+
+        // The 60 s line's split: page 0 is the kept header range, page 1 is ordinary code.
+        assert_eq!(stub_pc_region(task, va + 0xff0), StubPcRegion::ExecHeader);
+        assert_eq!(stub_pc_region(task, va + 0x1000), StubPcRegion::Other);
+        assert_eq!(stub_pc_region(0x5555, va + 0xff0), StubPcRegion::Other, "another task's address");
+        let before = STUB_BY_PC[StubPcRegion::ExecHeader as usize].load(Ordering::Relaxed);
+        note_stub_hits_at(task, va + 0x800, 9);
+        assert!(STUB_BY_PC[StubPcRegion::ExecHeader as usize].load(Ordering::Relaxed) >= before + 9);
+        forget_task(task);
+        assert_eq!(stub_pc_region(task, va + 0xff0), StubPcRegion::Other);
     }
 
     #[test]
@@ -4199,6 +4315,7 @@ mod tests {
                 fp16: 5,
                 sample_pc: 0x1_a165_0818,
                 sample_insn: 0xdac1_1950,
+                by_pc: [0; 4],
             },
             ..Stats::ZERO
         };
@@ -4208,6 +4325,17 @@ mod tests {
                 "non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +0 faults; total 0), \
                  +51 stub-fast (+12 pac, +34 lse, +0 rcpc, +5 fp16; sample pc 0x1a1650818 insn 0xdac11950), \
                  +412 dsc-header pages lowered"
+            )
+        );
+        // The `by last pc` split, as deltas, inside the stub-fast group.
+        let earlier = Stats { stub_fast: StubFastStats { by_pc: [7, 30, 9, 5], ..StubFastStats::ZERO }, ..Stats::ZERO };
+        let later = Stats { stub_fast: StubFastStats { by_pc: [8, 70, 9, 6], ..after.stub_fast }, ..after };
+        assert_eq!(
+            format_delta(later, earlier, 60).as_deref(),
+            Some(
+                "non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +0 faults; total 0), \
+                 +51 stub-fast (+12 pac, +34 lse, +0 rcpc, +5 fp16; sample pc 0x1a1650818 insn 0xdac11950; by last pc \
+                 +1 fips, +40 dsc, +0 exec header, +1 other), +412 dsc-header pages lowered"
             )
         );
     }

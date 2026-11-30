@@ -337,13 +337,19 @@ pub fn dsc_dylib_header_end_word(text: &[u32]) -> Option<usize> {
     Some(end_bytes.div_ceil(4).min(text.len() as u64) as usize)
 }
 
-/// iOS's code-signing page (16 KiB): exec hashes whole signing pages, so the header's last byte drags in the rest of
-/// its signing page.
-pub const CS_PAGE_BYTES: u64 = 16 << 10;
+/// The page `exec` hashes the header range in: the hosted kernels' page (4 KiB). `parse_machfile` reads
+/// `round_page(32 + sizeofcmds)` bytes with `vn_rdwr` and `cs_validate_range` checks them one kernel page at a time
+/// against the native 4 KiB hash cache (`CONFIG_XNU_NATIVE_CS_HASH_CACHE`, `cs_validate_hash`: `PAGE_SHIFT == 12`
+/// with a 16 KiB code directory). A page of the file past that is never hashed by exec, only at its fault, through
+/// `0025`'s `hosted_text_original()`.
+pub const EXEC_HASH_PAGE_BYTES: u64 = 4 << 10;
+
+/// How far back from a mapped page a header can be whose hashed range still covers it: 64 KiB of load commands.
+pub const MAX_SIGNED_HEADER_PAGES: u64 = 16;
 
 /// The bytes from the start of a Mach-O file that exec hashes again at every exec, for a page that begins with an
 /// arm64 Mach-O header ([`is_macho_header_page`]): the header and its load commands (`32 + sizeofcmds`), rounded up
-/// to a whole signing page ([`CS_PAGE_BYTES`]); `None` for any other page.
+/// to a whole kernel page ([`EXEC_HASH_PAGE_BYTES`]); `None` for any other page.
 ///
 /// [`is_macho_header_page`] alone kept only the first 4 KiB page: a daemon whose load commands run past it has its
 /// `__text` begin in the second page (24A446's usermanagerd: sizeofcmds 4416, `__text` at file offset 4520; keybagd:
@@ -351,13 +357,17 @@ pub const CS_PAGE_BYTES: u64 = 16 << 10;
 /// header range's hash wrong: the binary lost `CS_VALID` (AMFI's `vc: 0`, `Launch Constraint Violation ...
 /// in-tc-with-constraint-category`) or was refused (`OS_REASON_EXEC` 1), and SpringBoard and backboardd waited forever
 /// on RunningBoard, which waited on usermanagerd (the Xiaomi Mi A3, 2026-11-30).
+///
+/// Until 2026-12-01 this rounded up to 16 KiB (the code directory's page), which also kept the pages after the load
+/// commands unrewritten: the first 8-12 KiB of every small executable's `__text` (its `__auth_stubs` `braa`, its
+/// `retab`s) trapped on every execution, about 2-3.7 M in-stub traps a minute on the Mi A3 during SpringBoard's start.
 pub fn macho_signed_header_bytes(text: &[u32]) -> Option<u64> {
     if !is_macho_header_page(text) || text.len() < 6 {
         return None;
     }
     let sizeofcmds = u64::from(text[5]); // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
     let end = 32 + sizeofcmds;
-    Some(end.div_ceil(CS_PAGE_BYTES) * CS_PAGE_BYTES)
+    Some(end.div_ceil(EXEC_HASH_PAGE_BYTES) * EXEC_HASH_PAGE_BYTES)
 }
 
 /// The fixup of one word of user code, or `None` to leave it: the TSD rewrites (and `svc` with `svc`), and with
@@ -538,14 +548,22 @@ mod tests {
 
     #[test]
     fn signed_header_bytes_cover_load_commands_past_the_first_page() {
-        // 24A446's usermanagerd: 31 load commands, sizeofcmds 4416 (header ends at 4448, past 4 KiB): one 16 KiB
-        // signing page, so pages 1..3 (4 KiB each) are hashed at exec too.
+        // 24A446's usermanagerd: 31 load commands, sizeofcmds 4416 (header ends at 4448, past 4 KiB): exec reads and
+        // hashes round_page(4448) = 8 KiB on the 4 KiB hosted kernel, so page 1 (where `__text` begins) is hashed too.
         let mut page = vec![0u32; 1024];
         page[..6].copy_from_slice(&[0xfeed_facf, 0x0100_000c, 0x8000_0002, 2, 31, 4416]);
-        assert_eq!(macho_signed_header_bytes(&page), Some(16 << 10));
-        // Load commands past one signing page: two.
+        assert_eq!(macho_signed_header_bytes(&page), Some(8 << 10));
+        // Load commands that fit in page 0 (the usual case): only page 0, so pages 1..3 of `__text` get lowered
+        // (2026-12-01: rounding to 16 KiB kept them, 2-3.7 M in-stub traps a minute on the Mi A3).
+        page[5] = 2000;
+        assert_eq!(macho_signed_header_bytes(&page), Some(4 << 10));
+        page[5] = 4096 - 32;
+        assert_eq!(macho_signed_header_bytes(&page), Some(4 << 10));
+        page[5] = 4096 - 31;
+        assert_eq!(macho_signed_header_bytes(&page), Some(8 << 10));
+        // 16 KiB of load commands: 5 pages.
         page[5] = 16 << 10;
-        assert_eq!(macho_signed_header_bytes(&page), Some(32 << 10));
+        assert_eq!(macho_signed_header_bytes(&page), Some(20 << 10));
         // Not a header (code, x86-64, too short): nothing.
         assert_eq!(macho_signed_header_bytes(&[0xd65f_0bff; 8]), None);
         assert_eq!(macho_signed_header_bytes(&[0xfeed_facf, 0x0100_0007, 0, 0, 0, 8]), None);
