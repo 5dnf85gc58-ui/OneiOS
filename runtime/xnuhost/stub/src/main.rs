@@ -656,12 +656,19 @@ unsafe fn guarded_rmw(fp: *mut u64, addr: u64, arg: u64, op: u32, size: u32) -> 
     }
 }
 
+const STUB_EMU_NONE: u8 = 0;
+const STUB_EMU_PAC: u8 = 1;
+const STUB_EMU_LSE: u8 = 2;
+const STUB_EMU_RCPC: u8 = 3;
+const STUB_EMU_FP16: u8 = 4;
+
 /// Fast-path ARMv8.3 PAC, ARMv8.1 LSE, ARMv8.3 RCpc `LDAPR`, scalar FEAT_FP16, and ARMv8.3 `FJCVTZS` emulation
 /// directly inside the task's `xs_handler`, eliminating the ~40 us futex + `process_vm_readv/writev` round-trip to
 /// `xnuhost` for every mapped userland trap.
-/// Returns `true` when `(*mc)` was updated; returns `false` (leaving `(*mc)` untouched) on any fault, alignment error,
-/// bounds check failure, or unhandled opcode so the regular `XH_TRAP_ILLEGAL` -> `xnuhost` path runs cleanly.
-unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, insn: u32) -> bool {
+/// Returns a non-zero `STUB_EMU_*` class when `(*mc)` was updated; returns `STUB_EMU_NONE` (leaving `(*mc)` untouched)
+/// on any fault, alignment error, bounds check failure, or unhandled opcode so the regular `XH_TRAP_ILLEGAL` ->
+/// `xnuhost` path runs cleanly.
+unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, insn: u32) -> u8 {
     // SAFETY: `mc` is the live signal context, `fp` points to `(*tp).emu_fault_pc`.
     unsafe {
         // 1. ARMv8.1 LSE Compare-and-Swap: CASB / CASH / CAS (hottest in libdispatch / libobjc / libmalloc)
@@ -671,15 +678,15 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             let rn = (insn >> 5) & 31;
             let rt = insn & 31;
             let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
-                return false;
+                return STUB_EMU_NONE;
             };
             let (fault, old) = guarded_cas(fp, addr, reg_r(mc, rs), reg_r(mc, rt), size);
             if fault != 0 {
-                return false;
+                return STUB_EMU_NONE;
             }
             reg_w(mc, rs, old);
             (*mc).pc = (*mc).pc.wrapping_add(4);
-            return true;
+            return STUB_EMU_LSE;
         }
 
         // 2. ARMv8.1 LSE Atomic Memory Operations: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
@@ -691,15 +698,15 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
                 let rn = (insn >> 5) & 31;
                 let rt = insn & 31;
                 let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
-                    return false;
+                    return STUB_EMU_NONE;
                 };
                 let (fault, old) = guarded_rmw(fp, addr, reg_r(mc, rs), op, size);
                 if fault != 0 {
-                    return false;
+                    return STUB_EMU_NONE;
                 }
                 reg_w(mc, rt, old);
                 (*mc).pc = (*mc).pc.wrapping_add(4);
-                return true;
+                return STUB_EMU_LSE;
             }
         }
 
@@ -715,18 +722,18 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             let rt = insn & 31;
             let eff_va = strip_pac(reg_sp_r(mc, rn)).wrapping_add(offset as u64);
             let Some(addr) = check_user_addr(eff_va, 8, false, va_limit) else {
-                return false;
+                return STUB_EMU_NONE;
             };
             let (fault, val) = guarded_ldr_u64(fp, addr);
             if fault != 0 {
-                return false;
+                return STUB_EMU_NONE;
             }
             if writeback {
                 reg_sp_w(mc, rn, eff_va);
             }
             reg_w(mc, rt, val);
             (*mc).pc = (*mc).pc.wrapping_add(4);
-            return true;
+            return STUB_EMU_PAC;
         }
 
         // 4. ARMv8.1 LSE Compare-and-Swap Pair: CASP / CASPA / CASPL / CASPAL
@@ -736,18 +743,18 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             let rn = (insn >> 5) & 31;
             let rt = insn & 31;
             if (rs & 1) != 0 || (rt & 1) != 0 {
-                return false;
+                return STUB_EMU_NONE;
             }
             let bytes = if is_64 { 16u64 } else { 8u64 };
             let Some(addr) = check_user_addr(reg_sp_r(mc, rn), bytes, true, va_limit) else {
-                return false;
+                return STUB_EMU_NONE;
             };
             if !is_64 {
                 let cmp = (reg_r(mc, rs) & 0xffff_ffff) | ((reg_r(mc, rs + 1) & 0xffff_ffff) << 32);
                 let new = (reg_r(mc, rt) & 0xffff_ffff) | ((reg_r(mc, rt + 1) & 0xffff_ffff) << 32);
                 let (fault, old) = guarded_cas(fp, addr, cmp, new, 3);
                 if fault != 0 {
-                    return false;
+                    return STUB_EMU_NONE;
                 }
                 reg_w(mc, rs, old & 0xffff_ffff);
                 reg_w(mc, rs + 1, old >> 32);
@@ -755,13 +762,13 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
                 let (fault, old0, old1) =
                     guarded_casp64(fp, addr, reg_r(mc, rs), reg_r(mc, rs + 1), reg_r(mc, rt), reg_r(mc, rt + 1));
                 if fault != 0 {
-                    return false;
+                    return STUB_EMU_NONE;
                 }
                 reg_w(mc, rs, old0);
                 reg_w(mc, rs + 1, old1);
             }
             (*mc).pc = (*mc).pc.wrapping_add(4);
-            return true;
+            return STUB_EMU_LSE;
         }
 
         // 5. ARMv8.3 RCpc Load-Acquire: LDAPR / LDAPRB / LDAPRH
@@ -770,15 +777,15 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             let rn = (insn >> 5) & 31;
             let rt = insn & 31;
             let Some(addr) = check_user_addr(reg_sp_r(mc, rn), 1u64 << size, true, va_limit) else {
-                return false;
+                return STUB_EMU_NONE;
             };
             let (fault, val) = guarded_ldar(fp, addr, size);
             if fault != 0 {
-                return false;
+                return STUB_EMU_NONE;
             }
             reg_w(mc, rt, val);
             (*mc).pc = (*mc).pc.wrapping_add(4);
-            return true;
+            return STUB_EMU_RCPC;
         }
 
         // 6. Hint-space PAC instructions
@@ -787,21 +794,21 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             match imm {
                 8 | 10 | 24 | 25 | 26 | 27 => {
                     (*mc).pc = (*mc).pc.wrapping_add(4);
-                    return true;
+                    return STUB_EMU_PAC;
                 }
                 7 | 28 | 29 | 30 | 31 => {
                     let lr = strip_pac(reg_r(mc, 30));
                     reg_w(mc, 30, lr);
                     (*mc).pc = (*mc).pc.wrapping_add(4);
-                    return true;
+                    return STUB_EMU_PAC;
                 }
                 12 | 14 => {
                     let x17 = strip_pac(reg_r(mc, 17));
                     reg_w(mc, 17, x17);
                     (*mc).pc = (*mc).pc.wrapping_add(4);
-                    return true;
+                    return STUB_EMU_PAC;
                 }
-                _ => return false,
+                _ => return STUB_EMU_NONE,
             }
         }
 
@@ -814,51 +821,51 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
                 let stripped = strip_pac(reg_r(mc, rd));
                 reg_w(mc, rd, stripped);
                 (*mc).pc = (*mc).pc.wrapping_add(4);
-                return true;
+                return STUB_EMU_PAC;
             }
-            return false;
+            return STUB_EMU_NONE;
         }
 
         // 8. PACGA Xd, Xn, Xm
         if insn & 0xffe0_fc00 == 0x9ac0_3000 {
             reg_w(mc, insn & 31, 0);
             (*mc).pc = (*mc).pc.wrapping_add(4);
-            return true;
+            return STUB_EMU_PAC;
         }
 
         // 9. Authenticated branches & returns: RETAA/RETAB, BRAA*/BLRAA*
         if insn == 0xd65f_0bff || insn == 0xd65f_0fff {
             (*mc).pc = strip_pac(reg_r(mc, 30));
-            return true;
+            return STUB_EMU_PAC;
         }
         if insn & 0xffff_f81f == 0xd61f_081f || insn & 0xffff_f800 == 0xd71f_0800 {
             let rn = (insn >> 5) & 31;
             (*mc).pc = strip_pac(reg_r(mc, rn));
-            return true;
+            return STUB_EMU_PAC;
         }
         if insn & 0xffff_f81f == 0xd63f_081f || insn & 0xffff_f800 == 0xd73f_0800 {
             let rn = (insn >> 5) & 31;
             let target = strip_pac(reg_r(mc, rn));
             reg_w(mc, 30, (*mc).pc.wrapping_add(4));
             (*mc).pc = target;
-            return true;
+            return STUB_EMU_PAC;
         }
 
         // 10. Scalar FEAT_FP16 + ARMv8.3 FJCVTZS (pure integer arithmetic; no hardware FP/SIMD registers touched).
         if fp16::is_candidate(insn) {
             if !find_record(mc, SVE_MAGIC).is_null() {
-                return false;
+                return STUB_EMU_NONE;
             }
             let fp_rec = find_record(mc, FPSIMD_MAGIC);
             if fp_rec.is_null() {
-                return false;
+                return STUB_EMU_NONE;
             }
             let base = addr_of!((*mc).reserved) as usize;
             let fp_addr = fp_rec as usize;
             let off = fp_addr.wrapping_sub(base);
             let rec_size = (fp_rec.add(4) as *const u32).read() as usize;
             if (fp_addr & 7) != 0 || rec_size < 16 + 32 * 16 || off > 4096 - (16 + 32 * 16) {
-                return false;
+                return STUB_EMU_NONE;
             }
             let regs = &mut *addr_of_mut!((*mc).regs);
             let pstate = &mut *addr_of_mut!((*mc).pstate);
@@ -867,11 +874,11 @@ unsafe fn emulate_in_stub(mc: *mut KSigcontext, fp: *mut u64, va_limit: u64, ins
             let v = &mut *(fp_rec.add(16) as *mut [[u64; 2]; 32]);
             if fp16::emulate_scalar_fp16_or_fjcvtzs(regs, v, pstate, fpsr, fpcr, insn) {
                 (*mc).pc = (*mc).pc.wrapping_add(4);
-                return true;
+                return STUB_EMU_FP16;
             }
         }
     }
-    false
+    STUB_EMU_NONE
 }
 
 /// Every signal of an iOS thread. It runs on the thread's own signal stack, which is inside its area.
@@ -901,11 +908,15 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         // userspace mach_absolute_time()/mach_continuous_time() through svc #0x80. Hosted XNU never sleeps
         // (cpu_base_timebase == 0, mach_absolutetime_asleep == 0), so returning timebase_from_counter(CNTVCT_EL0)
         // here matches handle_mach_absolute_time_trap/handle_mach_continuous_time_trap exactly without a vCPU
-        // round-trip.
+        // round-trip. Apple's libsystem_kernel loads the trap number with 32-bit `movn w16, #2/#3` (zero-extending
+        // to 0xffff_fffd / 0xffff_fffc), so match `(int32_t)x16` exactly as XNU's `handle_svc` does. Owner's call
+        // (2026-12-01): the `(int32_t)` match is on non-PAC hosts only (`non_pac_emu != 0`, the Mi A3) until an A/B
+        // boot on the Galaxy S24 Ultra; PAC hosts keep the old 64-bit compare (which Apple's `movn w16` never meets,
+        // so they keep taking the kernel round-trip as before).
         if signo == SIGSYS && (*tp).booted != 0 {
             let num = (*config).timebase_num as u64;
             let den = (*config).timebase_den as u64;
-            let x16 = (*mc).regs[16] as i64;
+            let x16 = if (*config).non_pac_emu != 0 { (*mc).regs[16] as i32 as i64 } else { (*mc).regs[16] as i64 };
             if num != den
                 && den != 0
                 && (x16 == -3 || x16 == -4)
@@ -920,8 +931,19 @@ unsafe extern "C" fn xs_handler(signo: i32, info: *mut KSiginfo, uc: *mut KUcont
         // the task process (~2 us vs ~40 us cross-process futex + process_vm round-trip). Zero overhead when
         // `non_pac_emu == 0`.
         if signo == SIGILL && (*tp).booted != 0 && (*config).non_pac_emu != 0 {
-            let insn = read_volatile((*mc).pc as *const u32);
-            if emulate_in_stub(mc, addr_of_mut!((*tp).emu_fault_pc), (*config).base, insn) {
+            let orig_pc = (*mc).pc;
+            let insn = read_volatile(orig_pc as *const u32);
+            let kind = emulate_in_stub(mc, addr_of_mut!((*tp).emu_fault_pc), (*config).base, insn);
+            if kind != STUB_EMU_NONE {
+                match kind {
+                    STUB_EMU_PAC => (*tp).emu_stub_pac = (*tp).emu_stub_pac.wrapping_add(1),
+                    STUB_EMU_LSE => (*tp).emu_stub_lse = (*tp).emu_stub_lse.wrapping_add(1),
+                    STUB_EMU_RCPC => (*tp).emu_stub_rcpc = (*tp).emu_stub_rcpc.wrapping_add(1),
+                    STUB_EMU_FP16 => (*tp).emu_stub_fp16 = (*tp).emu_stub_fp16.wrapping_add(1),
+                    _ => {}
+                }
+                (*tp).emu_stub_last_pc = orig_pc;
+                (*tp).emu_stub_last_insn = insn;
                 return;
             }
         }

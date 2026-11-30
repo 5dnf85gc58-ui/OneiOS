@@ -162,6 +162,11 @@ without walking sysfs).
   zero-LineageOS standalone Project Treble GSI mode (`scripts/treble/build-gsi.sh` on slot `_b`, live root USB `adb`
   via `configfs=1`, KMS `720x1560@60`, KGSL SVM 3D Metal on Adreno 610v1, iOS 27.2.1 `24B156` to Apple logo /
   `SpringBoard` -> `PosterBoard`; see [laurel-sprout.md](laurel-sprout.md) section 7).
+- **Open on the Mi A3 (2026-12-01):** the `24B156` boot draws its first frame at +223 s but stays slow and unresponsive
+  for hours (`thermal: host CPU 324% (sys 292%)`, `lsd` about 100%). Most likely (inferred from the host `sys` time, not counted) a `SIGILL` storm into the task stub's
+  in-stub emulation. The fix lowers shared-cache dylib page 0 past its load commands, in xnuhost and in the `A64T` table,
+  and adds `stub-fast` / `dsc-header pages lowered` counters to the `non-pac-emu:` line. It is host-tested only, not
+  booted: see [laurel-sprout.md](laurel-sprout.md) section 7, last part.
 - First non-Samsung Treble test device: **Xiaomi Mi A3 (`laurel_sprout`, SM6125)** ([laurel-sprout.md](laurel-sprout.md),
   `profiles/host-xiaomi-mi-a3-sm6125.toml`, `xiaomi-mi-a3` row in `host_device.rs`).
 - Host tests covering this backend:

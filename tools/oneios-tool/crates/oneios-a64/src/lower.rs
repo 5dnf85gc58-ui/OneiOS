@@ -1653,7 +1653,8 @@ fn lower_cache_runtime_table(
     // Scan executable regions once in parallel to detect all Mach-O header pages and duplicate
     // non-zero 4 KiB pages across the cache.
     let exec_regions = cache.executable_regions();
-    let page_hashes: Vec<(u64, bool, [u8; 32])> = exec_regions
+    // (page VA, is Mach-O header page, first code word past load commands for a DSC dylib header page, SHA-256).
+    let page_hashes: Vec<(u64, bool, Option<usize>, [u8; 32])> = exec_regions
         .par_iter()
         .flat_map(|&(start, size, file, fileoff)| {
             let d = cache.files[file].data();
@@ -1669,25 +1670,41 @@ fn lower_cache_runtime_table(
                 }
                 let page_va = start + off as u64;
                 let is_hdr = table::is_macho_header_page(page);
+                let dsc_hdr_end = table::dsc_dylib_header_end_word(page);
                 let sha: [u8; 32] = Sha256::digest(page).into();
-                Some((page_va, is_hdr, sha))
+                Some((page_va, is_hdr, dsc_hdr_end, sha))
             })
         })
         .collect();
 
     let mut exec_sha_counts: HashMap<[u8; 32], u32> = HashMap::with_capacity(page_hashes.len());
     let mut header_ranges: Vec<(u64, u64)> = Vec::new();
-    for &(page_va, is_hdr, sha) in &page_hashes {
+    let mut all_header_ranges: Vec<(u64, u64)> = Vec::new();
+    // DSC dylib header page VA -> first word past `32 + sizeofcmds` (xnuhost's `min_word_idx`): edits below it
+    // would be refused by `user_text_fixup` for the whole page, so they are never emitted.
+    let mut dsc_hdr_min_word: HashMap<u64, usize> = HashMap::new();
+    for &(page_va, is_hdr, dsc_hdr_end, sha) in &page_hashes {
         *exec_sha_counts.entry(sha).or_default() += 1;
         if is_hdr {
-            header_ranges.push((page_va, page_va + u64::from(table::PAGE_SIZE)));
+            all_header_ranges.push((page_va, page_va + u64::from(table::PAGE_SIZE)));
+            // Dyld shared-cache dylibs (`MH_DYLIB_IN_CACHE`) are never passed to `exec`, and hot code
+            // (e.g. `objc_msgSend` at +0x800 in `libobjc.A.dylib`/`libobjcMsgSend*.dylib`) lives on
+            // page 0 past `32 + sizeofcmds`. Only exclude non-cache headers from lowering; still keep
+            // trampoline allocation (`taken`) off all Mach-O header pages.
+            match dsc_hdr_end {
+                Some(min_word) => {
+                    dsc_hdr_min_word.insert(page_va, min_word);
+                }
+                None => header_ranges.push((page_va, page_va + u64::from(table::PAGE_SIZE))),
+            }
         }
     }
     merge_ranges(&mut header_ranges);
-    taken.extend_from_slice(&header_ranges);
+    merge_ranges(&mut all_header_ranges);
+    taken.extend_from_slice(&all_header_ranges);
     // Keep zero-slack trampoline placement off any non-unique non-zero page so a trampoline page
     // can never be dropped due to a SHA-256 collision.
-    for &(page_va, _, sha) in &page_hashes {
+    for &(page_va, _, _, sha) in &page_hashes {
         if exec_sha_counts.get(&sha).copied().unwrap_or(0) > 1 {
             taken.push((page_va, page_va + u64::from(table::PAGE_SIZE)));
         }
@@ -1700,6 +1717,14 @@ fn lower_cache_runtime_table(
     let mut excluded_fips_pages: BTreeSet<u64> = BTreeSet::new();
     let mut excluded_header_pages: BTreeSet<u64> = BTreeSet::new();
     let mut filtered_page_safe_edits = 0u64;
+    // Words inside a DSC dylib's `mach_header_64` + load commands (below its `min_word_idx`) are metadata, never
+    // code: xnuhost refuses a whole page whose table edits reach below that word, so drop them here.
+    let in_load_commands = |addr: u64| -> bool {
+        dsc_hdr_min_word
+            .get(&(addr & !0xfff))
+            .is_some_and(|&min_word| (((addr & 0xfff) / 4) as usize) < min_word)
+    };
+    let mut skipped_load_command_words = 0u64;
     let mut kept_edits = Vec::new();
     for e in raw_edits {
         if e.old == e.new {
@@ -1712,6 +1737,10 @@ fn lower_cache_runtime_table(
         }
         if range_contains(&header_ranges, page_va) {
             excluded_header_pages.insert(page_va);
+            continue;
+        }
+        if in_load_commands(e.addr) {
+            skipped_load_command_words += 1;
             continue;
         }
         if table::is_page_safe_one_word(e.old, e.new) {
@@ -1729,6 +1758,10 @@ fn lower_cache_runtime_table(
         }
         if range_contains(&header_ranges, page_va) {
             excluded_header_pages.insert(page_va);
+            continue;
+        }
+        if in_load_commands(s.addr) {
+            skipped_load_command_words += 1;
             continue;
         }
         sites.push(s);
@@ -1773,6 +1806,12 @@ fn lower_cache_runtime_table(
             );
         }
         let word_idx = ((e.addr & 0xfff) / 4) as u16;
+        if in_load_commands(e.addr) {
+            bail!(
+                "internal error: edit at {:#x} (word {word_idx}) landed inside a dyld-cache dylib's Mach-O header/load commands",
+                e.addr
+            );
+        }
         insert_pending_edit(
             &mut dsc_pages,
             page_va,
@@ -1795,7 +1834,7 @@ fn lower_cache_runtime_table(
             bail!("trampoline at {addr:#x} lands on nonzero word {orig:#x}");
         }
         let page_va = addr & !0xfff;
-        if range_contains(&fips_ranges, page_va) || range_contains(&header_ranges, page_va) {
+        if range_contains(&fips_ranges, page_va) || range_contains(&all_header_ranges, page_va) {
             bail!("internal error: trampoline at {addr:#x} landed on excluded page");
         }
         let word_idx = ((addr & 0xfff) / 4) as u16;
@@ -1809,6 +1848,16 @@ fn lower_cache_runtime_table(
             &format!("{addr:#x}"),
         )?;
     }
+    let dsc_header_pages_lowered = dsc_pages
+        .keys()
+        .filter(|va| dsc_hdr_min_word.contains_key(va))
+        .count();
+    eprintln!(
+        "[{:?}] dyld-cache dylib header pages: {} lowered past load commands, {} load-command words skipped",
+        started.elapsed(),
+        dsc_header_pages_lowered,
+        skipped_load_command_words
+    );
 
     // Classify every modified 4 KiB page as all-zero slack vs non-zero hashed page.
     let page_vas: Vec<u64> = dsc_pages.keys().copied().collect();
@@ -1888,6 +1937,14 @@ fn lower_cache_runtime_table(
         let _ = writeln!(s, "| {k} | {v} |");
     }
     lse_summary(&mut s, &lp, slot_total);
+    let _ = writeln!(
+        s,
+        "| dyld-cache dylib header pages lowered past load commands | {dsc_header_pages_lowered} |"
+    );
+    let _ = writeln!(
+        s,
+        "| load-command words skipped on those pages | {skipped_load_command_words} |"
+    );
     for img in &fips_images {
         let _ = writeln!(s, "| FIPS __TEXT excluded | {img} |");
     }
@@ -3974,6 +4031,90 @@ mod tests {
             "trampoline target {target_va:#x} must not land in FIPS __TEXT"
         );
         assert_eq!(target_va, base_va + 0x5400);
+    }
+
+    /// A dyld shared-cache dylib's page 0 (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`, where `objc_msgSend` lives) is lowered
+    /// past `32 + sizeofcmds`, like xnuhost's `user_text_fixup`: every edit at or above its `min_word_idx`, the header
+    /// and load commands untouched, and no trampoline on that page.
+    #[test]
+    fn runtime_table_lowers_dsc_dylib_header_page_past_load_commands() {
+        if std::process::Command::new("llvm-mc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skip: no llvm-mc");
+            return;
+        }
+        let tmp = TempDir::new("oneios-a64-rt-dschdr").unwrap();
+        let base_va = 0x1_8000_0000u64;
+
+        // __text at 0x4400 on the image's header page 0x4000 (word 256 of that page).
+        let mut code = vec![a64::NOP; 256];
+        code[0] = 0xa9bf_7bfd; // stp x29, x30, [sp, #-16]!
+        code[1] = 0x88e0_fc41; // casal -> bl trampoline
+        code[2] = 0xf820_2420; // ldraa -> ldr
+        code[3] = 0xa8c1_7bfd; // ldp x29, x30, [sp], #16
+        code[4] = 0xd65f_03c0; // ret
+        let mut cache_bytes = synth_cache_with_images(
+            base_va,
+            0xc000,
+            &[SynthCacheImage {
+                path: "/usr/lib/libobjc.A.dylib",
+                img_off: 0x4000,
+                text_seg_size: 0x2000,
+                text_rel_off: 0x400,
+                code: &code,
+                start_words: &[0],
+                fill_header_page: false, // zeros on the header page: no trampoline may use them
+                with_fips_seal: false,
+            }],
+            &[0xa000, 0xb000],
+        );
+        // Mark the image as a shared-cache dylib (`mach_header_64.flags |= MH_DYLIB_IN_CACHE`).
+        let flags_at = 0x4000 + 24;
+        let flags = u32::from_le_bytes(cache_bytes[flags_at..flags_at + 4].try_into().unwrap());
+        cache_bytes[flags_at..flags_at + 4]
+            .copy_from_slice(&(flags | table::MH_DYLIB_IN_CACHE).to_le_bytes());
+        let hdr_page = cache_bytes[0x4000..0x5000].to_vec();
+        let min_word = table::dsc_dylib_header_end_word(&hdr_page).expect("DSC dylib header page");
+        assert!(min_word <= 256, "load commands end at word {min_word}, past __text");
+
+        let cache_path = tmp.path().join("dyld_shared_cache_arm64e");
+        fs::write(&cache_path, &cache_bytes).unwrap();
+        let table_path = tmp.path().join("dschdr.a64t");
+        let stats = run_runtime_table(Some(&cache_path), &[], &table_path, None, "all", &[], false)
+            .unwrap();
+        assert_eq!(stats.header_pages_excluded, 0);
+        let rt = table::RuntimeTable::from_bytes(&fs::read(&table_path).unwrap()).unwrap();
+
+        let sha: [u8; 32] = Sha256::digest(&hdr_page).into();
+        let hp = rt
+            .lookup_hash(&sha)
+            .expect("DSC dylib header page must be in the table");
+        assert_eq!(hp.unslid_va, base_va + 0x4000);
+        assert!(hp.edits.iter().all(|e| usize::from(e.word_idx) >= min_word));
+        assert!(hp
+            .edits
+            .iter()
+            .any(|e| e.word_idx == 258 && e.expected_old == 0xf820_2420));
+        let bl = hp
+            .edits
+            .iter()
+            .find(|e| e.word_idx == 257 && e.expected_old == 0x88e0_fc41)
+            .expect("casal on the header page must be lowered to bl");
+        assert_eq!(bl.new_word & 0xfc00_0000, 0x9400_0000);
+        let imm = (((bl.new_word & 0x3ff_ffff) as i64) << 38) >> 38;
+        let target_va = (base_va as i64 + 0x4000 + 257 * 4 + imm * 4) as u64;
+        assert!(
+            !(base_va + 0x4000..base_va + 0x5000).contains(&target_va),
+            "trampoline target {target_va:#x} must not land on the header page"
+        );
+
+        // Applied as xnuhost does: header and load commands byte-identical, code past them lowered.
+        let patched = apply_runtime_table_and_page_safe(&rt, &hdr_page, Some(base_va + 0x4000));
+        assert_eq!(patched[..min_word * 4], hdr_page[..min_word * 4]);
+        assert_ne!(patched[257 * 4..259 * 4], hdr_page[257 * 4..259 * 4]);
     }
 
     #[test]

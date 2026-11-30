@@ -19,7 +19,7 @@ pub mod a13;
 pub mod table;
 
 use crate::config::NonPacEmu;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -30,9 +30,19 @@ static FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 /// (the process dies of `EXC_BAD_INSTRUCTION` with no line of ours otherwise). A lasting tool: the 60 s line counts them
 /// and each new word is named once ([`note_unhandled`]).
 static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Code pages that begin with a Mach-O header and so kept Apple's PAC/LSE/RCpc words (`insn::is_macho_header_page`:
-/// exec hashes that page again from RAM and refuses the binary with `EBADEXEC` if a word changed).
+/// Standalone Mach-O header pages that kept Apple's PAC/LSE/RCpc words (`insn::is_macho_header_page` without
+/// `MH_DYLIB_IN_CACHE`: exec hashes that page again from RAM and refuses the binary with `EBADEXEC` if a word changed).
 static HEADER_PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Dyld shared-cache dylib header pages (`MH_DYLIB_IN_CACHE`) whose executable words past `32 + sizeofcmds` were
+/// lowered in `user_text_fixup` (e.g. `libobjc.A.dylib`/`libobjcMsgSend*.dylib` `objc_msgSend`, `libsystem_kernel`).
+static DSC_HEADER_PAGES_LOWERED: AtomicU64 = AtomicU64::new(0);
+/// Banked in-stub `SIGILL` fast-path hits from exited threads (summed with live threads on the 60 s `non-pac-emu:` line).
+static STUB_PAC_BANKED: AtomicU64 = AtomicU64::new(0);
+static STUB_LSE_BANKED: AtomicU64 = AtomicU64::new(0);
+static STUB_RCPC_BANKED: AtomicU64 = AtomicU64::new(0);
+static STUB_FP16_BANKED: AtomicU64 = AtomicU64::new(0);
+static STUB_SAMPLE_PC: AtomicU64 = AtomicU64::new(0);
+static STUB_SAMPLE_INSN: AtomicU32 = AtomicU32::new(0);
 /// Pages after a Mach-O header page, inside the header's signed range (`insn::macho_signed_header_bytes`: the load
 /// commands and the rest of their 16 KiB signing page), given Apple's words back when mapped and kept unrewritten from
 /// then on: exec hashes that range from RAM at every exec (2026-11-30, the Mi A3: usermanagerd and keybagd refused after
@@ -304,13 +314,22 @@ const fn imm19_signed(w: u32) -> i32 {
 /// `A64T` table edit: `b.ne next; eor x10, x10, x1; eor x10, x10, x16; brab/autib x17, x10` with `next: cbz x9, miss`.
 /// On hardware PAC a zero bucket IMP fails `autib`/`brab` and jumps to miss; without PAC `br x17` would jump to PC 0.
 /// Rewrites `eor; eor` to `cbz x17, miss; nop` (exact match to `oneios-a64`'s `objc_bucket_race`).
-fn find_objc_bucket_race_edits(orig_words: &[u32], covered_mask: &[u64; 16]) -> Vec<(usize, u32, u32)> {
+/// Scans only words at or above `min_word_idx` so Mach-O header and load-command bytes are never matched.
+fn find_objc_bucket_race_edits(
+    orig_words: &[u32],
+    covered_mask: &[u64; 16],
+    min_word_idx: usize,
+) -> Vec<(usize, u32, u32)> {
     let mut out = Vec::new();
     let len = orig_words.len();
     if len < 4 {
         return out;
     }
-    for i in 1..len - 2 {
+    let start = min_word_idx.max(1);
+    if start + 2 >= len {
+        return out;
+    }
+    for i in start..len - 2 {
         if orig_words[i] != 0xca01_014a || orig_words[i + 1] != 0xca10_014a {
             continue;
         }
@@ -365,22 +384,41 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
         }
     };
     let svc = xh_core::insn::TEXT_FIXUP_SVC.load(Ordering::Relaxed);
-    let header = xh_core::insn::is_macho_header_page(words);
+    let dsc_dylib_start = xh_core::insn::dsc_dylib_header_end_word(words);
+    let standalone_header = xh_core::insn::is_macho_header_page(words) && dsc_dylib_start.is_none();
     // Dyld shared-cache header pages (`dyld_v1  arm64e\0`, etc.) are compared byte-for-byte against
     // `pread` during dyld's preflight `mmap` check and hold no executable code; never modify them.
     let dsc_header =
         words.len() >= 4 && words[0] == u32::from_le_bytes(*b"dyld") && words[1] == u32::from_le_bytes(*b"_v1 ");
-    if is_protected || header || dsc_header {
-        // FIPS-protected pages, Mach-O header pages, and dyld shared-cache headers keep their original words (any
-        // traps on Mach-O/FIPS pages are emulated by the stub); TSD (and svc) fixups still apply on non-DSC pages.
-        if dsc_header {
-            return 0;
-        }
-        if header && !is_protected {
+    if dsc_header {
+        return 0;
+    }
+    if is_protected || standalone_header {
+        // FIPS-protected pages and standalone Mach-O header pages keep their original non-PAC words (any traps on them
+        // are emulated by the stub); TSD (and svc) fixups still apply.
+        if standalone_header && !is_protected {
             HEADER_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
         }
         return xh_core::insn::text_fixup_with(words, false);
     }
+    // Dyld shared-cache dylib header pages (`MH_DYLIB_IN_CACHE`) are never re-hashed by `exec`, and hot code such as
+    // `objc_msgSend` (`libobjc.A.dylib` / `libobjcMsgSend*.dylib` at +0x800) and `libsystem_kernel` syscall stubs
+    // reside on page 0 right after `32 + sizeofcmds`. Preserve the Mach-O header + load commands (`0..min_word_idx`)
+    // verbatim, skip FIPS dylibs (`libcorecrypto.dylib`), and lower executable code at `min_word_idx..`.
+    let min_word_idx = if let Some(code_start) = dsc_dylib_start {
+        // SAFETY: `words` is a valid slice of `u32`s on little-endian.
+        let hdr_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+        if find_macho_fips_text(hdr_bytes).is_some() {
+            HEADER_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
+            return xh_core::insn::text_fixup_with(words, false);
+        }
+        if code_start >= words.len() {
+            return 0;
+        }
+        code_start
+    } else {
+        0
+    };
 
     // Lookup the original unmodified 4 KiB page in the runtime A64T patch table (if loaded).
     let tbl_arc = if words.len() == 1024 { current_patch_table() } else { None };
@@ -391,10 +429,12 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
         let page_bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, 4096) };
         let hash = table::sha256(page_bytes);
         if let Some((meta, edits)) = tbl.lookup_hash(&hash) {
-            // Verify EVERY expected_old before applying any table edit so a mismatch never partially corrupts a page.
-            let all_match = edits
-                .iter()
-                .all(|e| (e.word_idx as usize) < words.len() && words[e.word_idx as usize] == e.expected_old);
+            // Verify EVERY expected_old and header boundary before applying any table edit so a mismatch never
+            // partially corrupts a page or touches Mach-O header/load-command metadata.
+            let all_match = edits.iter().all(|e| {
+                let idx = e.word_idx as usize;
+                idx >= min_word_idx && idx < words.len() && words[idx] == e.expected_old
+            });
             if all_match {
                 if (meta.page_flags & table::FLAG_UNIQUE_DSC_VA) != 0
                     && meta.unslid_va != 0
@@ -416,12 +456,15 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
     }
 
     // Detect the 4-word objc_msgSend bucket-race sequence against the original words (before fixup_word rewrites
-    // brab/autib), skipping any indices already covered by table_edits.
-    let bucket_race_edits = find_objc_bucket_race_edits(words, &edit_mask);
+    // brab/autib), skipping any indices already covered by table_edits or inside Mach-O load commands.
+    let bucket_race_edits = find_objc_bucket_race_edits(words, &edit_mask, min_word_idx);
 
     let mut n = 0u32;
     let mut saved: Vec<(u16, u32)> = Vec::new();
     for (i, w) in words.iter_mut().enumerate() {
+        if i < min_word_idx {
+            continue;
+        }
         if i < 1024 && (edit_mask[i >> 6] & (1u64 << (i & 63))) != 0 {
             continue;
         }
@@ -473,6 +516,9 @@ pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
     if table_edits_applied > 0 {
         TABLE_PAGES_LOWERED.fetch_add(1, Ordering::Relaxed);
         TABLE_WORDS_LOWERED.fetch_add(table_edits_applied, Ordering::Relaxed);
+    }
+    if dsc_dylib_start.is_some() && n > 0 {
+        DSC_HEADER_PAGES_LOWERED.fetch_add(1, Ordering::Relaxed);
     }
     n
 }
@@ -608,6 +654,18 @@ fn note_signed_header_run(task_handle: u64, va: u64, pa: u64, page: &[u8], exec_
     if in_run && !st.protected_pas.contains_key(&(pa & !0xfff)) {
         restore_fips_page_locked(&mut st, pa, Some(words));
         SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A task handle is given to a new iOS process (`task::create`): forget the header ranges the handle's previous process
+/// left in `signed_heads`. Task handles are slot indices and are reused; a stale `(handle, header_va)` range would make
+/// [`note_signed_header_run`] give Apple's words back to (and protect for every process, `protected_pas` is keyed by
+/// physical page) ordinary code pages the new process maps at those addresses, which then trap on every PAC/LSE word
+/// forever. Only called when [`is_active`].
+pub fn forget_task(task_handle: u64) {
+    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.signed_heads.is_empty() {
+        st.signed_heads.retain(|&(t, _), _| t != task_handle);
     }
 }
 
@@ -781,6 +839,48 @@ pub const fn resolve_active(mode: NonPacEmu, has_hw_pac: bool) -> bool {
     }
 }
 
+/// Per-thread or aggregate counts of user `SIGILL` traps handled directly inside the task stub's `xs_handler` fast
+/// path (`emulate_in_stub`), plus one recent `(pc, insn)` sample for rapid root-cause diagnosis if a hot site stops
+/// getting lowered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StubFastStats {
+    pub pac: u64,
+    pub lse: u64,
+    pub rcpc: u64,
+    pub fp16: u64,
+    pub sample_pc: u64,
+    pub sample_insn: u32,
+}
+
+impl StubFastStats {
+    pub const ZERO: StubFastStats = StubFastStats { pac: 0, lse: 0, rcpc: 0, fp16: 0, sample_pc: 0, sample_insn: 0 };
+
+    #[inline]
+    pub const fn total(self) -> u64 {
+        self.pac.saturating_add(self.lse).saturating_add(self.rcpc).saturating_add(self.fp16)
+    }
+}
+
+/// Banks an exiting thread's in-stub `SIGILL` fast-path counters into the session totals before its trap slot is reused.
+pub fn bank_stub_stats(s: StubFastStats) {
+    if s.pac != 0 {
+        STUB_PAC_BANKED.fetch_add(s.pac, Ordering::Relaxed);
+    }
+    if s.lse != 0 {
+        STUB_LSE_BANKED.fetch_add(s.lse, Ordering::Relaxed);
+    }
+    if s.rcpc != 0 {
+        STUB_RCPC_BANKED.fetch_add(s.rcpc, Ordering::Relaxed);
+    }
+    if s.fp16 != 0 {
+        STUB_FP16_BANKED.fetch_add(s.fp16, Ordering::Relaxed);
+    }
+    if s.sample_pc != 0 {
+        STUB_SAMPLE_PC.store(s.sample_pc, Ordering::Relaxed);
+        STUB_SAMPLE_INSN.store(s.sample_insn, Ordering::Relaxed);
+    }
+}
+
 /// Cumulative counts of emulated traps and emulation-side memory faults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -790,8 +890,10 @@ pub struct Stats {
     pub faults: u64,
     /// User words not emulated: sent to iOS as an undefined instruction.
     pub unhandled: u64,
-    /// Mach-O header pages that kept Apple's words (no non-PAC rewrite).
+    /// Standalone Mach-O header pages that kept Apple's words (no non-PAC rewrite).
     pub header_pages: u64,
+    /// Dyld shared-cache dylib header pages (`MH_DYLIB_IN_CACHE`) lowered past `32 + sizeofcmds`.
+    pub dsc_header_pages: u64,
     /// Pages inside a header's signed range given Apple's words back (`note_signed_header_run`).
     pub signed_pages: u64,
     /// User FEAT_FP16 scalar/AdvSIMD words emulated.
@@ -804,6 +906,8 @@ pub struct Stats {
     pub table_zero_pages: u64,
     /// Total 32-bit instruction words written from the runtime `A64T` patch table (hash edits + zero-slack words).
     pub table_words: u64,
+    /// User `SIGILL` traps handled directly inside the task stub fast path (banked + live threads).
+    pub stub_fast: StubFastStats,
 }
 
 impl Stats {
@@ -815,12 +919,14 @@ impl Stats {
         faults: 0,
         unhandled: 0,
         header_pages: 0,
+        dsc_header_pages: 0,
         signed_pages: 0,
         fp16: 0,
         a13_ext: 0,
         table_pages: 0,
         table_zero_pages: 0,
         table_words: 0,
+        stub_fast: StubFastStats::ZERO,
     };
 
     #[inline]
@@ -835,16 +941,21 @@ impl Stats {
             || self.rcpc != 0
             || self.faults != 0
             || self.unhandled != 0
+            || self.dsc_header_pages != 0
             || self.fp16 != 0
             || self.a13_ext != 0
             || self.table_pages != 0
             || self.table_zero_pages != 0
             || self.table_words != 0
+            || self.stub_fast.total() != 0
     }
 }
 
-/// Reads the current cumulative emulation counters.
-pub fn stats() -> Stats {
+/// Reads the current cumulative emulation counters (banked stub counters plus `live_stub` from active task threads).
+pub fn stats_with_live_stub(live_stub: StubFastStats) -> Stats {
+    let sample_pc = if live_stub.sample_pc != 0 { live_stub.sample_pc } else { STUB_SAMPLE_PC.load(Ordering::Relaxed) };
+    let sample_insn =
+        if live_stub.sample_pc != 0 { live_stub.sample_insn } else { STUB_SAMPLE_INSN.load(Ordering::Relaxed) };
     Stats {
         pac: PAC_COUNT.load(Ordering::Relaxed),
         lse: LSE_COUNT.load(Ordering::Relaxed),
@@ -852,30 +963,57 @@ pub fn stats() -> Stats {
         faults: FAULT_COUNT.load(Ordering::Relaxed),
         unhandled: UNHANDLED_COUNT.load(Ordering::Relaxed),
         header_pages: HEADER_PAGES_KEPT.load(Ordering::Relaxed),
+        dsc_header_pages: DSC_HEADER_PAGES_LOWERED.load(Ordering::Relaxed),
         signed_pages: SIGNED_RUN_PAGES.load(Ordering::Relaxed),
         fp16: FP16_COUNT.load(Ordering::Relaxed),
         a13_ext: A13_EXT_COUNT.load(Ordering::Relaxed),
         table_pages: TABLE_PAGES_LOWERED.load(Ordering::Relaxed),
         table_zero_pages: TABLE_ZERO_PAGES.load(Ordering::Relaxed),
         table_words: TABLE_WORDS_LOWERED.load(Ordering::Relaxed),
+        stub_fast: StubFastStats {
+            pac: STUB_PAC_BANKED.load(Ordering::Relaxed).saturating_add(live_stub.pac),
+            lse: STUB_LSE_BANKED.load(Ordering::Relaxed).saturating_add(live_stub.lse),
+            rcpc: STUB_RCPC_BANKED.load(Ordering::Relaxed).saturating_add(live_stub.rcpc),
+            fp16: STUB_FP16_BANKED.load(Ordering::Relaxed).saturating_add(live_stub.fp16),
+            sample_pc,
+            sample_insn,
+        },
     }
 }
 
+/// Reads the current cumulative emulation counters.
+pub fn stats() -> Stats {
+    stats_with_live_stub(StubFastStats::ZERO)
+}
+
 /// The tail of the lines below for the counts that are not zero: fp16, A13 extensions, runtime patch table stats,
-/// what iOS got as undefined, and header pages kept.
+/// in-stub fast-path `SIGILL` counts, what iOS got as undefined, and header pages kept/lowered.
 #[allow(clippy::too_many_arguments)]
 fn extra_counts(
     unhandled: u64,
     header_pages: u64,
+    dsc_header_pages: u64,
     signed_pages: u64,
     fp16: u64,
     a13_ext: u64,
     table_pages: u64,
     table_words: u64,
     table_zero_pages: u64,
+    stub_fast: StubFastStats,
     sign: &str,
 ) -> String {
     let mut s = String::new();
+    let stub_total = stub_fast.total();
+    if stub_total != 0 {
+        s.push_str(&format!(
+            ", {sign}{stub_total} stub-fast ({sign}{} pac, {sign}{} lse, {sign}{} rcpc, {sign}{} fp16",
+            stub_fast.pac, stub_fast.lse, stub_fast.rcpc, stub_fast.fp16
+        ));
+        if stub_fast.sample_pc != 0 {
+            s.push_str(&format!("; sample pc {:#x} insn {:#010x}", stub_fast.sample_pc, stub_fast.sample_insn));
+        }
+        s.push(')');
+    }
     if fp16 != 0 {
         s.push_str(&format!(", {sign}{fp16} fp16"));
     }
@@ -886,6 +1024,9 @@ fn extra_counts(
         s.push_str(&format!(
             ", {sign}{table_pages} pages lowered from table ({sign}{table_words} words, {sign}{table_zero_pages} zero-slack pages)"
         ));
+    }
+    if dsc_header_pages != 0 {
+        s.push_str(&format!(", {sign}{dsc_header_pages} dsc-header pages lowered"));
     }
     if unhandled != 0 {
         s.push_str(&format!(", {sign}{unhandled} not emulated (iOS got an undefined instruction)"));
@@ -914,12 +1055,14 @@ pub fn format_summary_for(s: Stats) -> Option<String> {
         extra_counts(
             s.unhandled,
             s.header_pages,
+            s.dsc_header_pages,
             s.signed_pages,
             s.fp16,
             s.a13_ext,
             s.table_pages,
             s.table_words,
             s.table_zero_pages,
+            s.stub_fast,
             ""
         )
     ))
@@ -938,24 +1081,35 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
     let faults = now.faults.saturating_sub(before.faults);
     let unhandled = now.unhandled.saturating_sub(before.unhandled);
     let header_pages = now.header_pages.saturating_sub(before.header_pages);
+    let dsc_header_pages = now.dsc_header_pages.saturating_sub(before.dsc_header_pages);
     let signed_pages = now.signed_pages.saturating_sub(before.signed_pages);
     let fp16 = now.fp16.saturating_sub(before.fp16);
     let a13_ext = now.a13_ext.saturating_sub(before.a13_ext);
     let table_pages = now.table_pages.saturating_sub(before.table_pages);
     let table_zero_pages = now.table_zero_pages.saturating_sub(before.table_zero_pages);
     let table_words = now.table_words.saturating_sub(before.table_words);
+    let stub_fast = StubFastStats {
+        pac: now.stub_fast.pac.saturating_sub(before.stub_fast.pac),
+        lse: now.stub_fast.lse.saturating_sub(before.stub_fast.lse),
+        rcpc: now.stub_fast.rcpc.saturating_sub(before.stub_fast.rcpc),
+        fp16: now.stub_fast.fp16.saturating_sub(before.stub_fast.fp16),
+        sample_pc: now.stub_fast.sample_pc,
+        sample_insn: now.stub_fast.sample_insn,
+    };
     if pac == 0
         && lse == 0
         && rcpc == 0
         && faults == 0
         && unhandled == 0
         && header_pages == 0
+        && dsc_header_pages == 0
         && signed_pages == 0
         && fp16 == 0
         && a13_ext == 0
         && table_pages == 0
         && table_zero_pages == 0
         && table_words == 0
+        && stub_fast.total() == 0
     {
         return None;
     }
@@ -966,12 +1120,14 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
         extra_counts(
             unhandled,
             header_pages,
+            dsc_header_pages,
             signed_pages,
             fp16,
             a13_ext,
             table_pages,
             table_words,
             table_zero_pages,
+            stub_fast,
             "+"
         )
     ))
@@ -3646,6 +3802,23 @@ mod tests {
         assert_eq!(dsc_hdr, orig_hdr);
     }
 
+    #[test]
+    fn a_reused_task_handle_forgets_the_previous_processes_header_ranges() {
+        let mut head = vec![0u8; 4096];
+        for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, 2, 31, 4416].iter().enumerate() {
+            head[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let code: Vec<u8> = [0xd65f_0bffu32; 1024].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (task, va, pa) = (0x3333u64, 0x7_7a00_0000u64, 0x7_7300_0000u64); // addresses no other test uses
+        note_signed_header_run(task, va, pa, &head, true, false);
+        // The process exits; a new one gets the same handle and maps ordinary code where the old header range was.
+        forget_task(task);
+        note_signed_header_run(task, va + 4096, pa + 0x10_000, &code, true, false);
+        let st = user_fips_state().lock().unwrap();
+        assert!(!st.signed_heads.keys().any(|&(t, _)| t == task));
+        assert!(!st.protected_pas.contains_key(&(pa + 0x10_000)), "a stale range must not keep a page's PAC words");
+    }
+
     static TABLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -3873,5 +4046,169 @@ mod tests {
         let after = stats();
         assert!(after.a13_ext > before.a13_ext);
         assert!(after.fp16 > before.fp16);
+    }
+
+    #[test]
+    fn user_text_fixup_lowers_dsc_dylib_header_page_past_load_commands_and_preserves_fips_and_exec() {
+        let _guard = TABLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_patch_table();
+
+        // 1. Model libobjc.A.dylib / libobjcMsgSend page 0 (MH_DYLIB + MH_DYLIB_IN_CACHE, sizeofcmds = 0x630 ->
+        //    header + load commands occupy bytes 0..0x650 = words 0..404; objc_msgSend starts at +0x800 = word 512).
+        let mut page = [0xd503_201fu32; 1024];
+        page[0] = 0xfeed_facf; // MH_MAGIC_64
+        page[1] = 0x0100_000c; // CPU_TYPE_ARM64
+        page[2] = 0x8000_0002; // arm64e
+        page[3] = 6; // MH_DYLIB
+        page[4] = 17; // ncmds
+        page[5] = 0x630; // sizeofcmds -> end = 0x650 = word 404
+        page[6] = 0x8210_0085; // MH_DYLIB_IN_CACHE
+        page[7] = 0;
+        // Put PAC/TSD-looking words INSIDE load commands (words 8..404): must stay bit-exact!
+        page[100] = 0xdac1_1950; // autda x16, x10
+        page[101] = 0xd53b_d060; // mrs x0, tpidrro_el0
+
+        // Put live objc_msgSend words at +0x818 (word 518) and +0x844..+0x854 (words 529..533), plus retab at 600:
+        page[518] = 0xdac1_1950; // autda x16, x10 -> nop
+        page[529] = 0x5400_0081; // b.ne +4 (to word 533)
+        page[530] = 0xca01_014a; // eor x10, x10, x1 -> cbz x17, miss
+        page[531] = 0xca10_014a; // eor x10, x10, x16 -> nop
+        page[532] = 0xd71f_0e2a; // brab x17, x10 -> br x17
+        page[533] = 0xb400_0049; // cbz x9, +2 (miss = word 535)
+        page[600] = 0xd65f_0fff; // retab -> ret
+        page[601] = 0xb8e1_0062; // LSE ldaddal w1, w2, [x3] -> lowered via A64T table
+
+        let orig_bytes: Vec<u8> = page.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let hash = table::sha256(&orig_bytes);
+        let edits = [table::WordEdit { word_idx: 601, reserved: 0, expected_old: 0xb8e1_0062, new_word: 0x1400_0080 }];
+        let tbl_bytes = table::encode_test_table(
+            0x1_8000_0000,
+            0x1_0000_0000,
+            0x4000_0000,
+            &[(hash, 0x1_8800_0000, table::FLAG_UNIQUE_DSC_VA, &edits)],
+            &[],
+        );
+        install_patch_table(table::PatchTable::from_bytes(tbl_bytes).unwrap());
+
+        let before = stats();
+        let changed = user_text_fixup(0x8_8400_0000, &mut page);
+        assert_eq!(changed, 6); // autda + brab + retab + 2 bucket-race + 1 table LSE edit
+        assert_eq!(page[100], 0xdac1_1950, "load command bytes must never be rewritten");
+        assert_eq!(page[101], 0xd53b_d060, "load command bytes must never be rewritten");
+        assert_eq!(page[518], 0xd503_201f); // nop
+        assert_eq!(page[530], 0xb400_0000 | (5u32 << 5) | 17); // cbz x17, +5 (530 -> 535)
+        assert_eq!(page[531], 0xd503_201f); // nop
+        assert_eq!(page[532], 0xd61f_0220); // br x17
+        assert_eq!(page[600], 0xd65f_03c0); // ret
+        assert_eq!(page[601], 0x1400_0080); // table edit applied
+        let after = stats();
+        assert_eq!(after.dsc_header_pages - before.dsc_header_pages, 1);
+        assert_eq!(after.header_pages, before.header_pages);
+
+        // 2. A table edit targeting inside 0..min_word_idx is rejected cleanly (defense-in-depth).
+        let mut guarded = [0xd503_201fu32; 1024];
+        guarded[0] = 0xfeed_facf;
+        guarded[1] = 0x0100_000c;
+        guarded[2] = 0x8000_0002;
+        guarded[3] = 6;
+        guarded[4] = 1;
+        guarded[5] = 0x100; // end = 0x120 = word 72
+        guarded[6] = 0x8000_0000;
+        guarded[20] = 0xb8e1_0062;
+        guarded[80] = 0xd65f_0fff;
+        let g_hash = table::sha256(&guarded.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let bad_edits =
+            [table::WordEdit { word_idx: 20, reserved: 0, expected_old: 0xb8e1_0062, new_word: 0x1400_0080 }];
+        let tbl2 = table::encode_test_table(
+            0x1_8000_0000,
+            0x1_0000_0000,
+            0x4000_0000,
+            &[(g_hash, 0x1_8800_1000, 0, &bad_edits)],
+            &[],
+        );
+        install_patch_table(table::PatchTable::from_bytes(tbl2).unwrap());
+        let n2 = user_text_fixup(0x8_8410_0000, &mut guarded);
+        assert_eq!(n2, 1);
+        assert_eq!(guarded[20], 0xb8e1_0062, "table edit inside load commands must be rejected");
+        assert_eq!(guarded[80], 0xd65f_03c0);
+
+        // 3. A FIPS MH_DYLIB_IN_CACHE header page (__TEXT,__fips_hmacs, like libcorecrypto.dylib) stays unpatched!
+        let mut fips_bytes = vec![0u8; 4096];
+        fips_bytes[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        fips_bytes[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        fips_bytes[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        fips_bytes[12..16].copy_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+        fips_bytes[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        let cmdsize = 72u32 + 2 * 80;
+        fips_bytes[20..24].copy_from_slice(&cmdsize.to_le_bytes());
+        fips_bytes[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes()); // MH_DYLIB_IN_CACHE
+
+        // LC_SEGMENT_64 __TEXT with __text + __fips_hmacs (32 bytes)
+        let seg = 32usize;
+        fips_bytes[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        fips_bytes[seg + 4..seg + 8].copy_from_slice(&cmdsize.to_le_bytes());
+        fips_bytes[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        fips_bytes[seg + 24..seg + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes());
+        fips_bytes[seg + 32..seg + 40].copy_from_slice(&0x4000u64.to_le_bytes());
+        fips_bytes[seg + 64..seg + 68].copy_from_slice(&2u32.to_le_bytes());
+        let s0 = seg + 72;
+        fips_bytes[s0..s0 + 6].copy_from_slice(b"__text");
+        fips_bytes[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        fips_bytes[s0 + 32..s0 + 40].copy_from_slice(&0x1_8000_0800u64.to_le_bytes());
+        fips_bytes[s0 + 40..s0 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        let s1 = s0 + 80;
+        fips_bytes[s1..s1 + 12].copy_from_slice(b"__fips_hmacs");
+        fips_bytes[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+        fips_bytes[s1 + 32..s1 + 40].copy_from_slice(&0x1_8000_1800u64.to_le_bytes());
+        fips_bytes[s1 + 40..s1 + 48].copy_from_slice(&32u64.to_le_bytes());
+        let mut fips_words = [0u32; 1024];
+        for i in 0..1024 {
+            fips_words[i] = u32::from_le_bytes(fips_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        fips_words[512] = 0xd65f_0fff; // retab inside FIPS __text: must stay untouched!
+        let n_fips = user_text_fixup(0x8_8420_0000, &mut fips_words);
+        assert_eq!(n_fips, 0);
+        assert_eq!(fips_words[512], 0xd65f_0fff, "FIPS dylib page 0 must keep Apple's original words");
+
+        // 4. Standalone executable header page (no MH_DYLIB_IN_CACHE) keeps Apple's words and bumps header_pages.
+        let mut exec_page = [0xd503_201fu32; 1024];
+        exec_page[0] = 0xfeed_facf;
+        exec_page[1] = 0x0100_000c;
+        exec_page[2] = 0x8000_0002;
+        exec_page[3] = 2; // MH_EXECUTE
+        exec_page[5] = 0x200;
+        exec_page[6] = 0x0020_0085;
+        exec_page[512] = 0xd65f_0bff; // retaa
+        let before_exec = stats();
+        assert_eq!(user_text_fixup(0x8_8430_0000, &mut exec_page), 0);
+        assert_eq!(exec_page[512], 0xd65f_0bff);
+        assert_eq!(stats().header_pages - before_exec.header_pages, 1);
+
+        clear_patch_table();
+    }
+
+    #[test]
+    fn telemetry_formats_stub_fast_and_dsc_header_counts() {
+        let base = Stats::ZERO;
+        let after = Stats {
+            dsc_header_pages: 412,
+            stub_fast: StubFastStats {
+                pac: 12,
+                lse: 34,
+                rcpc: 0,
+                fp16: 5,
+                sample_pc: 0x1_a165_0818,
+                sample_insn: 0xdac1_1950,
+            },
+            ..Stats::ZERO
+        };
+        assert_eq!(
+            format_delta(after, base, 60).as_deref(),
+            Some(
+                "non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +0 faults; total 0), \
+                 +51 stub-fast (+12 pac, +34 lse, +0 rcpc, +5 fp16; sample pc 0x1a1650818 insn 0xdac11950), \
+                 +412 dsc-header pages lowered"
+            )
+        );
     }
 }

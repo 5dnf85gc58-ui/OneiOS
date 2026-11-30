@@ -660,6 +660,59 @@ mod machine {
         }
     }
 
+    fn read_thread_stub_stats(slot: u32) -> crate::arm64_emu::StubFastStats {
+        if TRAP.load(Relaxed) == 0 {
+            return crate::arm64_emu::StubFastStats::ZERO;
+        }
+        let tp = trap_page(slot);
+        crate::arm64_emu::StubFastStats {
+            pac: word64!(tp, emu_stub_pac).load(Relaxed),
+            lse: word64!(tp, emu_stub_lse).load(Relaxed),
+            rcpc: word64!(tp, emu_stub_rcpc).load(Relaxed),
+            fp16: word64!(tp, emu_stub_fp16).load(Relaxed),
+            sample_pc: word64!(tp, emu_stub_last_pc).load(Relaxed),
+            sample_insn: word!(tp, emu_stub_last_insn).load(Relaxed),
+        }
+    }
+
+    /// Banks a thread's in-stub `SIGILL` fast-path counters before its trap slot is released.
+    /// Zero work on hardware-PAC hosts (`arm64_emu::is_active() == false`).
+    fn bank_thread_stub_stats(slot: u32) {
+        if crate::arm64_emu::is_active() {
+            crate::arm64_emu::bank_stub_stats(read_thread_stub_stats(slot));
+        }
+    }
+
+    /// Sums in-stub `SIGILL` fast-path counters across all currently active iOS threads (TABLES held).
+    /// Picks the `(pc, insn)` sample from the thread with the largest stub hit count so hot loops surface first.
+    fn collect_live_stub_stats(_tb: &Tables) -> crate::arm64_emu::StubFastStats {
+        if !crate::arm64_emu::is_active() || TRAP.load(Relaxed) == 0 {
+            return crate::arm64_emu::StubFastStats::ZERO;
+        }
+        let mut total = crate::arm64_emu::StubFastStats::ZERO;
+        let mut best_hits = 0u64;
+        for (s, th) in THREADS.iter().enumerate() {
+            if !th.used.load(Relaxed) {
+                continue;
+            }
+            let st = read_thread_stub_stats(s as u32);
+            let hits = st.total();
+            if hits == 0 {
+                continue;
+            }
+            total.pac = total.pac.saturating_add(st.pac);
+            total.lse = total.lse.saturating_add(st.lse);
+            total.rcpc = total.rcpc.saturating_add(st.rcpc);
+            total.fp16 = total.fp16.saturating_add(st.fp16);
+            if st.sample_pc != 0 && hits >= best_hits {
+                best_hits = hits;
+                total.sample_pc = st.sample_pc;
+                total.sample_insn = st.sample_insn;
+            }
+        }
+        total
+    }
+
     /// The task's slots go back to the pool. Only when its Linux process is gone: a slot is a page of the trap memfd
     /// that the process has mapped, and a thread of the old process that still waits on that page would answer the
     /// orders, or run the register state, of whoever gets the slot next. TABLES held.
@@ -670,6 +723,7 @@ mod machine {
         let ti = t.index() as u32;
         for (s, th) in THREADS.iter().enumerate() {
             if th.used.load(Relaxed) && th.task.load(Relaxed) == ti {
+                bank_thread_stub_stats(s as u32);
                 th.used.store(false, Relaxed);
                 slot_free(tb, s as u32);
             }
@@ -954,17 +1008,23 @@ mod machine {
             return;
         }
         let elapsed = now - last.0;
-        let mut c = tables().counts;
+        let (mut c, live_stub) = {
+            let tb = tables();
+            (tb.counts, collect_live_stub_stats(&tb))
+        };
         c.fatal = FATAL.load(Relaxed);
         if let Some(line) = health_line(&c, &last.1, elapsed) {
             logi!("{}", line);
         }
-        let emu_now = crate::arm64_emu::stats();
-        if crate::arm64_emu::is_active() {
-            if let Some(line) = crate::arm64_emu::format_delta(emu_now, last.2, elapsed) {
+        let emu_now = if crate::arm64_emu::is_active() {
+            let s = crate::arm64_emu::stats_with_live_stub(live_stub);
+            if let Some(line) = crate::arm64_emu::format_delta(s, last.2, elapsed) {
                 logi!("{}", line);
             }
-        }
+            s
+        } else {
+            last.2
+        };
         if TRIM_ON.load(Relaxed) {
             let mut s = trim_state();
             let idle_s = TRIM_IDLE_S.load(Relaxed);
@@ -1431,6 +1491,10 @@ mod machine {
             destroy(handle);
             return Err(if rc != 0 { rc } else { i64::from(setup_error) });
         }
+        if crate::arm64_emu::is_active() {
+            // The handle is reused: the previous process's Mach-O header ranges must not protect this one's code pages.
+            crate::arm64_emu::forget_task(handle);
+        }
         Ok(handle)
     }
 
@@ -1750,6 +1814,7 @@ mod machine {
             order(t, &[XsOp { op: XS_OP_UNMAP, va, size: XS_AREA_SIZE, ..ZERO_OP }]);
         }
         let mut tb = tables();
+        bank_thread_stub_stats(handle as u32);
         area_free(&mut tb, t.index(), th.area.load(Relaxed) as usize);
         th.used.store(false, Relaxed);
         slot_free(&mut tb, handle as u32);

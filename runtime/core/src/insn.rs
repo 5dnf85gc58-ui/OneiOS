@@ -295,17 +295,46 @@ pub fn text_fixup(text: &mut [u32]) -> u32 {
 /// `MH_MAGIC_64` and `CPU_TYPE_ARM64`: the first two words of an arm64/arm64e Mach-O header.
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+/// `MH_DYLIB` (`mach_header_64.filetype`, word 3).
+pub const MH_DYLIB: u32 = 6;
+/// `MH_DYLIB_IN_CACHE` (bit 31 of `mach_header_64.flags`, word 6): set on every dylib inside Apple's dyld shared cache.
+pub const MH_DYLIB_IN_CACHE: u32 = 0x8000_0000;
 
-/// Whether `text` (one kernel page of code) begins with an arm64 Mach-O header: the page exec hashes again.
+/// Whether `text` (one kernel page of code) begins with an arm64 Mach-O header.
 ///
-/// At every exec XNU reads the executable's (and dyld's) header page with `read()` and checks it against the code
-/// signature (`mach_loader.c` `parse_machfile`, LC_CODE_SIGNATURE: "validating initial pages", `cs_validate_range`);
-/// a tainted page is `LOAD_FAILURE`, which `posix_spawn` returns as `EBADEXEC` (85). That read sees the page as it is
-/// in RAM, so a word the host changed in it fails the hash (hosted `0025`'s original-words copy covers page faults,
-/// not this read). The first such page's code (a small binary's `__text` starts in it) must keep Apple's words.
+/// For standalone executables/dylibs (`!is_dsc_dylib_header_page`), XNU's `exec` (`parse_machfile`, LC_CODE_SIGNATURE:
+/// "validating initial pages", `cs_validate_range`) reads the header page with `read()` from RAM and hashes it without
+/// `0025`'s `hosted_text_original()`, so a word changed in it fails the hash (`EBADEXEC` / lost `CS_VALID`).
+///
+/// Dyld shared-cache dylibs (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) are NEVER passed to `exec` (validated only through
+/// `vm_page_validate_cs_mapped_slow` -> `hosted_text_original()`), and hot code such as `objc_msgSend` (`libobjc.A.dylib`
+/// and `libobjcMsgSend*.dylib` at `+0x800`) and syscall stubs (`libsystem_kernel.dylib` at `+0x720`) live on page 0 right
+/// after `32 + sizeofcmds`. Use [`dsc_dylib_header_end_word`] to preserve the Mach-O header and load commands while
+/// lowering executable code after them.
 #[inline]
 pub fn is_macho_header_page(text: &[u32]) -> bool {
     text.len() >= 2 && text[0] == MH_MAGIC_64 && text[1] == CPU_TYPE_ARM64
+}
+
+/// Whether `text` begins with a dyld shared-cache dylib Mach-O header (`MH_MAGIC_64`, `CPU_TYPE_ARM64`, `MH_DYLIB`,
+/// `MH_DYLIB_IN_CACHE`).
+#[inline]
+pub fn is_dsc_dylib_header_page(text: &[u32]) -> bool {
+    is_macho_header_page(text) && text.len() >= 7 && text[3] == MH_DYLIB && (text[6] & MH_DYLIB_IN_CACHE) != 0
+}
+
+/// For a dyld shared-cache dylib header page ([`is_dsc_dylib_header_page`]), returns the first 32-bit word index past
+/// `mach_header_64` and its load commands (`(32 + sizeofcmds).div_ceil(4)`, clamped to `text.len()`). Words below this
+/// index are header metadata read by `dyld`/`libobjc`/`dladdr` and must stay intact; words at or above it are executable
+/// `__TEXT` safe to lower on non-PAC hosts. Returns `None` for any other page.
+#[inline]
+pub fn dsc_dylib_header_end_word(text: &[u32]) -> Option<usize> {
+    if !is_dsc_dylib_header_page(text) {
+        return None;
+    }
+    let sizeofcmds = u64::from(text[5]);
+    let end_bytes = 32u64.saturating_add(sizeofcmds);
+    Some(end_bytes.div_ceil(4).min(text.len() as u64) as usize)
 }
 
 /// iOS's code-signing page (16 KiB): exec hashes whole signing pages, so the header's last byte drags in the rest of
@@ -346,15 +375,37 @@ pub fn fixup_word(orig: u32, svc: bool, non_pac: bool) -> Option<u32> {
     }
 }
 
-/// [`text_fixup`] with the non-PAC rewrites chosen by the caller. A Mach-O header page never gets them
-/// ([`is_macho_header_page`]: exec would refuse the binary with `EBADEXEC`); its PAC/LSE/RCpc words trap and are
-/// emulated instead. Without `non_pac` (every hardware-PAC host, e.g. the Galaxy S24 Ultra) nothing changes.
+/// [`text_fixup`] with the non-PAC rewrites chosen by the caller. A standalone Mach-O header page never gets them
+/// ([`is_macho_header_page`] without [`is_dsc_dylib_header_page`]: exec would refuse the binary with `EBADEXEC`); its
+/// PAC/LSE/RCpc words trap and are emulated instead. A dyld shared-cache dylib header page (`MH_DYLIB_IN_CACHE`) keeps
+/// its Mach-O header and load commands (`0..dsc_dylib_header_end_word`) untouched and lowers executable code after them.
+/// Without `non_pac` (every hardware-PAC host, e.g. the Galaxy S24 Ultra) nothing changes.
 pub fn text_fixup_with(text: &mut [u32], non_pac: bool) -> u32 {
     let svc = TEXT_FIXUP_SVC.load(Ordering::Relaxed);
-    let non_pac = non_pac && !is_macho_header_page(text);
+    if !non_pac {
+        let mut count = 0;
+        for word in text.iter_mut() {
+            if let Some(repl) = fixup_word(*word, svc, false) {
+                *word = repl;
+                count += 1;
+            }
+        }
+        return count;
+    }
+    if let Some(code_start) = dsc_dylib_header_end_word(text) {
+        let mut count = 0;
+        for word in text.iter_mut().skip(code_start) {
+            if let Some(repl) = fixup_word(*word, svc, true) {
+                *word = repl;
+                count += 1;
+            }
+        }
+        return count;
+    }
+    let allow_non_pac = !is_macho_header_page(text);
     let mut count = 0;
     for word in text.iter_mut() {
-        if let Some(repl) = fixup_word(*word, svc, non_pac) {
+        if let Some(repl) = fixup_word(*word, svc, allow_non_pac) {
             *word = repl;
             count += 1;
         }
@@ -499,5 +550,59 @@ mod tests {
         assert_eq!(macho_signed_header_bytes(&[0xd65f_0bff; 8]), None);
         assert_eq!(macho_signed_header_bytes(&[0xfeed_facf, 0x0100_0007, 0, 0, 0, 8]), None);
         assert_eq!(macho_signed_header_bytes(&[0xfeed_facf, 0x0100_000c]), None);
+    }
+
+    #[test]
+    fn dsc_dylib_header_page_lowers_code_after_load_commands_and_preserves_header() {
+        // Synthetic dyld shared-cache dylib page 0 (like libobjc.A.dylib / libobjcMsgSend*.dylib):
+        // 32-byte mach_header_64 + 32 bytes of load commands (end = 64 bytes = word 16), then __text code.
+        let mut page = [0u32; 32];
+        page[0] = MH_MAGIC_64;
+        page[1] = CPU_TYPE_ARM64;
+        page[2] = 0x8000_0002; // arm64e
+        page[3] = MH_DYLIB;
+        page[4] = 1; // ncmds
+        page[5] = 32; // sizeofcmds -> end at byte 64 (word 16)
+        page[6] = MH_DYLIB_IN_CACHE | 0x0210_0085;
+        // Put PAC/TSD-looking words INSIDE the load-command region (words 8..16): must NEVER be touched!
+        page[10] = 0xdac1_1950; // autda x16, x10
+        page[11] = 0xd53b_d060; // mrs x0, tpidrro_el0
+
+        // Put real __text instructions AFTER load commands (words 16..): must be lowered!
+        page[16] = 0xdac1_1950; // autda x16, x10 -> nop
+        page[17] = 0xd71f_0e2a; // brab x17, x10 -> br x17
+        page[18] = 0xd65f_0fff; // retab -> ret
+        page[19] = 0xd53b_d060; // mrs x0, tpidrro_el0 -> mrs x0, tpidr_el0
+
+        assert!(is_dsc_dylib_header_page(&page));
+        assert_eq!(dsc_dylib_header_end_word(&page), Some(16));
+
+        // Hardware-PAC mode (non_pac = false): never touches PAC words.
+        let mut hw_pac = page;
+        assert_eq!(text_fixup_with(&mut hw_pac, false), 2); // only TSD words (11, 19)
+        assert_eq!(hw_pac[16], 0xdac1_1950);
+        assert_eq!(hw_pac[17], 0xd71f_0e2a);
+        assert_eq!(hw_pac[18], 0xd65f_0fff);
+
+        // Non-PAC mode (non_pac = true): header + load commands (0..16) stay bit-exact; code (16..) is lowered.
+        let mut non_pac = page;
+        assert_eq!(text_fixup_with(&mut non_pac, true), 4);
+        assert_eq!(non_pac[10], 0xdac1_1950, "load command bytes must never be altered");
+        assert_eq!(non_pac[11], 0xd53b_d060, "load command bytes must never be altered");
+        assert_eq!(non_pac[16], NOP_INSN);
+        assert_eq!(non_pac[17], 0xd61f_0220); // br x17
+        assert_eq!(non_pac[18], RET_INSN);
+        assert_eq!(non_pac[19], 0xd53b_d040);
+
+        // Standalone MH_DYLIB (no MH_DYLIB_IN_CACHE) and MH_EXECUTE with bit 31 are NOT DSC dylibs.
+        let mut standalone_dylib = page;
+        standalone_dylib[6] &= !MH_DYLIB_IN_CACHE;
+        assert!(!is_dsc_dylib_header_page(&standalone_dylib));
+        assert_eq!(dsc_dylib_header_end_word(&standalone_dylib), None);
+
+        let mut fake_exec = page;
+        fake_exec[3] = 2; // MH_EXECUTE
+        assert!(!is_dsc_dylib_header_page(&fake_exec));
+        assert_eq!(dsc_dylib_header_end_word(&fake_exec), None);
     }
 }

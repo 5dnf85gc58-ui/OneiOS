@@ -72,6 +72,10 @@ const KNOWN_PAGE_FLAGS: u16 = FLAG_UNIQUE_DSC_VA | FLAG_HAS_TRAMPOLINE;
 /// `MH_MAGIC_64` and `CPU_TYPE_ARM64`: first two words of an arm64/arm64e Mach-O header.
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+/// `MH_DYLIB` (`mach_header_64.filetype`, bytes 12..16).
+pub const MH_DYLIB: u32 = 6;
+/// `MH_DYLIB_IN_CACHE` (bit 31 of `mach_header_64.flags`, bytes 24..28).
+pub const MH_DYLIB_IN_CACHE: u32 = 0x8000_0000;
 /// iOS code-signing page size (16 KiB).
 pub const CS_PAGE_BYTES: u64 = 16 << 10;
 
@@ -148,6 +152,30 @@ pub fn is_macho_header_page(page: &[u8]) -> bool {
     page.len() >= 8
         && u32::from_le_bytes(page[0..4].try_into().unwrap()) == MH_MAGIC_64
         && u32::from_le_bytes(page[4..8].try_into().unwrap()) == CPU_TYPE_ARM64
+}
+
+/// Returns `true` iff `page` begins with a dyld shared-cache dylib header (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`),
+/// mirroring `xh_core::insn::is_dsc_dylib_header_page`.
+#[inline]
+pub fn is_dsc_dylib_header_page(page: &[u8]) -> bool {
+    is_macho_header_page(page)
+        && page.len() >= 28
+        && u32::from_le_bytes(page[12..16].try_into().unwrap()) == MH_DYLIB
+        && (u32::from_le_bytes(page[24..28].try_into().unwrap()) & MH_DYLIB_IN_CACHE) != 0
+}
+
+/// For a dyld shared-cache dylib header page ([`is_dsc_dylib_header_page`]), returns the first 32-bit word index
+/// past `mach_header_64` and its load commands (`(32 + sizeofcmds).div_ceil(4)`, clamped to `page.len() / 4`).
+/// Mirrors `xh_core::insn::dsc_dylib_header_end_word`.
+#[inline]
+pub fn dsc_dylib_header_end_word(page: &[u8]) -> Option<usize> {
+    if !is_dsc_dylib_header_page(page) {
+        return None;
+    }
+    let sizeofcmds = u64::from(u32::from_le_bytes(page[20..24].try_into().unwrap()));
+    let end_bytes = 32u64.saturating_add(sizeofcmds);
+    let max_words = (page.len() / 4) as u64;
+    Some(end_bytes.div_ceil(4).min(max_words) as usize)
 }
 
 /// Signed header byte range of a standalone arm64/arm64e Mach-O: `(32 + sizeofcmds).div_ceil(16384) * 16384`.
@@ -1240,6 +1268,23 @@ mod tests {
         page[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
         assert!(!is_macho_header_page(&page));
         assert_eq!(macho_signed_header_bytes(&page), None);
+        assert!(!is_dsc_dylib_header_page(&page));
+        assert_eq!(dsc_dylib_header_end_word(&page), None);
+
+        // Dyld shared-cache dylib page 0 (MH_DYLIB + MH_DYLIB_IN_CACHE, sizeofcmds = 0x630 -> end = 0x650 = word 404).
+        let mut dsc = [0u8; PAGE_SIZE as usize];
+        dsc[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        dsc[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        dsc[12..16].copy_from_slice(&MH_DYLIB.to_le_bytes());
+        dsc[20..24].copy_from_slice(&0x630u32.to_le_bytes());
+        dsc[24..28].copy_from_slice(&(MH_DYLIB_IN_CACHE | 0x0210_0085).to_le_bytes());
+        assert!(is_macho_header_page(&dsc));
+        assert!(is_dsc_dylib_header_page(&dsc));
+        assert_eq!(dsc_dylib_header_end_word(&dsc), Some(404));
+        // Clear MH_DYLIB_IN_CACHE -> standalone dylib, not DSC dylib.
+        dsc[24..28].copy_from_slice(&0x0210_0085u32.to_le_bytes());
+        assert!(!is_dsc_dylib_header_page(&dsc));
+        assert_eq!(dsc_dylib_header_end_word(&dsc), None);
     }
 
     #[test]

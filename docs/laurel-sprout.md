@@ -150,6 +150,8 @@ When first run on the physical Mi A3, verify these proof lines:
   - every 60 s: `non-pac-emu: 60 s: +N emulated (...), +H Mach-O header pages kept as signed, +S pages of signed
     headers given Apple's words back` (and `+F fp16`); no `not emulated` line, no
     `Launch Constraint Violation (enforcing)` line
+  - with the 2026-12-01 runtime (not booted yet): also `+N stub-fast (+P pac, +L lse, +R rcpc, +F fp16; sample pc ..
+    insn ..)` (traps the task stub answered itself) and `+D dsc-header pages lowered` (section 7, last part)
   - `oneios-hid: touch screen: 1 user client(s) on the event service: IOHIDEventServiceUserClient (pid N, backboardd)`
     and `oneios-display: framebuffer opened by backboardd[N]`
 
@@ -325,3 +327,77 @@ guest     oneios-gpu-open: backboardd[65] AGXAccelerator type 0x4149 -> 0x0, AGX
 guest     oneios-gpu-clients: cameracaptured 53+4 MiB, backboardd 82+9 MiB (0 refusals, 0 fence timeouts)
 ioslog:   62704 entries (803 s), hangs 0, watchdog 0, xpc-timeouts 0, jetsam 0; SpringBoard[32] -> PosterBoard[308]
 ```
+
+### Slow, unresponsive first boot of `24B156`: the in-stub `SIGILL` storm and shared-cache page 0 (2026-12-01)
+
+**Evidence** (`out/logs/treble-mia3-0320/`: `xnuhost.log`, `summary.txt`, `ioslog/`; standalone slot `_b`, iOS 27.2.1
+`24B156`, `A64T` table `86994 hash pages, 1568273 edits`, session still open at +8261 s):
+
+- First frame at +222.9 s, but the phone stays slow and does not answer touch: `gestures: 262, 260 with no guest frame
+  after the touch-down`. At +8253 s the host is still at `thermal: host CPU 324% (sys 292%)` with
+  `oneios-cpu: lsd[124] 104%, backboardd[63] 60%` and `oneios-cpu-sys` near zero for both (the time is not in the
+  guest kernel).
+- xnuhost's own count of emulated traps is flat: `non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +11
+  faults; total 737643)` from +1222 s on. Those counts only see traps that reach xnuhost; the task stub's own `SIGILL`
+  handler (`emulate_in_stub`) answers PAC/LSE/RCpc/FP16 traps without telling anyone, and each costs a host signal
+  delivery (host `sys` time). So the 292% `sys` is not visible in any line of that runtime.
+- During boot the same line reported `+560`, `+792` and `+754 Mach-O header pages kept as signed` in the minutes ending at +202, +262 and +322 s. That runtime
+  kept **every** page that starts with a Mach-O header unrewritten, including page 0 of each shared-cache dylib
+  (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`), where code starts right after the load commands. Every PAC word there
+  (`retab`, `braa`, `autda`, ...) traps on every execution. Not measured: which of those pages lsd and backboardd hit
+  hardest. `objc_msgSend` at `+0x800` of `libobjc.A.dylib` is what the previous agent's comment says; I did not check
+  it against the `24B156` cache.
+- What lsd does all session: it registers apps and plug-ins about 5 a minute until the end of the log (`ioslog.txt`:
+  `container_set_code_signing_info_for_identifier: success` 793 times, and
+  `container_operation_set_data_protection_block_invoke: error = 3→(72) UNSUPPORTED` 713 times, still 3-9 a minute at
+  21:19-21:26 UTC). Each registration is ObjC-heavy work at about 12 s of a full core. A guess, not measured: the
+  trapping page-0 code makes that work this slow. The `UNSUPPORTED` data-protection error is a separate open question.
+
+**Fix (host-tested only, not booted):**
+
+- Runtime (`runtime/xnuhost/src/arm64_emu.rs` `user_text_fixup`, `runtime/core/src/insn.rs`
+  `dsc_dylib_header_end_word`): page 0 of a shared-cache dylib keeps its `mach_header_64` and load commands
+  (`0..(32 + sizeofcmds) / 4`, xnuhost's `min_word_idx`) byte for byte, and gets its code past them lowered like any
+  other page. `exec` never hashes a shared-cache dylib again, so this is safe. FIPS dylibs (`libcorecrypto*`) and
+  standalone executables' signed header pages are still kept. A table page's edits are applied only if all of them are
+  at or above `min_word_idx`.
+- Table builder (`tools/oneios-tool/crates/oneios-a64/src/lower.rs` `lower_cache_runtime_table`): shared-cache dylib
+  header pages are no longer excluded. Edits and LSE sites below the page's `min_word_idx` are dropped before
+  planning, and a check refuses the build if one gets through. Trampolines still never land on any Mach-O header
+  page. On `out/ios272-cache-24B156-full` the new run gives `dyld-cache dylib header pages: 103 lowered past load
+  commands, 0 load-command words skipped`. The totals are `87099 hash pages, 1569293 edits, 304 zero-slack pages,
+  304647 zero words`, against `86994 / 1568273 / 304 / 304540` in the table on the phone. The `24B156` cache's 1-word
+  PAC rewrites are not in the table: xnuhost makes them itself, and with this fix that now includes page 0.
+- New fields on the 60 s `non-pac-emu:` line, which stay on:
+  - `+N stub-fast (+P pac, +L lse, +R rcpc, +F fp16; sample pc 0x... insn 0x...)` counts the traps the task stub
+    answered itself, so the trap storm shows in the log. The sample is one recent trapping `pc` and word: look it up
+    in the cache to find a page that still traps.
+  - `+D dsc-header pages lowered` counts shared-cache dylib page 0s rewritten past their load commands.
+  - What proves the fix on the phone: `+D` is non-zero during boot; `Mach-O header pages kept as signed` falls well
+    below the `+560`..`+792` a minute seen before; `stub-fast` falls once the boot settles; `thermal:` `sys` falls; and
+    `oneios-cpu` no longer shows `lsd` near 100% for hours.
+
+**Compatibility:** the `A64T` format and version did not change. A table only matches a page by the SHA-256 of
+Apple's page, and edits are checked word by word. An old table with the new xnuhost simply has no entry for those
+pages: the runtime still lowers their 1-word PAC sites, and their LSE/FP16 sites still trap to the stub. A new table
+with an old xnuhost is never looked up for header pages, which that runtime keeps unrewritten.
+
+**Regenerate and stage the table** (on the build laptop, then from the machine with the phone on `adb`):
+
+```sh
+tools/oneios-tool/target/release/oneios-tool a64 lower \
+  --cache out/ios272-cache-24B156-full/dyld_shared_cache_arm64e \
+  --runtime-table out/a64-patch-table-24B156-dschdr.bin   # about 14 s on 20 cores
+adb -s <SER> push out/a64-patch-table-24B156-dschdr.bin /data/local/tmp/oneios/config/a64-patch-table.bin
+```
+
+There is no `oneios-tool phone` command for the table yet; that is why the second line uses `adb`. Keep the old
+table (`out/a64-patch-table-24B156.bin`, sha256 `57d0d6f27a1c...`) to put back. The new one built on 2026-12-01 is
+sha256 `350a1d6bc401...`. The runtime change itself needs a new `xnuhost` and stub staged.
+
+**Not covered yet: standalone executables.** `lsd` (`/usr/libexec/lsd`) and `backboardd` are not in the shared
+cache. The table only covers them if `a64 lower --runtime-table` is also given `--macho PATH`, and the table on the
+phone was built from `--cache` alone. Their 1-word PAC sites outside the signed header run are still lowered by
+xnuhost at fixup time. Their LSE/FP16 sites, and every word in their first signed 16 KiB (`note_signed_header_run`:
+`exec` hashes it again), still trap to the stub. There is no extracted `24B156` OS tree under `out/` on the build
+laptop yet to pass as `--macho`.

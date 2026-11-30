@@ -3927,8 +3927,15 @@ oneios-tool a64 preflight [--cache] DSC
   that contain load-time initializers (`__mod_init_func`, `__init_offsets`, `+load` sections), reseals corecrypto
   `__fips_hmacs` with pure-Rust HMAC-SHA256, and rehashes CodeDirectories in place (or rebuilds for `--page-shift 12`).
 - `lower --runtime-table FILE` emits a compact binary `A64T` v1 runtime page-patch sidecar table (zero-slack only,
-  excluding FIPS `__TEXT`, Mach-O headers, and 16 KiB-aligned subcache preflight headers) for `xnuhost --set a64-table=FILE`
+  excluding FIPS `__TEXT`, standalone Mach-O header pages, and 16 KiB-aligned subcache preflight headers) for `xnuhost --set a64-table=FILE`
   (or auto-discovery at `<stage>/config/a64-patch-table.bin`), lowering LSE/FP16/`objc_msgSend` sites in RAM without
   modifying sealed APFS `os.img`/`systemos.img`.
+- `lower --runtime-table` and dyld shared-cache dylib page 0 (2026-12-01, host-tested only, not booted): page 0 of a
+  cache dylib (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) is no longer excluded. Edits and LSE sites go only past
+  `32 + sizeofcmds`, xnuhost's `min_word_idx`; it refuses a page's edits if any falls below that word. Trampolines
+  still never land on a Mach-O header page. Standalone Mach-O header pages (`--macho`) stay excluded. The report and
+  stderr give `dyld-cache dylib header pages: N lowered past load commands, M load-command words skipped`. The `A64T`
+  format is unchanged: an old table stays safe with the new xnuhost, but the table must be regenerated and re-staged to
+  lower LSE/FP16 sites on those pages. Commands are in [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7, last part.
 - **Status**: offline lowering is host-tested only; `--runtime-table` (`A64T` v1) is phone-booted on the Xiaomi Mi A3
   (2026-11-30, [docs/laurel-sprout.md](../../docs/laurel-sprout.md) 7).

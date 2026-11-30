@@ -116,7 +116,7 @@ Comma-separated subset of:
 - **Runtime `A64T` v1 sidecar table (`--runtime-table FILE` + `non-pac-emu`) (2026-11-30, phone-booted on the Xiaomi Mi
   A3):** eliminates the need to modify sealed APFS `os.img`/`systemos.img` or weaken AMFI/trust caches. `oneios-tool a64
   lower --runtime-table` generates a ~24 MiB binary table keyed by SHA-256 of Apple's original 4 KiB pages (plus unslid
-  VA for all-zero trampoline slack pages, reserving 16 KiB-aligned subcache preflight headers, Mach-O headers, and
+  VA for all-zero trampoline slack pages, reserving 16 KiB-aligned subcache preflight headers, standalone Mach-O headers, and
   `libcorecrypto` FIPS `__TEXT`). `xnuhost` auto-discovers `<stage>/config/a64-patch-table.bin` (or `--set a64-table=`)
   when `non-pac-emu` is active and applies LSE/FP16/`objc_msgSend` trampolines inside `user_text_fixup` and
   `on_user_task_map`, while the task stub (`stub/src/fp16.rs`) handles residual scalar FP16/`FJCVTZS` and
@@ -124,6 +124,12 @@ Comma-separated subset of:
   `DIT`/`SB`). Standalone binaries keep their 16 KiB signed header run unrewritten (`note_signed_header_run`, skipping
   `MH_DYLIB_IN_CACHE` shared-cache dylibs). [laurel-sprout.md](laurel-sprout.md) 7, `docs/switches.md` `non-pac-emu` &
   `a64-table`.
+- **Shared-cache dylib page 0 (2026-12-01, host-tested only, not booted):** page 0 of a dyld shared-cache dylib
+  (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) has code right after its load commands. The table now lowers it past
+  `32 + sizeofcmds` (`table::dsc_dylib_header_end_word`, which mirrors `xh_core::insn`) and never touches the header or
+  load commands. It still puts no trampoline on any Mach-O header page. On the `24B156` cache, 103 such pages get edits
+  (`87099 hash pages, 1569293 edits`, against 86994 and 1568273 before). Host test: `lower::tests::runtime_table_lowers_dsc_dylib_header_page_past_load_commands`.
+  Evidence and the staging commands are in [laurel-sprout.md](laurel-sprout.md) 7, last part.
 - **Host tests (`cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-a64`)**:
   - `a64::tests`: LSE, FP16 compare/move, LDAPR, PAC, hint space, `objc_msgSend` bucket race, control-flow walker, and
     `Rules::parse`.

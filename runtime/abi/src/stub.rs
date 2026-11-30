@@ -120,6 +120,15 @@ pub struct XsTrapPage {
     pub t_woken: u64,
     /// the stub: non-zero recovery PC while an in-stub ARMv8.0 memory access is armed for nested SIGSEGV/SIGBUS
     pub emu_fault_pc: u64,
+    /// the stub (`non_pac_emu != 0` only): in-stub `SIGILL` fast-path hit counters and last trapped `(pc, insn)` sample,
+    /// read by `xnuhost` on the 60 s `non-pac-emu:` line and banked when the thread exits. Untouched when `non_pac_emu == 0`.
+    pub emu_stub_pac: u64,
+    pub emu_stub_lse: u64,
+    pub emu_stub_rcpc: u64,
+    pub emu_stub_fp16: u64,
+    pub emu_stub_last_pc: u64,
+    pub emu_stub_last_insn: u32,
+    pub _pad_emu_stub: u32,
     pub trap: XhTrap,
     pub state: XhUserState,
 }
