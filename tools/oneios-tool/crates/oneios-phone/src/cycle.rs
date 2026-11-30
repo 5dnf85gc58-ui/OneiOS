@@ -570,7 +570,7 @@ impl Cycle<'_> {
     fn collect(&mut self, adb: &Adb) -> Result<()> {
         for (name, file) in [("xnuhost.log", "session/xnuhost.log"), ("switch.log", "switch.log"), ("return.log", "return.log"), ("return.outcome", "return.outcome")] {
             // the last 2000 lines of the fork's own logs, the whole session log
-            let cmd = if name == "xnuhost.log" || name == "return.outcome" { format!("su -c 'cat {STAGE}/{file}'") } else { format!("su -c 'tail -n 2000 {STAGE}/{file}'") };
+            let cmd = if name == "xnuhost.log" || name == "return.outcome" { adb.root_cmd(&format!("cat {STAGE}/{file}")) } else { adb.root_cmd(&format!("tail -n 2000 {STAGE}/{file}")) };
             let mut child = adb.exec_out(&cmd)?;
             let mut out = fs::File::create(self.out.join(name))?;
             std::io::copy(child.stdout.as_mut().expect("piped"), &mut out)?;

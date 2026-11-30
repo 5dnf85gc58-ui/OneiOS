@@ -21,6 +21,342 @@ static PAC_COUNT: AtomicU64 = AtomicU64::new(0);
 static LSE_COUNT: AtomicU64 = AtomicU64::new(0);
 static RCPC_COUNT: AtomicU64 = AtomicU64::new(0);
 static FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// User `XH_TRAP_ILLEGAL` words neither the stub nor [`emulate_user`] knows: iOS gets them as an undefined instruction
+/// (the process dies of `EXC_BAD_INSTRUCTION` with no line of ours otherwise). A lasting tool: the 60 s line counts them
+/// and each new word is named once ([`note_unhandled`]).
+static UNHANDLED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Code pages that begin with a Mach-O header and so kept Apple's PAC/LSE/RCpc words (`insn::is_macho_header_page`:
+/// exec hashes that page again from RAM and refuses the binary with `EBADEXEC` if a word changed).
+static HEADER_PAGES_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Pages after a Mach-O header page, inside the header's signed range (`insn::macho_signed_header_bytes`: the load
+/// commands and the rest of their 16 KiB signing page), given Apple's words back when mapped and kept unrewritten from
+/// then on: exec hashes that range from RAM at every exec (2026-11-30, the Mi A3: usermanagerd and keybagd refused after
+/// their first run). A lasting count on the 60 s line.
+static SIGNED_RUN_PAGES: AtomicU64 = AtomicU64::new(0);
+/// User FEAT_FP16 scalar words emulated (`emulate_fp16`).
+static FP16_COUNT: AtomicU64 = AtomicU64::new(0);
+/// At most this many header pages are remembered (by their address in a task); the table starts again when full.
+const MAX_SIGNED_HEADS: usize = 8192;
+/// The distinct unhandled words named so far (a word is named once; at most this many are named).
+const MAX_UNHANDLED_NAMED: usize = 64;
+static UNHANDLED_NAMED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static PATCHED_ONE_WORD: AtomicU64 = AtomicU64::new(0);
+static PATCHED_LSE_STUBS: AtomicU64 = AtomicU64::new(0);
+/// Adjacent RWX stub pool for in-place kernel LSE `B stub` patching (`±128 MiB` from guest RAM).
+/// Zero-initialized (disabled) on hardware-PAC hosts such as Galaxy S24 Ultra.
+const KERNEL_STUB_POOL_SIZE: u64 = 4 * 1024 * 1024;
+static STUB_POOL_BASE: AtomicU64 = AtomicU64::new(0);
+static STUB_POOL_END: AtomicU64 = AtomicU64::new(0);
+static STUB_POOL_CURSOR: AtomicU64 = AtomicU64::new(0);
+static STUB_PATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Up to 4 `[lo, hi)` host VA ranges inside guest RAM that must not be modified in-place by kernel SIGILL patching
+/// (e.g. `com.apple.kec.corecrypto`'s `__TEXT_EXEC`, which verifies its own bytes via FIPS HMAC during boot POST).
+const MAX_PATCH_EXCLUDES: usize = 4;
+static PATCH_EXCL_LO: [AtomicU64; MAX_PATCH_EXCLUDES] = [const { AtomicU64::new(0) }; MAX_PATCH_EXCLUDES];
+static PATCH_EXCL_HI: [AtomicU64; MAX_PATCH_EXCLUDES] = [const { AtomicU64::new(0) }; MAX_PATCH_EXCLUDES];
+
+// ---- Userland FIPS __TEXT preservation (libcorecrypto.dylib) ------------------------------------------------------
+// On non-PAC hosts, `text_fixup` rewrites userland PAC/LDAPR instructions 1:1 in-place for speed. Apple's boot task
+// `cc_fips_test` computes an HMAC-SHA256 over `libcorecrypto.dylib`'s `__TEXT,__text` section (verified against
+// `__TEXT,__fips_hmacs`) and panics with exit -2074 if any byte changed. We detect any Mach-O header containing
+// `__TEXT,__fips_hmacs` on `task_map`, record its slid `[lo, hi)` range, restore any already-patched words on those
+// physical pages back to Apple's exact original bytes (also preserving XNU's `0025-text-fixup-once` CS validation),
+// and keep those pages unpatched so `cc_fips_test` passes while 99.9% of the shared cache stays 1:1 patched.
+const MAX_USER_FIPS: usize = 8;
+static USER_FIPS_COUNT: AtomicU64 = AtomicU64::new(0);
+static USER_FIPS_LO: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
+static USER_FIPS_HI: [AtomicU64; MAX_USER_FIPS] = [const { AtomicU64::new(0) }; MAX_USER_FIPS];
+
+#[inline]
+fn va_in_user_fips(va: u64) -> bool {
+    let n = (USER_FIPS_COUNT.load(Ordering::Acquire) as usize).min(MAX_USER_FIPS);
+    for i in 0..n {
+        let lo = USER_FIPS_LO[i].load(Ordering::Relaxed);
+        let hi = USER_FIPS_HI[i].load(Ordering::Relaxed);
+        if va >= lo && va < hi {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct UserFipsState {
+    /// Physical page address -> list of `(word_index, original_word)` changed by `non_pac_one_word`.
+    non_pac_originals: std::collections::HashMap<u64, Vec<(u16, u32)>>,
+    /// Pages mapped before the FIPS Mach-O header was seen: `(page_va, page_pa)` for modified pages only.
+    early_mapped: Vec<(u64, u64)>,
+    /// Physical pages belonging to FIPS `__TEXT,__text` that must stay unpatched by `non_pac_one_word`.
+    protected_pas: std::collections::HashSet<u64>,
+    /// Mach-O header pages seen mapped: the page's address in its task -> the end of its signed header range
+    /// (`insn::macho_signed_header_bytes`). A page mapped inside such a range (after the header page) keeps Apple's words.
+    signed_heads: std::collections::HashMap<u64, u64>,
+}
+
+static USER_FIPS: std::sync::OnceLock<std::sync::Mutex<UserFipsState>> = std::sync::OnceLock::new();
+
+fn user_fips_state() -> &'static std::sync::Mutex<UserFipsState> {
+    USER_FIPS.get_or_init(|| std::sync::Mutex::new(UserFipsState::default()))
+}
+
+/// Parses a 64-bit Mach-O header page (4 KiB) and returns `(text_sect_offset_from_hdr, text_sect_size)` if the
+/// `__TEXT` segment contains both `__text` and a 32-byte `__fips_hmacs` section (i.e. `libcorecrypto.dylib`).
+pub fn find_macho_fips_text(page: &[u8]) -> Option<(u64, u64)> {
+    if page.len() < 32 {
+        return None;
+    }
+    if u32::from_le_bytes(page[0..4].try_into().ok()?) != 0xfeed_facf {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes(page[16..20].try_into().ok()?) as usize;
+    let sizeofcmds = u32::from_le_bytes(page[20..24].try_into().ok()?) as usize;
+    let limit = page.len().min(32usize.saturating_add(sizeofcmds));
+    let mut at = 32usize;
+    let mut text_seg: Option<(u64, u64)> = None;
+    let mut text_sect: Option<(u64, u64)> = None;
+    let mut has_fips_hmacs = false;
+
+    for _ in 0..ncmds {
+        if at + 8 > limit {
+            break;
+        }
+        let cmd = u32::from_le_bytes(page[at..at + 4].try_into().ok()?);
+        let cmdsize = u32::from_le_bytes(page[at + 4..at + 8].try_into().ok()?) as usize;
+        if cmdsize < 8 || at + cmdsize > limit {
+            break;
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            let segname = &page[at + 8..at + 24];
+            if segname.starts_with(b"__TEXT") {
+                let seg_vmaddr = u64::from_le_bytes(page[at + 24..at + 32].try_into().ok()?);
+                let seg_vmsize = u64::from_le_bytes(page[at + 32..at + 40].try_into().ok()?);
+                if text_seg.is_none() {
+                    text_seg = Some((seg_vmaddr, seg_vmsize));
+                }
+                let nsects = u32::from_le_bytes(page[at + 64..at + 68].try_into().ok()?) as usize;
+                let max_sects = (cmdsize - 72) / 80;
+                for k in 0..nsects.min(max_sects) {
+                    let s = at + 72 + k * 80;
+                    let sectname = &page[s..s + 16];
+                    let s_segname = &page[s + 16..s + 32];
+                    let addr = u64::from_le_bytes(page[s + 32..s + 40].try_into().ok()?);
+                    let size = u64::from_le_bytes(page[s + 40..s + 48].try_into().ok()?);
+                    let is_text_seg = s_segname.starts_with(b"__TEXT\0") || s_segname.starts_with(b"__TEXT_EXEC\0");
+                    if sectname.starts_with(b"__text\0") && is_text_seg {
+                        text_sect = Some((addr, size));
+                    } else if sectname.starts_with(b"__fips_hmacs\0")
+                        && s_segname.starts_with(b"__TEXT\0")
+                        && size == 32
+                    {
+                        has_fips_hmacs = true;
+                    }
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    if has_fips_hmacs {
+        let (seg_vm, seg_size) = text_seg?;
+        let (sect_vm, sect_size) = text_sect?;
+        let rel = sect_vm.checked_sub(seg_vm)?;
+        // Protect the entire __TEXT segment (both __text and __const crypto/KAT tables) when its size is sane.
+        if seg_size >= rel.saturating_add(sect_size) && seg_size <= 32 * 1024 * 1024 {
+            return Some((0, seg_size));
+        }
+        if sect_size > 0 && sect_size <= 32 * 1024 * 1024 {
+            return Some((rel, sect_size));
+        }
+    }
+    None
+}
+
+fn restore_fips_page_locked(st: &mut UserFipsState, pa: u64) -> bool {
+    let page_pa = pa & !0xfff;
+    st.protected_pas.insert(page_pa);
+    let Some(orig) = st.non_pac_originals.remove(&page_pa) else {
+        return false;
+    };
+    let mem = KernelMem::current();
+    if !mem.in_ram(page_pa, 4096) {
+        return false;
+    }
+    // SAFETY: `page_pa` is a 4 KiB-aligned page verified inside the mapped RWX guest RAM window.
+    let words = unsafe { std::slice::from_raw_parts_mut(page_pa as usize as *mut u32, 1024) };
+    for (idx, w) in orig {
+        if (idx as usize) < words.len() {
+            words[idx as usize] = w;
+        }
+    }
+    flush_icache_range(page_pa, 4096);
+    true
+}
+
+/// Applies `xh_core::insn::text_fixup` on a user text page while recording `non_pac_one_word` edits so any page
+/// belonging to `libcorecrypto.dylib`'s FIPS `__TEXT,__text` can be restored cleanly before `cc_fips_test` hashes it.
+pub fn user_text_fixup(page_pa: u64, words: &mut [u32]) -> u32 {
+    let aligned_pa = page_pa & !0xfff;
+    let is_protected = {
+        let st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.protected_pas.contains(&aligned_pa)
+    };
+    let svc = xh_core::insn::TEXT_FIXUP_SVC.load(Ordering::Relaxed);
+    let header = xh_core::insn::is_macho_header_page(words);
+    if is_protected || header {
+        // FIPS-protected pages and Mach-O header pages keep their PAC/LDAPR words (the stub emulates them); the TSD
+        // (and svc) fixups still apply, as on every host.
+        if header && !is_protected {
+            HEADER_PAGES_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+        return xh_core::insn::text_fixup_with(words, false);
+    }
+
+    let mut n = 0u32;
+    let mut saved: Vec<(u16, u32)> = Vec::new();
+    for (i, w) in words.iter_mut().enumerate() {
+        let v = *w;
+        let Some(r) = xh_core::insn::fixup_word(v, svc, true) else { continue };
+        if i < 1024 && xh_core::insn::fixup_word(v, svc, false).is_none() {
+            saved.push((i as u16, v));
+        }
+        *w = r;
+        n += 1;
+    }
+    if !saved.is_empty() && words.len() == 1024 {
+        let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.protected_pas.contains(&aligned_pa) {
+            for (idx, orig) in saved {
+                words[idx as usize] = orig;
+            }
+            return 0;
+        }
+        st.non_pac_originals.insert(aligned_pa, saved);
+    }
+    n
+}
+
+/// Called from `task::map` when `arm64_emu::is_active()`: detects `libcorecrypto.dylib`'s Mach-O header
+/// (`__TEXT,__fips_hmacs`) and restores/protects all pages in its `__TEXT,__text` range.
+/// The signed header range of a Mach-O (`insn::macho_signed_header_bytes`) is hashed from RAM at every exec, but only
+/// its first 4 KiB page is recognisable when the kernel asks for the page's fixup (`user_text_fixup`). So: a header page
+/// mapped at `va` is remembered with the end of its range; a page mapped later inside that range (the second to fourth
+/// 4 KiB pages of a small daemon, where its `__text` begins) gets Apple's words back from the originals
+/// `user_text_fixup` kept, and its physical page is kept unrewritten from then on (`protected_pas`; its PAC/LSE words
+/// trap and the stub emulates them). Pure bookkeeping for a page outside such a range.
+fn note_signed_header_run(va: u64, pa: u64, page: &[u8]) {
+    // SAFETY: `page` is 4096 bytes of guest RAM, 4-aligned (a page).
+    let words = unsafe { std::slice::from_raw_parts(page.as_ptr() as *const u32, page.len() / 4) };
+    if let Some(bytes) = xh_core::insn::macho_signed_header_bytes(words) {
+        if bytes > 4096 {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.signed_heads.len() >= MAX_SIGNED_HEADS {
+                st.signed_heads.clear();
+            }
+            st.signed_heads.insert(va, va.wrapping_add(bytes));
+        }
+        return;
+    }
+    let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.signed_heads.is_empty() {
+        return;
+    }
+    let in_run = (1..(xh_core::insn::CS_PAGE_BYTES * 4 / 4096))
+        .any(|k| va.checked_sub(k * 4096).and_then(|head| st.signed_heads.get(&head)).is_some_and(|&end| va < end));
+    if in_run && !st.protected_pas.contains(&(pa & !0xfff)) {
+        restore_fips_page_locked(&mut st, pa);
+        SIGNED_RUN_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn on_user_task_map(va: u64, phys: u64, size: u64) {
+    let mem = KernelMem::current();
+    let mut off = 0u64;
+    while off + 4096 <= size {
+        let p_va = va.wrapping_add(off);
+        let p_pa = phys.wrapping_add(off);
+        off += 4096;
+        if !mem.in_ram(p_pa, 4096) {
+            continue;
+        }
+        // Fast check: 4-byte Mach-O 64-bit magic check (only inspect pages starting with MH_MAGIC_64).
+        // SAFETY: `p_pa` is verified inside the mapped guest RAM window (4096 bytes).
+        let page = unsafe { std::slice::from_raw_parts(p_pa as usize as *const u8, 4096) };
+        note_signed_header_run(p_va, p_pa, page);
+        if u32::from_le_bytes([page[0], page[1], page[2], page[3]]) == 0xfeed_facf {
+            if let Some((rel, text_size)) = find_macho_fips_text(page) {
+                let lo = p_va.wrapping_add(rel) & !0xfff;
+                let hi = p_va.wrapping_add(rel).wrapping_add(text_size).wrapping_add(0xfff) & !0xfff;
+                let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+                let cur_n = (USER_FIPS_COUNT.load(Ordering::Relaxed) as usize).min(MAX_USER_FIPS);
+                let mut exists = false;
+                for i in 0..cur_n {
+                    if USER_FIPS_LO[i].load(Ordering::Relaxed) == lo && USER_FIPS_HI[i].load(Ordering::Relaxed) == hi {
+                        exists = true;
+                        break;
+                    }
+                }
+                if !exists && cur_n < MAX_USER_FIPS {
+                    USER_FIPS_LO[cur_n].store(lo, Ordering::Relaxed);
+                    USER_FIPS_HI[cur_n].store(hi, Ordering::Relaxed);
+                    USER_FIPS_COUNT.store((cur_n + 1) as u64, Ordering::Release);
+                    let mut restored = 0u32;
+                    let mut kept = Vec::new();
+                    for (eva, epa) in std::mem::take(&mut st.early_mapped) {
+                        if eva >= lo && eva < hi {
+                            if restore_fips_page_locked(&mut st, epa) {
+                                restored += 1;
+                            }
+                        } else {
+                            kept.push((eva, epa));
+                        }
+                    }
+                    st.early_mapped = kept;
+                    if p_va >= lo && p_va < hi && restore_fips_page_locked(&mut st, p_pa) {
+                        restored += 1;
+                    }
+                    xh_core::logi!(
+                        "non-pac-emu: preserving userland FIPS __TEXT {:#x}..{:#x} ({} pages, {} restored)",
+                        lo,
+                        hi,
+                        (hi - lo) >> 12,
+                        restored
+                    );
+                }
+            }
+        }
+        if va_in_user_fips(p_va) {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            restore_fips_page_locked(&mut st, p_pa);
+        } else if USER_FIPS_COUNT.load(Ordering::Acquire) < MAX_USER_FIPS as u64 {
+            let mut st = user_fips_state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.non_pac_originals.contains_key(&(p_pa & !0xfff)) && st.early_mapped.len() < 16384 {
+                st.early_mapped.push((p_va, p_pa));
+            }
+        }
+    }
+}
+
+/// Registers up to 4 `[lo, hi)` host VA ranges inside guest RAM to leave unpatched (still emulated cleanly).
+pub fn set_kernel_patch_excludes(ranges: &[(u64, u64)]) {
+    for i in 0..MAX_PATCH_EXCLUDES {
+        let (lo, hi) = ranges.get(i).copied().unwrap_or((0, 0));
+        PATCH_EXCL_LO[i].store(lo, Ordering::Relaxed);
+        PATCH_EXCL_HI[i].store(hi, Ordering::Release);
+    }
+}
+
+#[inline]
+fn is_kernel_patch_excluded(pc: u64) -> bool {
+    for i in 0..MAX_PATCH_EXCLUDES {
+        let hi = PATCH_EXCL_HI[i].load(Ordering::Acquire);
+        if hi != 0 {
+            let lo = PATCH_EXCL_LO[i].load(Ordering::Relaxed);
+            if pc >= lo && pc < hi {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Returns whether non-PAC ARMv8.0 software `SIGILL` emulation is active for this session.
 #[inline]
@@ -50,9 +386,21 @@ pub struct Stats {
     pub lse: u64,
     pub rcpc: u64,
     pub faults: u64,
+    /// User words not emulated: sent to iOS as an undefined instruction.
+    pub unhandled: u64,
+    /// Mach-O header pages that kept Apple's words (no non-PAC rewrite).
+    pub header_pages: u64,
+    /// Pages inside a header's signed range given Apple's words back (`note_signed_header_run`).
+    pub signed_pages: u64,
+    /// User FEAT_FP16 scalar words emulated.
+    pub fp16: u64,
 }
 
 impl Stats {
+    /// All zero (a `const` for statics).
+    pub const ZERO: Stats =
+        Stats { pac: 0, lse: 0, rcpc: 0, faults: 0, unhandled: 0, header_pages: 0, signed_pages: 0, fp16: 0 };
+
     #[inline]
     pub const fn total_emulated(self) -> u64 {
         self.pac + self.lse + self.rcpc
@@ -60,7 +408,7 @@ impl Stats {
 
     #[inline]
     pub const fn any(self) -> bool {
-        self.pac != 0 || self.lse != 0 || self.rcpc != 0 || self.faults != 0
+        self.pac != 0 || self.lse != 0 || self.rcpc != 0 || self.faults != 0 || self.unhandled != 0 || self.fp16 != 0
     }
 }
 
@@ -71,7 +419,29 @@ pub fn stats() -> Stats {
         lse: LSE_COUNT.load(Ordering::Relaxed),
         rcpc: RCPC_COUNT.load(Ordering::Relaxed),
         faults: FAULT_COUNT.load(Ordering::Relaxed),
+        unhandled: UNHANDLED_COUNT.load(Ordering::Relaxed),
+        header_pages: HEADER_PAGES_KEPT.load(Ordering::Relaxed),
+        signed_pages: SIGNED_RUN_PAGES.load(Ordering::Relaxed),
+        fp16: FP16_COUNT.load(Ordering::Relaxed),
     }
+}
+
+/// The tail of the lines below for the counts that are not zero: what iOS got as undefined, header pages kept.
+fn extra_counts(unhandled: u64, header_pages: u64, signed_pages: u64, fp16: u64, sign: &str) -> String {
+    let mut s = String::new();
+    if fp16 != 0 {
+        s.push_str(&format!(", {sign}{fp16} fp16"));
+    }
+    if unhandled != 0 {
+        s.push_str(&format!(", {sign}{unhandled} not emulated (iOS got an undefined instruction)"));
+    }
+    if header_pages != 0 {
+        s.push_str(&format!(", {sign}{header_pages} Mach-O header pages kept as signed"));
+    }
+    if signed_pages != 0 {
+        s.push_str(&format!(", {sign}{signed_pages} pages of signed headers given Apple's words back"));
+    }
+    s
 }
 
 /// Formats a concise lasting summary line for `s`, or `None` when nothing has been emulated or faulted.
@@ -80,12 +450,13 @@ pub fn format_summary_for(s: Stats) -> Option<String> {
         return None;
     }
     Some(format!(
-        "non-pac-emu: emulated {} traps (pac {}, lse {}, rcpc {}, faults {})",
+        "non-pac-emu: emulated {} traps (pac {}, lse {}, rcpc {}, faults {}){}",
         s.total_emulated(),
         s.pac,
         s.lse,
         s.rcpc,
-        s.faults
+        s.faults,
+        extra_counts(s.unhandled, s.header_pages, s.signed_pages, s.fp16, "")
     ))
 }
 
@@ -100,14 +471,47 @@ pub fn format_delta(now: Stats, before: Stats, seconds: u64) -> Option<String> {
     let lse = now.lse.saturating_sub(before.lse);
     let rcpc = now.rcpc.saturating_sub(before.rcpc);
     let faults = now.faults.saturating_sub(before.faults);
-    if pac == 0 && lse == 0 && rcpc == 0 && faults == 0 {
+    let unhandled = now.unhandled.saturating_sub(before.unhandled);
+    let header_pages = now.header_pages.saturating_sub(before.header_pages);
+    let signed_pages = now.signed_pages.saturating_sub(before.signed_pages);
+    let fp16 = now.fp16.saturating_sub(before.fp16);
+    if pac == 0
+        && lse == 0
+        && rcpc == 0
+        && faults == 0
+        && unhandled == 0
+        && header_pages == 0
+        && signed_pages == 0
+        && fp16 == 0
+    {
         return None;
     }
     Some(format!(
-        "non-pac-emu: {seconds} s: +{} emulated (+{pac} pac, +{lse} lse, +{rcpc} rcpc, +{faults} faults; total {})",
+        "non-pac-emu: {seconds} s: +{} emulated (+{pac} pac, +{lse} lse, +{rcpc} rcpc, +{faults} faults; total {}){}",
         pac + lse + rcpc,
-        now.total_emulated()
+        now.total_emulated(),
+        extra_counts(unhandled, header_pages, signed_pages, fp16, "+")
     ))
+}
+
+/// Counts a user word nothing emulates and names it once (pid, pc, the word), at most [`MAX_UNHANDLED_NAMED`] words:
+/// the feature it needs (FP16 arithmetic, DotProd, JSCVT, ...) is the next thing to emulate.
+fn note_unhandled(pid: i32, pc: u64, insn: u32) {
+    UNHANDLED_COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut named = UNHANDLED_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if named.len() >= MAX_UNHANDLED_NAMED || named.contains(&insn) {
+        return;
+    }
+    named.push(insn);
+    xh_core::loge!(
+        "non-pac-emu: word {:#010x} at pc {:#x} (task process {}) is not emulated: iOS gets an undefined instruction \
+         ({} of at most {} words named)",
+        insn,
+        pc,
+        pid,
+        named.len(),
+        MAX_UNHANDLED_NAMED
+    );
 }
 
 /// Register view shared by kernel (`xh_core::regs::Regs`) and user (`xnuhost_abi::XhUserState`) trap frames.
@@ -177,6 +581,9 @@ pub enum MemFaultKind {
 pub struct MemFault {
     pub kind: MemFaultKind,
     pub va: u64,
+    /// True for LSE read-modify-write / compare-and-swap instructions (require writable mapping in XNU `vm_fault`);
+    /// false for pure loads (`LDRAA`/`LDRAB`, `LDAPR`).
+    pub write: bool,
 }
 
 /// Instruction family handled by [`emulate_insn`].
@@ -185,6 +592,8 @@ pub enum EmuClass {
     Pac,
     Lse,
     Rcpc,
+    /// FEAT_FP16 scalar (`emulate_fp16`): user traps only, counted in `FP16_COUNT`.
+    Fp16,
 }
 
 /// Outcome of emulating a single AArch64 instruction.
@@ -245,6 +654,16 @@ pub trait MemoryOps {
             self.write_u64(addr, new)?;
         }
         Ok(old)
+    }
+
+    fn cas_u128(&mut self, addr: u64, exp0: u64, exp1: u64, new0: u64, new1: u64) -> Result<(u64, u64), MemFault> {
+        let old0 = self.read_u64(addr)?;
+        let old1 = self.read_u64(addr + 8)?;
+        if old0 == exp0 && old1 == exp1 {
+            self.write_u64(addr, new0)?;
+            self.write_u64(addr + 8, new1)?;
+        }
+        Ok((old0, old1))
     }
 
     fn rmw_u8(&mut self, addr: u64, op: impl Fn(u8) -> u8) -> Result<u8, MemFault> {
@@ -308,20 +727,20 @@ pub const fn strip_tbi0(va: u64) -> u64 {
 
 /// Resolves an effective address for a memory access of `bytes` width.
 /// If `require_align` is true, natural alignment is checked BEFORE any bounds check or memory access.
-fn prepare_addr(va: u64, bytes: u64, require_align: bool, mode: AddrMode) -> Result<u64, MemFault> {
+fn prepare_addr(va: u64, bytes: u64, require_align: bool, write: bool, mode: AddrMode) -> Result<u64, MemFault> {
     let addr = match mode {
         AddrMode::User { .. } => strip_tbi0(va),
         AddrMode::Kernel => va,
     };
     if require_align && (addr & (bytes - 1)) != 0 {
-        return Err(MemFault { kind: MemFaultKind::Align, va });
+        return Err(MemFault { kind: MemFaultKind::Align, va, write });
     }
     if let AddrMode::User { va_limit } = mode {
         if (addr & (1u64 << 55)) != 0 {
-            return Err(MemFault { kind: MemFaultKind::Fault, va });
+            return Err(MemFault { kind: MemFaultKind::Fault, va, write });
         }
         if va_limit != 0 && (addr >= va_limit || addr.checked_add(bytes).is_none_or(|end| end > va_limit)) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va });
+            return Err(MemFault { kind: MemFaultKind::Fault, va, write });
         }
     }
     Ok(addr)
@@ -486,7 +905,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
         let rt = insn & 31;
         let base = strip_pac(regs.get_sp(rn));
         let eff_va = base.wrapping_add(offset as u64);
-        let addr = match prepare_addr(eff_va, 8, false, mode) {
+        let addr = match prepare_addr(eff_va, 8, false, false, mode) {
             Ok(a) => a,
             Err(f) => return EmuResult::Fault(f),
         };
@@ -494,6 +913,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
             Ok(v) => v,
             Err(mut f) => {
                 f.va = eff_va;
+                f.write = false;
                 return EmuResult::Fault(f);
             }
         };
@@ -514,7 +934,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
         let rt = insn & 31;
         let va = regs.get_sp(rn);
         let bytes = 1u64 << size;
-        let addr = match prepare_addr(va, bytes, true, mode) {
+        let addr = match prepare_addr(va, bytes, true, true, mode) {
             Ok(a) => a,
             Err(f) => return EmuResult::Fault(f),
         };
@@ -530,6 +950,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
             Ok(v) => v,
             Err(mut f) => {
                 f.va = va;
+                f.write = true;
                 return EmuResult::Fault(f);
             }
         };
@@ -550,7 +971,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
         }
         let va = regs.get_sp(rn);
         let bytes = if is_64 { 16u64 } else { 8u64 };
-        let addr = match prepare_addr(va, bytes, true, mode) {
+        let addr = match prepare_addr(va, bytes, true, true, mode) {
             Ok(a) => a,
             Err(f) => return EmuResult::Fault(f),
         };
@@ -561,6 +982,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
                 Ok(v) => v,
                 Err(mut f) => {
                     f.va = va;
+                    f.write = true;
                     return EmuResult::Fault(f);
                 }
             };
@@ -571,30 +993,14 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
             let cmp1 = regs.get_zr(rs + 1);
             let new0 = regs.get_zr(rt);
             let new1 = regs.get_zr(rt + 1);
-            let old0 = match mem.read_u64(addr) {
+            let (old0, old1) = match mem.cas_u128(addr, cmp0, cmp1, new0, new1) {
                 Ok(v) => v,
                 Err(mut f) => {
                     f.va = va;
+                    f.write = true;
                     return EmuResult::Fault(f);
                 }
             };
-            let old1 = match mem.read_u64(addr + 8) {
-                Ok(v) => v,
-                Err(mut f) => {
-                    f.va = va;
-                    return EmuResult::Fault(f);
-                }
-            };
-            if old0 == cmp0 && old1 == cmp1 {
-                if let Err(mut f) = mem.write_u64(addr, new0) {
-                    f.va = va;
-                    return EmuResult::Fault(f);
-                }
-                if let Err(mut f) = mem.write_u64(addr + 8, new1) {
-                    f.va = va;
-                    return EmuResult::Fault(f);
-                }
-            }
             regs.set_zr(rs, old0);
             regs.set_zr(rs + 1, old1);
         }
@@ -610,7 +1016,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
         let rt = insn & 31;
         let va = regs.get_sp(rn);
         let bytes = 1u64 << size;
-        let addr = match prepare_addr(va, bytes, true, mode) {
+        let addr = match prepare_addr(va, bytes, true, false, mode) {
             Ok(a) => a,
             Err(f) => return EmuResult::Fault(f),
         };
@@ -624,6 +1030,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
             Ok(v) => v,
             Err(mut f) => {
                 f.va = va;
+                f.write = false;
                 return EmuResult::Fault(f);
             }
         };
@@ -653,7 +1060,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
         let rt = insn & 31;
         let va = regs.get_sp(rn);
         let bytes = 1u64 << size;
-        let addr = match prepare_addr(va, bytes, true, mode) {
+        let addr = match prepare_addr(va, bytes, true, true, mode) {
             Ok(a) => a,
             Err(f) => return EmuResult::Fault(f),
         };
@@ -668,6 +1075,7 @@ pub fn emulate_insn(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mode: Add
             Ok(v) => v,
             Err(mut f) => {
                 f.va = va;
+                f.write = true;
                 return EmuResult::Fault(f);
             }
         };
@@ -692,6 +1100,7 @@ pub fn emulate_and_record(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mod
         EmuResult::Handled(EmuClass::Rcpc) => {
             RCPC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        EmuResult::Handled(EmuClass::Fp16) => {}
         EmuResult::Fault(_) => {
             FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
         }
@@ -704,7 +1113,7 @@ pub fn emulate_and_record(regs: &mut TrapRegs<'_>, mem: &mut impl MemoryOps, mod
 
 fn process_vm_read_exact(pid: i32, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
     if pid <= 0 {
-        return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+        return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
     }
     let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
     let remote = libc::iovec { iov_base: addr as usize as *mut libc::c_void, iov_len: buf.len() };
@@ -713,13 +1122,13 @@ fn process_vm_read_exact(pid: i32, addr: u64, buf: &mut [u8]) -> Result<(), MemF
     if n == buf.len() as isize {
         Ok(())
     } else {
-        Err(MemFault { kind: MemFaultKind::Fault, va: addr })
+        Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false })
     }
 }
 
 fn process_vm_write_exact(pid: i32, addr: u64, buf: &[u8]) -> Result<(), MemFault> {
     if pid <= 0 {
-        return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+        return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
     }
     let local = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
     let remote = libc::iovec { iov_base: addr as usize as *mut libc::c_void, iov_len: buf.len() };
@@ -728,16 +1137,19 @@ fn process_vm_write_exact(pid: i32, addr: u64, buf: &[u8]) -> Result<(), MemFaul
     if n == buf.len() as isize {
         Ok(())
     } else {
-        Err(MemFault { kind: MemFaultKind::Fault, va: addr })
+        Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false })
     }
 }
 
-/// Kernel-mode memory backend: uses direct hardware atomics (ARMv8.0 LL/SC via Rust `AtomicU*`) inside the always-
-/// mapped guest RAM window, rejects the `PROT_NONE` I/O aperture, and falls back to crash-safe `process_vm_readv`/
-/// `process_vm_writev` on `getpid()` for KVA or stack addresses so an unmapped page never faults inside SIGILL.
+/// Kernel-mode memory backend: uses direct hardware atomics (ARMv8.0 LL/SC via Rust `AtomicU*` / `ldaxp`+`stlxp`)
+/// across BOTH the guest RAM window (`[ram_lo, ram_hi)`) AND XNU's KVA region (`[kva_lo, kva_hi)` where zones,
+/// threads, `hwlock`, `lck_spin`, and `lck_mtx` live), rejects the `PROT_NONE` I/O aperture, and falls back to
+/// crash-safe `process_vm_readv`/`process_vm_writev` outside guest RAM/KVA.
 struct KernelMem {
     ram_lo: u64,
     ram_hi: u64,
+    kva_lo: u64,
+    kva_hi: u64,
     io_lo: u64,
     io_hi: u64,
     pid: i32,
@@ -748,16 +1160,28 @@ impl KernelMem {
         let m = crate::mem::state();
         let ram_lo = m.host as u64;
         let ram_hi = if ram_lo != 0 { ram_lo.saturating_add(m.size) } else { 0 };
+        let kva_lo = m.kva;
+        let kva_hi = if kva_lo != 0 { kva_lo.saturating_add(m.kva_size) } else { 0 };
         let io_lo = m.io_host as u64;
         let io_hi = if io_lo != 0 { io_lo.saturating_add(m.io_size) } else { 0 };
         // SAFETY: getpid has no preconditions.
         let pid = unsafe { libc::getpid() };
-        Self { ram_lo, ram_hi, io_lo, io_hi, pid }
+        Self { ram_lo, ram_hi, kva_lo, kva_hi, io_lo, io_hi, pid }
     }
 
     #[inline]
     fn in_ram(&self, addr: u64, len: u64) -> bool {
         self.ram_lo != 0 && addr >= self.ram_lo && addr.checked_add(len).is_some_and(|end| end <= self.ram_hi)
+    }
+
+    #[inline]
+    fn in_kva(&self, addr: u64, len: u64) -> bool {
+        self.kva_lo != 0 && addr >= self.kva_lo && addr.checked_add(len).is_some_and(|end| end <= self.kva_hi)
+    }
+
+    #[inline]
+    fn in_direct(&self, addr: u64, len: u64) -> bool {
+        self.in_ram(addr, len) || self.in_kva(addr, len)
     }
 
     #[inline]
@@ -768,13 +1192,13 @@ impl KernelMem {
 
 impl MemoryOps for KernelMem {
     fn read_u8(&mut self, addr: u64) -> Result<u8, MemFault> {
-        if self.in_ram(addr, 1) {
-            // SAFETY: address lies within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 1) {
+            // SAFETY: address lies within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU8) };
             return Ok(a.load(Ordering::Acquire));
         }
         if self.in_io(addr, 1) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let mut b = [0u8; 1];
         process_vm_read_exact(self.pid, addr, &mut b)?;
@@ -782,17 +1206,17 @@ impl MemoryOps for KernelMem {
     }
 
     fn read_u16(&mut self, addr: u64) -> Result<u16, MemFault> {
-        if self.in_ram(addr, 2) {
+        if self.in_direct(addr, 2) {
             if addr & 1 == 0 {
-                // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+                // SAFETY: aligned address within the mapped guest RAM or KVA window.
                 let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU16) };
                 return Ok(a.load(Ordering::Acquire));
             }
-            // SAFETY: unaligned address within the permanently mapped RWX guest RAM window.
+            // SAFETY: unaligned address within the mapped guest RAM or KVA window.
             return Ok(unsafe { (addr as usize as *const u16).read_unaligned() });
         }
         if self.in_io(addr, 2) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let mut b = [0u8; 2];
         process_vm_read_exact(self.pid, addr, &mut b)?;
@@ -800,17 +1224,17 @@ impl MemoryOps for KernelMem {
     }
 
     fn read_u32(&mut self, addr: u64) -> Result<u32, MemFault> {
-        if self.in_ram(addr, 4) {
+        if self.in_direct(addr, 4) {
             if addr & 3 == 0 {
-                // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+                // SAFETY: aligned address within the mapped guest RAM or KVA window.
                 let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU32) };
                 return Ok(a.load(Ordering::Acquire));
             }
-            // SAFETY: unaligned address within the permanently mapped RWX guest RAM window.
+            // SAFETY: unaligned address within the mapped guest RAM or KVA window.
             return Ok(unsafe { (addr as usize as *const u32).read_unaligned() });
         }
         if self.in_io(addr, 4) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let mut b = [0u8; 4];
         process_vm_read_exact(self.pid, addr, &mut b)?;
@@ -818,17 +1242,17 @@ impl MemoryOps for KernelMem {
     }
 
     fn read_u64(&mut self, addr: u64) -> Result<u64, MemFault> {
-        if self.in_ram(addr, 8) {
+        if self.in_direct(addr, 8) {
             if addr & 7 == 0 {
-                // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+                // SAFETY: aligned address within the mapped guest RAM or KVA window.
                 let a = unsafe { &*(addr as usize as *const AtomicU64) };
                 return Ok(a.load(Ordering::Acquire));
             }
-            // SAFETY: unaligned address within the permanently mapped RWX guest RAM window.
+            // SAFETY: unaligned address within the mapped guest RAM or KVA window.
             return Ok(unsafe { (addr as usize as *const u64).read_unaligned() });
         }
         if self.in_io(addr, 8) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let mut b = [0u8; 8];
         process_vm_read_exact(self.pid, addr, &mut b)?;
@@ -836,67 +1260,67 @@ impl MemoryOps for KernelMem {
     }
 
     fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), MemFault> {
-        if self.in_ram(addr, 1) {
-            // SAFETY: address lies within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 1) {
+            // SAFETY: address lies within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU8) };
             a.store(val, Ordering::Release);
             return Ok(());
         }
         if self.in_io(addr, 1) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         process_vm_write_exact(self.pid, addr, &[val])
     }
 
     fn write_u16(&mut self, addr: u64, val: u16) -> Result<(), MemFault> {
-        if self.in_ram(addr, 2) && (addr & 1) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 2) && (addr & 1) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU16) };
             a.store(val, Ordering::Release);
             return Ok(());
         }
         if self.in_io(addr, 2) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         process_vm_write_exact(self.pid, addr, &val.to_ne_bytes())
     }
 
     fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemFault> {
-        if self.in_ram(addr, 4) && (addr & 3) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 4) && (addr & 3) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU32) };
             a.store(val, Ordering::Release);
             return Ok(());
         }
         if self.in_io(addr, 4) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         process_vm_write_exact(self.pid, addr, &val.to_ne_bytes())
     }
 
     fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemFault> {
-        if self.in_ram(addr, 8) && (addr & 7) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 8) && (addr & 7) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const AtomicU64) };
             a.store(val, Ordering::Release);
             return Ok(());
         }
         if self.in_io(addr, 8) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         process_vm_write_exact(self.pid, addr, &val.to_ne_bytes())
     }
 
     fn cas_u8(&mut self, addr: u64, expected: u8, new: u8) -> Result<u8, MemFault> {
-        if self.in_ram(addr, 1) {
-            // SAFETY: address lies within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 1) {
+            // SAFETY: address lies within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU8) };
-            return Ok(match a.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+            return Ok(match a.compare_exchange(expected, new, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(v) | Err(v) => v,
             });
         }
         if self.in_io(addr, 1) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let old = self.read_u8(addr)?;
         if old == expected {
@@ -906,15 +1330,15 @@ impl MemoryOps for KernelMem {
     }
 
     fn cas_u16(&mut self, addr: u64, expected: u16, new: u16) -> Result<u16, MemFault> {
-        if self.in_ram(addr, 2) && (addr & 1) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 2) && (addr & 1) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU16) };
-            return Ok(match a.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+            return Ok(match a.compare_exchange(expected, new, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(v) | Err(v) => v,
             });
         }
         if self.in_io(addr, 2) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let old = self.read_u16(addr)?;
         if old == expected {
@@ -924,15 +1348,15 @@ impl MemoryOps for KernelMem {
     }
 
     fn cas_u32(&mut self, addr: u64, expected: u32, new: u32) -> Result<u32, MemFault> {
-        if self.in_ram(addr, 4) && (addr & 3) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 4) && (addr & 3) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const std::sync::atomic::AtomicU32) };
-            return Ok(match a.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+            return Ok(match a.compare_exchange(expected, new, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(v) | Err(v) => v,
             });
         }
         if self.in_io(addr, 4) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let old = self.read_u32(addr)?;
         if old == expected {
@@ -942,15 +1366,15 @@ impl MemoryOps for KernelMem {
     }
 
     fn cas_u64(&mut self, addr: u64, expected: u64, new: u64) -> Result<u64, MemFault> {
-        if self.in_ram(addr, 8) && (addr & 7) == 0 {
-            // SAFETY: aligned address within the permanently mapped RWX guest RAM window.
+        if self.in_direct(addr, 8) && (addr & 7) == 0 {
+            // SAFETY: aligned address within the mapped guest RAM or KVA window.
             let a = unsafe { &*(addr as usize as *const AtomicU64) };
-            return Ok(match a.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+            return Ok(match a.compare_exchange(expected, new, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(v) | Err(v) => v,
             });
         }
         if self.in_io(addr, 8) {
-            return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
         }
         let old = self.read_u64(addr)?;
         if old == expected {
@@ -958,6 +1382,62 @@ impl MemoryOps for KernelMem {
         }
         Ok(old)
     }
+
+    fn cas_u128(&mut self, addr: u64, exp0: u64, exp1: u64, new0: u64, new1: u64) -> Result<(u64, u64), MemFault> {
+        if self.in_io(addr, 16) {
+            return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.in_direct(addr, 16) && (addr & 15) == 0 {
+            let mut old0: u64;
+            let mut old1: u64;
+            let mut status: u32;
+            // SAFETY: 16-byte aligned address within the mapped guest RAM or KVA window; ARMv8.0 ldaxp/stlxp + dmb ish.
+            unsafe {
+                std::arch::asm!(
+                    "1:",
+                    "ldaxp {o0}, {o1}, [{ptr}]",
+                    "cmp {o0}, {e0}",
+                    "ccmp {o1}, {e1}, #0, eq",
+                    "b.ne 2f",
+                    "stlxp {st:w}, {n0}, {n1}, [{ptr}]",
+                    "cbnz {st:w}, 1b",
+                    "dmb ish",
+                    "b 3f",
+                    "2:",
+                    "clrex",
+                    "3:",
+                    ptr = in(reg) addr,
+                    e0 = in(reg) exp0,
+                    e1 = in(reg) exp1,
+                    n0 = in(reg) new0,
+                    n1 = in(reg) new1,
+                    o0 = out(reg) old0,
+                    o1 = out(reg) old1,
+                    st = out(reg) status,
+                    options(nostack),
+                );
+            }
+            let _ = status;
+            return Ok((old0, old1));
+        }
+        let old0 = self.read_u64(addr)?;
+        let old1 = self.read_u64(addr + 8)?;
+        if old0 == exp0 && old1 == exp1 {
+            self.write_u64(addr, new0)?;
+            self.write_u64(addr + 8, new1)?;
+        }
+        Ok((old0, old1))
+    }
+}
+
+/// Striped locks serializing emulated userland LSE RMW/CAS operations across vCPU threads on the same address.
+static USER_LSE_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+
+#[inline]
+fn user_lse_lock(pid: i32, addr: u64) -> std::sync::MutexGuard<'static, ()> {
+    let idx = (((pid as u64).wrapping_mul(0x9e37_79b9)) ^ (addr >> 3)) as usize & 63;
+    USER_LSE_LOCKS[idx].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// User-mode iOS task memory backend using `process_vm_readv`/`process_vm_writev` (same idiom as `task.rs`).
@@ -1006,45 +1486,1057 @@ impl MemoryOps for UserMem {
         process_vm_write_exact(self.pid, addr, &val.to_ne_bytes())
     }
 
+    fn cas_u8(&mut self, addr: u64, expected: u8, new: u8) -> Result<u8, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
+        let old = self.read_u8(addr)?;
+        if old == expected {
+            self.write_u8(addr, new)?;
+        }
+        Ok(old)
+    }
+
+    fn cas_u16(&mut self, addr: u64, expected: u16, new: u16) -> Result<u16, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
+        let old = self.read_u16(addr)?;
+        if old == expected {
+            self.write_u16(addr, new)?;
+        }
+        Ok(old)
+    }
+
+    fn cas_u32(&mut self, addr: u64, expected: u32, new: u32) -> Result<u32, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
+        let old = self.read_u32(addr)?;
+        if old == expected {
+            self.write_u32(addr, new)?;
+        }
+        Ok(old)
+    }
+
+    fn cas_u64(&mut self, addr: u64, expected: u64, new: u64) -> Result<u64, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
+        let old = self.read_u64(addr)?;
+        if old == expected {
+            self.write_u64(addr, new)?;
+        }
+        Ok(old)
+    }
+
+    fn cas_u128(&mut self, addr: u64, exp0: u64, exp1: u64, new0: u64, new1: u64) -> Result<(u64, u64), MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
+        let old0 = self.read_u64(addr)?;
+        let old1 = self.read_u64(addr + 8)?;
+        if old0 == exp0 && old1 == exp1 {
+            self.write_u64(addr, new0)?;
+            self.write_u64(addr + 8, new1)?;
+        }
+        Ok((old0, old1))
+    }
+
     fn rmw_u8(&mut self, addr: u64, op: impl Fn(u8) -> u8) -> Result<u8, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
         let old = self.read_u8(addr)?;
         self.write_u8(addr, op(old))?;
         Ok(old)
     }
 
     fn rmw_u16(&mut self, addr: u64, op: impl Fn(u16) -> u16) -> Result<u16, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
         let old = self.read_u16(addr)?;
         self.write_u16(addr, op(old))?;
         Ok(old)
     }
 
     fn rmw_u32(&mut self, addr: u64, op: impl Fn(u32) -> u32) -> Result<u32, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
         let old = self.read_u32(addr)?;
         self.write_u32(addr, op(old))?;
         Ok(old)
     }
 
     fn rmw_u64(&mut self, addr: u64, op: impl Fn(u64) -> u64) -> Result<u64, MemFault> {
+        let _g = user_lse_lock(self.pid, addr);
         let old = self.read_u64(addr)?;
         self.write_u64(addr, op(old))?;
         Ok(old)
     }
 }
 
+/// Reserves an adjacent RWX stub pool below guest RAM (`fd_phys - 4 MiB`) so kernel ARMv8.1 LSE atomics
+/// (`CAS`, `CASP`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`, `SWP`) can be
+/// dynamically patched on first trap to `B stub` -> ARMv8.0 LL/SC loop -> `B site+4`, eliminating millions
+/// of kernel `SIGILL` traps per boot. Only called when [`is_active`] is true.
+pub fn init_kernel_stub_pool(ram_fd_phys: u64) -> Option<(u64, u64)> {
+    if ram_fd_phys < KERNEL_STUB_POOL_SIZE + 0x100_0000 {
+        return None;
+    }
+    let mut want = ram_fd_phys - KERNEL_STUB_POOL_SIZE;
+    let floor = ram_fd_phys.saturating_sub(64 * 1024 * 1024);
+    while want >= floor {
+        // SAFETY: private anonymous RWX reservation outside guest RAM with MAP_FIXED_NOREPLACE.
+        let p = unsafe {
+            libc::mmap(
+                want as usize as *mut libc::c_void,
+                KERNEL_STUB_POOL_SIZE as usize,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | crate::mem::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if p != libc::MAP_FAILED && p as u64 == want {
+            let end = want + KERNEL_STUB_POOL_SIZE;
+            STUB_POOL_BASE.store(want, Ordering::Relaxed);
+            STUB_POOL_CURSOR.store(want, Ordering::Relaxed);
+            STUB_POOL_END.store(end, Ordering::Release);
+            return Some((want, end));
+        }
+        if p != libc::MAP_FAILED {
+            // SAFETY: unmapping a wrong-address mapping returned by an older kernel ignoring MAP_FIXED_NOREPLACE.
+            unsafe { libc::munmap(p, KERNEL_STUB_POOL_SIZE as usize) };
+        }
+        want = want.saturating_sub(KERNEL_STUB_POOL_SIZE);
+    }
+    None
+}
+
+/// Returns `(one_word_patches, lse_stub_patches)` applied to guest kernel code so far.
+pub fn kernel_patch_counts() -> (u64, u64) {
+    (PATCHED_ONE_WORD.load(Ordering::Relaxed), PATCHED_LSE_STUBS.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn flush_icache_range(start: u64, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Architectural cache maintenance for self-modifying code over mapped RWX memory.
+    unsafe {
+        let mut a = start & !63u64;
+        let end = start.wrapping_add(len as u64);
+        while a < end {
+            std::arch::asm!("dc cvau, {addr}", addr = in(reg) a, options(nostack, preserves_flags));
+            a = a.wrapping_add(64);
+        }
+        std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        let mut a = start & !63u64;
+        while a < end {
+            std::arch::asm!("ic ivau, {addr}", addr = in(reg) a, options(nostack, preserves_flags));
+            a = a.wrapping_add(64);
+        }
+        std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (start, len);
+}
+
+// ---- ARMv8.0 LL/SC stub emitter for kernel ARMv8.1 LSE atomics (adapted from Switch a64x_rewrite.c) ----------------
+
+const A64_CLREX: u32 = 0xd503_305f;
+const A64_DMB_ISH: u32 = 0xd503_3bbf;
+const A64_LOG_BIC: u32 = 0x0a20_0000;
+const A64_LOG_ORR: u32 = 0x2a00_0000;
+const A64_LOG_EOR: u32 = 0x4a00_0000;
+const A64_COND_GT: u32 = 0xc;
+const A64_COND_LT: u32 = 0xb;
+const A64_COND_HI: u32 = 0x8;
+const A64_COND_LO: u32 = 0x3;
+/// Preserve Darwin's 128-byte leaf red zone below SP before spilling scratch registers.
+const STUB_REDZONE: u32 = 128;
+
+#[inline]
+fn enc_b_checked(from: u64, to: u64) -> Option<u32> {
+    if (from & 3) != 0 || (to & 3) != 0 {
+        return None;
+    }
+    let delta = (to as i64).checked_sub(from as i64)?;
+    if !(-(1i64 << 27)..(1i64 << 27)).contains(&delta) {
+        return None;
+    }
+    Some(0x1400_0000u32 | (((delta >> 2) as u32) & 0x03ff_ffff))
+}
+
+#[inline]
+const fn enc_cbnz(x: bool, rt: u32, delta_bytes: i64) -> u32 {
+    (if x { 0xb500_0000u32 } else { 0x3500_0000u32 }) | ((((delta_bytes >> 2) as u32) & 0x7_ffff) << 5) | rt
+}
+
+#[inline]
+const fn enc_mov_reg(x: bool, rd: u32, rm: u32) -> u32 {
+    (if x { 0xaa00_03e0u32 } else { 0x2a00_03e0u32 }) | (rm << 16) | rd
+}
+
+#[inline]
+const fn enc_addi(x: bool, rd: u32, rn: u32, imm12: u32) -> u32 {
+    (if x { 0x9100_0000u32 } else { 0x1100_0000u32 }) | (imm12 << 10) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_log_reg(x: bool, opc_n: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    (if x { 0x8000_0000u32 } else { 0 }) | opc_n | (rm << 16) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_add_reg(x: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    (if x { 0x8b00_0000u32 } else { 0x0b00_0000u32 }) | (rm << 16) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_cmp_reg(x: bool, rn: u32, rm: u32) -> u32 {
+    (if x { 0xeb00_001fu32 } else { 0x6b00_001fu32 }) | (rm << 16) | (rn << 5)
+}
+
+#[inline]
+const fn enc_csel(x: bool, rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+    (if x { 0x9a80_0000u32 } else { 0x1a80_0000u32 }) | (rm << 16) | (cond << 12) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_sxt(size: u32, rd: u32, rn: u32) -> u32 {
+    0x1300_0000u32 | ((if size != 0 { 15u32 } else { 7u32 }) << 10) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_uxt(size: u32, rd: u32, rn: u32) -> u32 {
+    0x5300_0000u32 | ((if size != 0 { 15u32 } else { 7u32 }) << 10) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_and_mask(size: u32, rd: u32, rn: u32) -> u32 {
+    0x1200_0000u32 | ((if size != 0 { 15u32 } else { 7u32 }) << 10) | (rn << 5) | rd
+}
+
+#[inline]
+const fn enc_ldxr(size: u32, acq: bool, rt: u32, rn: u32) -> u32 {
+    (size << 30) | 0x085f_7c00u32 | (if acq { 1u32 << 15 } else { 0 }) | (rn << 5) | rt
+}
+
+#[inline]
+const fn enc_stxr(size: u32, rel: bool, rs: u32, rt: u32, rn: u32) -> u32 {
+    (size << 30) | 0x0800_7c00u32 | (if rel { 1u32 << 15 } else { 0 }) | (rs << 16) | (rn << 5) | rt
+}
+
+#[inline]
+const fn enc_ldxp(x: bool, acq: bool, rt: u32, rt2: u32, rn: u32) -> u32 {
+    (if x { 0xc87f_0000u32 } else { 0x887f_0000u32 })
+        | (if acq { 1u32 << 15 } else { 0 })
+        | (rt2 << 10)
+        | (rn << 5)
+        | rt
+}
+
+#[inline]
+const fn enc_stxp(x: bool, rel: bool, rs: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
+    (if x { 0xc820_0000u32 } else { 0x8820_0000u32 })
+        | (if rel { 1u32 << 15 } else { 0 })
+        | (rs << 16)
+        | (rt2 << 10)
+        | (rn << 5)
+        | rt
+}
+
+#[inline]
+const fn enc_mrs_nzcv(rt: u32) -> u32 {
+    0xd53b_4200u32 | rt
+}
+
+#[inline]
+const fn enc_msr_nzcv(rt: u32) -> u32 {
+    0xd51b_4200u32 | rt
+}
+
+#[inline]
+const fn enc_stp_sp(t1: u32, t2: u32, off: u32) -> u32 {
+    0xa900_0000u32 | (((off / 8) & 0x7f) << 15) | (t2 << 10) | (31u32 << 5) | t1
+}
+
+#[inline]
+const fn enc_ldp_sp(t1: u32, t2: u32, off: u32) -> u32 {
+    0xa940_0000u32 | (((off / 8) & 0x7f) << 15) | (t2 << 10) | (31u32 << 5) | t1
+}
+
+#[inline]
+const fn enc_str_sp(t: u32, off: u32) -> u32 {
+    0xf900_0000u32 | ((off / 8) << 10) | (31u32 << 5) | t
+}
+
+#[inline]
+const fn enc_ldr_sp(t: u32, off: u32) -> u32 {
+    0xf940_0000u32 | ((off / 8) << 10) | (31u32 << 5) | t
+}
+
+#[inline]
+const fn reg_mask(r: u32) -> u32 {
+    if r < 31 {
+        1u32 << r
+    } else {
+        0
+    }
+}
+
+fn pick_stub_regs(avoid: u32, need: usize, base_sp: bool) -> Option<([u32; 6], u32, u32)> {
+    const PREF: [u32; 28] =
+        [16, 17, 9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1, 0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+    let mut sc = [0u32; 6];
+    let mut k = 0usize;
+    let mut used = avoid;
+    let mut spill = 0u32;
+    for &r in &PREF {
+        if k >= need {
+            break;
+        }
+        if (used & (1u32 << r)) == 0 {
+            sc[k] = r;
+            k += 1;
+            used |= 1u32 << r;
+            spill |= 1u32 << r;
+        }
+    }
+    if k != need {
+        return None;
+    }
+    let mut adr = 31u32;
+    if base_sp && spill != 0 {
+        let mut found = false;
+        for &r in &PREF {
+            if (used & (1u32 << r)) == 0 {
+                adr = r;
+                spill |= 1u32 << r;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some((sc, adr, spill))
+}
+
+#[inline]
+const fn stub_frame_bytes(spill_mask: u32) -> u32 {
+    let n = spill_mask.count_ones();
+    if n == 0 {
+        0
+    } else {
+        STUB_REDZONE + ((n + 1) & !1) * 8
+    }
+}
+
+struct StubBuf {
+    words: [u32; 32],
+    len: usize,
+    pc0: u64,
+    overflow: bool,
+}
+
+impl StubBuf {
+    fn new(pc0: u64) -> Self {
+        Self { words: [0; 32], len: 0, pc0, overflow: false }
+    }
+
+    #[inline]
+    fn here(&self) -> u64 {
+        self.pc0 + (self.len as u64) * 4
+    }
+
+    #[inline]
+    fn push(&mut self, w: u32) {
+        if self.len < self.words.len() {
+            self.words[self.len] = w;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn emit_spill(&mut self, spill_mask: u32, save: bool) {
+        let frame = stub_frame_bytes(spill_mask);
+        if frame == 0 {
+            return;
+        }
+        let mut regs = [0u32; 8];
+        let mut n = 0usize;
+        for r in 0..31u32 {
+            if (spill_mask & (1u32 << r)) != 0 {
+                regs[n] = r;
+                n += 1;
+            }
+        }
+        if save {
+            if n >= 2 {
+                let imm7 = ((-(frame as i32) / 8) as u32) & 0x7f;
+                self.push(0xa980_0000u32 | (imm7 << 15) | (regs[1] << 10) | (31u32 << 5) | regs[0]);
+            } else {
+                let imm9 = (-(frame as i32) as u32) & 0x1ff;
+                self.push(0xf800_0c00u32 | (imm9 << 12) | (31u32 << 5) | regs[0]);
+            }
+            let mut i = 2usize;
+            while i < n {
+                if i + 1 < n {
+                    self.push(enc_stp_sp(regs[i], regs[i + 1], (i as u32) * 8));
+                } else {
+                    self.push(enc_str_sp(regs[i], (i as u32) * 8));
+                }
+                i += 2;
+            }
+        } else {
+            let mut i = 2usize;
+            while i < n {
+                if i + 1 < n {
+                    self.push(enc_ldp_sp(regs[i], regs[i + 1], (i as u32) * 8));
+                } else {
+                    self.push(enc_ldr_sp(regs[i], (i as u32) * 8));
+                }
+                i += 2;
+            }
+            if n >= 2 {
+                let imm7 = ((frame / 8) & 0x7f) << 15;
+                self.push(0xa8c0_0000u32 | imm7 | (regs[1] << 10) | (31u32 << 5) | regs[0]);
+            } else {
+                let imm9 = (frame & 0x1ff) << 12;
+                self.push(0xf840_0400u32 | imm9 | (31u32 << 5) | regs[0]);
+            }
+        }
+    }
+
+    fn emit_base(&mut self, rn: u32, frame: u32, adr: u32) -> u32 {
+        if rn != 31 || frame == 0 {
+            return rn;
+        }
+        self.push(enc_addi(true, adr, 31, frame));
+        adr
+    }
+
+    fn emit_ret(&mut self, ret_pc: u64) -> bool {
+        let Some(b) = enc_b_checked(self.here(), ret_pc) else {
+            return false;
+        };
+        self.push(b);
+        true
+    }
+}
+
+/// Emits a self-contained ARMv8.0 LL/SC trampoline stub at `stub_pc` returning to `ret_pc` for any ARMv8.1 LSE
+/// atomic instruction (`CAS`, `CASP`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`, `SWP`).
+/// Preserves all guest GPRs (`X0..X30`), `SP`, Darwin's 128-byte red zone, and `NZCV`, and appends `DMB ISH` after
+/// successful store-exclusives on acquire+release (`*AL`) forms.
+pub fn emit_lse_stub(insn: u32, stub_pc: u64, ret_pc: u64) -> Option<([u32; 32], usize)> {
+    // 1. LSE CAS / CASB / CASH
+    if insn & 0x3fa0_7c00 == 0x08a0_7c00 {
+        let size = (insn >> 30) & 3;
+        let x = size == 3;
+        let acq = ((insn >> 22) & 1) != 0;
+        let rel = ((insn >> 15) & 1) != 0;
+        let rs = (insn >> 16) & 31;
+        let rn = (insn >> 5) & 31;
+        let rt = insn & 31;
+        let avoid = reg_mask(rs) | reg_mask(rn) | reg_mask(rt) | reg_mask(18) | reg_mask(29) | reg_mask(30);
+        let (sc, adr, spill) = pick_stub_regs(avoid, 2, rn == 31)?;
+        let (old, tmp) = (sc[0], sc[1]);
+        let frame = stub_frame_bytes(spill);
+        let mut e = StubBuf::new(stub_pc);
+        e.emit_spill(spill, true);
+        let base = e.emit_base(rn, frame, adr);
+        let loop_pc = e.here();
+        e.push(enc_ldxr(size, acq, old, base));
+        e.push(enc_log_reg(x, A64_LOG_EOR, tmp, old, rs));
+        if size < 2 {
+            e.push(enc_and_mask(size, tmp, tmp));
+        }
+        let fail_br = e.len;
+        e.push(0);
+        e.push(enc_stxr(size, rel, tmp, rt, base));
+        e.push(enc_cbnz(false, tmp, (loop_pc as i64) - (e.here() as i64)));
+        if acq && rel {
+            e.push(A64_DMB_ISH);
+        }
+        if !x && rs != 31 {
+            e.push(enc_mov_reg(false, rs, old));
+        }
+        e.emit_spill(spill, false);
+        if !e.emit_ret(ret_pc) {
+            return None;
+        }
+        let fail_pc = e.here();
+        e.words[fail_br] = enc_cbnz(x, tmp, (fail_pc as i64) - ((stub_pc + (fail_br as u64) * 4) as i64));
+        e.push(A64_CLREX);
+        if rs != 31 {
+            e.push(enc_mov_reg(x, rs, old));
+        }
+        e.emit_spill(spill, false);
+        if !e.emit_ret(ret_pc) || e.overflow {
+            return None;
+        }
+        return Some((e.words, e.len));
+    }
+
+    // 2. LSE CASP
+    if insn & 0xbfa0_7c00 == 0x0820_7c00 {
+        let x = ((insn >> 30) & 1) != 0;
+        let acq = ((insn >> 22) & 1) != 0;
+        let rel = ((insn >> 15) & 1) != 0;
+        let rs = (insn >> 16) & 31;
+        let rn = (insn >> 5) & 31;
+        let rt = insn & 31;
+        if (rs & 1) != 0 || (rt & 1) != 0 || rs >= 30 || rt >= 30 {
+            return None;
+        }
+        let avoid = reg_mask(rs)
+            | reg_mask(rs + 1)
+            | reg_mask(rn)
+            | reg_mask(rt)
+            | reg_mask(rt + 1)
+            | reg_mask(18)
+            | reg_mask(29)
+            | reg_mask(30);
+        let (sc, adr, spill) = pick_stub_regs(avoid, 3, rn == 31)?;
+        let (o1, o2, t1) = (sc[0], sc[1], sc[2]);
+        let frame = stub_frame_bytes(spill);
+        let mut e = StubBuf::new(stub_pc);
+        e.emit_spill(spill, true);
+        let base = e.emit_base(rn, frame, adr);
+        let loop_pc = e.here();
+        e.push(enc_ldxp(x, acq, o1, o2, base));
+        e.push(enc_log_reg(x, A64_LOG_EOR, t1, o1, rs));
+        let fail_br1 = e.len;
+        e.push(0);
+        e.push(enc_log_reg(x, A64_LOG_EOR, t1, o2, rs + 1));
+        let fail_br2 = e.len;
+        e.push(0);
+        e.push(enc_stxp(x, rel, t1, rt, rt + 1, base));
+        e.push(enc_cbnz(false, t1, (loop_pc as i64) - (e.here() as i64)));
+        if acq && rel {
+            e.push(A64_DMB_ISH);
+        }
+        if !x {
+            e.push(enc_mov_reg(false, rs, o1));
+            e.push(enc_mov_reg(false, rs + 1, o2));
+        }
+        e.emit_spill(spill, false);
+        if !e.emit_ret(ret_pc) {
+            return None;
+        }
+        let fail_pc = e.here();
+        e.words[fail_br1] = enc_cbnz(x, t1, (fail_pc as i64) - ((stub_pc + (fail_br1 as u64) * 4) as i64));
+        e.words[fail_br2] = enc_cbnz(x, t1, (fail_pc as i64) - ((stub_pc + (fail_br2 as u64) * 4) as i64));
+        // Store back unchanged pair so the 128-bit load is guaranteed atomic (non-torn).
+        e.push(enc_stxp(x, rel, t1, o1, o2, base));
+        e.push(enc_cbnz(false, t1, (loop_pc as i64) - (e.here() as i64)));
+        e.push(enc_mov_reg(x, rs, o1));
+        e.push(enc_mov_reg(x, rs + 1, o2));
+        e.emit_spill(spill, false);
+        if !e.emit_ret(ret_pc) || e.overflow {
+            return None;
+        }
+        return Some((e.words, e.len));
+    }
+
+    // 3. LSE LD<op> / ST<op> / SWP (exclude LDAPR which has op4 == 12)
+    if insn & 0x3f20_0c00 == 0x3820_0000 {
+        let op4 = (insn >> 12) & 0xf;
+        if op4 > 8 {
+            return None;
+        }
+        let swp = op4 == 8;
+        let opc = op4 & 7;
+        let size = (insn >> 30) & 3;
+        let x = size == 3;
+        let acq = ((insn >> 23) & 1) != 0;
+        let rel = ((insn >> 22) & 1) != 0;
+        let rs = (insn >> 16) & 31;
+        let rn = (insn >> 5) & 31;
+        let rt = insn & 31;
+        let minmax = !swp && opc >= 4;
+        let narrow_minmax = minmax && size < 2;
+        let direct = rt != 31 && rt != rs && rt != rn;
+        let reuse_old = rt == 31 && !narrow_minmax;
+        let need = 1
+            + usize::from(!swp)
+            + usize::from(!(direct || reuse_old))
+            + usize::from(minmax)
+            + usize::from(narrow_minmax);
+        let avoid = reg_mask(rs) | reg_mask(rn) | reg_mask(rt) | reg_mask(18) | reg_mask(29) | reg_mask(30);
+        let (sc, adr, spill) = pick_stub_regs(avoid, need, rn == 31)?;
+        let mut k = 0usize;
+        let st = sc[k];
+        k += 1;
+        let nw = if swp {
+            rs
+        } else {
+            let r = sc[k];
+            k += 1;
+            r
+        };
+        let old = if direct {
+            rt
+        } else if reuse_old {
+            if swp {
+                st
+            } else {
+                nw
+            }
+        } else {
+            let r = sc[k];
+            k += 1;
+            r
+        };
+        let nz = if minmax {
+            let r = sc[k];
+            k += 1;
+            r
+        } else {
+            0
+        };
+        let xs = if narrow_minmax { sc[k] } else { rs };
+        let frame = stub_frame_bytes(spill);
+        let mut e = StubBuf::new(stub_pc);
+        e.emit_spill(spill, true);
+        let base = e.emit_base(rn, frame, adr);
+        if minmax {
+            e.push(enc_mrs_nzcv(nz));
+        }
+        if narrow_minmax {
+            let signed = opc == 4 || opc == 5;
+            e.push(if signed { enc_sxt(size, xs, rs) } else { enc_uxt(size, xs, rs) });
+        }
+        let loop_pc = e.here();
+        e.push(enc_ldxr(size, acq, old, base));
+        if !swp {
+            match opc {
+                0 => e.push(enc_add_reg(x, nw, old, rs)),
+                1 => e.push(enc_log_reg(x, A64_LOG_BIC, nw, old, rs)),
+                2 => e.push(enc_log_reg(x, A64_LOG_EOR, nw, old, rs)),
+                3 => e.push(enc_log_reg(x, A64_LOG_ORR, nw, old, rs)),
+                _ => {
+                    let cmpv = if size < 2 && (opc == 4 || opc == 5) {
+                        e.push(enc_sxt(size, nw, old));
+                        nw
+                    } else {
+                        old
+                    };
+                    e.push(enc_cmp_reg(x, cmpv, xs));
+                    let cond = match opc {
+                        4 => A64_COND_GT,
+                        5 => A64_COND_LT,
+                        6 => A64_COND_HI,
+                        _ => A64_COND_LO,
+                    };
+                    e.push(enc_csel(x, nw, old, xs, cond));
+                }
+            }
+        }
+        e.push(enc_stxr(size, rel, st, nw, base));
+        e.push(enc_cbnz(false, st, (loop_pc as i64) - (e.here() as i64)));
+        if acq && rel {
+            e.push(A64_DMB_ISH);
+        }
+        if minmax {
+            e.push(enc_msr_nzcv(nz));
+        }
+        if !direct && rt != 31 {
+            e.push(enc_mov_reg(x, rt, old));
+        }
+        e.emit_spill(spill, false);
+        if !e.emit_ret(ret_pc) || e.overflow {
+            return None;
+        }
+        return Some((e.words, e.len));
+    }
+
+    None
+}
+
+/// Returns `true` if `insn` at `pc` is already one of our valid ARMv8.0 patched replacements (either a `B` targeting
+/// the kernel LSE stub pool or a 1-word ARMv8.0 instruction emitted by `non_pac_one_word`). Used to absorb the benign
+/// SMP I-cache race where another vCPU traps on an instruction microseconds after a sibling vCPU patched it.
+pub fn is_patched_v80_insn(pc: u64, insn: u32) -> bool {
+    // Unconditional B targeting our kernel LSE stub pool
+    if (insn & 0xfc00_0000) == 0x1400_0000 {
+        let base = STUB_POOL_BASE.load(Ordering::Relaxed);
+        let end = STUB_POOL_END.load(Ordering::Acquire);
+        if base != 0 && end > base {
+            let imm26 = (((insn & 0x03ff_ffff) as i32) << 6) >> 6;
+            let target = pc.wrapping_add((imm26 as i64 * 4) as u64);
+            if target >= base && target < end {
+                return true;
+            }
+        }
+    }
+    // 1-word ARMv8.0 replacements produced by xh_core::insn::non_pac_one_word:
+    // NOP, RET, BR/BLR, MOVZ Xd,#0, LDAR/LDARB/LDARH, STLR/STLRB/STLRH, DC CVAC, LDR/LDUR (64-bit)
+    insn == 0xd503_201f
+        || insn == 0xd65f_03c0
+        || (insn & 0xffff_fc1f) == 0xd61f_0000
+        || (insn & 0xffff_fc1f) == 0xd63f_0000
+        || (insn & 0xffff_ffe0) == 0xd280_0000
+        || (insn & 0x3fff_fc00) == 0x08df_fc00
+        || (insn & 0x3fff_fc00) == 0x089f_fc00
+        || (insn & 0xffff_ffe0) == 0xd50b_7a20
+        || (insn & 0xffc0_0000) == 0xf940_0000
+        || (insn & 0xffe0_0c00) == 0xf840_0000
+        || (insn & 0xffe0_0c00) == 0xf840_0c00
+}
+
+/// Atomically replaces a 1-word ARMv8.1-v8.3 instruction at `pc` inside the RWX guest RAM window with its exact
+/// ARMv8.0 equivalent (`xh_core::insn::non_pac_one_word`) and synchronizes the instruction cache so subsequent
+/// executions of that kernel site run natively without trapping again.
+fn patch_kernel_insn(mem: &KernelMem, pc: u64, expected: u32, replacement: u32) -> bool {
+    if pc & 3 != 0 || !mem.in_ram(pc, 4) || is_kernel_patch_excluded(pc) {
+        return false;
+    }
+    // SAFETY: `pc` is 4-byte aligned and verified inside the permanently mapped RWX guest RAM window.
+    let slot = unsafe { &*(pc as usize as *const std::sync::atomic::AtomicU32) };
+    if slot.compare_exchange(expected, replacement, Ordering::Release, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    flush_icache_range(pc, 4);
+    PATCHED_ONE_WORD.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Allocates an ARMv8.0 LL/SC stub from the kernel stub pool and atomically patches the LSE instruction at `pc`
+/// to `B stub`, flushing the stub's I-cache BEFORE publishing the branch so sibling vCPUs never see a half-written stub.
+fn patch_kernel_lse_stub(mem: &KernelMem, pc: u64, expected: u32) -> bool {
+    if pc & 3 != 0 || !mem.in_ram(pc, 4) || is_kernel_patch_excluded(pc) {
+        return false;
+    }
+    let pool_end = STUB_POOL_END.load(Ordering::Acquire);
+    if pool_end == 0 {
+        return false;
+    }
+    let _guard = STUB_PATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `pc` is 4-byte aligned and verified inside the permanently mapped RWX guest RAM window.
+    let slot = unsafe { &*(pc as usize as *const std::sync::atomic::AtomicU32) };
+    if slot.load(Ordering::Acquire) != expected {
+        return false;
+    }
+    let stub_pc = STUB_POOL_CURSOR.load(Ordering::Relaxed);
+    let Some((words, n)) = emit_lse_stub(expected, stub_pc, pc.wrapping_add(4)) else {
+        return false;
+    };
+    let bytes = (n as u64) * 4;
+    if stub_pc.checked_add(bytes).is_none_or(|end| end > pool_end) {
+        return false;
+    }
+    let Some(branch) = enc_b_checked(pc, stub_pc) else {
+        return false;
+    };
+    // SAFETY: `[stub_pc, stub_pc + bytes)` lies inside the mapped RWX stub pool and is exclusively held under STUB_PATCH_LOCK.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), stub_pc as usize as *mut u32, n);
+    }
+    flush_icache_range(stub_pc, bytes as usize);
+    STUB_POOL_CURSOR.store(stub_pc + bytes, Ordering::Release);
+    if slot.compare_exchange(expected, branch, Ordering::Release, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    flush_icache_range(pc, 4);
+    PATCHED_LSE_STUBS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Emulates a kernel-mode `SIGILL` instruction when `sysreg::emulate` did not handle it.
 /// Returns `true` if handled (registers and PC updated); `false` on unhandled or memory fault.
+/// When the instruction has a 1-for-1 ARMv8.0 replacement (PAC/RCpc/LOR/DPB/DIT) or is an ARMv8.1 LSE atomic,
+/// patches it in-place inside guest RAM (via 1-word rewrite or `B stub` to the adjacent LL/SC stub pool) so the
+/// site never traps again.
 pub fn emulate_kernel(regs: &mut xh_core::regs::Regs, insn: u32) -> bool {
+    let pc = regs.pc;
     let mut view = TrapRegs::from_kernel(regs);
     let mut mem = KernelMem::current();
-    matches!(emulate_and_record(&mut view, &mut mem, AddrMode::Kernel, insn), EmuResult::Handled(_))
+    match emulate_and_record(&mut view, &mut mem, AddrMode::Kernel, insn) {
+        EmuResult::Handled(class) => {
+            if let Some(repl) = xh_core::insn::non_pac_one_word(insn) {
+                patch_kernel_insn(&mem, pc, insn, repl);
+            } else if class == EmuClass::Lse {
+                patch_kernel_lse_stub(&mem, pc, insn);
+            }
+            true
+        }
+        EmuResult::Unhandled if mem.in_ram(pc, 4) && is_patched_v80_insn(pc, insn) => {
+            // Benign SMP I-cache race: another vCPU patched `pc` to valid ARMv8.0 code while this vCPU was
+            // entering SIGILL. Leave `regs.pc` at `pc` so rt_sigreturn executes the patched instruction natively.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `isb` only synchronizes this CPU's instruction stream; no memory, stack or flags are touched.
+            unsafe {
+                std::arch::asm!("isb", options(nostack, preserves_flags));
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Emulates a user-mode `XH_TRAP_ILLEGAL` instruction from iOS task `pid` (bounded below `va_limit`).
 /// On [`EmuResult::Handled`], `state` has updated registers and PC; on fault or unhandled, `state` is untouched.
 pub fn emulate_user(pid: i32, va_limit: u64, state: &mut xnuhost_abi::XhUserState, insn: u32) -> EmuResult {
+    let pc = state.pc;
     let mut view = TrapRegs::from_user(state);
     let mut mem = UserMem { pid };
-    emulate_and_record(&mut view, &mut mem, AddrMode::User { va_limit }, insn)
+    let res = emulate_and_record(&mut view, &mut mem, AddrMode::User { va_limit }, insn);
+    if res == EmuResult::Unhandled {
+        if emulate_fp16(state, insn) {
+            state.pc = pc.wrapping_add(4);
+            FP16_COUNT.fetch_add(1, Ordering::Relaxed);
+            return EmuResult::Handled(EmuClass::Fp16);
+        }
+        note_unhandled(pid, pc, insn);
+    }
+    res
+}
+
+/// FEAT_FP16 scalar words an ARMv8.0 CPU (the SM6125's Kryo 260: `Features: fp asimd ...`, no `fphp`) cannot run:
+/// `fmov Hd, #imm8` and `fcmp`/`fcmpe Hn, Hm` / `Hn, #0.0`, the hot ones in iOS 27's QuartzCore (backboardd died of
+/// `fmov h1, #imm` = `0x1eee1001` at its first frames on the Mi A3, 2026-11-30, and chronod then aborted in
+/// `query_displays`); `oneios-tool a64` lowers the same forms. Done on the trapped thread's saved state: the result in
+/// `V[d]` (the rest of the register zeroed, as a scalar write does), NZCV in `pstate`, FPSR.IOC for an invalid compare.
+/// false for any other word.
+pub fn emulate_fp16(state: &mut xnuhost_abi::XhUserState, insn: u32) -> bool {
+    // FMOV Hd, #imm8: 0 0 0 11110 11 1 imm8 100 00000 Rd
+    if insn & 0xffe0_1fe0 == 0x1ee0_1000 {
+        let imm8 = (insn >> 13) & 0xff;
+        let rd = (insn & 31) as usize;
+        let b6 = (imm8 >> 6) & 1;
+        let exp = ((b6 ^ 1) << 4) | (if b6 == 1 { 0b11 } else { 0 } << 2) | ((imm8 >> 4) & 3);
+        let half = ((imm8 >> 7) << 15) | (exp << 10) | ((imm8 & 0xf) << 6);
+        state.v[rd] = xnuhost_abi::XhVreg { lo: u64::from(half), hi: 0 };
+        return true;
+    }
+    // FCMP/FCMPE Hn, Hm | #0.0: 0 0 0 11110 11 1 Rm 001000 Rn opc(4:3) 000
+    if insn & 0xffe0_fc07 == 0x1ee0_2000 {
+        let rn = ((insn >> 5) & 31) as usize;
+        let rm = ((insn >> 16) & 31) as usize;
+        let zero = insn & 0x8 != 0;
+        let signal_all = insn & 0x10 != 0; // fcmpe: any NaN is invalid; fcmp: only a signalling one
+        let a = state.v[rn].lo as u16;
+        let b = if zero { 0 } else { state.v[rm].lo as u16 };
+        let (fa, fb) = (f16_to_f32(a), f16_to_f32(b));
+        let nzcv: u64 = if fa.is_nan() || fb.is_nan() {
+            if signal_all || f16_is_snan(a) || (!zero && f16_is_snan(b)) {
+                state.fpsr |= 1; // IOC
+            }
+            0b0011
+        } else if fa == fb {
+            0b0110
+        } else if fa < fb {
+            0b1000
+        } else {
+            0b0010
+        };
+        state.pstate = (state.pstate & !(0xf << 28)) | (nzcv << 28);
+        return true;
+    }
+    emulate_fp16_more(state, insn)
+}
+
+/// The rest of the scalar FP16 family (FEAT_FP16, `ftype` 11), each seen or expected in QuartzCore's render path
+/// (the Mi A3's third boot of 2026-11-30 met `0x1ee60128` = `fmov w8, h9` next): `fmov` between a general register and
+/// a half, `fmov`/`fabs`/`fneg`/`fsqrt` (1 source), `fmul`/`fdiv`/`fadd`/`fsub`/`fmax`/`fmin`/`fmaxnm`/`fminnm`/`fnmul`
+/// (2 sources), `fcsel`, `fmadd`/`fmsub`/`fnmadd`/`fnmsub`, and `scvtf`/`ucvtf`/`fcvtzs`/`fcvtzu` between a half and a
+/// W or X register. Arithmetic is done in f64 (exact for a sum, product or quotient of halves up to the one rounding)
+/// and rounded to the nearest half, ties to even (FPCR's default; its other modes are not read).
+fn emulate_fp16_more(state: &mut xnuhost_abi::XhUserState, insn: u32) -> bool {
+    let (rd, rn, rm) = ((insn & 31) as usize, ((insn >> 5) & 31) as usize, ((insn >> 16) & 31) as usize);
+    let h = |s: &xnuhost_abi::XhUserState, r: usize| s.v[r].lo as u16;
+    let gpr = |s: &xnuhost_abi::XhUserState, r: usize| if r == 31 { 0 } else { s.x[r] };
+    let set_h = |s: &mut xnuhost_abi::XhUserState, r: usize, v: u16| {
+        s.v[r] = xnuhost_abi::XhVreg { lo: u64::from(v), hi: 0 };
+    };
+    let set_gpr = |s: &mut xnuhost_abi::XhUserState, r: usize, v: u64| {
+        if r != 31 {
+            s.x[r] = v;
+        }
+    };
+    // Conversions between a half and a general register: sf 0 11110 11 1 rmode opcode 000000 Rn Rd
+    if insn & 0x7fe0_fc00 == 0x1ee0_0000 {
+        let sf = insn >> 31 != 0;
+        let (rmode, opcode) = ((insn >> 19) & 3, (insn >> 16) & 7);
+        match (rmode, opcode) {
+            (0, 6) => set_gpr(state, rd, u64::from(h(state, rn))), // fmov Wd/Xd, Hn: the 16 bits, zero-extended
+            (0, 7) => {
+                let v = gpr(state, rn) as u16; // fmov Hd, Wn/Xn: the low 16 bits
+                set_h(state, rd, v);
+            }
+            (0, 2) | (0, 3) => {
+                // scvtf / ucvtf Hd, Wn/Xn
+                let x = gpr(state, rn);
+                let v = match (sf, opcode == 3) {
+                    (false, false) => f64::from(x as u32 as i32),
+                    (false, true) => f64::from(x as u32),
+                    (true, false) => x as i64 as f64,
+                    (true, true) => x as f64,
+                };
+                set_h(state, rd, f64_to_f16(v));
+            }
+            (3, 0) | (3, 1) => {
+                // fcvtzs / fcvtzu Wd/Xd, Hn: toward zero, saturating, NaN -> 0
+                let v = f64::from(f16_to_f32(h(state, rn))).trunc();
+                let r = match (sf, opcode == 1) {
+                    (false, false) => {
+                        (if v.is_nan() { 0 } else { v.clamp(i32::MIN as f64, i32::MAX as f64) as i32 }) as u32 as u64
+                    }
+                    (false, true) => (if v.is_nan() { 0 } else { v.clamp(0.0, u32::MAX as f64) as u32 }) as u64,
+                    (true, false) => (if v.is_nan() { 0 } else { v as i64 }) as u64, // `as` saturates
+                    (true, true) => {
+                        if v.is_nan() {
+                            0
+                        } else {
+                            v as u64
+                        }
+                    }
+                };
+                set_gpr(state, rd, r);
+            }
+            _ => return false,
+        }
+        return true;
+    }
+    // 1 source: 0 0 0 11110 11 1 opcode(20:15) 10000 Rn Rd
+    if insn & 0xffe0_7c00 == 0x1ee0_4000 {
+        let a = h(state, rn);
+        let v = match (insn >> 15) & 0x3f {
+            0 => a,                                           // fmov Hd, Hn
+            1 => a & 0x7fff,                                  // fabs
+            2 => a ^ 0x8000,                                  // fneg
+            3 => f64_to_f16(f64::from(f16_to_f32(a)).sqrt()), // fsqrt
+            _ => return false,
+        };
+        set_h(state, rd, v);
+        return true;
+    }
+    // 2 sources: 0 0 0 11110 11 1 Rm opcode(15:12) 10 Rn Rd
+    if insn & 0xffe0_0c00 == 0x1ee0_0800 {
+        let (a, b) = (h(state, rn), h(state, rm));
+        let (fa, fb) = (f64::from(f16_to_f32(a)), f64::from(f16_to_f32(b)));
+        let nan = |x: u16| x | 0x0200; // a NaN operand comes back quieted
+        let v = if (fa.is_nan() || fb.is_nan()) && !matches!((insn >> 12) & 0xf, 6 | 7) {
+            // A64's choice: the first signalling NaN, else the first NaN, quieted
+            let first = if f16_is_snan(a) || (!f16_is_snan(b) && fa.is_nan()) { a } else { b };
+            nan(first)
+        } else {
+            match (insn >> 12) & 0xf {
+                0 => f64_to_f16(fa * fb),
+                1 => f64_to_f16(fa / fb),
+                2 => f64_to_f16(fa + fb),
+                3 => f64_to_f16(fa - fb),
+                4 => f64_to_f16(fa.max(fb)),
+                5 => f64_to_f16(fa.min(fb)),
+                6 | 7 => {
+                    // fmaxnm / fminnm: a quiet NaN loses to a number
+                    let pick_max = (insn >> 12) & 0xf == 6;
+                    match (fa.is_nan(), fb.is_nan()) {
+                        (true, true) => nan(a),
+                        (true, false) => b,
+                        (false, true) => a,
+                        _ => f64_to_f16(if pick_max { fa.max(fb) } else { fa.min(fb) }),
+                    }
+                }
+                8 => f64_to_f16(-(fa * fb)),
+                _ => return false,
+            }
+        };
+        set_h(state, rd, v);
+        return true;
+    }
+    // fcsel Hd, Hn, Hm, cond: 0 0 0 11110 11 1 Rm cond 11 Rn Rd
+    if insn & 0xffe0_0c00 == 0x1ee0_0c00 {
+        let take_n = cond_holds((insn >> 12) & 0xf, (state.pstate >> 28) & 0xf);
+        let v = if take_n { h(state, rn) } else { h(state, rm) };
+        set_h(state, rd, v);
+        return true;
+    }
+    // fmadd / fmsub / fnmadd / fnmsub Hd, Hn, Hm, Ha: 0 0 0 11111 11 o1 Rm o0 Ra Rn Rd
+    if insn & 0xffc0_0000 == 0x1fc0_0000 {
+        let ra = ((insn >> 10) & 31) as usize;
+        let (o1, o0) = (insn & (1 << 21) != 0, insn & (1 << 15) != 0);
+        let (n, m, a) = (
+            f64::from(f16_to_f32(h(state, rn))),
+            f64::from(f16_to_f32(h(state, rm))),
+            f64::from(f16_to_f32(h(state, ra))),
+        );
+        let prod = if o0 { -(n * m) } else { n * m };
+        let v = if o1 { -a - prod } else { a + prod };
+        set_h(state, rd, f64_to_f16(v));
+        return true;
+    }
+    false
+}
+
+/// Whether condition `cond` (A64 encoding) holds for `nzcv`.
+fn cond_holds(cond: u32, nzcv: u64) -> bool {
+    let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+    let base = match cond >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => n == v && !z,
+        _ => true,
+    };
+    if cond & 1 == 1 && cond != 0xf {
+        !base
+    } else {
+        base
+    }
+}
+
+/// `x` rounded to the nearest IEEE half, ties to even (overflow to infinity, underflow through the subnormals to 0).
+fn f64_to_f16(x: f64) -> u16 {
+    let sign: u16 = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a.is_nan() {
+        return 0x7e00;
+    }
+    if a.is_infinite() || a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    if a == 0.0 || e < -25 {
+        return sign;
+    }
+    if e >= -14 {
+        // normal: 10 fraction bits; the scaling is exact, so the one rounding is ties-to-even
+        let mut q = (a / 2f64.powi(e) * 1024.0).round_ties_even() as u32;
+        let mut e = e;
+        if q == 2048 {
+            q = 1024;
+            e += 1;
+        }
+        if e > 15 {
+            return sign | 0x7c00;
+        }
+        sign | (((e + 15) as u16) << 10) | (q - 1024) as u16
+    } else {
+        // subnormal: multiples of 2^-24
+        let q = (a * 2f64.powi(24)).round_ties_even() as u16;
+        sign | q // q == 1024 is the smallest normal, the same bits
+    }
+}
+
+/// An IEEE half as a single (exact: every half is a single).
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let frac = u32::from(h & 0x3ff);
+    let bits = match (exp, frac) {
+        (0, 0) => sign,
+        (0, f) => {
+            // subnormal: normalise
+            let shift = f.leading_zeros() - 21; // bring the top set bit to bit 10
+            let f = (f << shift) & 0x3ff;
+            sign | ((127 - 15 + 1 - shift) << 23) | (f << 13)
+        }
+        (0x1f, 0) => sign | 0x7f80_0000,
+        (0x1f, f) => sign | 0x7f80_0000 | (f << 13),
+        (e, f) => sign | ((e + 127 - 15) << 23) | (f << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// A signalling NaN half: all-ones exponent, a fraction whose top bit is clear and that is not zero.
+fn f16_is_snan(h: u16) -> bool {
+    (h >> 10) & 0x1f == 0x1f && h & 0x3ff != 0 && h & 0x200 == 0
 }
 
 #[cfg(test)]
@@ -1085,7 +2577,7 @@ mod tests {
             for (i, slot) in out.iter_mut().enumerate() {
                 let a = addr + i as u64;
                 let Some(page) = self.pages.get(&(a & !0xfff)) else {
-                    return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+                    return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
                 };
                 *slot = page[(a & 0xfff) as usize];
             }
@@ -1096,7 +2588,7 @@ mod tests {
             for i in 0..data.len() {
                 let p = (addr + i as u64) & !0xfff;
                 if !self.pages.contains_key(&p) || self.ro_pages.contains(&p) {
-                    return Err(MemFault { kind: MemFaultKind::Fault, va: addr });
+                    return Err(MemFault { kind: MemFaultKind::Fault, va: addr, write: false });
                 }
             }
             for (i, &b) in data.iter().enumerate() {
@@ -1349,7 +2841,7 @@ mod tests {
         r.x[2] = 0xfeed_face;
         let insn = enc_ldra(false, true, 4, 1, 2);
         let res = emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, insn);
-        assert_eq!(res, EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0x2_0000_0020 }));
+        assert_eq!(res, EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0x2_0000_0020, write: false }));
         assert_eq!(r.x[1], 0x5a00_0002_0000_0000);
         assert_eq!(r.x[2], 0xfeed_face);
         assert_eq!(r.pc, 0x6000);
@@ -1540,7 +3032,7 @@ mod tests {
         let ldadd_x = enc_lse(3, false, false, 0, 1, 2, 3);
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, ldadd_x),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Align, va: 0xab00_0000_dead_beef })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Align, va: 0xab00_0000_dead_beef, write: true })
         );
         assert_eq!((r.pc, r.x[3]), (0x800, 0x5555));
 
@@ -1548,7 +3040,7 @@ mod tests {
         r.x[2] = base + 2;
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, enc_ldapr(2, 2, 3)),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Align, va: base + 2 })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Align, va: base + 2, write: false })
         );
         assert_eq!((r.pc, r.x[3]), (0x800, 0x5555));
 
@@ -1556,7 +3048,7 @@ mod tests {
         r.x[2] = 0xffff_8000_0000_0000;
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, enc_ldapr(3, 2, 3)),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0xffff_8000_0000_0000 })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0xffff_8000_0000_0000, write: false })
         );
         assert_eq!((r.pc, r.x[3]), (0x800, 0x5555));
 
@@ -1564,14 +3056,14 @@ mod tests {
         r.x[2] = 0x7e_0000_0000;
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, enc_ldapr(3, 2, 3)),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0x7e_0000_0000 })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: 0x7e_0000_0000, write: false })
         );
 
         // 5. Write to read-only page via LDADD: Fault, registers & PC untouched
         r.x[2] = base;
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, ldadd_x),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: base })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: base, write: true })
         );
         assert_eq!((r.pc, r.x[3]), (0x800, 0x5555));
 
@@ -1579,7 +3071,7 @@ mod tests {
         r.x[2] = base + 0x4000;
         assert_eq!(
             emulate_insn(&mut TrapRegs::from_kernel(&mut r), &mut mem, mode, enc_ldapr(3, 2, 3)),
-            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: base + 0x4000 })
+            EmuResult::Fault(MemFault { kind: MemFaultKind::Fault, va: base + 0x4000, write: false })
         );
         assert_eq!((r.pc, r.x[3]), (0x800, 0x5555));
     }
@@ -1596,16 +3088,253 @@ mod tests {
         assert!(resolve_active(NonPacEmu::On, false));
 
         assert_eq!(format_summary_for(Stats::default()), None);
-        let s = Stats { pac: 12, lse: 34, rcpc: 5, faults: 1 };
+        let s = Stats { pac: 12, lse: 34, rcpc: 5, faults: 1, ..Stats::ZERO };
         assert_eq!(
             format_summary_for(s).as_deref(),
             Some("non-pac-emu: emulated 51 traps (pac 12, lse 34, rcpc 5, faults 1)")
         );
         assert_eq!(format_delta(s, s, 60), None);
-        let s2 = Stats { pac: 15, lse: 40, rcpc: 5, faults: 2 };
+        let s2 = Stats { pac: 15, lse: 40, rcpc: 5, faults: 2, ..Stats::ZERO };
         assert_eq!(
             format_delta(s2, s, 60).as_deref(),
             Some("non-pac-emu: 60 s: +9 emulated (+3 pac, +6 lse, +0 rcpc, +1 faults; total 60)")
         );
+        let s3 = Stats { unhandled: 2, header_pages: 7, ..s2 };
+        assert_eq!(
+            format_delta(s3, s2, 60).as_deref(),
+            Some(
+                "non-pac-emu: 60 s: +0 emulated (+0 pac, +0 lse, +0 rcpc, +0 faults; total 60), +2 not emulated (iOS got \
+                 an undefined instruction), +7 Mach-O header pages kept as signed"
+            )
+        );
+    }
+
+    #[test]
+    fn lse_stub_emitter_covers_cas_casp_ldop_swp_and_barriers() {
+        let stub_pc = 0x1f_ffc0_0000u64;
+        let site_pc = 0x20_03bd_8da8u64;
+        let ret_pc = site_pc + 4;
+
+        // 1. CASAL W8, W1, [X2] (acquire+release -> must contain DMB ISH and end with B ret_pc on both paths)
+        let casal = enc_cas(2, true, true, 8, 2, 1);
+        let (words, len) = emit_lse_stub(casal, stub_pc, ret_pc).expect("CASAL stub");
+        assert!((12..=28).contains(&len), "unexpected CASAL stub len {len}");
+        assert!(words[..len].contains(&A64_DMB_ISH), "CASAL must emit DMB ISH");
+        assert!(words[..len].contains(&A64_CLREX), "CASAL fail path must emit CLREX");
+        let last_b = enc_b_checked(stub_pc + ((len - 1) as u64) * 4, ret_pc).unwrap();
+        assert_eq!(words[len - 1], last_b);
+
+        // 2. CASP X4, X5, X4, X5, [X1] (0x48247c24, actual hot kernel instruction!)
+        let casp = 0x4824_7c24u32;
+        let (words, len) = emit_lse_stub(casp, stub_pc, ret_pc).expect("CASP stub");
+        assert!((14..=28).contains(&len), "unexpected CASP stub len {len}");
+        assert!(!words[..len].contains(&A64_DMB_ISH), "relaxed CASP must not emit DMB ISH");
+        // Acquire+release CASPAL must emit DMB ISH
+        let caspal = enc_casp(true, true, true, 4, 1, 6);
+        let (words_al, len_al) = emit_lse_stub(caspal, stub_pc, ret_pc).expect("CASPAL stub");
+        assert!(words_al[..len_al].contains(&A64_DMB_ISH), "CASPAL must emit DMB ISH");
+        // Odd register pair is rejected
+        assert!(emit_lse_stub(enc_casp(true, false, false, 3, 1, 4), stub_pc, ret_pc).is_none());
+
+        // 3. All LD<op>/ST<op>/SWP forms across 8/16/32/64-bit, including Rn=SP, Rt=XZR, Rt==Rs, Rt==Rn
+        for size in 0..=3u32 {
+            for op4 in 0..=8u32 {
+                for &(rs, rn, rt) in &[(1, 2, 3), (1, 31, 3), (1, 2, 31), (1, 2, 1), (1, 2, 2)] {
+                    let insn = enc_lse(size, true, true, op4, rs, rn, rt);
+                    let (words, len) = emit_lse_stub(insn, stub_pc, ret_pc)
+                        .unwrap_or_else(|| panic!("stub failed for size={size} op4={op4} rs={rs} rn={rn} rt={rt}"));
+                    assert!((7..=32).contains(&len), "unexpected stub len {len}");
+                    assert!(words[..len].contains(&A64_DMB_ISH), "AL form must emit DMB ISH");
+                    let expect_b = enc_b_checked(stub_pc + ((len - 1) as u64) * 4, ret_pc).unwrap();
+                    assert_eq!(words[len - 1], expect_b);
+                    if (4..=7).contains(&op4) {
+                        // Min/max must save and restore NZCV
+                        assert!(words[..len].iter().any(|&w| (w & 0xffff_ffe0) == 0xd53b_4200));
+                        assert!(words[..len].iter().any(|&w| (w & 0xffff_ffe0) == 0xd51b_4200));
+                    }
+                }
+            }
+        }
+
+        // 4. Non-LSE (e.g. LDAPR, NOP) returns None, out-of-range branch returns None
+        assert!(emit_lse_stub(enc_ldapr(3, 2, 3), stub_pc, ret_pc).is_none());
+        assert!(emit_lse_stub(0xd503_201f, stub_pc, ret_pc).is_none());
+        assert!(emit_lse_stub(casal, stub_pc, stub_pc + 0x1000_0000).is_none());
+
+        // 5. Patched ARMv8.0 detector recognizes 1-word replacements and ignores arbitrary illegal encodings
+        assert!(is_patched_v80_insn(site_pc, 0xd503_201f)); // NOP
+        assert!(is_patched_v80_insn(site_pc, 0xd65f_03c0)); // RET
+        assert!(!is_patched_v80_insn(site_pc, casal));
+        assert!(!is_patched_v80_insn(site_pc, 0x0000_0000));
+    }
+
+    #[test]
+    fn find_macho_fips_text_detects_corecrypto_header() {
+        let mut page = [0u8; 4096];
+        // Synthetic 64-bit Mach-O header with 1 LC_SEGMENT_64 ("__TEXT") holding 2 sections ("__text", "__fips_hmacs")
+        page[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        page[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds
+        let cmdsize = (72 + 2 * 80) as u32;
+        page[20..24].copy_from_slice(&cmdsize.to_le_bytes()); // sizeofcmds
+        let seg = 32usize;
+        page[seg..seg + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        page[seg + 4..seg + 8].copy_from_slice(&cmdsize.to_le_bytes());
+        page[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+        page[seg + 24..seg + 32].copy_from_slice(&0x1_8000_0000u64.to_le_bytes()); // vmaddr
+        page[seg + 64..seg + 68].copy_from_slice(&2u32.to_le_bytes()); // nsects
+                                                                       // Section 0: __text in __TEXT at +0x1000, size 0x42000
+        let s0 = seg + 72;
+        page[s0..s0 + 6].copy_from_slice(b"__text");
+        page[s0 + 16..s0 + 22].copy_from_slice(b"__TEXT");
+        page[s0 + 32..s0 + 40].copy_from_slice(&0x1_8000_1000u64.to_le_bytes());
+        page[s0 + 40..s0 + 48].copy_from_slice(&0x42000u64.to_le_bytes());
+        // Section 1: __fips_hmacs in __TEXT, size 32
+        let s1 = s0 + 80;
+        page[s1..s1 + 12].copy_from_slice(b"__fips_hmacs");
+        page[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+        page[s1 + 40..s1 + 48].copy_from_slice(&32u64.to_le_bytes());
+
+        assert_eq!(find_macho_fips_text(&page), Some((0x1000, 0x42000)));
+        // Without __fips_hmacs (e.g. regular dylib), returns None
+        page[s1..s1 + 12].copy_from_slice(b"__const\0\0\0\0\0");
+        assert_eq!(find_macho_fips_text(&page), None);
+    }
+
+    // FEAT_FP16 scalar: the word backboardd died of on the Mi A3 (fmov h1, #1.0 = 0x1eee1001), other immediates,
+    // and fcmp/fcmpe of halves (ordered, equal, against #0.0, NaNs with FPSR.IOC).
+    #[test]
+    fn fp16_fmov_immediate_and_compare() {
+        let mut s = xnuhost_abi::XhUserState::default();
+        s.v[1] = xnuhost_abi::XhVreg { lo: u64::MAX, hi: u64::MAX };
+        assert!(emulate_fp16(&mut s, 0x1eee_1001)); // fmov h1, #1.0
+        assert_eq!((s.v[1].lo, s.v[1].hi), (0x3c00, 0));
+        let fmov = |imm8: u32, rd: u32| 0x1ee0_1000 | (imm8 << 13) | rd;
+        for (imm8, half) in
+            [(0x00u32, 0x4000u64), (0x60, 0x3800), (0x80, 0xc000), (0x70, 0x3c00), (0x08, 0x4200), (0x7f, 0x3fc0)]
+        {
+            assert!(emulate_fp16(&mut s, fmov(imm8, 2)));
+            assert_eq!(s.v[2].lo, half, "imm8 {imm8:#x}");
+        }
+        let fcmp = |rn: u32, rm: u32| 0x1ee0_2000 | (rm << 16) | (rn << 5);
+        let nzcv = |s: &xnuhost_abi::XhUserState| (s.pstate >> 28) & 0xf;
+        s.v[0].lo = 0x3c00; // 1.0
+        s.v[1].lo = 0x4000; // 2.0
+        assert!(emulate_fp16(&mut s, fcmp(0, 1)));
+        assert_eq!(nzcv(&s), 0b1000); // less
+        assert!(emulate_fp16(&mut s, fcmp(1, 0)));
+        assert_eq!(nzcv(&s), 0b0010); // greater
+        s.v[1].lo = 0x3c00;
+        assert!(emulate_fp16(&mut s, fcmp(0, 1)));
+        assert_eq!(nzcv(&s), 0b0110); // equal
+        s.v[3].lo = 0x8000; // -0.0 against #0.0: equal
+        assert!(emulate_fp16(&mut s, fcmp(3, 0) | 0x8));
+        assert_eq!(nzcv(&s), 0b0110);
+        s.v[4].lo = 0x0001; // the smallest subnormal is greater than #0.0
+        assert!(emulate_fp16(&mut s, fcmp(4, 0) | 0x8));
+        assert_eq!(nzcv(&s), 0b0010);
+        s.v[5].lo = 0x7e00; // quiet NaN: unordered; fcmp leaves IOC, fcmpe sets it
+        s.fpsr = 0;
+        assert!(emulate_fp16(&mut s, fcmp(5, 0)));
+        assert_eq!((nzcv(&s), s.fpsr & 1), (0b0011, 0));
+        assert!(emulate_fp16(&mut s, fcmp(5, 0) | 0x10));
+        assert_eq!((nzcv(&s), s.fpsr & 1), (0b0011, 1));
+        s.fpsr = 0;
+        s.v[6].lo = 0x7d00; // signalling NaN: IOC even for fcmp
+        assert!(emulate_fp16(&mut s, fcmp(6, 0)));
+        assert_eq!(s.fpsr & 1, 1);
+        // The rest of the family: the word backboardd met next (fmov w8, h9 = 0x1ee60128) and its siblings.
+        s.v[9].lo = 0x3c00;
+        s.x[8] = u64::MAX;
+        assert!(emulate_fp16(&mut s, 0x1ee6_0128));
+        assert_eq!(s.x[8], 0x3c00);
+        s.x[3] = 0x1234_c000; // fmov h4, w3: low 16 bits
+        assert!(emulate_fp16(&mut s, 0x1ee7_0064));
+        assert_eq!((s.v[4].lo, s.v[4].hi), (0xc000, 0));
+        let two = |op: u32, rn: u32, rm: u32| 0x1ee0_0800 | (rm << 16) | (op << 12) | (rn << 5) | 7;
+        s.v[0].lo = 0x3c00; // 1.0
+        s.v[1].lo = 0x4200; // 3.0
+        for (op, want) in
+            [(0u32, 0x4200u64), (1, 0x3555), (2, 0x4400), (3, 0xc000), (4, 0x4200), (5, 0x3c00), (8, 0xc200)]
+        {
+            assert!(emulate_fp16(&mut s, two(op, 0, 1)));
+            assert_eq!(s.v[7].lo, want, "2-source op {op}");
+        }
+        s.v[5].lo = 0x7e00; // fmaxnm with a quiet NaN gives the number; fadd gives the NaN
+        assert!(emulate_fp16(&mut s, two(6, 5, 1)));
+        assert_eq!(s.v[7].lo, 0x4200);
+        assert!(emulate_fp16(&mut s, two(2, 1, 5)));
+        assert_eq!(s.v[7].lo, 0x7e00);
+        s.v[2].lo = 0x7bff; // 65504 + 65504 overflows to infinity
+        assert!(emulate_fp16(&mut s, two(2, 2, 2)));
+        assert_eq!(s.v[7].lo, 0x7c00);
+        s.v[3].lo = 0xc400; // fabs, fneg, fsqrt(4.0)
+        assert!(emulate_fp16(&mut s, 0x1ee0_c000 | (3 << 5) | 6));
+        assert_eq!(s.v[6].lo, 0x4400);
+        assert!(emulate_fp16(&mut s, 0x1ee1_4000 | (3 << 5) | 6));
+        assert_eq!(s.v[6].lo, 0x4400);
+        s.v[3].lo = 0x4400;
+        assert!(emulate_fp16(&mut s, 0x1ee1_c000 | (3 << 5) | 6));
+        assert_eq!(s.v[6].lo, 0x4000);
+        s.pstate = 0b0110 << 28; // fcsel h7, h0, h1, eq: Z set -> h0
+        assert!(emulate_fp16(&mut s, 0x1ee0_0c00 | (1 << 16) | (5 << 5) | 7)); // cond 0 (eq), Rn 5
+        assert_eq!(s.v[7].lo, 0x7e00);
+        s.v[5].lo = 0x3c00;
+        assert!(emulate_fp16(&mut s, 0x1ee0_1c00 | (1 << 16) | (5 << 5) | 7)); // cond 1 (ne): Z set -> h1
+        assert_eq!(s.v[7].lo, 0x4200);
+        // fmadd h7, h0, h1, h1 = 1*3 + 3 = 6; fnmsub (o1, o0) = 1*3 - 3 = 0
+        assert!(emulate_fp16(&mut s, 0x1fc0_0000 | (1 << 16) | (1 << 10) | 7));
+        assert_eq!(s.v[7].lo, 0x4600);
+        assert!(emulate_fp16(&mut s, 0x1fe0_8000 | (1 << 16) | (1 << 10) | 7));
+        assert_eq!(s.v[7].lo & 0x7fff, 0);
+        // scvtf h7, w3 (-2); fcvtzs w8, h1 (3.0); fcvtzu x8 of -1.0 saturates to 0
+        s.x[3] = (-2i32) as u32 as u64;
+        assert!(emulate_fp16(&mut s, 0x1ee2_0000 | (3 << 5) | 7));
+        assert_eq!(s.v[7].lo, 0xc000);
+        assert!(emulate_fp16(&mut s, 0x1ef8_0000 | (1 << 5) | 8));
+        assert_eq!(s.x[8], 3);
+        s.v[1].lo = 0xbc00;
+        assert!(emulate_fp16(&mut s, 0x9ef9_0000 | (1 << 5) | 8));
+        assert_eq!(s.x[8], 0);
+        // rounding: 1 + 2^-11 is a tie: to even (1.0); the smallest subnormal survives
+        assert_eq!(f64_to_f16(1.0 + 2f64.powi(-11)), 0x3c00);
+        assert_eq!(f64_to_f16(1.0 + 3.0 * 2f64.powi(-11)), 0x3c02);
+        assert_eq!(f64_to_f16(2f64.powi(-24)), 0x0001);
+        assert_eq!(f64_to_f16(2f64.powi(-26)), 0x0000);
+        assert_eq!(f64_to_f16(65519.0), 0x7bff);
+        // Not FP16 (a single-precision fmov #imm, a plain add): left alone.
+        assert!(!emulate_fp16(&mut s, 0x1e2e_1000));
+        assert!(!emulate_fp16(&mut s, 0x8b02_0020));
+    }
+
+    // A header page with 4416 bytes of load commands (24A446's usermanagerd): the next three 4 KiB pages mapped
+    // after it are kept unrewritten (protected), the page after its 16 KiB signing page is not; a page that only
+    // looks like it (another task's address with no header) is not either.
+    #[test]
+    fn pages_of_a_signed_header_range_keep_apples_words() {
+        let mut head = vec![0u8; 4096];
+        for (i, w) in [0xfeed_facfu32, 0x0100_000c, 0x8000_0002, 2, 31, 4416].iter().enumerate() {
+            head[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let code = vec![0u8; 4096];
+        let va = 0x7_7700_0000u64; // an address no other test uses
+        let pa = 0x7_7000_0000u64;
+        note_signed_header_run(va, pa, &head);
+        for k in 1..4u64 {
+            note_signed_header_run(va + k * 4096, pa + k * 0x10_000, &code);
+        }
+        note_signed_header_run(va + 4 * 4096, pa + 4 * 0x10_000, &code);
+        note_signed_header_run(0x7_7800_1000, pa + 5 * 0x10_000, &code);
+        let st = user_fips_state().lock().unwrap();
+        for k in 1..4u64 {
+            assert!(st.protected_pas.contains(&(pa + k * 0x10_000)), "page {k}");
+        }
+        assert!(!st.protected_pas.contains(&(pa + 4 * 0x10_000)));
+        assert!(!st.protected_pas.contains(&(pa + 5 * 0x10_000)));
+        assert!(!st.protected_pas.contains(&pa), "the header page itself is kept by is_macho_header_page");
+        drop(st);
+        // A protected page gets only the TSD fixup from then on.
+        let mut words = [0xd65f_0bffu32, 0xd53b_d060];
+        let n = user_text_fixup(pa + 0x10_000, &mut words);
+        assert_eq!((n, words), (1, [0xd65f_0bff, 0xd53b_d040]));
     }
 }

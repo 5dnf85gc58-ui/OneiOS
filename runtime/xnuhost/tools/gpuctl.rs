@@ -411,10 +411,124 @@ fn routes_child(_: u64) -> i32 {
     route(kgsl, vbo, 1, "/dev/dma_heap/system", Memory::Heap("/dev/dma_heap/system"));
     route(kgsl, vbo, 2, "/dev/dma_heap/qcom,system", Memory::Heap("/dev/dma_heap/qcom,system"));
     route(kgsl, vbo, 3, "KGSL GPUOBJ_ALLOC + mmap", Memory::Kgsl);
+    svm_routes(kgsl);
     if udmabuf {
         0
     } else {
         1
+    }
+}
+
+/// KGSL_MEMFLAGS_USE_CPU_MAP: a user-memory import whose GPU address is its CPU address (KGSL's SVM).
+const K_USE_CPU_MAP: u64 = 1 << 28;
+/// MAP_FIXED_NOREPLACE (Linux 4.17; the libc crate has no Android constant): an older kernel takes it as a hint.
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+/// The CPU (and so GPU) addresses tried for an SVM import: low, 32-bit, and 64-bit candidates.
+const SVM_BASES: [u64; 8] = [
+    0x0100_0000,
+    0x4000_0000,
+    0x8000_0000,
+    0x1_0000_0000,
+    0x3_0000_0000,
+    0x7_0000_0000,
+    0x10_0000_0000,
+    0x40_0000_0000,
+];
+
+/// The route of a kernel without VBO and udmabuf (KGSL of Linux 4.14, the Xiaomi Mi A3): memfd pages mapped at a chosen
+/// address, as two separate maps of the memfd out of order (a guest buffer's scattered pages), imported by address
+/// with USE_CPU_MAP: does KGSL give them that address as their GPU address? One line per address tried.
+fn svm_routes(kgsl: BorrowedFd<'_>) {
+    let half = ROUTE_BYTES / 2;
+    let memfd = match xh_core::fd::sealed_memfd(c"gpuctl-svm", 0, ROUTE_BYTES) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  SVM import by address        FAIL memfd: {}", why(&e));
+            return;
+        }
+    };
+    for base in SVM_BASES {
+        let mut line = format!("  SVM import at 0x{base:<11x}   ");
+        // KGSL of 4.14 (kgsl_setup_dmabuf_useraddr) looks the map's file up in this process's fd table and takes a
+        // match for a dma-buf (EINVAL for a memfd); a map of the same pages through a second open of the memfd, closed
+        // at once, is in no fd table, so KGSL pins its pages as user memory.
+        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", memfd.as_raw_fd())).unwrap_or_default();
+        // SAFETY: opens a path; the descriptor is closed below.
+        let view = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let map_fd = if view >= 0 { view } else { memfd.as_raw_fd() };
+        // the memfd's second half first, then its first half: two maps, as a guest buffer's pages are
+        let maps = [(base, half as i64), (base + half, 0i64)];
+        let mut mapped = 0;
+        for (at, offset) in maps {
+            // SAFETY: a fixed map that never replaces one (MAP_FIXED_NOREPLACE), unmapped below.
+            let got = unsafe {
+                libc::mmap(
+                    at as *mut libc::c_void,
+                    half as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    map_fd,
+                    offset,
+                )
+            };
+            if got as u64 != at {
+                if got != libc::MAP_FAILED {
+                    // SAFETY: the kernel placed it elsewhere (an old kernel without NOREPLACE): undone.
+                    unsafe { libc::munmap(got, half as usize) };
+                }
+                break;
+            }
+            mapped += 1;
+        }
+        if view >= 0 {
+            // SAFETY: the second open made above; its maps keep the pages, and KGSL then finds no descriptor of them.
+            unsafe { libc::close(view) };
+        }
+        'out: {
+            if mapped != 2 {
+                line += &format!("FAIL mmap there: {}", why(&io::Error::last_os_error()));
+                break 'out;
+            }
+            // The flags tried, in this order: the first KGSL takes is the one said.
+            let tries =
+                [(K_USE_CPU_MAP | K_IOCOHERENT, "cpu-map, io-coherent"), (K_USE_CPU_MAP, "cpu-map"), (0, "plain")];
+            let mut errors = Vec::new();
+            let mut taken = None;
+            for (flags, name) in tries {
+                let mut virtaddr: u64 = base;
+                let mut req = KImport {
+                    private: &mut virtaddr as *mut u64 as u64,
+                    priv_len: 8,
+                    flags,
+                    kind: 2, // KGSL_USER_MEM_TYPE_ADDR
+                    ..Default::default()
+                };
+                match ioctl(kgsl, K_IMPORT, &mut req) {
+                    Ok(()) => {
+                        taken = Some((req.id, name));
+                        break;
+                    }
+                    Err(e) => errors.push(format!("{name}: {}", why(&e))),
+                }
+            }
+            let Some((id, name)) = taken else {
+                line += &format!("FAIL GPUOBJ_IMPORT by address ({})", errors.join("; "));
+                break 'out;
+            };
+            let mut info = KInfo { id, ..Default::default() };
+            let got = ioctl(kgsl, K_INFO, &mut info).map(|_| info.gpuaddr).unwrap_or(0);
+            line += &if got == base {
+                format!("PASS GPU address = CPU address ({name}; id {id}, {} KiB)", info.size >> 10)
+            } else {
+                format!("imported ({name}) at GPU address 0x{got:x}, not the CPU's (id {id}, {} KiB)", info.size >> 10)
+            };
+            k_release(kgsl, id);
+        }
+        for (at, _) in maps.iter().take(mapped) {
+            // SAFETY: the maps made above.
+            unsafe { libc::munmap(*at as *mut libc::c_void, half as usize) };
+        }
+        println!("{line}");
     }
 }
 

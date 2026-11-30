@@ -193,11 +193,6 @@ pub fn classify_capabilities(
         side_keys.push("KEY_POWER");
     }
     let never_grab = !side_keys.is_empty();
-    if never_grab {
-        // Safety invariant: any device carrying side/power keys is SideKeys with never_grab=true so no Treble
-        // touchscreen/stylus/keyboard bridge ever grabs the way back to One UI.
-        return (InputRole::SideKeys, true, side_keys);
-    }
 
     let has_stylus_key = key.any(&[
         usize::from(BTN_TOOL_PEN),
@@ -211,15 +206,23 @@ pub fn classify_capabilities(
         usize::from(ABS_X),
         usize::from(ABS_MT_POSITION_X),
     ]);
-    if has_stylus_key && has_stylus_axis {
+    if has_stylus_key && has_stylus_axis && !never_grab {
         return (InputRole::Stylus, false, side_keys);
     }
 
     let has_direct = props.test(usize::from(INPUT_PROP_DIRECT));
     let has_mt_xy = abs.test(usize::from(ABS_MT_POSITION_X)) && abs.test(usize::from(ABS_MT_POSITION_Y));
     let has_single_xy = abs.test(usize::from(ABS_X)) && abs.test(usize::from(ABS_Y));
+    // Direct touchscreens that also advertise KEY_POWER for double-tap-to-wake (e.g. FocalTech fts_ts on Mi A3)
+    // stay classified as Touchscreen while keeping never_grab=true so no bridge ever EVIOCGRABs a power-key node.
     if has_direct && key.test(usize::from(BTN_TOUCH)) && (has_mt_xy || has_single_xy) {
-        return (InputRole::Touchscreen, false, side_keys);
+        return (InputRole::Touchscreen, never_grab, side_keys);
+    }
+
+    if never_grab {
+        // Safety invariant: any non-touchscreen device carrying side/power keys is SideKeys with never_grab=true
+        // so no Treble stylus/keyboard bridge ever grabs the way back to One UI.
+        return (InputRole::SideKeys, true, side_keys);
     }
 
     if key.test(BTN_GAMEPAD) || key.test(BTN_JOYSTICK) || key.test(BTN_EAST) {

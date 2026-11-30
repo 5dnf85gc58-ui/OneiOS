@@ -108,6 +108,12 @@ Comma-separated subset of:
 
 - **Status (2026-11-30)**: **Host-tested only** (not yet booted on a non-PAC phone through OneiOS; Galaxy S24 Ultra
   defaults are completely untouched).
+- **The other route, without lowering (2026-11-30, phone-booted on the Xiaomi Mi A3):** the stock `arm64e` image set
+  runs with `non-pac-emu` (xnuhost: 1:1 rewrites when a code page is fixed up, the kernel's LSE stub pool, and user
+  traps emulated inside the task stub). It keeps Apple's words where a hash is taken again from RAM: a Mach-O header
+  page and the rest of its signed range (load commands to the end of their 16 KiB signing page; exec re-hashes it at
+  every exec, and a rewritten second page made usermanagerd and keybagd unlaunchable after their first run), and
+  libcorecrypto's FIPS `__TEXT`. [laurel-sprout.md](laurel-sprout.md) 7, `docs/switches.md` `non-pac-emu`.
 - **Host tests (`cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-a64`)**:
   - `a64::tests`: LSE, FP16 compare/move, LDAPR, PAC, hint space, `objc_msgSend` bucket race, control-flow walker, and
     `Rules::parse`.

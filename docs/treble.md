@@ -92,9 +92,12 @@ modules provide full Project Treble classification and host HAL readiness checks
    - Parses Linux multi-word space-separated hex bitmasks cleanly across both 64-bit and 32-bit kernel word widths
      (`SysfsBitmask`), classifying `Touchscreen`, `Stylus`, `SideKeys`, `Keyboard`, `Gamepad`, and `Other` purely from
      capability bitmasks (no hardcoded Samsung device names).
-   - **Way-back safety invariant**: any device advertising `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, or `KEY_POWER` is
-     unconditionally classified as `SideKeys` with `never_grab = true` so no Treble runner or bridge ever `EVIOCGRAB`s
-     the hardware return keys.
+   - **Way-back safety invariant**: any device advertising `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`, or `KEY_POWER` gets
+     `never_grab = true`, so no Treble runner or bridge ever `EVIOCGRAB`s the hardware return keys. It is classified
+     `SideKeys`, except a direct touch screen (`INPUT_PROP_DIRECT`, `BTN_TOUCH`, `ABS_MT_POSITION_X/Y` or `ABS_X/Y`)
+     that also reports `KEY_POWER` for double-tap-to-wake (the Mi A3's FocalTech `fts_ts`, event2): that one stays
+     `Touchscreen` (read, never grabbed). Phone-booted on the Mi A3 2026-11-30: touch frames reach iOS 103-408 us after
+     the scan ([laurel-sprout.md](laurel-sprout.md) 7).
 3. **Full HAL readiness matrix & host HAL verdict (`runtime/bridges/hw/treble_hal.rs`)**:
    - Evaluates five structured subsystem rows over `VintfInventory` + `/dev` + `/vendor` + `/system`:
      **graphics/display** (`IComposer`/`composer3`, `IAllocator`, `IMapper`, Vulkan ICDs, GPU render node, `SurfaceFlinger`

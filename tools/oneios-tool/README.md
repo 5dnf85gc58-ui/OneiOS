@@ -2281,7 +2281,10 @@ The rules of `docs/building.md` section 6 are in the tool (`crates/oneios-phone/
 - **One phone only.** `--serial`, `ANDROID_SERIAL`, or the only phone attached; several attached is refused, and
   so is a phone adb lists as anything but `device`.
 - **Root first.** Every command asks `su -c 'id -u'` before anything else and says so when the answer is not 0
-  (KernelSU's root does not survive a restart of the phone). Nothing is changed then.
+  (KernelSU's root does not survive a restart of the phone). Nothing is changed then. With no `su` on the phone but
+  `adbd` itself running as root (`adb root`: LineageOS's rooted debugging, the Xiaomi Mi A3), a plain `id -u` of 0 is
+  taken instead and the root scripts run as `sh -s` (`Adb::need_root`, `root_cmd`; 2026-11-30, used on the Mi A3 for
+  `phone status`, `conf push`, `pull-log`).
 - **Named files only.** No command sends `find`, `ls -R`, `du` or any walk of a tree to the phone (a walk of
   sysfs or /proc panicked the phone's kernel on 2026-11-12). `stage image` lists the *local* folder.
 - **Nothing but status, return, log and the session's own commands runs beside a session.** A session is open when

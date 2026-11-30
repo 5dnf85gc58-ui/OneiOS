@@ -825,6 +825,8 @@ mod machine {
         let (tb_num, tb_den) = cpu::timebase_scale();
         cfg.timebase_num = tb_num;
         cfg.timebase_den = tb_den;
+        cfg.non_pac_emu = u32::from(crate::arm64_emu::is_active());
+        cfg._pad_emu = 0;
         // The hand-off (xnuhost-abi's stub.rs): how long each side spins before it sleeps. Measured with the bench of
         // xnuhost/check-arm64.sh (docs/booter.md 2.6a): the defaults are what that measurement chose.
         let hz = cpu::counter_hz();
@@ -904,12 +906,13 @@ mod machine {
         AVAILABLE.store(true, Release);
         SECCOMP.store(seccomp, Release);
         logi!(
-            "tasks: factory pid {}, stub region 0x{:x}, stub {} bytes, filter {} instructions; hand-off spins {} us (vCPU) \
+            "tasks: factory pid {}, stub region 0x{:x}, stub {} bytes, filter {} instructions{}; hand-off spins {} us (vCPU) \
              and {} us (iOS thread), maps {}",
             factory,
             base,
             text,
             cfg.filter_length,
+            if cfg.non_pac_emu != 0 { ", non-pac-emu stub fast-path on" } else { "" },
             SPIN_HOST.load(Relaxed) * 1_000_000 / hz,
             SPIN_TASK.load(Relaxed) * 1_000_000 / hz,
             if c.map_defer { "carried by the next release (map-defer=1)" } else { "ordered one by one (map-defer=0)" }
@@ -939,7 +942,7 @@ mod machine {
         static LAST: Mutex<(u64, TaskCounts, crate::arm64_emu::Stats)> = Mutex::new((
             0,
             TaskCounts { made: 0, refused: 0, ended: 0, died: 0, fatal: 0, live: 0, most: 0 },
-            crate::arm64_emu::Stats { pac: 0, lse: 0, rcpc: 0, faults: 0 },
+            crate::arm64_emu::Stats::ZERO,
         ));
         let now = xh_core::time::monotonic_ns() / 1_000_000_000;
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1510,6 +1513,9 @@ mod machine {
     pub fn map(handle: u64, va: u64, size: u64, prot: u32, phys: u64) -> i64 {
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
         let Some(offset) = ram_offset(phys, size).filter(|_| user_range(va, size)) else { return neg(libc::EINVAL) };
+        if crate::arm64_emu::is_active() {
+            crate::arm64_emu::on_user_task_map(va, phys, size);
+        }
         let op = XsOp { op: XS_OP_MAP, prot, va, size, offset, result: 0 };
         let p = perf::current();
         if MAP_DEFER.load(Relaxed) {
@@ -2165,23 +2171,44 @@ mod machine {
             }
             // ARMv8.0 non-PAC software SIGILL emulation (arm64_emu.rs): active only when non-pac-emu is enabled
             // (inactive and zero overhead on hardware-PAC hosts like Galaxy S24 Ultra). On Handled, resume the guest
-            // thread directly without escalating to XNU; on MemFault or Unhandled, fall through unchanged.
+            // thread directly without escalating to XNU; on MemFault, synthesize the data/alignment abort XNU's
+            // hosted_user_fill / vm_fault expects (on ARMv8.0, LSE/LDAPR/LDRA traps as SIGILL before hardware checks
+            // page mappings or COW write permissions).
             if trap.kind == XH_TRAP_ILLEGAL && crate::arm64_emu::is_active() {
                 flush_pending(t);
-                if let crate::arm64_emu::EmuResult::Handled(_) =
-                    crate::arm64_emu::emulate_user(t.pid(), BASE.load(Relaxed), state, trap.insn)
-                {
-                    if t.dead() {
-                        trap.kind = XH_TRAP_EXITED;
-                        trap.exit_status = t.exit_status.load(Relaxed);
+                match crate::arm64_emu::emulate_user(t.pid(), BASE.load(Relaxed), state, trap.insn) {
+                    crate::arm64_emu::EmuResult::Handled(_) => {
+                        if t.dead() {
+                            trap.kind = XH_TRAP_EXITED;
+                            trap.exit_status = t.exit_status.load(Relaxed);
+                            break;
+                        }
+                        if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
+                            trap.kind = XH_TRAP_INTERRUPT;
+                            break;
+                        }
+                        entered = cpu::counter();
+                        continue;
+                    }
+                    crate::arm64_emu::EmuResult::Fault(f) => {
+                        let wnr = if f.write { 1u64 << 6 } else { 0 };
+                        trap.kind = XH_TRAP_FAULT;
+                        trap.far = f.va;
+                        trap.access = if f.write { XH_PROT_WRITE } else { XH_PROT_READ };
+                        match f.kind {
+                            crate::arm64_emu::MemFaultKind::Fault => {
+                                trap.signo = libc::SIGSEGV as u32;
+                                trap.esr = 0;
+                            }
+                            crate::arm64_emu::MemFaultKind::Align => {
+                                trap.signo = libc::SIGBUS as u32;
+                                // ESR_EC_DABORT_EL0 (0x24) | ESR_IL (bit 25) | WnR | FSC_ALIGNMENT_FAULT (0x21)
+                                trap.esr = (0x24u64 << 26) | (1u64 << 25) | wnr | 0x21u64;
+                            }
+                        }
                         break;
                     }
-                    if v.cpu.irq_pending.load(Relaxed) != 0 || session::stopping() {
-                        trap.kind = XH_TRAP_INTERRUPT;
-                        break;
-                    }
-                    entered = cpu::counter();
-                    continue;
+                    crate::arm64_emu::EmuResult::Unhandled => {}
                 }
             }
             break;

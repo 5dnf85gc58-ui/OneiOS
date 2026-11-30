@@ -409,7 +409,7 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
         let done = AtomicBool::new(false);
         let clean = std::thread::scope(|scope| {
             scope.spawn(|| watch_replaced(adb, path, &following, &done, &replaced));
-            let r = stream(adb, &format!("su -c 'tail -n +{} -f {path}'", read + 1), sink);
+            let r = stream(adb, &adb.root_cmd(&format!("tail -n +{} -f {path}", read + 1)), sink);
             done.store(true, Ordering::SeqCst);
             r
         })?;
@@ -475,8 +475,8 @@ pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
     catch_stop();
     if !o.follow {
         let cmd = match o.tail {
-            Some(n) => format!("su -c 'tail -n {n} {path}'"),
-            None => format!("su -c 'cat {path}'"),
+            Some(n) => adb.root_cmd(&format!("tail -n {n} {path}")),
+            None => adb.root_cmd(&format!("cat {path}")),
         };
         if !stream(adb, &cmd, &mut sink)? && !stopped() {
             bail!("reading {path} failed (phone log --list shows which logs are there)");

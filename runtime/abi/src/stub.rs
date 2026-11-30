@@ -60,6 +60,10 @@ pub struct XsConfig {
     /// and MACH_ARM_TRAP_CONTTIME (-4) directly from CNTVCT_EL0 without a vCPU round-trip.
     pub timebase_num: u32,
     pub timebase_den: u32,
+    /// Non-zero when xnuhost runs in ARMv8.0 software PAC/LSE/RCpc emulation mode (`non-pac-emu`); enables the
+    /// in-stub `SIGILL` fast path inside `xs_handler` (0 on hardware-PAC hosts such as Galaxy S24 Ultra).
+    pub non_pac_emu: u32,
+    pub _pad_emu: u32,
     pub filter: [XsFilterInsn; XS_FILTER_MAX],
 }
 
@@ -114,6 +118,8 @@ pub struct XsTrapPage {
     /// the stub: CNTVCT_EL0 when its handler began, when it saw its release
     pub t_enter: u64,
     pub t_woken: u64,
+    /// the stub: non-zero recovery PC while an in-stub ARMv8.0 memory access is armed for nested SIGSEGV/SIGBUS
+    pub emu_fault_pc: u64,
     pub trap: XhTrap,
     pub state: XhUserState,
 }

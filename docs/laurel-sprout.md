@@ -1,6 +1,10 @@
 # Xiaomi Mi A3 (`laurel_sprout`, Qualcomm SM6125) — Project Treble Bring-Up
 
-> **Status (2026-11-30): Host-tested only — not yet booted with OneiOS on the Mi A3.**
+> **Status (2026-11-30): phone-booted.** The stock iOS 27.0.1 (`24A446`, arm64e) image set boots on the Mi A3 through
+> `non-pac-emu` and the Treble bridges to backboardd's first frames on the panel (iOS's Apple-logo boot screen, CPU
+> composition, `guest ready: first frame (it has content)` at +484 s), with AMFI enforcing. Not yet: the lock screen
+> (still on the boot screen after a further 2+ minutes in the boot of 17:31, the guest CPU-bound), 3D (the stock 4.14
+> kernel has no udmabuf or KGSL VBO), locked RAM. Section 7 has the boots, the faults and the fixes.
 
 The **Xiaomi Mi A3** (`laurel_sprout`, Snapdragon 665 / `SM6125` / `trinket`) is OneiOS's **first non-Samsung Project
 Treble test device**. Its hardware facts come from the `laurel-sprout` branch of `akshaynexus/iOSPlus10` (`b2ffcac`,
@@ -54,8 +58,9 @@ Stock **iOS 27 (`24A446`, `iPhone18,2`)** ships an **`arm64e`** userland compile
    `xnuhost` + Project Treble bridge stack on the Mi A3 without hitting missing-PAC traps in userland.
 2. **PAC-lowered `arm64e` userland (future research)**:
    Running `arm64e` iOS 27 on ARMv8.0 hosts requires lowering/stripping non-NOP PAC instructions and LSE/RCpc encodings
-   in the dyld shared cache and executables (similar to the no-PAC research noted in `iOSPlus10` / `UniXNU-zeta`). That
-   is not yet implemented in OneiOS.
+   in the dyld shared cache and executables (similar to the no-PAC research noted in `iOSPlus10` / `UniXNU-zeta`):
+   offline as `oneios-tool a64 lower` ([a64-lowering.md](a64-lowering.md), host-tested only), or at run time with the
+   stock image as `non-pac-emu` (xnuhost rewrites and emulation), the route the phone boots of section 7 took.
 
 ## 4. Bring-Up and Read-Only Verification Commands
 
@@ -135,6 +140,14 @@ When first run on the physical Mi A3, verify these proof lines:
     4.14 HIDL vendor lacks an AIDL service, thanks to `hw-backend-fallback=1`)
   - `gpu: treble probe: kgsl-adreno (udmabuf=no, ...) -> no /dev/udmabuf (4.14 kernel?): falls back to 2D until udmabuf is available`
   - `brightness: panel on: /sys/class/backlight/panel0-backlight/brightness` (capped at `2047`)
+- **`xnuhost.log` with the stock `arm64e` iOS 27 and `non-pac-emu`** (seen on the phone 2026-11-30, section 7):
+  - `non-pac-emu: on (host lacks hardware PAC; ...)`, `non-pac-emu: kernel LSE stub pool 4 MiB at ...`
+  - `gpu: 2D: oneios-gpu-metal=0: no Metal accelerator; CoreAnimation composites on the CPU`
+  - every 60 s: `non-pac-emu: 60 s: +N emulated (...), +H Mach-O header pages kept as signed, +S pages of signed
+    headers given Apple's words back` (and `+F fp16`); no `not emulated` line, no
+    `Launch Constraint Violation (enforcing)` line
+  - `oneios-hid: touch screen: 1 user client(s) on the event service: IOHIDEventServiceUserClient (pid N, backboardd)`
+    and `oneios-display: framebuffer opened by backboardd[N]`
 
 ## 6. Host Test Coverage (Current)
 
@@ -149,3 +162,65 @@ When first run on the physical Mi A3, verify these proof lines:
   `phone status` host line.
 - `scripts/port/test-verify-host.sh`: `Mi A3` / `laurel_sprout` with `SM6125`, `Trinket`, and empty `ro.soc.model` +
   `board=trinket`, plus refusal of mismatched SoC/board/device.
+- `runtime/core/src/insn.rs` `signed_header_bytes_cover_load_commands_past_the_first_page` and
+  `runtime/xnuhost/src/arm64_emu.rs` `pages_of_a_signed_header_range_keep_apples_words` (section 7: the signed header
+  range), `fp16_fmov_immediate_and_compare` (FEAT_FP16 scalar emulation).
+- `runtime/xnuhost/src/config/tests.rs` `two_d_metal_off_adds_once_and_keeps_an_explicit_value` (no Metal accelerator
+  in a 2D session); `runtime/xnuhost/src/sysreg.rs` `gic_and_sysreg` (PAC words are left to `emulate_kernel`).
+
+## 7. Phone bring-up of iOS 27 (`24A446`, arm64e) on the Mi A3 (2026-11-30)
+
+The Mi A3 (`514dc63dc64d`, LineageOS 24, Linux 4.14.357, `adb root`, no `su`) runs the stock iOS 27.0.1 image set
+(`os.img` of 2026-11-10, Apple's trust caches unchanged) and the hosted 24A446 kernel (`kernel.kc` `37b7dcc7a78b`) with
+`non-pac-emu` active (the host has no PAC, LSE or RCpc; section 3, route 2, taken without lowering the image). Session
+config (`phone conf push`): `host-device=xiaomi-mi-a3`, `hw-backend=treble`, `hw-backend-fallback=1`,
+`non-pac-emu=1`, `ram=2G`. The session was started by hand with the runtime's `bin/xnuhost ... --cpus 4 --mode takeover`
+and `bin/oneios-display --session ... --takeover --logical 720x1560 --hz 60 --format bgra` (no OneOS app on this phone:
+`phone switch`/`phone return` need the fork's `oneios_root.sh`; xnuhost was stopped with SIGTERM, its graceful stop:
+`xnuhost I exit 0`).
+
+### What the ARMv8.0 path needed (each found in a phone log, fixed, then booted)
+
+| Fault (proof lines) | Cause | Fix |
+|---|---|---|
+| `fts_ts` (event2) not taken as the touch screen (double-tap-to-wake keys) | the Treble input classifier read its key bits first | `treble_input.rs`: a direct-touch device with `ABS_MT_*` is `Touchscreen`, `never_grab`; touch 103-408 us after the scan on the phone |
+| `xnuhost --selftest` failed `PAC` on a non-PAC host | the selftest demanded hardware PAC | `session/host.rs`: passes when `non-pac-emu` is active |
+| 1.35 M user traps a minute; kernel LSE traps; FIPS POST failing | PAC/LSE/RCpc words trap on every execution | 1:1 rewrites at fixup (`insn::non_pac_one_word*`), kernel LSE stub pool, in-stub user emulation (LL/SC), libcorecrypto's FIPS `__TEXT` kept unrewritten: 22/22 `FIPSPOST_USER` in 7.07 s, 292-804 user traps a minute |
+| launchd respawned `usermanagerd` (229 times), `searchd` (173), `keybagd` exited: `AMFI: Launch Constraint Violation (enforcing), error info: c[8]p[1]m[5]e[5], (in-tc-with-constraint-category) launching proc[vc: 0 ...]`, then `exited with exit reason (namespace: 9 code: 0x1) - OS_REASON_EXEC`; SpringBoard and backboardd waited forever (`oneios-ubt` stacks: SpringBoard in `FBSystemShellInitialize` -> `-[RBSConnection _handshake]`, backboardd in `+[BSServicesConfiguration bootstrapConfiguration]` -> RunningBoardServices; runningboardd silent after `Cache loaded`, where the S24 Ultra's next asks usermanagerd for personas) | exec hashes a binary's header **and load commands** (its first 16 KiB signing page) from RAM at every exec. The non-PAC fixup skipped only a page that *starts* with the Mach-O magic; usermanagerd's load commands end at 4448 bytes and its `__text` starts at 4520 (keybagd 4416), in the second 4 KiB page, which got the rewrites after the first run. The first exec of each (`keybagd[12]`, `usermanagerd[13]`, launchd's early boot tasks) passed; every later exec found the hash wrong: `CS_VALID` lost (`vc: 0`) or the load refused | `insn::macho_signed_header_bytes` + `arm64_emu::note_signed_header_run`: when a header page is mapped, the pages after it up to the end of its signed range get Apple's words back (the originals the fixup kept) and stay unrewritten (their traps are emulated). Lasting count: `+S pages of signed headers given Apple's words back` on the 60 s `non-pac-emu:` line. `sheng-no-lc=1` (the kernel's launch-constraint skip) was tried first: it removed the AMFI lines but not the exits, which proved the constraint failure was a symptom; it is **not** a default |
+| backboardd opened the HID services and the framebuffer (+439 s, boot of 17:07 with the fix above, AMFI enforcing), then died of SIGILL: `non-pac-emu: word 0x1eee1001 at pc 0x199e23e60 ... is not emulated`, `sheng-exit: backboardd[63] status 0x4`; chronod then aborted in QuartzCore `query_displays` (`sheng-exc: chronod[105] exception type=0xa`), and launchd restarted backboardd in a loop | `0x1eee1001` is `fmov h1, #1.0` (FEAT_FP16, followed by `fcmp h0, h1`): QuartzCore's render path; the Kryo 260 has no FP16 (`Features: fp asimd ...`, no `fphp`) | `arm64_emu::emulate_fp16` on the trapped thread's saved state, the scalar FP16 family: `fmov Hd, #imm8`, `fcmp`/`fcmpe` (NZCV, FPSR.IOC), and (boot 3 met `0x1ee60128` = `fmov w8, h9` next) `fmov` between general registers and halves, `fmov`/`fabs`/`fneg`/`fsqrt`, the 2-source arithmetic with `fmaxnm`/`fminnm`, `fcsel`, `fmadd` and siblings, `scvtf`/`ucvtf`/`fcvtzs`/`fcvtzu`; computed in f64 and rounded to the nearest half (ties to even). Counted as `+N fp16` on the 60 s `non-pac-emu:` line |
+| Metal clients got a device that refused every open (`oneios-gpu: the host offers no 3D` and `droidvm-gpu: Metal accelerator stage 5`, `oneios-gpu-report: ... refusals +1 (op 1 0xe00002c7)`) | the default boot arguments' `droidvm-gpu-metal=1` publishes the Adreno accelerator whatever the host offers | xnuhost adds `oneios-gpu-metal=0` when no renderer was opened (`config::two_d_metal_off`): `gpu: 2D: oneios-gpu-metal=0: no Metal accelerator; CoreAnimation composites on the CPU`. A 3D session (the S24 Ultra's default) never reaches it |
+
+### Result (boot of 2026-11-30 17:31, all fixes above, AMFI enforcing, `xnuhost` sha256 `eba33865c736...`)
+
+```
+xnuhost I gpu: 2D: oneios-gpu-metal=0: no Metal accelerator; CoreAnimation composites on the CPU
+guest     [Event: boot] Early boot complete. Continuing system boot.                        (+292 s)
+guest     oneios-display: framebuffer opened by backboardd[63], type 0: status 0            (+438 s)
+guest     oneios-display: swap 1 accepted (reason 0)
+xnuhost I guest ready: first frame (it has content)                                       (+484 s)
+oneios-display: first frame posted (720x1560 buffer, stride 768, format 5 BGRA_8888, ...; held 482.5 s for session/ready)
+```
+
+No `Launch Constraint Violation (enforcing)` line, no `not emulated` word, backboardd alive; `adb exec-out screencap`
+shows iOS's Apple-logo boot screen on the panel. Open, in order:
+
+- **The lock screen.** SpringBoard had not drawn it 2+ minutes after the first frame: the guest is CPU-bound
+  (`oneios-cpu: backboardd 215%, lsd 165%, ...`; host `CPU 402% of 800`). xnuhost runs with `--cpus 4` on this
+  8-core phone (the earlier helper's choice), every `mach_absolute_time` traps (`droidvm-timebase-hz=24000000` on a
+  19.2 MHz counter: launchd's mach trap -3 about 10,000 times in 30 s), and backboardd composites on the CPU.
+- **chronod** aborts once per start in QuartzCore `query_displays` (`abort` from `ensure_displays`, reached from
+  SwiftUI's environment setup in ChronoKit): the widget renderer, not on the boot path; not looked into yet.
+- **RAM:** `ram=2G` is held, not locked (`memory: ram=2048 MiB is more than this host can hold without swapping it
+  (677 MiB fit)`): the row's headroom terms leave 677 MiB on this 6 GB phone. Owner rule: locked RAM; a fit for the
+  Mi A3 is still to be worked out.
+
+### GPU: 2D is the limit of the stock 4.14 kernel
+
+`gpuctl routes` on the Mi A3 (2026-11-30): `/dev/kgsl-3d0` opens (Adreno 610v1), but no route takes guest RAM (a
+memfd) to KGSL: `a 4 GiB VBO (KGSL_MEMFLAGS_VBO): Invalid argument (22)`; `udmabuf of memfd pages FAIL
+UDMABUF_CREATE: No such file or directory`; neither `/dev/dma_heap/system` nor `qcom,system` exists; and the user-memory
+import by address (`SVM import at 0xADDR`, eight addresses, `USE_CPU_MAP` with and without `IOCOHERENT`, then plain)
+answers `EINVAL` everywhere. Only `KGSL GPUOBJ_ALLOC + mmap` passes, KGSL's own memory, which is not where the guest's
+buffers live. So drm2kgsl's design (guest pages imported into KGSL) cannot run on this kernel, and the session is 2D:
+the CPU composites, the display helper shows the frames. A 3D path needs a kernel with `CONFIG_UDMABUF` (or KGSL's
+VBO), i.e. a custom LineageOS kernel for `laurel_sprout`, then `gpuctl routes` again; not done.

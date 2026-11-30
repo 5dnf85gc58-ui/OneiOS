@@ -1241,6 +1241,7 @@ mod machine {
         let mut regs = xh_core::regs::Regs { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate };
         let far = info.si_addr;
         let mut handled = false;
+        let mut check_irq = true;
         if signo == libc::SIGSEGV || signo == libc::SIGBUS {
             let m = mem::state();
             let io = m.io_host as u64;
@@ -1256,6 +1257,13 @@ mod machine {
             // SAFETY: as above: the undefined kernel instruction at pc.
             let insn = unsafe { *(regs.pc as *const u32) };
             handled = sysreg::emulate(v, &mut regs, insn);
+            if !handled && crate::arm64_emu::is_active() {
+                // Architectural ARMv8.1-v8.3 instruction (PAC/LSE/RCpc) never modifies DAIF/irq_masked:
+                // skip maybe_interrupt so an unacknowledged level SPI cannot re-divert cpu0 in a livelock
+                // on every LSE SIGILL (observed: 324,472 IRQs in 16 s on Mi A3).
+                handled = crate::arm64_emu::emulate_kernel(&mut regs, insn);
+                check_irq = false;
+            }
             v.cpu.in_host.store(0, Relaxed);
         }
         let mc = &mut uc.uc_mcontext;
@@ -1263,7 +1271,9 @@ mod machine {
             mc.regs = regs.x;
             mc.sp = regs.sp;
             mc.pc = regs.pc;
-            maybe_interrupt(v, uc);
+            if check_irq {
+                maybe_interrupt(v, uc);
+            }
             return restore();
         }
         let exception = UPCALLS.exception.load(Acquire);
@@ -1444,6 +1454,11 @@ mod machine {
             entry = UPCALLS.cpu_entry.load(Acquire) as u64;
             a1 = a0;
             a0 = v.cpu.as_ptr() as u64;
+        }
+        if index > 0 && crate::arm64_emu::is_active() {
+            // Secondary CPUs come up after com.apple.kec.corecrypto's FIPS Kernel POST has passed; allow
+            // in-place 1:1 ARMv8.0 patching of corecrypto text for all subsequent APFS/AMFI/KeyStore calls.
+            crate::arm64_emu::set_kernel_patch_excludes(&[]);
         }
         xh_core::logi!("cpu{}: entering the kernel at 0x{:x}", index, entry);
         v.started.store(true, Release);

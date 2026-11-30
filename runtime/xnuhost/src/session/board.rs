@@ -243,9 +243,10 @@ impl Session {
         let is_arm64e = kernel.cpusubtype & 0xff_ffff == 2;
         let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
         crate::arm64_emu::set_active(emu_active);
+        xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, std::sync::atomic::Ordering::Relaxed);
         if is_arm64e && !has_hw_pac {
             if config.non_pac_emu == config::NonPacEmu::On {
-                logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation");
+                logi!("non-pac-emu: allowing arm64e kernel on non-PAC host via software SIGILL emulation + 1:1 ARMv8.0 patching");
             } else {
                 loge!(
                     "an arm64e kernel needs pointer authentication with keys shared across fork; this host has none \
@@ -256,7 +257,7 @@ impl Session {
         }
         if emu_active {
             logi!(
-                "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps)",
+                "non-pac-emu: on ({}; emulating PAC/LSE/RCpc SIGILL traps with 1:1 ARMv8.0 text/kernel patching)",
                 if has_hw_pac { "forced via non-pac-emu=1" } else { "host lacks hardware PAC" }
             );
         }
@@ -304,6 +305,13 @@ impl Session {
             return Err(BootFailed);
         }
         let m = mem::state();
+        if emu_active {
+            if let Some((lo, hi)) = crate::arm64_emu::init_kernel_stub_pool(m.fd_phys) {
+                logi!("non-pac-emu: kernel LSE stub pool {} MiB at {:#x}..{:#x}", (hi - lo) >> 20, lo, hi);
+            } else {
+                logi!("non-pac-emu: kernel LSE stub pool unavailable (LSE traps will stay emulated)");
+            }
+        }
         if huge.mode == Huge::Shmem && !m.huge {
             huge.why = "no (madvise(MADV_HUGEPAGE) refused)".into(); // the line above it says why (qemu-user refuses)
         }
@@ -712,6 +720,15 @@ impl Session {
             }
         }
         let have_3d = gpu.is_some();
+        if !have_3d {
+            // No renderer: no Metal accelerator either (config::two_d_metal_off), so backboardd composites on the CPU
+            // instead of holding a Metal device that refuses every open.
+            match config::two_d_metal_off(&mut config.boot_args, config::BOOT_ARGS_SIZE) {
+                Ok(Some(word)) => logi!("gpu: 2D: {word}: no Metal accelerator; CoreAnimation composites on the CPU"),
+                Ok(None) => logi!("gpu: 2D: the boot arguments' oneios-gpu-metal= is kept"),
+                Err(_) => logi!("gpu: 2D: no room in the boot arguments for oneios-gpu-metal=0"),
+            }
+        }
         if !have_3d && (!kgsl || config.hw.all == onebridges::hw::Backend::Treble) {
             let vintf = onebridges::hw::treble::read_vintf("");
             let probe = onebridges::hw::treble::probe_gpu("", &vintf);
@@ -1005,6 +1022,48 @@ impl Session {
             BootFailed
         })?;
         clear_cache(m.host, layout.used as usize);
+        if emu_active {
+            // Keep com.apple.kec.corecrypto's executable segments untouched so its FIPS Kernel POST self-HMAC
+            // over its sealed bytes passes (corecrypto_kext.c:362); all other kexts + XNU patch in-place.
+            let mut excludes = Vec::new();
+            if let Some(cc) = kernel.entries.iter().find(|e| e.name == "com.apple.kec.corecrypto") {
+                let off = cc.fileoff as usize;
+                if off + 32 <= image.len() {
+                    let ncmds = u32::from_le_bytes(image[off + 16..off + 20].try_into().unwrap()) as usize;
+                    let mut cur = off + 32;
+                    for _ in 0..ncmds {
+                        if cur + 8 > image.len() {
+                            break;
+                        }
+                        let cmd = u32::from_le_bytes(image[cur..cur + 4].try_into().unwrap());
+                        let cmdsize = u32::from_le_bytes(image[cur + 4..cur + 8].try_into().unwrap()) as usize;
+                        if cmdsize < 8 || cur + cmdsize > image.len() {
+                            break;
+                        }
+                        if cmd == 0x19 && cmdsize >= 72 {
+                            // LC_SEGMENT_64: vmaddr @ +24, vmsize @ +32, initprot @ +60 (bit 2 = VM_PROT_EXECUTE)
+                            let vmaddr = u64::from_le_bytes(image[cur + 24..cur + 32].try_into().unwrap());
+                            let vmsize = u64::from_le_bytes(image[cur + 32..cur + 40].try_into().unwrap());
+                            let initprot = u32::from_le_bytes(image[cur + 60..cur + 64].try_into().unwrap());
+                            if initprot & 4 != 0 && vmsize != 0 && excludes.len() < 4 {
+                                let lo = vmaddr.wrapping_add(layout.slide);
+                                excludes.push((lo, lo.saturating_add(vmsize)));
+                            }
+                        }
+                        cur += cmdsize;
+                    }
+                }
+            }
+            crate::arm64_emu::set_kernel_patch_excludes(&excludes);
+            if !excludes.is_empty() {
+                logi!(
+                    "non-pac-emu: keeping {} com.apple.kec.corecrypto executable segment(s) unpatched for FIPS POST ({:#x}..{:#x})",
+                    excludes.len(),
+                    excludes[0].0,
+                    excludes[0].1
+                );
+            }
+        }
         logi!(
             "placed: entry {:#x}, boot_args {:#x}, device tree {} bytes, {} MiB of the window used; boot-args \"{}\"",
             layout.entry_va,

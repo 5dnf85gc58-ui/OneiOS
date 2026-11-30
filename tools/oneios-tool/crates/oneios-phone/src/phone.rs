@@ -131,7 +131,7 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
             .0,
     };
     let before = phone_epoch(adb)?;
-    let r = adb.shell(&format!("su -c '{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1'"))?;
+    let r = adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1")))?;
     let said = format!("{}{}", r.out, r.err);
     print!("{}", r.out);
     if let Some(why) = said.lines().find(|l| l.starts_with("@@REFUSED") || l.starts_with("@@ERROR") || l.starts_with("@@USAGE")) {

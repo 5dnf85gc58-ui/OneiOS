@@ -759,3 +759,17 @@ fn synthetic_xiaomi_mi_a3_laurel_sprout_treble_integration() {
     assert_eq!(s24.config, ["pen=auto", "encoder=auto"]);
     assert!(s24.env.is_empty());
 }
+
+#[test]
+fn dt2w_touchscreen_with_power_key_is_touchscreen_and_never_grab() {
+    use super::treble_input::{classify_capabilities, SysfsBitmask};
+    // Real Mi A3 fts_ts capabilities: INPUT_PROP_DIRECT (2), EV_ABS/EV_KEY (b), MT X/Y, BTN_TOUCH + KEY_POWER (DT2W).
+    let ev = SysfsBitmask::parse("b");
+    let props = SysfsBitmask::parse("2");
+    let abs = SysfsBitmask::parse("26d800000000000");
+    let key = SysfsBitmask::parse("44000c0400 0 0 40008800 1016c000000000 4d04081060000");
+    let (role, never_grab, side_keys) = classify_capabilities(&ev, &abs, &key, &props);
+    assert_eq!(role, InputRole::Touchscreen);
+    assert!(never_grab, "DT2W touchscreen carrying KEY_POWER must remain never_grab");
+    assert_eq!(side_keys, vec!["KEY_POWER"]);
+}

@@ -744,6 +744,13 @@ pub fn main() -> i32 {
         );
     }
 
+    // Arm ARMv8.0 software PAC/LSE/RCpc emulation BEFORE task::init() forks the task factory so the stub's
+    // config page (`XsConfig.non_pac_emu`) inherits the active state and enables the in-stub SIGILL fast path.
+    let has_hw_pac = crate::hostcalls::info().features & xnuhost_abi::XH_FEATURE_PAC != 0;
+    let emu_active = crate::arm64_emu::resolve_active(config.non_pac_emu, has_hw_pac);
+    crate::arm64_emu::set_active(emu_active);
+    xh_core::insn::TEXT_FIXUP_NON_PAC.store(emu_active, Ordering::Relaxed);
+
     // Order matters: the RAM memfd and the task factory come first, while this process is still single-threaded and
     // has nothing of the guest mapped.
     mem::map_limit();

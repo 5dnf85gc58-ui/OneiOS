@@ -115,7 +115,7 @@ pub fn hw(adb: &Adb, out: &str) -> Result<()> {
     }
     for (name, remote) in BINARIES {
         let path = Path::new(out).join(name);
-        let mut child = adb.exec_out(&format!("su -c 'cat {remote}'"))?;
+        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {remote}")))?;
         let mut file = fs::File::create(&path).with_context(|| format!("cannot write {}", path.display()))?;
         let n = copy(child.stdout.as_mut().context("no output from adb")?, &mut file)?;
         child.wait()?;

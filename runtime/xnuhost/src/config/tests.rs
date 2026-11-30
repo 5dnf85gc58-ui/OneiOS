@@ -2616,3 +2616,30 @@ fn non_pac_emu_switch_and_unchanged_switches_line() {
     assert_eq!(c.non_pac_emu, NonPacEmu::Off);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A 2D session (no renderer opened) turns the Adreno accelerator off with oneios-gpu-metal=0 unless the boot arguments
+/// name oneios-gpu-metal already; droidvm-gpu-metal=1 of the defaults is outranked by it in the kernel
+/// (OneiOSAdreno.cpp reads oneios-gpu-metal first).
+#[test]
+fn two_d_metal_off_adds_once_and_keeps_an_explicit_value() {
+    let mut args = DEFAULT_BOOT_ARGS.to_string();
+    assert_eq!(two_d_metal_off(&mut args, BOOT_ARGS_SIZE), Ok(Some("oneios-gpu-metal=0")));
+    assert!(args.ends_with(" oneios-gpu-metal=0"), "{args}");
+    assert!(args.contains("droidvm-gpu-metal=1"), "the default word stays; the kernel reads oneios-gpu-metal first");
+    // A second call (or a later merge) adds nothing.
+    let before = args.clone();
+    assert_eq!(two_d_metal_off(&mut args, BOOT_ARGS_SIZE), Ok(None));
+    assert_eq!(args, before);
+    // The PC's test of the accelerator without a renderer: an explicit oneios-gpu-metal=1 wins.
+    let mut test = format!("{DEFAULT_BOOT_ARGS} oneios-gpu-metal=1");
+    assert_eq!(two_d_metal_off(&mut test, BOOT_ARGS_SIZE), Ok(None));
+    assert!(!test.contains("oneios-gpu-metal=0"));
+    // A name that only starts like it is not it.
+    let mut other = "a=1 oneios-gpu-metalx=1".to_string();
+    assert_eq!(two_d_metal_off(&mut other, BOOT_ARGS_SIZE), Ok(Some("oneios-gpu-metal=0")));
+    // No room: Err, the text unchanged.
+    let mut full = "x".repeat(BOOT_ARGS_SIZE - 4);
+    let kept = full.clone();
+    assert!(two_d_metal_off(&mut full, BOOT_ARGS_SIZE).is_err());
+    assert_eq!(full, kept);
+}

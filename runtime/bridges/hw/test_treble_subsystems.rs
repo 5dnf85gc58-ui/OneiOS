@@ -658,7 +658,8 @@ fn input_classifier_64bit_and_32bit_and_side_keys_never_grab() {
             props: &[],
         },
     );
-    // Hybrid trap: advertises touchscreen bits PLUS KEY_POWER -> MUST STILL BE SideKeys + never_grab=true!
+    // Hybrid DT2W panel (e.g. real Mi A3 FocalTech fts_ts): advertises touchscreen bits PLUS KEY_POWER for
+    // double-tap-to-wake -> classified as Touchscreen so Treble sees the panel, while never_grab=true stays set!
     write_input_dev(
         &tmp,
         "dev64",
@@ -690,9 +691,9 @@ fn input_classifier_64bit_and_32bit_and_side_keys_never_grab() {
     assert_eq!(inv64.devices[5].role, InputRole::Gamepad);
     assert_eq!(inv64.devices[6].role, InputRole::Other);
     assert!(inv64.devices[6].has_ff);
-    assert_eq!(inv64.devices[7].role, InputRole::SideKeys);
+    assert_eq!(inv64.devices[7].role, InputRole::Touchscreen);
     assert!(inv64.devices[7].never_grab);
-    assert_eq!(inv64.touchscreens().len(), 1);
+    assert_eq!(inv64.touchscreens().len(), 2);
     assert_eq!(inv64.styluses().len(), 1);
     assert_eq!(inv64.side_key_devices().len(), 3);
     assert!(inv64.side_key_devices().iter().all(|d| d.never_grab));

@@ -2590,6 +2590,26 @@ pub fn amd_gl_on(boot_args: &str) -> bool {
     boot_args.split(' ').find(|w| w.starts_with("oneios-gpu-amd-gl=")) == Some("oneios-gpu-amd-gl=1")
 }
 
+/// A session without 3D (gpu=2d, or gpu=auto that fell back to 2D: no udmabuf on a 4.14 kernel, KGSL refused, ...):
+/// `oneios-gpu-metal=0` is added unless the boot arguments name `oneios-gpu-metal` already, and the word added is
+/// returned. The default boot arguments carry `droidvm-gpu-metal=1`, which the hosted kernel reads as "publish the
+/// Adreno accelerator whatever the host offers" (gpu/OneiOSAdreno.cpp `acceleratorKind`, oneios-gpu-metal first); with
+/// no host renderer behind it, every Metal client gets a device whose opens and submits answer 0xe00002c7 (the Mi A3's
+/// boot of 2026-11-30 15:49: `oneios-gpu: the host offers no 3D` beside `droidvm-gpu: Metal accelerator stage 5`,
+/// `oneios-gpu-report: ... refusals +1 (op 1 0xe00002c7)`, `vkEnumera~ion of an object has failed`). Without the
+/// accelerator CoreAnimation composites on the CPU, as the S24 Ultra's iOS 27 did before the Metal addon (docs/gpu.md
+/// "How iOS finds the plug-in"). A 3D session is never touched: this is only called when no renderer was opened, so
+/// the S24 Ultra's default session (3D on KGSL) is unchanged. `oneios-gpu-metal=1` in boot-args or boot-args-add keeps
+/// the old behaviour (the PC's test of the accelerator without a renderer).
+pub fn two_d_metal_off(args: &mut String, size: usize) -> Result<Option<&'static str>, NoRoom> {
+    const WORD: &str = "oneios-gpu-metal=0";
+    if boot_arg_named(args, "oneios-gpu-metal") {
+        return Ok(None);
+    }
+    append_arg(args, size, WORD)?;
+    Ok(Some(WORD))
+}
+
 /// Whether this boot has the A56's OpenGL ES driver, so that CoreImage's GL fallback needs no fixup (ios16_fixups):
 /// xnuhost found OneiOSRadeonGL.bundle in the gpuaddon of the amdgpu renderer it picked (`bundle`) and the guest's
 /// boot arguments turn it on. A hand-written oneios-gpu-amd-gl=1 without the bundle keeps the fixup: the kernel would
