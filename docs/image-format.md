@@ -203,13 +203,14 @@ phone boot of 24B156 passes.
 
 Rules:
 
-- `files` lists every verified file of the set except `manifest.json` and mutable session config (`xnuhost.conf`,
-  `overlay/userland/xnuhost.conf`), sorted by `path`. `path`, `size` and `sha256` are always there; these three and
-  the top-level `format`, `name`, `os`, `version`, `build`, `device` are what the OneOS fork's verifier reads
-  (`oneos/interface.md`, section 2). Excluding `xnuhost.conf` from `manifest.json` (2026-11-29) keeps editing session
-  settings from ever failing image verification; `image verify` and `phone image-check` also ignore `xnuhost.conf`
-  mismatches on legacy manifests that still list `overlay/userland/xnuhost.conf`. `image pack` packs only `manifest.json`
-  and its `files` entries, so archives stay compatible with existing OneOS fork importers.
+- `files` lists every verified file of the set except `manifest.json` and image-root `xnuhost.conf`, sorted by `path`.
+  `path`, `size` and `sha256` are always there; these three and the top-level `format`, `name`, `os`, `version`,
+  `build`, `device` are what the OneOS fork's verifier reads (`oneos/interface.md`, section 2). Mutable session config
+  (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) is exempt from image verification (`image verify`, archive verify,
+  and `phone image-check` all skip it so editing or removing it never breaks verification or bootability). Since
+  2026-11-30 (issue #109), `image manifest` keeps recording `overlay/userland/xnuhost.conf` in `manifest.json` when
+  present on disk so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can still edit switches without
+  refusing the set; `image pack` includes it when present on disk and skips it if removed after manifest creation.
 - A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only.
 - `role` says what the file is for: `os`, `systemos`, `app`, `trust-*`, `roothash-*`, `data-seed`, `kernel`,
   `overlay`, `hashes`. `hashes` on an entry names its chunk hash list, which is itself a listed file.

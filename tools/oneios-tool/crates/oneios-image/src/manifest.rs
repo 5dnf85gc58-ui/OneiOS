@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const SET_NAME: &str = "oneios-image";
 
-/// Mutable session configuration paths that are never part of the verified image manifest (`manifest.json`):
-/// editing or omitting them must never make an image set fail verification or become unbootable.
+/// Mutable session configuration paths that are exempt from image verification (`verify_dir`, `verify_archive`,
+/// `phone image-check`): editing or omitting them must never make an image set fail verification or become unbootable.
+/// `make_manifest` still records `overlay/userland/xnuhost.conf` when present on disk so OneOS app `<= 0.5.104`
+/// (`oneios_root.sh` `manifest_refile`) can edit switches without failing (issue #109), while image-root
+/// `xnuhost.conf` stays excluded from `manifest.json`.
 pub fn is_session_config(rel: &str) -> bool {
     matches!(rel, "xnuhost.conf" | "overlay/userland/xnuhost.conf")
 }
@@ -88,7 +91,11 @@ pub fn make_manifest(
             return Err(err!("{rel}: a link; the set holds regular files only"));
         }
     }
-    let listed: Vec<&String> = present.iter().filter(|rel| !rel.ends_with(".hashes") && !is_session_config(rel)).collect();
+    // Keep `overlay/userland/xnuhost.conf` listed in manifest.json when present on disk so OneOS app <= 0.5.104
+    // (`oneios_root.sh` `conf_lists` / `manifest_refile`) does not block Switches/Edit file (issue #109); verify_dir,
+    // verify_archive, and phone image-check still skip `is_session_config` so editing or deleting it never breaks
+    // verification. Image-root `xnuhost.conf` is not under `overlay/` and remains omitted.
+    let listed: Vec<&String> = present.iter().filter(|rel| !rel.ends_with(".hashes") && rel.as_str() != "xnuhost.conf").collect();
     let role_of = |rel: &str| by_name.get(rel).copied();
     let is_volume = |rel: &str| role_of(rel).and_then(profile::role).is_some_and(|r| r.3 == "volume");
     // The first file that is no part of the set stops Python before it reads the files after it.
@@ -727,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn session_config_excluded_from_manifest_and_verification() {
+    fn session_config_listed_for_app_compat_and_exempt_from_verification() {
         let tmp = Tmp::new("manifest-conf");
         let set = fake_set(&tmp, true, true);
         // Place both image-root and overlay/userland xnuhost.conf before building the manifest.
@@ -736,13 +743,13 @@ mod tests {
         fs::write(format!("{set}/xnuhost.conf"), b"encoder=auto\n").unwrap();
 
         let (count, _) = manifest(&tmp, &set).unwrap();
-        assert_eq!(count, 16, "xnuhost.conf files must not be counted in manifest.json");
+        assert_eq!(count, 17, "overlay/userland/xnuhost.conf is listed for OneOS app compat; root xnuhost.conf is omitted");
         let m = load(&format!("{set}/manifest.json"));
         let paths: Vec<&str> = m.get("files").unwrap().as_list().unwrap().iter().map(|f| f.get("path").unwrap().as_str().unwrap()).collect();
-        assert!(!paths.contains(&"overlay/userland/xnuhost.conf"), "overlay xnuhost.conf must be omitted: {paths:?}");
+        assert!(paths.contains(&"overlay/userland/xnuhost.conf"), "overlay xnuhost.conf must be listed for app <= 0.5.104: {paths:?}");
         assert!(!paths.contains(&"xnuhost.conf"), "root xnuhost.conf must be omitted: {paths:?}");
 
-        // Verification passes with xnuhost.conf present, edited, or deleted.
+        // Verification passes with xnuhost.conf present, edited (different size/hash), or deleted.
         verify_dir(&set, false).unwrap();
         verify_dir(&set, true).unwrap();
         fs::write(format!("{set}/overlay/userland/xnuhost.conf"), b"scale=3\npen=off\nboot-args-add=-v\n").unwrap();
@@ -752,27 +759,19 @@ mod tests {
         fs::remove_file(format!("{set}/overlay/userland/xnuhost.conf")).unwrap();
         fs::remove_file(format!("{set}/xnuhost.conf")).unwrap();
         verify_dir(&set, false).unwrap();
-
-        // Legacy manifest that still lists overlay/userland/xnuhost.conf: editing or deleting it in place still verifies.
-        let legacy_path = format!("{set}/overlay/userland/xnuhost.conf");
-        fs::write(&legacy_path, b"scale=3\n").unwrap();
-        let mut legacy = load(&format!("{set}/manifest.json"));
-        let mut entry = Value::dict();
-        entry.set("path", "overlay/userland/xnuhost.conf");
-        entry.set("size", 8u64);
-        entry.set("sha256", oneios_common::sha256_hex(b"scale=3\n"));
-        entry.set("role", "overlay");
-        legacy.get_mut("files").unwrap().push(entry);
-        fs::write(format!("{set}/manifest.json"), json::dumps(&legacy, Some(2), false) + "\n").unwrap();
-        verify_dir(&set, false).unwrap();
-
-        // Edit in place (different size + different SHA-256) on legacy manifest -> still passes!
-        fs::write(&legacy_path, b"scale=3\npen=auto\nencoder=auto\nboot-args-add=oneios-ubt=1\n").unwrap();
-        verify_dir(&set, false).unwrap();
         verify_dir(&set, true).unwrap();
 
-        // Delete on legacy manifest -> still passes!
-        fs::remove_file(&legacy_path).unwrap();
+        // Manifest that omits overlay/userland/xnuhost.conf (e.g. built by v0.1.54): present, edited, or deleted still verifies.
+        let mut omitted = load(&format!("{set}/manifest.json"));
+        if let Some(Value::List(files)) = omitted.get_mut("files") {
+            files.retain(|f| f.get("path").and_then(Value::as_str) != Some("overlay/userland/xnuhost.conf"));
+        }
+        fs::write(format!("{set}/manifest.json"), json::dumps(&omitted, Some(2), false) + "\n").unwrap();
+        verify_dir(&set, false).unwrap();
+        fs::write(format!("{set}/overlay/userland/xnuhost.conf"), b"scale=3\n").unwrap();
+        verify_dir(&set, false).unwrap();
+        verify_dir(&set, true).unwrap();
+        fs::remove_file(format!("{set}/overlay/userland/xnuhost.conf")).unwrap();
         verify_dir(&set, false).unwrap();
     }
 }

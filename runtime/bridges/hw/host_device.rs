@@ -114,6 +114,12 @@ static TABLE: [HostDevice; 9] = [
     },
     // docs/s25.md "Galaxy S25 Ultra", profiles/host-galaxy-s25-ultra-sm8750.toml. [F] SM-S938, pa3q, SM8750, platform sun
     // (YumikoHayamato/OneiOS s25-ultra-sm8750: the fork's SM-S938B, One UI 9.0, sessions 1-7 on 2026-11-19).
+    // panel-fallback=1440x3120@120 [F]: QHD+ nt37801 panel (the display helper's SurfaceFlinger report still wins).
+    // pen=auto [F]: sec_e-pen digitizer (event12, read-only, never grabbed; same S Pen bridge as galaxy-s24-ultra).
+    // encoder=auto [I] (2026-11-30, issue #109): enables virtio-media hardware H.264/HEVC/VP9/AV1 via Android MediaCodec
+    // (as on galaxy-s24-ultra and galaxy-s25-plus; without it video falls back to CPU software decode).
+    // boot-args-add [I]: side keys and power key as built-in Consumer Control buttons with haptics (same SM8750 S25
+    // family as galaxy-s25 and galaxy-s25-plus).
     // ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3 [F] (the same sessions): the kernel's first passive trip on
     // the SoC zones is 105 C and the hot one 125 C, so the S24's SoC rule (HEAVY 95 C, TRAPPING 105 C, one reading) put
     // iOS in TRAPPING (its "too hot" screen) at every throttle: 20 level changes in 8 minutes, 5 into TRAPPING, on single
@@ -121,7 +127,7 @@ static TABLE: [HostDevice; 9] = [
     // the SoC rule stayed under them in sessions 3-7; the levels came from the case, as on the S24. The SoC rule takes no
     // step (only the case and the cell do): this changes what iOS is told, not what xnuhost runs.
     // Not set: the backlight (panel0-backlight max 12750 [F], One UI's manual top not measured on this phone: the S26's
-    // 2300 is not assumed), the panel (1440x3120 command mode [F]: the display helper's report gives it).
+    // 2300 is not assumed).
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -129,7 +135,12 @@ static TABLE: [HostDevice; 9] = [
         devices: &["pa3q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: NONE,
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "pen=auto",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },

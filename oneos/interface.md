@@ -238,16 +238,23 @@ The fork's side: its `docs/oneios.md`, "Android takeover" (fork branch `takeover
    the fork follows `config/xnuhost.conf`) `config/xnuhost.conf`;
 3. else `hosted`.
 
-**Follow-up asked of the fork (2026-11-29, separate `config/xnuhost.conf`):** xnuhost and `oneios-tool` now separate
-mutable session config into `$STAGE/config/xnuhost.conf` (outside `image/` and `manifest.json`), and `manifest.json`
-no longer lists `overlay/userland/xnuhost.conf`. Until the fork updates `oneios_switch.sh` and `oneios_root.sh`:
+**Follow-up asked of the fork (2026-11-29, updated 2026-11-30 for issue #109):** xnuhost and `oneios-tool` support
+mutable session config at `$STAGE/config/xnuhost.conf` (outside `image/` and `manifest.json`), and `image verify`,
+archive verify, and `phone image-check` all skip session config (`xnuhost.conf`, `overlay/userland/xnuhost.conf`) so
+edits never break verification. For backward compatibility with OneOS app `<= 0.5.104`, `oneios-tool image manifest`
+(since 2026-11-30, issue #109) keeps listing `overlay/userland/xnuhost.conf` in `manifest.json` when present on disk so
+`oneios_root.sh`'s `conf_lists` / `manifest_refile` does not block the Switches UI or Edit file; `phone manifest DIR`
+also inserts a missing `overlay/userland/xnuhost.conf` entry when repairing a `v0.1.54` manifest. Still needed in the
+`app/` (`akshaynexus/OneOS`) submodule:
 (a) `oneios_switch.sh`'s preflight (`session_mode_pick`, `display_back_pick`, `takeover_stops_pick`, `takeover_conf`,
 `takeover_checks`, `--stop-loop`) still reads only `$STAGE/image/xnuhost.conf` and `$STAGE/image/overlay/userland/xnuhost.conf`
 (it should append `$STAGE/config/xnuhost.conf` last, and bind-mount `/data/config` read-only in `--inner`);
 (b) `oneios_root.sh` `do_conf` (`CONF_REL=overlay/userland/xnuhost.conf`, `conf_lists`, `manifest_refile`) still edits
 `$STAGE/image/overlay/userland/xnuhost.conf` and requires it in `manifest.json` (it should switch to
-`$STAGE/config/xnuhost.conf` and drop the manifest/list rewrites). All other xnuhost settings in `$STAGE/config/xnuhost.conf`
-already work immediately without a fork update because `--inner` binds `$STAGE` to `/data`.
+`$STAGE/config/xnuhost.conf` and drop the manifest/list rewrites, and `OneiosSwitchesActivity.kt` /
+`OneiosConfEditActivity.kt` should show the specific error rather than the generic `"oneios-tool did not start"` header).
+All other xnuhost settings in `$STAGE/config/xnuhost.conf` already work immediately without a fork update because
+`--inner` binds `$STAGE` to `/data`.
 
 `hosted` is the session of sections 4 to 6 exactly as it was: no file, no line, no step, the same xnuhost command line.
 Another word is refused by the preflight (`session-mode 'X' ... is not hosted or takeover`).

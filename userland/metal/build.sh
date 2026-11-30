@@ -13,7 +13,8 @@
 #   libvulkan_freedreno.dylib   Mesa's Turnip (external/mesa-droidvm cecc0e9 + Droid-VM-UniXNU patches/mesa, the list of
 #                               scripts/data/adreno-compiler-inputs.json, + this folder's trace-turnip-init.patch,
 #                               turnip-idle-bo-cache.patch, turnip-submit-split.patch,
-#                               turnip-clear-unused-sp-xs-bases.patch, turnip-a8xx-no-fs-tex-prefetch.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
+#                               turnip-clear-unused-sp-xs-bases.patch, turnip-a8xx-no-fs-tex-prefetch.patch,
+#                               turnip-a8xx-bindless-invalidate.patch and turnip-gmem-mutable-swap.patch) with the darwin virtio-gpu backend, a Mach-O dylib
 #   libadreno_metal_bridge.a    metal2vulkan (external/metal2vulkan 624bab3 + NativeMetal bridge/patches + Droid-VM-UniXNU
 #                               patches/metal2vulkan + this folder's m2v-spare-command-pools.patch, m2v-idle-memory.patch and m2v-compile-deadline.patch) behind
 #                               NativeMetal's C ABI; Rust, arm64e-apple-ios, std from source
@@ -114,6 +115,7 @@ stage() {
   cp "$HERE/turnip-submit-split.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-clear-unused-sp-xs-bases.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-a8xx-no-fs-tex-prefetch.patch" "$R/patches/mesa/"
+  cp "$HERE/turnip-a8xx-bindless-invalidate.patch" "$R/patches/mesa/"
   cp "$HERE/turnip-gmem-mutable-swap.patch" "$R/patches/mesa/"
   cp "$HERE/trace-metal-vulkan-init.patch" "$R/patches/metal2vulkan/"
   cp "$HERE/trace-metal-surfaces.patch" "$R/patches/"
@@ -144,6 +146,7 @@ stage() {
   #                                      fb9fb47: the GPU hang at 5-10% of backboardd's starts)
   #   turnip-clear-unused-sp-xs-bases.patch  Mesa 78fd465c (CHIP >= A8XX): no stale shader bases on gen8 GPUs
   #   turnip-a8xx-no-fs-tex-prefetch.patch   A8XX only: disable has_fs_tex_prefetch on a8xx_base (covers Adreno 830)
+  #   turnip-a8xx-bindless-invalidate.patch  A8XX only: emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d
   #   turnip-gmem-mutable-swap.patch     GMEM mutable-view swap fixup, unpadded linear attachment load/store, lazy-BO GMEM
   #                                      preference (needed for TU_DEBUG=nocb)
   # The list and every patch in it are remembered (a checksum in build/mesa-patches.stamp, as the translator's in
@@ -159,7 +162,7 @@ stage() {
     mpatches+=("$R/$("$ONEIOS_TOOL" json get "$pins" "patches.$i")")
     i=$((i + 1))
   done
-  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-gmem-mutable-swap; do
+  for p in trace-turnip-init turnip-idle-bo-cache turnip-submit-split turnip-clear-unused-sp-xs-bases turnip-a8xx-no-fs-tex-prefetch turnip-a8xx-bindless-invalidate turnip-gmem-mutable-swap; do
     mpatches+=("$R/patches/mesa/$p.patch")
   done
   mwant=$(cat "$pins" "${mpatches[@]}" | cksum)

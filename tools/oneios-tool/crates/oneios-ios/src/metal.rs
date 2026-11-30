@@ -85,6 +85,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-clear-unused-sp-xs-bases.patch".into()));
                 // userland/metal/turnip-a8xx-no-fs-tex-prefetch.patch (CHIP.A8XX): disable has_fs_tex_prefetch on a8xx_base (Adreno 830).
                 a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
+                // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
+                a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
                 // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
             }

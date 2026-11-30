@@ -1340,14 +1340,25 @@ fn host_device() {
         assert!(c.host.is_none() && c.host_line.contains("unknown phone (read: no property area)"));
         assert_eq!(host_clear(c), off);
     }
-    // The S25 Ultra: the SoC rule on its own trips and on 3 readings (environment defaults, set by the session, not
-    // here); no xnuhost setting of its own (docs/s25.md: everything else is [U]).
+    // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, S Pen, hardware encoder, and the SoC rule on its
+    // own trips and 3 readings (environment defaults, set by the session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
-    assert!(c.host_line.contains("; defaults: ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3"));
+    assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
+    assert_eq!(c.pen, Pen::Auto);
+    assert_eq!(c.encoder, Encoder::Auto);
+    assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
+    assert!(c.host_line.contains(
+        "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3"
+    ));
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
-    assert_eq!(host_clear(c), off);
+    let mut c = host_clear(c);
+    c.panel_fallback = None;
+    c.pen = Pen::Off;
+    c.encoder = Encoder::Off;
+    c.boot_args = off.boot_args.clone();
+    assert_eq!(c, off);
     // The S25: 1080x2340 panel fallback, corner-radius=34, built-in side keys, treble thermal SKIN with fallback.
     let props = host_props(&dir, "s25", "SM-S931B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();

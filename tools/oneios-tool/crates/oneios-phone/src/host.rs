@@ -43,7 +43,12 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["pa3q"],
         socs: &["SM8750"],
         platforms: &["sun"],
-        config: &[],
+        config: &[
+            "panel-fallback=1440x3120@120",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "pen=auto",
+            "encoder=auto",
+        ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
     },

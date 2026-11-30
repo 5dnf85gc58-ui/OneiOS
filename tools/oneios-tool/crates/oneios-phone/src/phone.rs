@@ -527,6 +527,45 @@ pub fn image_check(adb: &Adb) -> Result<usize> {
     Ok(manifest_entries(&manifest)?.into_iter().filter(|(p, _, _)| !is_session_config(p)).count())
 }
 
+/// Updates `manifest`'s `"files"` list with `(path, size, sha256)` entries from `updates`.
+/// If `overlay/userland/xnuhost.conf` is in `updates` and missing from `manifest.json` (e.g. an image built with
+/// v0.1.54), it is inserted in sorted path order so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can
+/// edit switches again (issue #109). Image-root `xnuhost.conf` is never added.
+pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64, &str)]) -> Vec<String> {
+    let mut changed = Vec::new();
+    let mut seen_overlay_conf = false;
+    if let Some(json::Value::List(files)) = manifest.get_mut("files") {
+        for f in files.iter_mut() {
+            let Some(path) = f.get("path").and_then(|p| p.as_str()).map(str::to_string) else { continue };
+            if path == "overlay/userland/xnuhost.conf" {
+                seen_overlay_conf = true;
+            }
+            let Some((_, size, sha)) = updates.iter().find(|(p, _, _)| *p == path) else { continue };
+            if path == "xnuhost.conf" {
+                continue;
+            }
+            if f.get("sha256").and_then(|s| s.as_str()) != Some(*sha) || f.get("size").and_then(|s| s.as_u64()) != Some(*size) {
+                changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
+            }
+            f.set("sha256", json::Value::str(*sha));
+            f.set("size", json::Value::Int(*size as i128));
+        }
+        if !seen_overlay_conf {
+            if let Some((_, size, sha)) = updates.iter().find(|(p, _, _)| *p == "overlay/userland/xnuhost.conf") {
+                let mut entry = json::Value::dict();
+                entry.set("path", "overlay/userland/xnuhost.conf");
+                entry.set("size", json::Value::Int(*size as i128));
+                entry.set("sha256", json::Value::str(*sha));
+                entry.set("role", "overlay");
+                files.push(entry);
+                files.sort_by(|a, b| a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str)));
+                changed.push(format!("overlay/userland/xnuhost.conf {} ({size} bytes)", &sha[..16.min(sha.len())]));
+            }
+        }
+    }
+    changed
+}
+
 /// The phone's manifest.json with the entries of DIR's files (at their paths in the set) set to those files'
 /// SHA-256 and size. Every other entry must already list the staged file. DIR's own manifest.json is ignored.
 pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
@@ -543,22 +582,16 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
     if !problems.is_empty() {
         bail!("the phone's image set is not consistent apart from DIR's files; a new manifest would not fix it:\n  {}", problems.join("\n  "));
     }
-    let mut changed = Vec::new();
-    if let Some(json::Value::List(files)) = manifest.get_mut("files") {
-        for f in files.iter_mut() {
-            let Some(path) = f.get("path").and_then(|p| p.as_str()).map(str::to_string) else { continue };
-            if !local.contains(&path) || is_session_config(&path) {
-                continue;
-            }
-            let bytes = fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
-            let sha = sha256_of(&bytes);
-            if f.get("sha256").and_then(|s| s.as_str()) != Some(sha.as_str()) {
-                changed.push(format!("{path} {} ({} bytes)", &sha[..16], bytes.len()));
-            }
-            f.set("sha256", json::Value::str(sha));
-            f.set("size", json::Value::Int(bytes.len() as i128));
+    let mut loaded: Vec<(String, u64, String)> = Vec::new();
+    for path in &local {
+        if SIDECARS.contains(&path.as_str()) || path == "xnuhost.conf" {
+            continue;
         }
+        let bytes = fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
+        loaded.push((path.clone(), bytes.len() as u64, sha256_of(&bytes)));
     }
+    let refs: Vec<(&str, u64, &str)> = loaded.iter().map(|(p, sz, sha)| (p.as_str(), *sz, sha.as_str())).collect();
+    let changed = apply_manifest_updates(&mut manifest, &refs);
     Ok((json::dumps(&manifest, Some(2), false) + "\n", changed))
 }
 
@@ -968,5 +1001,34 @@ mod addon_tests {
         assert!(validate_user_conf("pen=auto\nencoder=auto\n", false).is_ok());
         assert!(validate_user_conf("gpu-down=top\n", false).is_err());
         assert!(validate_user_conf("gpu-down=top\n", true).is_ok());
+
+        // apply_manifest_updates repairs a v0.1.54 manifest missing overlay/userland/xnuhost.conf in sorted order,
+        // updates it when already present, and never inserts root xnuhost.conf.
+        let mut missing_conf = json::parse(&format!(
+            "{{\"format\":1,\"files\":[\
+              {{\"path\":\"kernel.kc\",\"size\":10,\"sha256\":\"{kc_sha}\"}},\
+              {{\"path\":\"trust/static.trustcache\",\"size\":5,\"sha256\":\"{kc_sha}\"}}\
+            ]}}"
+        ))
+        .unwrap();
+        let conf_sha = "e".repeat(64);
+        let changed = super::apply_manifest_updates(
+            &mut missing_conf,
+            &[("overlay/userland/xnuhost.conf", 12, &conf_sha), ("xnuhost.conf", 4, &conf_sha)],
+        );
+        assert_eq!(changed.len(), 1);
+        let paths: Vec<&str> = missing_conf
+            .get("files")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|f| f.get("path").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["kernel.kc", "overlay/userland/xnuhost.conf", "trust/static.trustcache"]);
+        let conf_entry = &missing_conf.get("files").unwrap().as_list().unwrap()[1];
+        assert_eq!(conf_entry.get("role").and_then(json::Value::as_str), Some("overlay"));
+        assert_eq!(conf_entry.get("size").and_then(json::Value::as_u64), Some(12));
+        assert_eq!(conf_entry.get("sha256").and_then(json::Value::as_str), Some(conf_sha.as_str()));
     }
 }

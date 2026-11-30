@@ -2318,7 +2318,9 @@ What each does:
   phone's `manifest.json` (read with oneios-common's `json`, so the key order is kept, and written with an indent of 2,
   the layout the fork's `manifest_rekernel` awk reads line by line), each entry of DIR's
   files set to their SHA-256 and size. Every other entry must already list the staged file, and a file of DIR
-  that the manifest does not list is refused (except `kernel.kc.gpuaddon` and session config `xnuhost.conf`). Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
+  that the manifest does not list is refused (except `kernel.kc.gpuaddon` and session config `xnuhost.conf`; if
+  `overlay/userland/xnuhost.conf` is in DIR and missing from a `v0.1.54` manifest, it is inserted in sorted order for
+  OneOS app `<= 0.5.104` compatibility). Printed, `--out FILE`, or `--stage`: DIR's files and the manifest
   staged together, then `image-check`. Run on the phone: the manifest it replaced by hand that night (21 entries,
   all equal to `image.sha256`). The kernel's boot addon `kernel.kc.gpuaddon` is a sidecar DIR may hold that the
   manifest does not list (xnuhost reads a sidecar beside the kernel itself): it is staged new, its lines added.

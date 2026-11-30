@@ -64,7 +64,12 @@ pub fn pack(setdir: &str, out: &str) -> Result<String, Fail> {
     need_zstd()?;
     let mut files = vec!["manifest.json".to_string()];
     for f in m.get("files").and_then(Value::as_list).unwrap_or(&[]) {
-        files.push(f.get("path").and_then(Value::as_str).unwrap_or("").to_string());
+        let rel = f.get("path").and_then(Value::as_str).unwrap_or("");
+        // Session config is exempt from verification and may be removed from disk after manifest creation.
+        if manifest::is_session_config(rel) && !std::path::Path::new(&py::join(setdir, rel)).is_file() {
+            continue;
+        }
+        files.push(rel.to_string());
     }
     let tmp = format!("{out}.part");
     let raw = std::fs::File::create(&tmp).map_err(|e| crash!("{}", py::os_error(&e, &tmp)))?;

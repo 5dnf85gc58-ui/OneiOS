@@ -110,7 +110,7 @@ fn verify_refuses_what_is_not_the_manifests_set() {
 }
 
 #[test]
-fn archive_pack_excludes_conf_and_verify_allows_legacy_conf_edits() {
+fn archive_pack_keeps_overlay_conf_and_verify_allows_conf_edits_or_removal() {
     if need_zstd().is_err() {
         eprintln!("skipped: no zstd");
         return;
@@ -122,35 +122,28 @@ fn archive_pack_excludes_conf_and_verify_allows_legacy_conf_edits() {
     let profile = profile::load_profile(&tmp.path("test.toml")).unwrap();
     manifest::make_manifest(&profile, &setdir, None, None, None).unwrap();
 
-    // `pack` excludes overlay/userland/xnuhost.conf and verifies cleanly.
+    // `pack` includes overlay/userland/xnuhost.conf when present on disk (for OneOS app <= 0.5.104 compat) and verifies.
     let out = tmp.path("new.tar.zst");
     pack(&setdir, &out).unwrap();
     verify_archive(&out).unwrap();
     let tar = std::process::Command::new("zstd").args(["-dc", &out]).output().unwrap().stdout;
     let mut archive = ::tar::Archive::new(&tar[..]);
     let names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
-    assert!(!names.iter().any(|n| n.ends_with("xnuhost.conf")), "packed archive must not contain xnuhost.conf: {names:?}");
+    assert!(names.iter().any(|n| n == "overlay/userland/xnuhost.conf"), "packed archive should include overlay xnuhost.conf: {names:?}");
 
-    // Legacy archive whose manifest still lists overlay/userland/xnuhost.conf with an older hash still verifies.
-    let mpath = format!("{setdir}/manifest.json");
-    let mut legacy = oneios_common::json::load(&mpath).unwrap();
-    let mut entry = Value::dict();
-    entry.set("path", "overlay/userland/xnuhost.conf");
-    entry.set("size", 8u64);
-    entry.set("sha256", oneios_common::sha256_hex(b"scale=3\n"));
-    entry.set("role", "overlay");
-    legacy.get_mut("files").unwrap().push(entry);
-    std::fs::write(&mpath, oneios_common::json::dumps(&legacy, Some(2), false) + "\n").unwrap();
+    // Editing overlay/userland/xnuhost.conf after manifest creation still packs and verifies cleanly.
     std::fs::write(format!("{setdir}/overlay/userland/xnuhost.conf"), b"scale=3\npen=off\nencoder=auto\n").unwrap();
-    let listed: Vec<String> = legacy
-        .get("files")
-        .and_then(Value::as_list)
-        .unwrap()
-        .iter()
-        .map(|f| f.get("path").and_then(Value::as_str).unwrap().to_string())
-        .collect();
-    let mut members: Vec<&str> = vec!["manifest.json"];
-    members.extend(listed.iter().map(String::as_str));
-    let legacy_arc = archive_of(&tmp, "legacy-edited.tar.zst", &setdir, &members);
-    verify_archive(&legacy_arc).unwrap();
+    let edited = tmp.path("edited.tar.zst");
+    pack(&setdir, &edited).unwrap();
+    verify_archive(&edited).unwrap();
+
+    // Removing overlay/userland/xnuhost.conf after manifest creation still packs (omitting it) and verifies cleanly.
+    std::fs::remove_file(format!("{setdir}/overlay/userland/xnuhost.conf")).unwrap();
+    let removed = tmp.path("removed.tar.zst");
+    pack(&setdir, &removed).unwrap();
+    verify_archive(&removed).unwrap();
+    let tar = std::process::Command::new("zstd").args(["-dc", &removed]).output().unwrap().stdout;
+    let mut archive = ::tar::Archive::new(&tar[..]);
+    let names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+    assert!(!names.iter().any(|n| n.ends_with("xnuhost.conf")), "removed xnuhost.conf must not be packed: {names:?}");
 }
