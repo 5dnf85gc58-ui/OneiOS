@@ -775,7 +775,7 @@ build.
 
 ```sh
 T=tools/oneios-tool/target/release/oneios-tool        # cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
-$T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, the session, the boot screen (boot screen: step N of 12, P%, next: ...), oneios_root.sh status (@@RESULT ready 1: a switch would start)
+$T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, Treble standalone mode/slot/xnuhost pid when active, the session, the boot screen, and oneios_root.sh status (or Treble log summary when oneios_root.sh is not staged)
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; with no image staged, a whole set (its manifest.json) is imported: oneios_root.sh begin/receive/finish image
 $T phone sums                      # the staged files' sha256
@@ -792,7 +792,7 @@ $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, t
                                    #   (right after a switch it waits for this session's log: the switch replaces it ~40 s in)
 $T phone log --gpu --tail 200      # named filters: --panic --markers --display --gpu --wifi --hid --mem --pen; --grep REGEX; --since SECONDS
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
-$T phone log --list                # the logs by name: xnuhost, switch, return, outcome, display, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone log --list                # the logs by name: xnuhost (session/ or Treble logs/), treble-init, switch, return, outcome, display, watchdog, usb, logs/xnuhost-<epoch>.log
 $T phone log --file usb            # the session's USB watcher: the gadget and adbd, its repairs (oneos/interface.md 6a)
 $T phone log --grep 'xnuhost I usb: ' # xnuhost's own "usb: state ..., config ..., UDC ..." lines (docs/booter.md 2.9a)
 $T phone status --watch            # the status again every 5 s

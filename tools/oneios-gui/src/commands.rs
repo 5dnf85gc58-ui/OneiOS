@@ -528,61 +528,71 @@ pub fn phone_log_follow_path(
     CommandSpec::new("adb", args, format!("Follow Live: {short_name}")).with_cwd(paths.root.clone())
 }
 
-/// Smart live log follower that works on BOTH Samsung/OneOS (`/data/local/tmp/oneios/session/<name>.log`)
-/// AND Treble Boot / standalone (`/data/local/tmp/oneios/logs/<name>.log`), picking whichever exists and is newer.
+/// Smart live log follower: routes named logs (`xnuhost`, `treble-init`, `display`, `switch`, etc.)
+/// through `oneios-tool phone log --follow` (which resolves both OneOS `session/` and Treble `logs/`
+/// and automatically reconnects across adb drops / log rotations), while supporting direct absolute
+/// remote paths and live `dmesg`.
 pub fn phone_log_follow(
     paths: &RepoPaths,
     serial: Option<&str>,
     file_name: &str,
     tail_lines: usize,
 ) -> CommandSpec {
-    if file_name.starts_with('/') {
-        return phone_log_follow_path(paths, serial, file_name, tail_lines);
-    }
     if file_name == "dmesg" {
         return phone_dmesg_follow(paths, serial, tail_lines);
     }
+    if let Some(rel) = file_name.strip_prefix("/data/local/tmp/oneios/")
+        && matches!(
+            rel,
+            "session/xnuhost.log"
+                | "logs/xnuhost.log"
+                | "logs/xnuhost.prev.log"
+                | "logs/xnuhost-prev.log"
+                | "logs/treble-init.log"
+                | "logs/display.log"
+                | "logs/display-prev.log"
+                | "control/display.log"
+                | "switch.log"
+                | "return.log"
+        )
+    {
+        let file_arg = match rel {
+            "session/xnuhost.log" => "xnuhost",
+            "logs/treble-init.log" => "treble-init",
+            "control/display.log" => "display",
+            "switch.log" => "switch",
+            "return.log" => "return",
+            other => other,
+        };
+        let mut args = vec!["phone".to_string()];
+        push_serial_flag(&mut args, serial);
+        args.extend([
+            "log".to_string(),
+            "--file".to_string(),
+            file_arg.to_string(),
+            "--tail".to_string(),
+            tail_lines.to_string(),
+            "--follow".to_string(),
+        ]);
+        return oneios_tool_cmd(paths, args, format!("Follow Live: {file_arg}"));
+    }
+    if file_name.starts_with('/') {
+        return phone_log_follow_path(paths, serial, file_name, tail_lines);
+    }
 
-    let clean = file_name
-        .trim()
-        .trim_end_matches(".log")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
-        .collect::<String>();
-    let target_name = if clean.is_empty() {
-        "xnuhost".to_string()
-    } else {
-        clean
-    };
-
-    let inner = format!(
-        "f_sess=/data/local/tmp/oneios/session/{target_name}.log; \
-         f_logs=/data/local/tmp/oneios/logs/{target_name}.log; \
-         target=''; \
-         if [ -f \"$f_sess\" ] && [ -f \"$f_logs\" ]; then \
-           t1=$(stat -c %Y \"$f_sess\" 2>/dev/null || echo 0); \
-           t2=$(stat -c %Y \"$f_logs\" 2>/dev/null || echo 0); \
-           if [ \"$t2\" -ge \"$t1\" ]; then target=\"$f_logs\"; else target=\"$f_sess\"; fi; \
-         elif [ -f \"$f_logs\" ]; then target=\"$f_logs\"; \
-         elif [ -f \"$f_sess\" ]; then target=\"$f_sess\"; fi; \
-         if [ -z \"$target\" ]; then \
-           echo \"oneios-gui: no {target_name}.log found in session/ or logs/ on phone.\" >&2; \
-           ls -1 /data/local/tmp/oneios/session/*.log /data/local/tmp/oneios/logs/*.log 2>/dev/null >&2 || true; \
-           exit 2; \
-         fi; \
-         echo \"[oneios-gui] streaming $target (tail {tail_lines}, follow)\"; \
-         tail -n {tail_lines} -F \"$target\""
-    );
-    let shell_cmd = format!(
-        "if [ \"$(id -u)\" = 0 ]; then {inner}; else su -c {}; fi",
-        shell_single_quote(&inner)
-    );
-    let mut args = Vec::new();
+    let clean = file_name.trim().trim_end_matches(".log");
+    let target_name = if clean.is_empty() { "xnuhost" } else { clean };
+    let mut args = vec!["phone".to_string()];
     push_serial_flag(&mut args, serial);
-    args.push("shell".to_string());
-    args.push(shell_cmd);
-    CommandSpec::new("adb", args, format!("Follow Phone Log ({target_name}.log)"))
-        .with_cwd(paths.root.clone())
+    args.extend([
+        "log".to_string(),
+        "--file".to_string(),
+        target_name.to_string(),
+        "--tail".to_string(),
+        tail_lines.to_string(),
+        "--follow".to_string(),
+    ]);
+    oneios_tool_cmd(paths, args, format!("Follow Phone Log ({target_name})"))
 }
 
 /// Stream Linux kernel `dmesg` live from the connected device.
@@ -719,23 +729,43 @@ mod tests {
     }
 
     #[test]
-    fn smart_live_log_follow_checks_both_session_and_logs() {
+    fn smart_live_log_follow_routes_through_oneios_tool_and_keeps_direct_fallback() {
         let paths = dummy_paths();
         let follow = phone_log_follow(&paths, Some("514dc63dc64d"), "xnuhost", 400);
-        assert_eq!(follow.program, "adb");
-        assert_eq!(follow.args[0], "-s");
-        assert_eq!(follow.args[1], "514dc63dc64d");
-        assert_eq!(follow.args[2], "shell");
-        assert!(follow.args[3].contains("/data/local/tmp/oneios/session/xnuhost.log"));
-        assert!(follow.args[3].contains("/data/local/tmp/oneios/logs/xnuhost.log"));
+        assert_eq!(follow.program, "/repo/bin/oneios-tool");
+        assert_eq!(
+            follow.args,
+            vec![
+                "phone",
+                "-s",
+                "514dc63dc64d",
+                "log",
+                "--file",
+                "xnuhost",
+                "--tail",
+                "400",
+                "--follow"
+            ]
+        );
 
-        let direct = phone_log_follow(
+        let treble_init = phone_log_follow(
             &paths,
             Some("514dc63dc64d"),
             "/data/local/tmp/oneios/logs/treble-init.log",
             200,
         );
-        assert!(direct.args[3].contains("/data/local/tmp/oneios/logs/treble-init.log"));
-        assert!(direct.args[3].contains("tail -n 200 -F"));
+        assert_eq!(treble_init.program, "/repo/bin/oneios-tool");
+        assert!(treble_init.args.contains(&"treble-init".to_string()));
+        assert!(treble_init.args.contains(&"--follow".to_string()));
+
+        let arbitrary = phone_log_follow(
+            &paths,
+            Some("514dc63dc64d"),
+            "/data/local/tmp/custom.log",
+            100,
+        );
+        assert_eq!(arbitrary.program, "adb");
+        assert!(arbitrary.args[3].contains("/data/local/tmp/custom.log"));
+        assert!(arbitrary.args[3].contains("tail -n 100 -F"));
     }
 }

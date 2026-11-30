@@ -2182,7 +2182,7 @@ gzip stream and broke twice (below, "The copy that goes on"); the copy in chunks
 on the phone**. `scripts/phone/stage.sh` stays until they have.
 
 ```sh
-oneios-tool phone status                      # root, the host phone, the installed app, the session, the boot screen's step (`control/bootui/progress`, `next`), `oneios_root.sh status` (read only)
+oneios-tool phone status                      # root, the host phone, the installed app, Treble standalone mode/slot/xnuhost pid when active, the session, the boot screen's step, `oneios_root.sh status` (when staged; Treble log summary otherwise) (read only)
 oneios-tool phone stage runtime DIR           # an unpacked runtime package, through oneios_root.sh begin/receive/finish
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
@@ -2194,7 +2194,8 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
-oneios-tool phone log --list                  # the logs by name, with sizes
+                                              #   resolves both OneOS (`session/xnuhost.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/treble-init.log`, `logs/display.log`)
+oneios-tool phone log --list                  # the logs by name (including Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs

@@ -53,16 +53,80 @@ pub fn status(adb: &Adb) -> Result<()> {
         Some((code, name)) => println!("app: {APP_ID} {name} (versionCode {code})"),
         None => println!("app: {APP_ID} is not installed"),
     }
-    println!("session: {}", if adb.session_open()? { "open" } else { "none" });
+    let probe = adb.root(&format!(
+        "printf '@@STANDALONE %s\\n' \"$(getprop ro.oneios.treble.standalone 2>/dev/null)\"; \
+         printf '@@SLOT %s\\n' \"$(getprop ro.boot.slot_suffix 2>/dev/null)\"; \
+         printf '@@ROOTSH %s\\n' \"$(if [ -f {ROOT_SH} ]; then echo 1; else echo 0; fi)\"; \
+         printf '@@XPID %s\\n' \"$(pidof xnuhost 2>/dev/null || cat {STAGE}/session/xnuhost.pid 2>/dev/null)\"; \
+         printf '@@SLOG %s\\n' \"$(stat -c '%s %Y' {STAGE}/session/xnuhost.log 2>/dev/null || true)\"; \
+         printf '@@TLOG %s\\n' \"$(stat -c '%s %Y' {STAGE}/logs/xnuhost.log 2>/dev/null || true)\"; \
+         printf '@@TINIT %s\\n' \"$(stat -c '%s %Y' {STAGE}/logs/treble-init.log 2>/dev/null || true)\"\n"
+    ))?;
+    let info = parse_layout_probe(&probe.out);
+    if info.treble_standalone {
+        let slot = if info.slot.is_empty() { "unknown" } else { &info.slot };
+        println!("mode: treble-standalone (slot {slot})");
+    } else if !info.slot.is_empty() && !info.has_root_sh {
+        println!("mode: treble (slot {})", info.slot);
+    }
+    let session_open = adb.session_open()? || !info.xnuhost_pids.is_empty();
+    println!("session: {}", if session_open { "open" } else { "none" });
+    if !info.xnuhost_pids.is_empty() {
+        println!("xnuhost: running (pid {})", info.xnuhost_pids);
+    }
     // the boot screen's two files (the fork's feeder, oneos/interface.md section 4): one read, gone after a return
     let r = adb.root(&format!(
         "printf '@@P %s\\n' \"$(cat {STAGE}/control/bootui/progress 2>/dev/null)\"; printf '@@N %s\\n' \"$(cat {STAGE}/control/bootui/next 2>/dev/null)\"\n"
     ))?;
     println!("{}", bootui_line(&r.out));
-    for line in root_status(adb)? {
-        println!("{line}");
+    if info.has_root_sh {
+        for line in root_status(adb)? {
+            println!("{line}");
+        }
+    } else {
+        println!("oneos: oneios_root.sh is not staged (Treble / standalone layout)");
+        if let Some((bytes, mtime)) = info.treble_xnuhost_log {
+            println!("log: logs/xnuhost.log ({bytes} bytes, changed {mtime})");
+        } else if let Some((bytes, mtime)) = info.session_xnuhost_log {
+            println!("log: session/xnuhost.log ({bytes} bytes, changed {mtime})");
+        }
+        if let Some((bytes, mtime)) = info.treble_init_log {
+            println!("log: logs/treble-init.log ({bytes} bytes, changed {mtime})");
+        }
     }
     Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LayoutProbe {
+    treble_standalone: bool,
+    slot: String,
+    has_root_sh: bool,
+    xnuhost_pids: String,
+    session_xnuhost_log: Option<(u64, u64)>,
+    treble_xnuhost_log: Option<(u64, u64)>,
+    treble_init_log: Option<(u64, u64)>,
+}
+
+fn parse_stat_pair(s: &str) -> Option<(u64, u64)> {
+    let mut parts = s.split_whitespace();
+    let size = parts.next()?.parse().ok()?;
+    let mtime = parts.next()?.parse().ok()?;
+    Some((size, mtime))
+}
+
+fn parse_layout_probe(out: &str) -> LayoutProbe {
+    let field = |tag: &str| out.lines().find_map(|l| l.strip_prefix(tag)).map(str::trim).unwrap_or("");
+    let standalone = field("@@STANDALONE ");
+    LayoutProbe {
+        treble_standalone: standalone == "1" || standalone.eq_ignore_ascii_case("true"),
+        slot: field("@@SLOT ").to_string(),
+        has_root_sh: field("@@ROOTSH ") == "1",
+        xnuhost_pids: field("@@XPID ").to_string(),
+        session_xnuhost_log: parse_stat_pair(field("@@SLOG ")),
+        treble_xnuhost_log: parse_stat_pair(field("@@TLOG ")),
+        treble_init_log: parse_stat_pair(field("@@TINIT ")),
+    }
 }
 
 /// `boot screen: ...` from `@@P <progress>` and `@@N <next>`: `progress` is `<step> <steps> <fraction>`, `next` the
@@ -112,6 +176,20 @@ mod bootui_tests {
         assert!(bootui_line("").contains("no progress file"));
         assert!(bootui_line("@@P 13 12 0.5\n@@N x\n").contains("is not `<step> <steps> <fraction>`"));
         assert!(bootui_line("@@P 3 12\n@@N x\n").contains("is not"));
+    }
+
+    #[test]
+    fn treble_layout_probe_parses() {
+        let probe = super::parse_layout_probe(
+            "@@STANDALONE 1\n@@SLOT _b\n@@ROOTSH 0\n@@XPID 1273 1275\n@@SLOG \n@@TLOG 1732835 1796069400\n@@TINIT 1714 1796067180\n",
+        );
+        assert!(probe.treble_standalone);
+        assert_eq!(probe.slot, "_b");
+        assert!(!probe.has_root_sh);
+        assert_eq!(probe.xnuhost_pids, "1273 1275");
+        assert_eq!(probe.session_xnuhost_log, None);
+        assert_eq!(probe.treble_xnuhost_log, Some((1732835, 1796069400)));
+        assert_eq!(probe.treble_init_log, Some((1714, 1796067180)));
     }
 }
 
