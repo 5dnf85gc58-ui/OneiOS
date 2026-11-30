@@ -1,80 +1,130 @@
-# oneios-gui: OneiOS Studio (GPUI Desktop Companion)
+# oneios-gui: OneiOS Studio
 
-A standalone, GPU-accelerated Rust desktop GUI for `oneios-tool` and OneiOS workflows, built with **GPUI** and **GPUI Kit / `gpui-component`**. Designed around an OpenCode-inspired terminal-native aesthetic: warm near-black canvas (`#131111`), stepped hairline surfaces (`#181616` / `#201d1d`), `4px` corners, `1px` borders, integrated `TitleBar` and `StatusBar`, collapsible navigation rail, global collapsible bottom Console drawer, and a fuzzy Command Palette (`Ctrl+K` / `Cmd+K`), with instant OpenCode Dark / Light switching.
+A desktop companion for `oneios-tool` and OneiOS's host scripts, for **Samsung / OneOS** phones (S24 Ultra, S25,
+S26, A56) and **Android One / Project Treble** phones (Mi A3 `laurel_sprout`: standalone Treble Boot and the slot `_b`
+GSI). It is built on [Rune](https://github.com/anomalyco/rune), Anomaly's GPU UI toolkit (`rune`, `rune-kit`,
+`rune-theme-opencode`), and looks and behaves like OpenCode Desktop, whose components it adapts (see
+[Credits](#credits)).
 
-`tools/oneios-gui/` is intentionally a **standalone Cargo package** separate from `tools/oneios-tool/Cargo.toml` so the headless CLI stays fast, lightweight, and keeps its `no preserve_order` invariant untouched.
+`tools/oneios-gui/` is a standalone Cargo package (its own `[workspace]`, lockfile and `target/`), separate from
+`tools/oneios-tool/Cargo.toml`, so the CLI's dependencies and its no-`preserve_order` rule are untouched.
 
-## Features
+## The window
 
-1. **Dashboard (`Ctrl+1` / `Cmd+1`)**
-   - Auto-detects connected **ADB** (`adb devices -l`) and **Fastboot** (`fastboot devices -l`) devices, queries device properties (`model`, `codename`, `SoC`, active A/B slot, `ro.treble.enabled`, `ro.oneios.treble.standalone`, live `pidof xnuhost`, root status, and live `/data/local/tmp/oneios/{logs,session}/*.log` inventory), and classifies **Treble Boot (iOS)**, **Samsung / OneOS**, **Treble / Android One**, and **Fastboot** cleanly.
-   - Focused Hero Device Bar with context-aware primary actions (e.g., for live Treble Boot: `Follow Live xnuhost.log`, `Pull & Analyze Live Log`, `Treble Telemetry`, `Open Treble Hub`; for Samsung/OneOS: `Switch to iOS`, `Return to One UI`, `Follow Live xnuhost.log`, `Open Samsung Hub`).
-   - Guided 2-column workflow modes and a compact strip of both live on-phone logs and locally saved session logs.
+OpenCode Desktop's shell: a 44 pt title bar and a 240 pt sidebar on the deep backdrop, and the page in one raised
+frame with 10 pt corners, inset 8 pt from the window's edges.
 
-2. **Samsung / OneOS Hub (`Ctrl+2` / `Cmd+2`)**
-   - Session Control: `phone switch` (optional `--version-code`), `phone return`, `phone status`, `phone sums`, `phone image-check`, `phone display-restart`, and `phone pull-log`.
-   - OneOS Android app controls (`oneios-tool app install`, `stage-scripts`, `version`, `doctor`) and runtime/image staging (`phone stage runtime` / `runtime-asis`, `phone manifest DIR --stage`).
-   - Filterable `xnuhost.conf` switch table backed by `oneios-tool phone conf show|set|unset|clear` and `oneios-tool switches --json` (edits `/data/local/tmp/oneios/config/xnuhost.conf` outside `image/` and `manifest.json`).
+- **Title bar:** sidebar toggle, the connected phone's **mode badge** (one colour per mode everywhere: green
+  `Treble Boot (iOS)` when `ro.oneios.treble.standalone=1`, blue `Samsung / OneOS`, purple `Treble / Android One`
+  while Android runs, amber `Fastboot`), its xnuhost PID or "xnuhost idle", then the command palette, console and
+  appearance buttons.
+- **Sidebar:** the five pages as 28 pt rows (their `Ctrl` keycaps fade in on hover, a green dot marks a live log
+  stream), the connected devices (click to make one active, Rescan beside the heading), and the repo path.
+- **Pages** (one 48 pt header each, with breadcrumbs and the page's actions):
+  1. **Home:** a card that says, in one sentence, what the phone is doing and what to press next, with that action as
+     the one prominent button (Switch to iOS, Follow live xnuhost.log, Run hardware probe, ...); the phone's serial,
+     SoC, slot, root and log count; the Samsung and Treble workflows as steps; the newest phone and saved logs.
+  2. **Samsung / OneOS:** Switch to iOS (optional `--version-code`), Return to One UI, status, checksums, image check,
+     display restart and `phone pull-log`; `phone stage runtime|runtime-asis` and `phone manifest DIR --stage`;
+     `oneios-tool app install|stage-scripts|version|doctor`; the `xnuhost.conf` switch table (`phone conf
+     show|set|unset|clear` and `oneios-tool switches --json`), filterable, one click per value.
+  3. **Treble / Android One:** a live card (mode, slot, xnuhost) with telemetry, follow and pull; then four numbered
+     steps: hardware probe (`phone hw`, `bridgectl treble`, `a64 selftest`), the non-PAC A64 table (`a64 lower`, stage
+     to `config/a64-patch-table.bin`), the standalone launcher (`scripts/phone/treble-standalone.sh`
+     start|stop|status), and the slot `_b` GSI (`scripts/treble/build-gsi.sh`), whose writes stay disabled until
+     **Arm slot _b writes** is on (`--reboot` is a second switch, off by default; `export-img` is read-only and always
+     available).
+  4. **Build:** `oneios-tool` (release), runtime (`runtime/build.sh STAGE`), hosted kernel
+     (`HOSTED_OUT=<name> kernel/build-hosted.sh`, a name other than the default is required), prelink, image set,
+     OneOS APK, and the fast host tests (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`,
+     `cargo test` for oneios-tool); each row shows its last status.
+  5. **Logs:** a 280 pt file panel (the phone's logs from `/data/local/tmp/oneios/logs/` and `session/`, each with
+     follow on click and a Pull button; quick streams for `xnuhost`, `dmesg`, `display`, `treble-init`; the saved logs
+     under `out/session-logs/` and `out/logs/`; open any path) beside the log viewer: state (LIVE, FILE, ...), source
+     and line counts, Save snapshot, **Copy selected / Copy shown / Copy all** and **Bug report** (Markdown, copied);
+     search and the filter chips (All, Errors, GPU, Display, CPU/Perf, Non-PAC, Input) with live counts; Follow; the
+     analyzers (`oneios-tool log summary|timeline|gpu|cpu|display|perf|stacks|panic`, and `phone pull-log` plus
+     `ioslog health|keyboard|haptics`); a click selects a line, Shift+click a range.
+- **Console drawer** (`Ctrl+J`): the phone/hub command's or the build's output, with Stop, Copy and Clear.
+- **Notifications** stack at the bottom right and go by themselves (errors stay longer).
 
-3. **Project Treble / Android One Hub (`Ctrl+3` / `Cmd+3`)**
-   - Live Treble Boot Telemetry Bar showing slot, `xnuhost` PID, and 1-click `Live Telemetry`, `Follow Live xnuhost.log`, and `Pull Log`.
-   - Compact safety contract note plus a two-step arming switch before slot-writing GSI commands (`install-slot-b`, `switch-ios`, `switch-android`, `mark-good`; `--reboot` stays off unless explicitly enabled).
-   - Structured 2x2 pipeline: Hardware Probe (`phone hw`, `bridgectl treble`, `a64 selftest`), Non-PAC A64 Table (`a64 lower` + stage to `/data/local/tmp/oneios/config/a64-patch-table.bin`), Standalone Launcher (`scripts/phone/treble-standalone.sh`), and Slot `_b` GSI Manager (`scripts/treble/build-gsi.sh` including read-only `export-img`).
+## Shortcuts
 
-4. **Build Studio (`Ctrl+4` / `Cmd+4`)**
-   - Dense OpenCode-style build table with inline inputs, status tags, and streaming output into the global Console drawer (with Stop/Copy/Clear) for:
-     - `oneios-tool` (release)
-     - Runtime (`runtime/build.sh STAGE`)
-     - Hosted XNU kernel (`HOSTED_OUT=<name> kernel/build-hosted.sh` — requires an explicit non-default `HOSTED_OUT` name)
-     - Prelink (`kernel/prelink/build.sh`)
-     - iOS Image Set (`scripts/image/build.sh`)
-     - OneOS Android APK (`oneios-tool app build`)
-   - Fast host test strip (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`, `cargo test` for `oneios-tool`).
-
-5. **Logs & Diagnostics Workbench (`Ctrl+5` / `Cmd+5`)**
-   - Resizable split workbench (`h_resizable`):
-     - **On Phone (Live)** inventory listing every real `.log` discovered in `/data/local/tmp/oneios/logs/` and `/data/local/tmp/oneios/session/` (click row to stream live `tail -F`; 1-click Pull button safely pulls root-owned logs into `out/session-logs/<date>/` and opens them for `oneios-tool log` analysis), plus quick `xnuhost` and `dmesg` streams.
-     - **Saved Locally** browser indexing `out/session-logs/` and `out/logs/` plus custom path loader.
-   - **120 FPS virtualized log viewport** (`uniform_list` + `Scrollbar::vertical`) with batched real-time streaming, working auto-tail, click selection, and **Shift+click range selection**.
-   - Instant search + filter chips (`All`, `Errors`, `GPU`, `Display`, `CPU/Perf`, `Non-PAC`, `Input`) with counts.
-   - 1-row analyzer strip (`Summary`, `Timeline`, `GPU`, `CPU`, `Display`, `Perf`, `Stacks`, `Panic`, plus expandable `iOS Log` row for `phone pull-log` / `ioslog health|keyboard|haptics`).
-   - 1-click **Save Snapshot**, **Copy Selected**, **Copy Filtered**, **Copy Full**, and **Bug Report** (Markdown).
-
-## Keyboard Shortcuts
+`mod` is Ctrl on Linux and Windows, Cmd on macOS (Rune's `Chord`).
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+1` .. `Ctrl+5` (`Cmd+1` .. `Cmd+5` on macOS) | Switch workspace tab |
-| `Ctrl+K` (`Cmd+K`) | Open / close Command Palette |
-| `Ctrl+B` (`Cmd+B`) | Toggle left navigation rail |
-| `Ctrl+J` (`Cmd+J`) | Toggle global bottom Console drawer |
-| `Ctrl+R` (`Cmd+R`) | Rescan ADB/Fastboot devices & phone/local logs |
-| `Ctrl+Shift+T` (`Cmd+Shift+T`) | Toggle OpenCode Dark / Light theme |
-| `Escape` | Close Command Palette |
+| `mod+1` .. `mod+5` | Home, Samsung / OneOS, Treble / Android One, Build, Logs |
+| `mod+k` | Command palette (arrows and Enter, or click; Esc closes) |
+| `mod+b` | Sidebar |
+| `mod+j` | Console drawer |
+| `mod+r` | Rescan ADB / Fastboot devices and the logs |
+| `mod+shift+t` | Dark or light (follows the system until changed) |
+| `escape` | Close the palette |
 
-## Build, Test & Launch
+The bindings are the `SHORTCUTS` table in `src/ui/mod.rs`; a unit test parses every one.
 
-### Linux Prerequisites
+## Performance
 
-`gpui-kit` renders via Vulkan/WGPU on Wayland or X11. Ensure standard desktop development libraries are installed (`wayland`, `libx11`, `libxcb`, `libxkbcommon`, `vulkan-loader`, `fontconfig`, `freetype2`).
+- **Nothing blocks the UI thread.** Device scans, `discover_session_logs`, opening and classifying a log file
+  (`logs::load_log_file`), saving a snapshot, pulling a phone log, reading `xnuhost.conf` and the switch catalog all run
+  on worker threads, which send a message and wake the window; `poll` drains them once a frame.
+- **Streams are batched off the UI thread.** Each command or live log has one forwarder thread that drains up to
+  1,024 events at a time; live log lines are classified there (`LogEntry::parse`), so the UI thread only appends.
+- **No per-frame log scans.** The filtered rows and chip counts (`logs::LogView`) are updated as lines arrive
+  (`append`), as the 30,000-line cap drops old lines (`drop_front`), and rebuilt only when the filter or the search text
+  changes. Search matching allocates nothing (`contains_ignore_ascii_case`).
+- **Only visible rows exist.** The log viewer and the consoles are Rune `virtual_rows` lists keyed by line number,
+  appended without rekeying (`virtual_rows_append_only`) and rekeyed only when the view is replaced
+  (`virtual_rows_version`). A log line's text is an `Arc<str>`: snapshots, copies and the bug report share it.
+- **Rune redraws without re-running views:** hover, press and scrolling are handled by the runtime; a view runs only
+  when state changes.
 
-### Run Unit Tests
+## Build, test, run
+
+Rune needs the Linux desktop libraries for Vulkan, Wayland or X11 and fontconfig (`vulkan-loader`, `wayland`,
+`libxkbcommon`, `libx11`, `libxcb`, `fontconfig`, `freetype2`). The first build fetches Rune from git (with Rune's
+patched `winit`, `wgpu-hal`, `naga`, `sctk-adwaita`, `parley_engine` and AccessKit crates, as Rune requires).
 
 ```sh
-cargo test --manifest-path tools/oneios-gui/Cargo.toml
-```
-
-### Build & Launch
-
-```sh
-cargo build --release --manifest-path tools/oneios-gui/Cargo.toml
+cargo test   --manifest-path tools/oneios-gui/Cargo.toml
+cargo clippy --manifest-path tools/oneios-gui/Cargo.toml --all-targets -- -D warnings
+cargo build  --manifest-path tools/oneios-gui/Cargo.toml --release
 ./tools/oneios-gui/target/release/oneios-gui
 ```
 
-Or run directly in debug mode:
+`oneios-gui` finds the repository (or `ONEIOS_REPO`) and `oneios-tool` (`$ONEIOS_TOOL`,
+`tools/oneios-tool/target/release/oneios-tool`, `PATH`, or a `cargo run` fallback).
 
-```sh
-cargo run --manifest-path tools/oneios-gui/Cargo.toml
-```
+## Layout of the code
 
-`oneios-gui` automatically discovers the OneiOS repository root (or honors `ONEIOS_REPO`) and locates `oneios-tool` via `$ONEIOS_TOOL`, `tools/oneios-tool/target/release/oneios-tool`, `PATH`, or `cargo run` fallback.
+| File | What |
+|---|---|
+| `src/device.rs` | ADB / Fastboot detection and classification, live `pidof xnuhost`, the phone's log inventory |
+| `src/commands.rs` | Every `oneios-tool` / script invocation, live `phone log --follow`, the direct fallback and `dmesg` |
+| `src/logs.rs` | Log classification, `LogView`, file loading, pulls, snapshots, the Markdown bug report |
+| `src/conf.rs`, `src/paths.rs`, `src/runner.rs` | `xnuhost.conf` parsing, repo paths and `HOSTED_OUT` validation, the streaming runner with cancel |
+| `src/ui/mod.rs` | State, worker messages, `poll`, shortcuts, actions |
+| `src/ui/pal.rs`, `src/ui/widgets.rs` | OpenCode's tokens and components (adapted, see below) |
+| `src/ui/shell.rs` | Window, title bar, sidebar, frame, drawer, toasts, command palette |
+| `src/ui/{home,samsung,treble,build,logs,console}.rs` | The pages and the virtualized console |
+| `assets/opencode-theme.json` | OpenCode Desktop's tokens, vendored unchanged |
+
+## Credits
+
+OneiOS Studio adapts code and design from [`anomalyco/opencode-rune`](https://github.com/anomalyco/opencode-rune)
+(MIT License, Copyright (c) 2026 Anomaly) and runs on [`anomalyco/rune`](https://github.com/anomalyco/rune) (MIT,
+Copyright (c) Anomaly), pinned at rev `45e2375524e64ba4b45ea3f1800056c8a6774f91`, the rev opencode-rune pins:
+
+- `assets/opencode-theme.json`: opencode-rune `apps/desktop/assets/theme.json`, unchanged.
+- `src/ui/pal.rs`: from `crates/opencode-ui/src/palette.rs` (`Pal` fields, `build()`'s token mapping, `elevation()`,
+  `Elevate`, `ring_out`), `style.rs` and `widgets.rs` (the `UI`, `UI_MED`, `UI_SMALL`, `BODY`, `H1`, `H2`, `CODE`
+  styles).
+- `src/ui/widgets.rs`: `widgets.rs` (`button`, `badge`, `status_row`, `status_dot`, `modal`),
+  `panel_chrome.rs` (`sidebar_header`, `filter_field_frame`, `tree_row_in`), `keymap/view.rs` (`chips`),
+  `toast/view.rs` (`card`, `frame`), and opencode-rune's desktop shell: `shell/view/titlebar.rs` (`nav_button`),
+  `sidebar.rs` (`action_row`), `sidebar/rows.rs` (`section_title`, `group_header`), `header.rs` (crumbs and `slash`),
+  `home.rs` (`list_row`, `no_server_home`'s card, `empty`) and `mod.rs` (the raised session frame).
+- `src/ui/shell.rs`: the window grammar of `shell/view/mod.rs`, `chrome.rs`, `titlebar.rs` and `sidebar.rs`
+  (`TITLEBAR_H`, `SIDEBAR_W`, `INSET_START` / `INSET_END`, the 8 pt frame inset) and the toast placement of
+  `toast/view.rs`.
