@@ -412,8 +412,6 @@ cd "$ROOT"
 
 # --- The notes, as CI writes them.
 {
-  echo "Built on a build machine by \`scripts/release/release.sh\` from OneiOS commit \`$SHA\`."
-  echo
   if [ "$RUNTIME" = 1 ]; then
     echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$REPO/blob/$SHA/docs/releases.md)."
     echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
