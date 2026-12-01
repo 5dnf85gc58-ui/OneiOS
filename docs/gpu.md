@@ -722,6 +722,22 @@ with `0xff000000` words, and a non-zero `write-backs skipped for dropped BOs` on
 is: a CPU write to a mappable BO while an unrelated submit runs is still reverted by that submit's page-diff
 write-back. The BO still owns those pages, so this is not memory corruption but a lost update. The fix is to write
 back only pages the GPU changed, which needs a per-page record of what was uploaded.
+**Done the same day: page fingerprints.** Each SVM mapping keeps a 64-bit fingerprint per 4 KiB page (`page_hash`, 8
+bytes per page) of the page as last synchronized; 0 means not known yet.
+- An upload reads only the guest page, and copies it when its fingerprint differs. Before, it byte-compared the guest
+  page against the SVM copy, two reads.
+- A write-back reads only the SVM page. It copies the page back only when the SVM fingerprint differs from the stored
+  one, that is, when the GPU wrote it. A page the GPU did not write is left alone, so the guest CPU's writes during
+  the submit stand. That lost-update bug is fixed, and is a guess for part of the Metal glitching.
+- Pages not known yet (a new mapping, `GEM_UPLOAD`) and pieces of pages take the byte compare once, then are
+  fingerprinted.
+
+The 10 s line shows `scan X KiB (unchanged Y KiB)`. Still a full scan of every mappable BO per submit: Darwin Turnip
+names only IB1 BOs in `GEM_SUBMIT`, so the submit's BO list cannot replace it, and nothing tells the host which guest
+pages the CPU wrote.
+Host tests: `page_hash_sees_every_byte_and_is_never_zero`,
+`a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write`,
+`unchanged_pages_are_neither_uploaded_nor_written_back`.
 
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 

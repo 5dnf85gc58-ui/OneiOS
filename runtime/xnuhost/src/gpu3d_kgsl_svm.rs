@@ -168,6 +168,10 @@ struct SvmMapping {
     dev: Arc<dyn KgslDev>,
     /// The renderer's count of KGSL bytes held (`mmapsize` of every live mapping).
     live: Arc<AtomicU64>,
+    /// Per 4 KiB page: the fingerprint ([`page_hash`]) of the page as last synchronized (uploaded or written back),
+    /// 0 when not known. An upload copies only pages whose guest fingerprint differs; a write-back copies only pages
+    /// whose SVM fingerprint differs (the GPU wrote them).
+    hashes: Box<[AtomicU64]>,
 }
 
 impl SvmMapping {
@@ -216,6 +220,52 @@ fn validate_entries(ram_phys: u64, ram_size: u64, entries: &[Entry]) -> Result<u
         total = total.checked_add(len).ok_or(Errno(libc::EINVAL))?;
     }
     Ok(total)
+}
+
+/// A 64-bit fingerprint of `p[..len]` (never 0: 0 marks a page whose content is not known). Four independent lanes of
+/// xor-multiply-rotate over the `u64` words, then a finalizer; it reads the memory once, so a page compared by its
+/// fingerprint costs one read instead of the two of a byte compare against the SVM copy.
+///
+/// # Safety
+/// `p` must be valid for reads of `len` bytes.
+#[inline]
+unsafe fn page_hash(p: *const u8, len: usize) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = [K, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    let words = len / 8;
+    let mut i = 0usize;
+    while i + 4 <= words {
+        for (l, lane) in h.iter_mut().enumerate() {
+            // SAFETY: `(i + l) * 8 + 8 <= words * 8 <= len`.
+            let w = unsafe { std::ptr::read_unaligned(p.add((i + l) * 8).cast::<u64>()) };
+            *lane = (*lane ^ w).wrapping_mul(K).rotate_left(29);
+        }
+        i += 4;
+    }
+    while i < words {
+        // SAFETY: `i * 8 + 8 <= words * 8 <= len`.
+        let w = unsafe { std::ptr::read_unaligned(p.add(i * 8).cast::<u64>()) };
+        h[0] = (h[0] ^ w).wrapping_mul(K).rotate_left(29);
+        i += 1;
+    }
+    for j in words * 8..len {
+        // SAFETY: `j < len`.
+        h[1] = (h[1] ^ u64::from(unsafe { *p.add(j) })).wrapping_mul(K).rotate_left(29);
+    }
+    let mut x = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47) ^ len as u64;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x | 1
+}
+
+/// The index of the fingerprint slot ([`SvmMapping::hashes`]) of the step at SVM offset `abs` of `step` bytes, when
+/// that step is one whole page (or the mapping's last, shorter one); `None` for a piece of a page (entries not cut on
+/// page boundaries), which takes the byte-compare path every time.
+#[inline]
+fn page_slot(svm: &SvmMapping, abs: u64, step: usize) -> Option<usize> {
+    let whole = step as u64 == PAGE_SIZE || abs + step as u64 == svm.size;
+    (abs % PAGE_SIZE == 0 && whole).then_some((abs / PAGE_SIZE) as usize).filter(|&i| i < svm.hashes.len())
 }
 
 /// Compares `a[..len]` and `b[..len]` in 64-byte (8 x `u64`) unrolled chunks, returning the byte offset of the first
@@ -318,17 +368,32 @@ fn sync_guest_to_svm_range(
             let s_ptr = (svm.ptr + (svm_off + pos) as usize) as *mut u8;
             scanned += step as u64;
 
-            let copy_off = if force_full {
-                Some(0usize)
-            } else {
+            // A whole page with a known fingerprint is compared by it: one read of the guest page, none of the SVM
+            // copy. A page not known yet (0: new mapping, GEM_UPLOAD) is compared byte by byte and then fingerprinted.
+            let slot = page_slot(svm, svm_off + pos, step);
+            let known = slot.map_or(0, |i| svm.hashes[i].load(Ordering::Relaxed));
+            let copy_off = match slot {
+                _ if force_full => Some(0usize),
+                Some(_) if known != 0 => {
+                    // SAFETY: `g_ptr..g_ptr+step` validated within guest RAM.
+                    let h = unsafe { page_hash(g_ptr, step) };
+                    (known != h).then_some(0usize)
+                }
                 // SAFETY: `g_ptr..g_ptr+step` validated within guest RAM and `s_ptr..s_ptr+step` within `svm.size`.
-                unsafe { first_diff_u64(g_ptr, s_ptr, step) }.map(|d| d & !7)
+                _ => unsafe { first_diff_u64(g_ptr, s_ptr, step) }.map(|d| d & !7),
             };
 
             if let Some(off) = copy_off {
-                let n = step - off;
                 // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
-                unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), n) };
+                unsafe { std::ptr::copy_nonoverlapping(g_ptr.add(off), s_ptr.add(off), step - off) };
+            }
+            if let Some(i) = slot.filter(|_| copy_off.is_some() || known == 0) {
+                // The fingerprint of what the GPU will see (the copy, not the guest page, which may change).
+                // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
+                svm.hashes[i].store(unsafe { page_hash(s_ptr, step) }, Ordering::Relaxed);
+            }
+            if let Some(off) = copy_off {
+                let n = step - off;
                 let lo = svm_off + pos;
                 let hi = lo + step as u64;
                 if run_hi == 0 {
@@ -416,13 +481,24 @@ fn sync_svm_to_guest_range(
             let s_ptr = (svm.ptr + (svm_off + pos) as usize) as *const u8;
             scanned += step as u64;
 
-            // SAFETY: `g_ptr..g_ptr+step` validated within guest RAM and `s_ptr..s_ptr+step` within `svm.size`.
-            if let Some(diff_off) = unsafe { first_diff_u64(s_ptr, g_ptr, step) } {
-                let off = diff_off & !7;
-                let n = step - off;
-                // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
-                unsafe { std::ptr::copy_nonoverlapping(s_ptr.add(off), g_ptr.add(off), n) };
-                copied += n as u64;
+            // A whole page whose fingerprint is what was uploaded was not written by the GPU: it is left alone, so the
+            // guest CPU's writes to it since the upload stand (a byte compare would put the old bytes back).
+            let slot = page_slot(svm, svm_off + pos, step);
+            // SAFETY: `s_ptr..s_ptr+step` lies within `svm.size`.
+            let now = slot.map(|i| (i, unsafe { page_hash(s_ptr, step) }));
+            let gpu_wrote = now.is_none_or(|(i, h)| svm.hashes[i].load(Ordering::Relaxed) != h);
+            if gpu_wrote {
+                // SAFETY: `g_ptr..g_ptr+step` validated within guest RAM and `s_ptr..s_ptr+step` within `svm.size`.
+                if let Some(diff_off) = unsafe { first_diff_u64(s_ptr, g_ptr, step) } {
+                    let off = diff_off & !7;
+                    let n = step - off;
+                    // SAFETY: `off <= step`; guest RAM and KGSL SVM occupy disjoint virtual address ranges.
+                    unsafe { std::ptr::copy_nonoverlapping(s_ptr.add(off), g_ptr.add(off), n) };
+                    copied += n as u64;
+                }
+                if let Some((i, h)) = now {
+                    svm.hashes[i].store(h, Ordering::Relaxed);
+                }
             }
             pos += step as u64;
         }
@@ -1535,6 +1611,7 @@ impl KgslSvm {
             use_iocoherent: self.use_iocoherent,
             dev: self.dev.clone(),
             live: self.live_bytes.clone(),
+            hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
         }))
     }
 
@@ -1970,6 +2047,14 @@ impl KgslSvm {
                 unsafe {
                     std::ptr::copy_nonoverlapping(payload.as_ptr(), (svm.ptr + off as usize) as *mut u8, upload_len);
                 }
+                // Both copies changed outside the page fingerprints: mark those pages unknown (compared byte by byte).
+                if upload_len > 0 {
+                    let first = (off / PAGE_SIZE) as usize;
+                    let last = ((off + upload_len as u64 - 1) / PAGE_SIZE) as usize;
+                    for slot in svm.hashes.iter().take(last + 1).skip(first) {
+                        slot.store(0, Ordering::Relaxed);
+                    }
+                }
                 if svm.needs_sync_cache() && upload_len > 0 {
                     let _ = self.dev.sync_cache(
                         svm.id,
@@ -2292,6 +2377,8 @@ impl KgslSvm {
         drop(st);
 
         if fences_n != 0 || submits != 0 {
+            // Pages read and found unchanged (by fingerprint or byte compare), so neither copied up nor back.
+            let same_kib = scan_kib.saturating_sub(up_kib + dl_kib);
             let mean_us = sum_us.checked_div(fences_n).unwrap_or(0);
             let gpu_mean = gpu_us.checked_div(fences_n).unwrap_or(0);
             let up_mean = up_us.checked_div(submits).unwrap_or(0);
@@ -2303,7 +2390,7 @@ impl KgslSvm {
                 &format!(
                     "gpu: {secs} s host: kgsl-svm fences {fences_n}, mean {mean_us} us max {max_us} us \
                      (gpu {gpu_mean} us, up {up_mean} us, inv {inv_mean} us, dl {dl_mean} us); \
-                     submits {submits}, scan {scan_kib} KiB, upload {up_kib} KiB, download {dl_kib} KiB; {safety}"
+                     submits {submits}, scan {scan_kib} KiB (unchanged {same_kib} KiB), upload {up_kib} KiB, download {dl_kib} KiB; {safety}"
                 ),
             );
         }
@@ -4288,5 +4375,111 @@ mod tests {
         t.join().unwrap();
         assert!(ended.load(Ordering::SeqCst));
         assert!(!*life.0.read().unwrap());
+    }
+
+    #[test]
+    fn page_hash_sees_every_byte_and_is_never_zero() {
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        // SAFETY: `page` is readable for its length.
+        let base = unsafe { page_hash(page.as_ptr(), page.len()) };
+        assert_ne!(base, 0);
+        for at in [0usize, 7, 8, 1000, 2048, 4095] {
+            page[at] ^= 0x80;
+            // SAFETY: as above.
+            assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, base, "byte {at}");
+            page[at] ^= 0x80;
+        }
+        // Two words swapped is another page.
+        page[0] = 1;
+        page[8] = 2;
+        // SAFETY: as above.
+        let a = unsafe { page_hash(page.as_ptr(), page.len()) };
+        page.swap(0, 8);
+        // SAFETY: as above.
+        assert_ne!(unsafe { page_hash(page.as_ptr(), page.len()) }, a);
+    }
+
+    /// Context 1 with a cmd BO (res 11) and a mappable 2-page BO (res 12) at guest RAM 0x20000.
+    fn ctx_with_target(h: &mut Harness) -> (u64, u32, u32) {
+        let (_sh, va, q) = ctx_with_cmd_bo(h);
+        h.gem_new(1, 4, va + 0x20000, 8192, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                12,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                8192,
+                &[Entry::new(TEST_RAM_PHYS + 0x20000, 8192)],
+            )
+            .expect("create target");
+        let id = h.gpu.st().ctx[&1].objects[&12].svm.as_ref().unwrap().id;
+        (va, q, id)
+    }
+
+    #[test]
+    fn a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_va, q, id) = ctx_with_target(&mut h);
+        le::put_u32(h.guest_slice_mut(0x20000, 4), 0, 0x0000_0001);
+
+        // The GPU writes only page 1 of the target.
+        dev.set_on_submit(move |_, allocs| le::put_u32(&mut allocs.get_mut(&id).unwrap().data, 4096, 0xff00_0000));
+        h.gem_submit(1, 5, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+
+        // While it runs, the guest CPU writes page 0 (the next frame's vertices).
+        le::put_u32(h.guest_slice_mut(0x20000, 4), 0, 0x0000_0002);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+
+        assert_eq!(le::u32(h.guest_slice(0x20000, 4), 0), 2, "the CPU's write is not put back to the old bytes");
+        assert_eq!(le::u32(h.guest_slice(0x21000, 4), 0), 0xff00_0000, "the GPU's page is written back");
+
+        // The next submit uploads the CPU's page 0 and nothing else.
+        let up0 = h.gpu.telemetry.upload_bytes.load(Ordering::Relaxed);
+        h.gem_submit(1, 6, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(h.gpu.telemetry.upload_bytes.load(Ordering::Relaxed) - up0, PAGE_SIZE);
+        assert_eq!(le::u32(&dev.inner.lock().unwrap().allocs[&id].data, 0), 2);
+        h.gpu.submit_fence(1, 1, 80).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+    }
+
+    #[test]
+    fn unchanged_pages_are_neither_uploaded_nor_written_back() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_va, q, id) = ctx_with_target(&mut h);
+        for (i, page) in [0x20000u64, 0x21000].iter().enumerate() {
+            le::put_u32(h.guest_slice_mut(*page, 4), 0, 0x100 + i as u32);
+        }
+        let t = &h.gpu.telemetry;
+        let submit = |h: &Harness, seq: u32, fence: u32| {
+            h.gem_submit(1, seq, q, fence, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+            h.gpu.submit_fence(1, 1, u64::from(fence)).expect("submit_fence");
+            h.gpu.waiter.flush_all();
+        };
+        submit(&h, 5, 7);
+        let (up1, dl1) = (t.upload_bytes.load(Ordering::Relaxed), t.download_bytes.load(Ordering::Relaxed));
+        assert!(up1 >= 8, "the first upload brings the guest's words");
+        assert_eq!(dl1, 0, "nothing written by the GPU, nothing written back");
+
+        // Nothing changed: the second submit copies nothing either way.
+        submit(&h, 6, 8);
+        assert_eq!(t.upload_bytes.load(Ordering::Relaxed), up1);
+        assert_eq!(t.download_bytes.load(Ordering::Relaxed), 0);
+
+        // The GPU changes one word: exactly its page comes back, and the next upload sends nothing.
+        dev.set_on_submit(move |_, allocs| le::put_u32(&mut allocs.get_mut(&id).unwrap().data, 4100, 0xabcd));
+        submit(&h, 7, 9);
+        assert_eq!(le::u32(h.guest_slice(0x21004, 4), 0), 0xabcd);
+        assert_eq!(t.upload_bytes.load(Ordering::Relaxed), up1);
+        dev.inner.lock().unwrap().on_submit = None;
+        submit(&h, 8, 10);
+        assert_eq!(t.upload_bytes.load(Ordering::Relaxed), up1, "the GPU's own page is not sent back up");
     }
 }
