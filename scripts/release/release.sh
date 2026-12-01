@@ -410,27 +410,22 @@ for f in "${files[@]}"; do case $f in *.sha256) sha256sum -c "$f" ;; esac; done
 ls -l "${files[@]}"
 cd "$ROOT"
 
-# --- The notes, as CI writes them.
+# --- The notes: the changelog since the last release tag (every commit, linked), and a line only when a lane was left
+# out. The asset list is not repeated here (GitHub lists the assets); the categorised changelog with what was
+# phone-booted vs host-tested is edited in by hand after publishing (CLAUDE.md, "Always include a changelog").
+PREV_TAG=$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vx "v$VERSION" | head -1 || true)
 {
-  if [ "$RUNTIME" = 1 ]; then
-    echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$REPO/blob/$SHA/docs/releases.md)."
-    echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
-    if [ -s "$OUT/metal.txt" ]; then
-      echo "- **Metal plug-in** in the runtime (\`lib/guest/\`, built from source on \`$(sed -n 4p "$OUT/metal.txt")\`; its licences and sources in \`lib/guest/NOTICE\`): NativeAdrenoMetal for \`$(sed -n 1p "$OUT/metal.txt")\`, CDHashes \`$(sed -n 2p "$OUT/metal.txt")\`; the capture plug-in \`$(sed -n 3p "$OUT/metal.txt")\`. An image made on the phone with this runtime (Make iOS image) has them in its Data seed and their CDHashes in its owner trust list, so iOS composites on the GPU."
-    else
-      echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made on the phone with it composites on the CPU."
-    fi
-    if [ -s "$OUT/metal-a56.txt" ]; then
-      echo "- **The Galaxy A56's GPU plug-ins** in the runtime (\`lib/guest/OneiOSRadeonMetal.bundle\`, \`OneiOSRadeonGL.bundle\`, built from source; licences and sources in \`lib/guest/NOTICE\`) for \`$(sed -n 1p "$OUT/metal-a56.txt")\`, CDHashes \`$(sed -n 2p "$OUT/metal-a56.txt")\`. On an A56 with an iOS 16.5 image, Update the kernel puts them in the image as its boot addon (\`kernel.kc.gpuaddon\`, their CDHashes in its owner trust list); xnuhost turns its GPU path on when its self-test passes ([docs/a56-gpu.md](https://github.com/$REPO/blob/$SHA/docs/a56-gpu.md) section 6). Not booted before this release."
-    fi
-  else
-    echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest, so the app's runtime download keeps the latest release that has one."
+  if [ -n "$PREV_TAG" ]; then
+    echo "## Changelog since $PREV_TAG"
+    echo
+    echo "Full diff: [$PREV_TAG...v$VERSION](https://github.com/$REPO/compare/$PREV_TAG...$SHA)."
+    echo
+    git log --no-merges --format="- %s ([%h](https://github.com/$REPO/commit/%H))" "$PREV_TAG..$SHA"
   fi
-  if [ "$APK" = 1 ]; then
-    echo "- **OneOS app** \`$APK_FILE\` (+ \`.sha256\`, SHA-256 \`$(cut -d' ' -f1 "$OUT/files/$APK_FILE.sha256")\`): versionName **$APK_NAME**, versionCode **$APK_CODE**, the full edition's debug build of [$FORK_REPO](https://github.com/$FORK_REPO) branch \`$FORK_BRANCH\` at commit [\`$FORK_COMMIT\`](https://github.com/$FORK_REPO/commit/$FORK_COMMIT). Signed with the OneiOS debug key (certificate SHA-256 \`$KEY_SHA\`), the same key CI signs with: it installs over any APK of a release signed with it. It carries no system image and no package set (checked by \`.github/scripts/check-apk.sh\`): the Android sets are downloaded by the app, the iOS image set is one you build yourself."
-  else
-    echo "- **No APK** in this release (built as \"runtime only\")."
-  fi
+  [ "$RUNTIME" = 1 ] || echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest."
+  [ "$RUNTIME" = 0 ] || [ "${METAL_RUNTIME_KIND:-}" != 624bab3 ] || echo "- **Legacy Metal runtime \`624bab3\`** in this runtime, not \`metal2vulkan-rt\` (owner-approved: \`ONEIOS_ALLOW_LEGACY_METAL=1\`)."
+  [ "$RUNTIME" = 0 ] || [ -s "$OUT/metal.txt" ] || echo "- **No Metal plug-in** in this runtime (built with \`--no-metal\`): an image made with it composites on the CPU."
+  [ "$APK" = 1 ] || echo "- **No APK** in this release (built as \"runtime only\")."
 } > "$OUT/notes.md"
 cat "$OUT/notes.md"
 

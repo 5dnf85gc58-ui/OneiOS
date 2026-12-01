@@ -20,8 +20,13 @@ OneOS-oneios-<versionName>-debug.apk.sha256        one sha256sum line
 A tag push releases both. A dispatch can release the runtime only or the APK only; a release without the runtime is
 never marked latest, because the app's runtime download reads `releases/latest` and refuses a release that has no
 `oneios-runtime-*-arm64.tar.zst` (the fork's `OneiosReleases.parse`). The APK's names match none of the app's
-runtime patterns, so the app ignores them. The release notes name the OneiOS commit, the fork commit, the APK's
-versionName and versionCode, its SHA-256, the key it was signed with and the run that built it.
+runtime patterns, so the app ignores them. A release from `scripts/release/release.sh` (since 2026-12-01) has
+only a changelog in its notes: every commit since the last `v` tag, each linked, plus the full-diff link. A line is
+added only when the release is unusual: no runtime, no APK, no Metal plug-in, or the legacy `624bab3` Metal runtime.
+The asset descriptions, CDHashes and the APK's SHA-256 and signing key are no longer repeated there: GitHub lists
+the assets beside their `.sha256` files, and `runtime.json` holds the rest. After publishing, the commit list is
+rewritten by hand into a categorised changelog that says for each item whether it was phone-booted (and on which
+phone) or host-tested only (CLAUDE.md). A release made by CI still writes the older, longer notes.
 
 The runtime package:
 
@@ -674,12 +679,13 @@ runners. It runs three lanes in parallel, each with its log in `out/release-loca
   `runtime/package.sh` with them (`METAL_DIR`, `CAMERA_DIR`, `REQUIRE_METAL=1`) and the kernel pinned in
   `kernel/release-kernel.txt` (downloaded and checked as CI does, cached in `out/release-local/kernel/`), then CI's
   package checks (drm2kgsl, `elf-check.sh`, the members, `check-phone-tool.sh`) and the bundle in runtime.json
-  (its target and CDHashes go into the notes);
+  (its target and CDHashes are in `runtime.json`);
 - **apk**: `app/` as it is checked out, signed with the debug key below, then `check-apk.sh`, plus a check that
   the APK's signer is that key;
 - **tests**: `check-tracked-files.sh`, `check-invariants.sh`, `bash -n`, shellcheck when it is installed, and the host tests.
 
-When all three pass, it checks every `.sha256` and writes the same notes as CI. It then creates the release as a
+When all three pass, it checks every `.sha256` and writes the notes: the changelog since the last `v` tag, see the top
+of this file. It then creates the release as a
 draft with every asset and makes it public, which creates the tag at HEAD. The tag's CI run sees the release
 already exists (plan job), so it builds and tests again and uploads nothing.
 
@@ -702,8 +708,8 @@ Options:
 - `--skip-tests` leaves out the tests lane.
 - By default the runtime lane builds the Metal plug-in on `metal2vulkan-rt` (`METAL_RUNTIME=rt`, the release default
   since v0.1.38; `--metal-rt` is accepted as an explicit no-op). `--metal-legacy` builds the legacy `624bab3` fallback
-  instead. Release notes explicitly name which Metal bridge runtime (`metal2vulkan-rt` or `624bab3 (legacy)`) was
-  packaged.
+  instead. A release with the legacy `624bab3` runtime says so in a line of its notes. `runtime.json` names the Metal
+  bridge runtime of every release.
 - `--metal-dir DIR` packs a Metal plug-in built before (`userland/metal/build.sh`'s output folder; `DIR/camera/` with
   `H9ISP.mediacapture` packs the capture plug-in too) instead of building one; `--metal-more-dir DIR` (with `--metal-dir`,
   repeatable) adds another iOS build's (`lib/guest/<build>/`); without `--metal-dir` the runtime lane builds every target
