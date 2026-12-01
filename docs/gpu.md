@@ -767,6 +767,22 @@ Read-only checks on the phone (2026-12-01): `ft_pagefault_policy=0x0` (no GPU ha
 `snapshot/snapshot_crashdumper=1`. Not changed. A guess still to test: KGSL's recovery snapshot (the crash dumper) may
 touch an XPU-protected region.
 
+**Guard mappings (2026-12-01; host-tested, not booted).** The next console (`ramoops-r4`, 234 s into the boot) had a
+single fault, again at `0x77A5A6000` (the nearest mapping `[0x744CE6000, 0x744CE8000)`), and the reset followed
+46 s later. Containing a fault after it happens is not enough, so:
+- At the start the renderer maps a zero-filled KGSL buffer, a guard of up to 1 MiB, over each known fault address
+  (`KNOWN_FAULT_VAS`: `0x71505A900`, `0x77A5A6000`). The GPU's read there returns zeros instead of a translation
+  fault.
+- A BO that needs the range takes it: the guard is dropped (`gpu: kgsl-svm: guard [..] given to a BO at 0x..`).
+- Before each `GPU_COMMAND`, a known address that neither a guard nor a BO covers gets its guard back (`... mapped
+  again for 0x..`).
+- Every new fault the `/dev/kmsg` watcher sees also gets a guard, in the largest window free of other mappings:
+  1 MiB, 64 KiB, or the page. At most 16 guards.
+
+At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO there: [0x715000000, +1024 KiB),
+[0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
+Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with

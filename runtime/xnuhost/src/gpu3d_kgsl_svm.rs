@@ -1127,6 +1127,11 @@ struct State {
     /// Mappings of submits whose timestamps KGSL never proved retired: kept mapped for the rest of the session.
     quarantine: HashMap<u32, Arc<SvmMapping>>,
     quarantine_bytes: u64,
+    /// Guard mappings: zero-filled KGSL buffers at GPU addresses the GPU was seen reading though no BO is there
+    /// ([`KNOWN_FAULT_VAS`], [`watch_gpu_faults`]). A BO that needs the range takes it ([`KgslSvm::evict_guards`]).
+    guards: Vec<Arc<SvmMapping>>,
+    /// Guards are kept at [`KNOWN_FAULT_VAS`] (set by `open` on the real device).
+    guards_on: bool,
     /// Since the start: BOs left without GPU memory, and submits refused for them.
     unbacked_total: u64,
     refused_total: u64,
@@ -1229,6 +1234,75 @@ pub struct KgslSvm {
     /// KGSL bytes held by live mappings (all contexts, the quarantine too).
     live_bytes: Arc<AtomicU64>,
     room: Mutex<Room>,
+    guards: Guards,
+}
+
+/// GPU addresses the Mi A3's GPU read on every boot although no BO was there (UCHE/SP read translation faults in the
+/// consoles of 2026-12-01: `0x71505A900` in backboardd's slice 1 and `0x77A5A6000` in slice 7, which no client
+/// used; each time the phone reset through TrustZone (`tz-xpu-uio`) seconds to minutes later). Turnip's VA layout is
+/// the same on every boot, so the addresses are too. Guards are mapped there at the start ([`Guards`]).
+const KNOWN_FAULT_VAS: [u64; 2] = [0x7_1505_a900, 0x7_7a5a_6000];
+/// The largest guard; smaller windows (64 KiB, one page) are tried when BOs are near.
+const GUARD_BYTES: u64 = 1 << 20;
+/// Guards at most (each is real KGSL memory).
+const GUARDS_MAX: usize = 16;
+
+/// Makes guard mappings: zero-filled KGSL SVM buffers at GPU addresses the GPU reads although no BO is there, so the
+/// read returns zeros instead of a translation fault (on SM6125 a fault has been followed by a TrustZone reset).
+#[derive(Clone)]
+struct Guards {
+    dev: Arc<dyn KgslDev>,
+    live: Arc<AtomicU64>,
+    use_writeback: bool,
+    use_iocoherent: bool,
+    va_start: u64,
+    va_size: u64,
+}
+
+impl Guards {
+    /// Maps a guard around `addr` in a window no other mapping overlaps (1 MiB, 64 KiB, or the page); returns its range.
+    fn map(&self, st: &mut State, addr: u64) -> Option<(u64, u64)> {
+        let va_end = self.va_start.checked_add(self.va_size)?;
+        if addr < self.va_start || addr >= va_end || st.guards.len() >= GUARDS_MAX {
+            return None;
+        }
+        let mut used: Vec<(u64, u64)> =
+            st.guards.iter().chain(st.quarantine.values()).map(|m| (m.iova, m.mmapsize)).collect();
+        for c in st.ctx.values() {
+            used.extend(c.objects.values().filter_map(|b| b.svm.as_ref()).map(|m| (m.iova, m.mmapsize)));
+            used.extend(c.retired_mappings.iter().map(|m| (m.iova, m.mmapsize)));
+        }
+        let (base, len) = [GUARD_BYTES, 64 << 10, PAGE_SIZE].into_iter().find_map(|len| {
+            let base = addr & !(len - 1);
+            let free = base >= self.va_start
+                && base + len <= va_end
+                && !used.iter().any(|&(a, l)| ranges_overlap(a, l, base, len));
+            free.then_some((base, len))
+        })?;
+        let flags = KGSL_MEMFLAGS_USE_CPU_MAP
+            | if self.use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE }
+            | if self.use_iocoherent { KGSL_MEMFLAGS_IOCOHERENT as u32 } else { 0 };
+        let alloc = self.dev.alloc_svm(len, flags).ok()?;
+        let mmapsize = alloc.mmapsize.max(len);
+        let Ok(ptr) = self.dev.mmap_svm(alloc.id, base, mmapsize) else {
+            self.dev.free_id(alloc.id);
+            return None;
+        };
+        self.live.fetch_add(mmapsize, Ordering::Relaxed);
+        st.guards.push(Arc::new(SvmMapping {
+            id: alloc.id,
+            iova: base,
+            ptr: ptr as usize,
+            mmapsize,
+            size: len,
+            use_writeback: self.use_writeback,
+            use_iocoherent: self.use_iocoherent,
+            dev: self.dev.clone(),
+            live: self.live.clone(),
+            hashes: Box::new([]),
+        }));
+        Some((base, len))
+    }
 }
 
 /// The GPU address of a KGSL page-fault line of this process (`... GPU PAGE FAULT: addr = 71505A900 pid= N ...`).
@@ -1270,7 +1344,7 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
 /// after such faults (`docs/gpu.md` 2.4e). Each fault gets one xnuhost line naming the slice's context, and the
 /// contexts with GPU work at that moment lose their device (their submits are refused), so a shader that read an
 /// unmapped address does not run again. A lasting tool as well: the faults land in `xnuhost.log` beside the GPU lines.
-fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64) {
+fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64, guards: Guards) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
     let _ = kmsg.seek(SeekFrom::End(0));
@@ -1289,13 +1363,13 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
             };
             let line = String::from_utf8_lossy(&buf[..n]);
             let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
-            let what = note_gpu_fault(
-                &mut st.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                addr,
-                va_start,
-                slice_size,
-            );
-            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}"));
+            let (what, guard) = {
+                let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (note_gpu_fault(&mut g, addr, va_start, slice_size), guards.map(&mut g, addr))
+            };
+            let guard =
+                guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
+            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}; {guard}"));
         }
     });
     if spawned.is_err() {
@@ -1316,7 +1390,18 @@ pub fn open(
 ) -> Result<Box<dyn Gpu3d>, String> {
     let dev: Arc<dyn KgslDev> = Arc::new(RealKgsl::open()?);
     let renderer = open_with_dev(dev, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)?;
-    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size);
+    let guards = renderer.guards.clone();
+    {
+        let mut st = renderer.st();
+        st.guards_on = true;
+        let made: Vec<String> = KNOWN_FAULT_VAS
+            .iter()
+            .filter_map(|&a| guards.map(&mut st, a))
+            .map(|(b, l)| format!("[0x{b:x}, +{} KiB)", l >> 10))
+            .collect();
+        log(1, &format!("gpu: kgsl-svm: guards at GPU addresses read with no BO there: {}", made.join(", ")));
+    }
+    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, guards);
     Ok(Box::new(renderer))
 }
 
@@ -1370,6 +1455,15 @@ pub fn open_with_dev(
         ),
     );
 
+    let live_bytes = Arc::new(AtomicU64::new(0));
+    let guards = Guards {
+        dev: dev.clone(),
+        live: live_bytes.clone(),
+        use_writeback,
+        use_iocoherent,
+        va_start: probe.va_start,
+        va_size: probe.va_size,
+    };
     Ok(KgslSvm {
         dev,
         probe,
@@ -1396,6 +1490,8 @@ pub fn open_with_dev(
             context_lines: 0,
             quarantine: HashMap::new(),
             quarantine_bytes: 0,
+            guards: Vec::new(),
+            guards_on: false,
             unbacked_total: 0,
             refused_total: 0,
         })),
@@ -1403,7 +1499,8 @@ pub fn open_with_dev(
         sync_pool,
         retire: Mutex::new(None),
         telemetry: Arc::new(SyncTelemetry::default()),
-        live_bytes: Arc::new(AtomicU64::new(0)),
+        guards,
+        live_bytes,
         room: Mutex::new(Room::default()),
     })
 }
@@ -1635,6 +1732,7 @@ impl KgslSvm {
     ) -> Result<Arc<SvmMapping>, Errno> {
         // First clear any retired mapping (or stale active mapping) overlapping `[iova, iova + alloc_size)`.
         self.clear_overlapping_va(ctx_id, iova, alloc_size);
+        self.evict_guards(iova, alloc_size);
 
         let mut flags = KGSL_MEMFLAGS_USE_CPU_MAP
             | if self.use_writeback { KGSL_CACHEMODE_WRITEBACK } else { KGSL_CACHEMODE_WRITECOMBINE };
@@ -1689,6 +1787,58 @@ impl KgslSvm {
             live: self.live_bytes.clone(),
             hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
         }))
+    }
+
+    /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
+    /// guards are made by `open`, so a renderer without them never starts any).
+    fn reguard_known(&self) {
+        let mut st = self.st();
+        if !st.guards_on {
+            return;
+        }
+        for &a in &KNOWN_FAULT_VAS {
+            let covered =
+                st.guards.iter().chain(st.quarantine.values()).any(|m| ranges_overlap(m.iova, m.mmapsize, a, 1))
+                    || st.ctx.values().any(|c| {
+                        c.objects
+                            .values()
+                            .filter_map(|b| b.svm.as_ref())
+                            .chain(c.retired_mappings.iter())
+                            .any(|m| ranges_overlap(m.iova, m.mmapsize, a, 1))
+                    });
+            if !covered {
+                if let Some((b, l)) = self.guards.map(&mut st, a) {
+                    (self.log)(
+                        1,
+                        &format!("gpu: kgsl-svm: guard [0x{b:x}, +{} KiB) mapped again for 0x{a:x}", l >> 10),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Gives `[iova, iova + len)` to a BO: guard mappings there are dropped (the BO backs the range from now on).
+    fn evict_guards(&self, iova: u64, len: u64) {
+        let gone: Vec<Arc<SvmMapping>> = {
+            let mut st = self.st();
+            if !st.guards.iter().any(|g| ranges_overlap(g.iova, g.mmapsize, iova, len)) {
+                return;
+            }
+            let (gone, keep) =
+                std::mem::take(&mut st.guards).into_iter().partition(|g| ranges_overlap(g.iova, g.mmapsize, iova, len));
+            st.guards = keep;
+            gone
+        };
+        for g in &gone {
+            (self.log)(
+                1,
+                &format!(
+                    "gpu: kgsl-svm: guard [0x{:x}, +{} KiB) given to a BO at 0x{iova:x}",
+                    g.iova,
+                    g.mmapsize >> 10
+                ),
+            );
+        }
     }
 
     /// Ensures no retired (or idle) mapping in `ctx_id` overlaps `[iova, iova + len)`. Must be called WITHOUT holding `self.st`.
@@ -2328,6 +2478,9 @@ impl KgslSvm {
         if up_stats.total_us > 0 {
             self.telemetry.up_us.fetch_add(up_stats.total_us, Ordering::Relaxed);
         }
+
+        // A known fault address whose BO went away gets its guard back before the GPU runs again.
+        self.reguard_known();
 
         // Bias guest seqno by +1 so ts=0 (KGSL's reserved unused timestamp) is never submitted.
         let kgsl_ts = fence.wrapping_add(1);
@@ -4591,5 +4744,59 @@ mod tests {
         h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         assert_eq!(dev.inner.lock().unwrap().submits.len(), before);
         assert!(h.gpu.st().ctx[&2].gpu_fault.is_none());
+    }
+
+    #[test]
+    fn guards_cover_known_fault_addresses_yield_to_bos_and_come_back() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, _va, q) = ctx_with_cmd_bo(&mut h);
+        h.gpu.st().guards_on = true;
+        h.gpu.reguard_known();
+        let ranges = |h: &Harness| h.gpu.st().guards.iter().map(|g| (g.iova, g.mmapsize)).collect::<Vec<_>>();
+        assert_eq!(ranges(&h), vec![(0x7_1500_0000, GUARD_BYTES), (0x7_7a50_0000, GUARD_BYTES)]);
+        // The guard reads as zeros.
+        let g = h.gpu.st().guards[1].clone();
+        assert_eq!(dev.inner.lock().unwrap().allocs[&g.id].data[0x6000], 0);
+        drop(g);
+
+        // A client in slice 1 puts a BO over the first one: the BO gets the range.
+        let sh2 = h.open_ctx(2, 20);
+        let va2 = h.get_param(2, sh2, 1, MSM_PARAM_VA_START);
+        assert_eq!(va2, 0x7_1000_0000);
+        h.gem_new(2, 2, 0x7_1500_0000, 64 << 10, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                2,
+                21,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                64 << 10,
+                &[Entry::new(TEST_RAM_PHYS + 0x40000, 64 << 10)],
+            )
+            .expect("BO over a guard");
+        assert_eq!(ranges(&h), vec![(0x7_7a50_0000, GUARD_BYTES)]);
+
+        // The BO goes; before the GPU runs again the address is guarded again (a window beside nothing else).
+        h.gpu.unref(21);
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(ranges(&h), vec![(0x7_7a50_0000, GUARD_BYTES), (0x7_1500_0000, GUARD_BYTES)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+    }
+
+    #[test]
+    fn a_fault_gets_a_guard_in_a_window_free_of_bos() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_sh, va, _q) = ctx_with_cmd_bo(&mut h);
+        // The cmd BO sits at va + 0x10000: a fault one page above it gets a 64 KiB-or-smaller window, never the BO's.
+        let guards = h.gpu.guards.clone();
+        let got = guards.map(&mut h.gpu.st(), va + 0x11800).expect("guard");
+        assert!(!ranges_overlap(got.0, got.1, va + 0x10000, 4096), "{got:x?}");
+        assert!(ranges_overlap(got.0, got.1, va + 0x11800, 1));
+        // Outside the SVM window: no guard.
+        assert!(guards.map(&mut h.gpu.st(), 0x1000).is_none());
     }
 }
