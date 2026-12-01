@@ -184,6 +184,21 @@ without walking sysfs).
   - A hard reset loses the unsynced `xnuhost.log`. Stream it to the build machine while testing (`adb shell 'tail -n
     +1 -F /data/local/tmp/oneios/logs/xnuhost.log' > FILE`), and read the last console from
     `/sys/fs/pstore/console-ramoops-0` and the reason from `getprop sys.boot.reason`.
+- **Still open on the Mi A3 (2026-12-01, phone-booted, not fixed): `reboot,tz-xpu-uio` 218-352 s after power-on.**
+  With the GPU fixes up to 73cd1882 (guards, BO lifetime, fingerprints) there is no GPU page fault any more, but every
+  session with xnuhost resets about 4 minutes in, with nothing in the pstore console or `xnuhost.log` before it (last
+  lines are routine `perf:` / `sensors:` / `oneios-gpu-*`). Phone A/B boots, each one session:
+  - The GSI alone (init's payload check made to fail, so no xnuhost and no CPU/GPU tuning): up 8 min, no reset.
+  - `bluetooth=sim`: reset at about 236 s. Bluetooth is not it.
+  - KGSL left on `msm-adreno-tz` and CPUs on `schedutil` (the init's `performance` / `pwrlevel` / `core_ctl` block
+    removed by hand on the phone, not in git): reset 250 s after xnuhost started. The clock locks are not it.
+  - Ruled out by the logs: KGSL snapshot / crash dumper (it always prints first), SMMU faults (they print),
+    `gunyah.rs` and `treble_power.rs` probes (not run by xnuhost).
+  - Not yet run: a `gpu=2d` session (disables 3D for one boot; needs the owner's OK) to tell whether the KGSL SVM
+    path is needed for the reset. The SVM fingerprint scan (about 18 GB per 10 s, nearly all unchanged) needs a guest
+    change to cut: darwin Turnip lists only IB1 BOs in `GEM_SUBMIT`, and this 4.14 kernel has no soft-dirty tracking.
+  - Separate fault: the GSI's `lmkd` aborts at every start (`libmemevents.so` static constructor) and `init` restarts
+    it every 5 s.
 - First non-Samsung Treble test device: **Xiaomi Mi A3 (`laurel_sprout`, SM6125)** ([laurel-sprout.md](laurel-sprout.md),
   `profiles/host-xiaomi-mi-a3-sm6125.toml`, `xiaomi-mi-a3` row in `host_device.rs`).
 - Host tests covering this backend:
