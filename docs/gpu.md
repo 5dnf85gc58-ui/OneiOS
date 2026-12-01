@@ -739,6 +739,34 @@ Host tests: `page_hash_sees_every_byte_and_is_never_zero`,
 `a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write`,
 `unchanged_pages_are_neither_uploaded_nor_written_back`.
 
+**The repeated GPU page faults at fixed addresses (2026-12-01; root cause not found, containment host-tested, not
+booted).** With the change above staged, the console again showed `GPU PAGE FAULT` five times (673.39 s to 682.0 s)
+at exactly the first reset's addresses:
+- `0x71505A900`: in backboardd's slice 1, about 28 MiB past the 5 MiB BO `[0x712EE3000, 0x7133E3000)`, which is the
+  same BO as the first boot.
+- `0x77A5A6000`: in slice 7, where no client existed (only slices 0-4 were in use).
+
+Every fault was a UCHE/SP read. The renderer's counters were all 0 (unbacked BOs, refused submits, not retired), and
+no `kgsl-svm:` error line appeared, so these addresses were never a BO the renderer knew. The addresses are the same
+on every boot because Turnip's VA allocation is the same on every boot. A guess: a shader reads a pointer it computed
+or loaded from descriptor data, not from a host mapping that went away. Not yet explained.
+
+The reset in that console (`reboot,tz-xpu-uio`) came about 400 s after the last fault, in a later xnuhost session,
+with no kernel line before it. So the faults may not be what TrustZone reacts to directly.
+
+What runs now: a thread (`kgsl-svm-faults`) blocks reading `/dev/kmsg`, a read per record with no polling. For each
+of this process's `GPU PAGE FAULT` lines it logs `gpu: kgsl-svm: GPU page fault at 0x..: slice S (context N (name) |
+no context); submits refused from now on for ...`. Every context with GPU work at that moment, plus the slice's
+owner, loses its device: its submits are refused, the fault counter goes up, and its fences retire. The same shader
+then cannot fault again and again.
+
+Host tests: `kgsl_page_fault_lines_are_parsed_for_this_process_only`,
+`a_gpu_page_fault_cuts_off_the_contexts_with_work_on_the_gpu`.
+
+Read-only checks on the phone (2026-12-01): `ft_pagefault_policy=0x0` (no GPU halt on a fault), `ft_policy=0xC2`, and
+`snapshot/snapshot_crashdumper=1`. Not changed. A guess still to test: KGSL's recovery snapshot (the crash dumper) may
+touch an XPU-protected region.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with

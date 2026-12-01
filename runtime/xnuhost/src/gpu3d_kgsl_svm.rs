@@ -1079,8 +1079,11 @@ struct Context {
     /// translation fault is an XPU violation and a TrustZone reset of the phone. A range goes when the guest drops
     /// that BO or maps another BO over it.
     unbacked: Vec<(u64, u64)>,
-    /// Submits refused for [`Context::unbacked`].
+    /// Submits refused for [`Context::unbacked`] or [`Context::gpu_fault`].
     refused: u64,
+    /// The GPU address of a KGSL page fault taken while this context had work on the GPU ([`watch_gpu_faults`]):
+    /// its submits are refused from then on (a lost device for the client) so the same shader does not fault again.
+    gpu_fault: Option<u64>,
 }
 
 fn iova_in_range(base: u64, slice_size: u64, iova: u64, size: u64) -> bool {
@@ -1228,6 +1231,78 @@ pub struct KgslSvm {
     room: Mutex<Room>,
 }
 
+/// The GPU address of a KGSL page-fault line of this process (`... GPU PAGE FAULT: addr = 71505A900 pid= N ...`).
+fn parse_gpu_fault(line: &str, pid: u32) -> Option<u64> {
+    let rest = line.split_once("GPU PAGE FAULT: addr = ")?.1;
+    let mut words = rest.split_whitespace();
+    let addr = u64::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok()?;
+    // "pid= 8498": another process's fault is not ours to act on.
+    let after = rest.split_once("pid=")?.1.split_whitespace().next()?;
+    (after.parse::<u32>().ok()? == pid).then_some(addr)
+}
+
+/// Marks every context with work on the GPU (and the owner of `addr`'s slice) as having taken a GPU page fault at
+/// `addr`, so their submits are refused; returns a description for the log line.
+fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> String {
+    let slice = addr.checked_sub(va_start).map(|o| o / slice_size);
+    let mut owner = String::from("no context");
+    let mut cut = Vec::new();
+    for (&id, c) in st.ctx.iter_mut() {
+        let owns = slice == Some(c.va_slice_idx as u64);
+        if owns {
+            owner = format!("context {id} ({})", c.name);
+        }
+        if (c.has_busy_work() || owns) && c.gpu_fault.is_none() {
+            c.gpu_fault = Some(addr);
+            cut.push(format!("{id} ({})", c.name));
+        }
+    }
+    cut.sort();
+    format!(
+        "slice {} ({owner}); submits refused from now on for {}",
+        slice.map_or_else(|| "-".to_owned(), |s| s.to_string()),
+        if cut.is_empty() { "none new".to_owned() } else { cut.join(", ") }
+    )
+}
+
+/// Follows the kernel log (`/dev/kmsg`, a blocking read per record; no polling) for KGSL page faults of this process.
+/// On SM6125 a GPU translation fault is not recovered cleanly and the phone has reset by TrustZone in the minutes
+/// after such faults (`docs/gpu.md` 2.4e). Each fault gets one xnuhost line naming the slice's context, and the
+/// contexts with GPU work at that moment lose their device (their submits are refused), so a shader that read an
+/// unmapped address does not run again. A lasting tool as well: the faults land in `xnuhost.log` beside the GPU lines.
+fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size: u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
+    let _ = kmsg.seek(SeekFrom::End(0));
+    let pid = std::process::id();
+    let spawned = xh_core::thread::spawn("kgsl-svm-faults", move || {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            // One record per read; EPIPE (records overwritten) just continues.
+            let n = match kmsg.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) || e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue
+                }
+                Err(_) => return,
+            };
+            let line = String::from_utf8_lossy(&buf[..n]);
+            let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
+            let what = note_gpu_fault(
+                &mut st.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                addr,
+                va_start,
+                slice_size,
+            );
+            log(0, &format!("gpu: kgsl-svm: GPU page fault at 0x{addr:x}: {what}"));
+        }
+    });
+    if spawned.is_err() {
+        log(0, "gpu: kgsl-svm: no GPU fault watcher (thread)");
+    }
+}
+
 /// Opens `/dev/kgsl-3d0` and creates a boxed [`KgslSvm`] renderer implementing [`Gpu3d`].
 #[allow(clippy::too_many_arguments)]
 pub fn open(
@@ -1241,6 +1316,7 @@ pub fn open(
 ) -> Result<Box<dyn Gpu3d>, String> {
     let dev: Arc<dyn KgslDev> = Arc::new(RealKgsl::open()?);
     let renderer = open_with_dev(dev, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)?;
+    watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size);
     Ok(Box::new(renderer))
 }
 
@@ -2118,7 +2194,7 @@ impl KgslSvm {
                 err!(self, "gpu: kgsl-svm: context {ctx_id}: unknown submitqueue {queue_id}");
                 return Err(Errno(libc::EINVAL));
             };
-            if let Some(&(a, l)) = c.unbacked.first() {
+            if let Some((a, l)) = c.unbacked.first().copied().or(c.gpu_fault.map(|a| (a, 0))) {
                 // The guest's GPU addresses include a BO the host could not back: on SM6125 the GPU's read of it is
                 // a translation fault, an XPU violation and a TrustZone reset of the phone. The work never reaches
                 // KGSL; the client sees a lost device (faults + async error) and its fence retires at once.
@@ -2132,7 +2208,7 @@ impl KgslSvm {
                 if n == 1 || n % 100 == 0 {
                     err!(
                         self,
-                        "gpu: kgsl-svm: context {ctx_id} ({name}): submit {n} refused: {ranges} BOs without GPU memory (first 0x{a:x} + {} KiB)",
+                        "gpu: kgsl-svm: context {ctx_id} ({name}): submit {n} refused: {ranges} BOs without GPU memory, or a GPU page fault (first 0x{a:x} + {} KiB)",
                         l >> 10
                     );
                 }
@@ -2461,6 +2537,7 @@ impl Gpu3d for KgslSvm {
                 report_resets: false,
                 unbacked: Vec::new(),
                 refused: 0,
+                gpu_fault: None,
             },
         );
         Ok(())
@@ -4481,5 +4558,38 @@ mod tests {
         dev.inner.lock().unwrap().on_submit = None;
         submit(&h, 8, 10);
         assert_eq!(t.upload_bytes.load(Ordering::Relaxed), up1, "the GPU's own page is not sent back up");
+    }
+
+    #[test]
+    fn kgsl_page_fault_lines_are_parsed_for_this_process_only() {
+        let line = "3,4321,673394823,-;kgsl kgsl-3d0: |kgsl_iommu_fault_handler| GPU PAGE FAULT: addr = 71505A900 pid= 8498 name=xnuhost";
+        assert_eq!(parse_gpu_fault(line, 8498), Some(0x7_1505_a900));
+        assert_eq!(parse_gpu_fault(line, 1), None);
+        assert_eq!(parse_gpu_fault("kgsl kgsl-3d0: ---- nearby memory ----", 8498), None);
+    }
+
+    #[test]
+    fn a_gpu_page_fault_cuts_off_the_contexts_with_work_on_the_gpu() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_sh, _va, q) = ctx_with_cmd_bo(&mut h);
+        h.gpu.ctx_create(2, gpu3d::CAPSET_DRM, b"idle").expect("ctx 2");
+
+        // Context 1 has a submit on the GPU when the fault (outside every client's slice) is logged.
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20);
+        assert!(what.starts_with("slice 7 (no context)"), "{what}");
+        assert!(what.contains("1 (test)") && !what.contains("idle"), "{what}");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+
+        // Its next submit never reaches KGSL; context 2 (no work then) is untouched.
+        let before = dev.inner.lock().unwrap().submits.len();
+        h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), before);
+        assert!(h.gpu.st().ctx[&2].gpu_fault.is_none());
     }
 }
