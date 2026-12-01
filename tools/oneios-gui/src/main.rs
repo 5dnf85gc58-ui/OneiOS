@@ -1,4 +1,6 @@
 //! OneiOS Studio: the desktop companion for OneiOS, on Rune with OpenCode's theme.
+// A release build on Windows is a GUI app: no console window beside it (debug builds keep one for logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use oneios_gui::ui::{self, Studio, shell};
 use rune::AppSpec;

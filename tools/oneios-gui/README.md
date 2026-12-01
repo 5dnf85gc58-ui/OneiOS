@@ -93,6 +93,23 @@ cargo build  --manifest-path tools/oneios-gui/Cargo.toml --release
 ./tools/oneios-gui/target/release/oneios-gui
 ```
 
+### Release builds for Linux, Windows and macOS (from Linux)
+
+`tools/oneios-gui/cross-build.sh [VERSION] [linux] [windows] [macos]` builds every target at once from the build
+laptop. Each target gets its own `target-<name>/` folder, so the builds run in parallel. The results go to
+`out/gui-release/VERSION/`: the Linux x86_64 `.tar.zst`, the Windows x86_64 `.zip`, a universal macOS (arm64 +
+x86_64, merged with `lipo`) `.tar.zst`, and `SHA256SUMS`. Each target's log is `logs/<target>.log`.
+
+- **Windows** is linked with MinGW-w64 (`x86_64-w64-mingw32-gcc`; `rustup target add x86_64-pc-windows-gnu`).
+- **macOS** is cross-built the way the `macos_helios300` kexts are:
+  - clang with `-isysroot` on xtool's `MacOSX26.5.sdk` (`xtool sdk`; override with `ONEIOS_MACOS_SDK`);
+  - Apple's ld64 and lipo from cctools-port (`~/.local/share/helios300-cross/cctools`; override with `ONEIOS_CCTOOLS`);
+  - `rustup target add aarch64-apple-darwin x86_64-apple-darwin`;
+  - deployment target `ONEIOS_MACOS_MIN` (default 11.0).
+
+The SDK stays on the build machine. The binaries are neither signed nor notarized, so on macOS the first start needs
+right-click, Open.
+
 `oneios-gui` finds the repository (or `ONEIOS_REPO`) and `oneios-tool` (`$ONEIOS_TOOL`,
 `tools/oneios-tool/target/release/oneios-tool`, `PATH`, or a `cargo run` fallback).
 
