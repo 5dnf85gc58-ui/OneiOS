@@ -1893,9 +1893,16 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   scale the image was built with; a `--set scale=` that differs from the image's makes `oneios-mg` report it.
 - **`drm`.** Direct KMS: DRM master on `/dev/dri/card0`, the connected panel's largest mode (then the fastest, then
   the preferred one; up to 256 modes read, since the kernel copies none of a list that does not fit), up to four dumb
-  buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), a legacy `SETCRTC`, and then
-  non-blocking pipelined atomic commits (`Present::Atomic`: `DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`,
-  updating the active primary plane's `FB_ID` and CRTC `OUT_FENCE_PTR` with `DRM_MODE_ATOMIC_NONBLOCK`). All KMS commit
+  buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), an initial synchronous atomic
+  modeset (`DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_CREATEPROPBLOB` for `MODE_ID`,
+  and `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` binding connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`,
+  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*`, falling back to legacy `SETCRTC` if atomic modeset is
+  unavailable), and then non-blocking pipelined atomic commits (`Present::Atomic`, updating the active primary plane's
+  `FB_ID` and CRTC `OUT_FENCE_PTR` with `DRM_MODE_ATOMIC_NONBLOCK`). Using `ATOMIC_ALLOW_MODESET` (instead of legacy
+  `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to switch out of idle One UI's 30 Hz/60 Hz VRR
+  rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate after the first modeset (for example if
+  DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init` performs a same-resolution alternate-rate
+  bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to the target refresh rate. All KMS commit
   ioctls (`ATOMIC`, `PAGE_FLIP`, `SETCRTC`) run on `xh-drm-flip` (`drm_events_main`) **without holding `Mutex<Drm>`**
   (reserving the buffer as `Chain.submitting` while unlocked), while `xh-drm-copy` only picks a free buffer, runs the
   4-strip parallel copy (~2 ms), marks it `ready`, wakes `xh-drm-flip`, and returns immediately so the guest's flush

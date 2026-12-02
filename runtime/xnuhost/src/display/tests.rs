@@ -799,6 +799,40 @@ fn kms_atomic_select_primary_plane_ranking() {
     assert_eq!(select_primary_plane(&planes[..3], 99, 0, 77), Some((12, 102)));
     // Wrong crtc_idx bit -> None.
     assert_eq!(select_primary_plane(&planes, 99, 2, 77), None);
+
+    // Pre-modeset (`initial_fb == 0`, all planes detached `crtc_id == 0`): dedicated plane (`possible_crtcs == crtc_bit`)
+    // beats shared planes, and equal-specificity ties pick the lowest `plane_id` deterministically.
+    let detached = [
+        PlaneCandidate {
+            plane_id: 105,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(17),
+        },
+        PlaneCandidate {
+            plane_id: 93,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(17),
+        },
+    ];
+    assert_eq!(select_primary_plane(&detached, 201, 0, 0), Some((93, 17)));
+    let dedicated = [
+        detached[0],
+        PlaneCandidate {
+            plane_id: 99,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b01,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(17),
+        },
+    ];
+    assert_eq!(select_primary_plane(&dedicated, 201, 0, 0), Some((99, 17)));
 }
 
 /// Async unlocked KMS commit ownership (`drm_events_main` submits while `xh-drm-copy` only copies):
@@ -930,4 +964,102 @@ fn helper_disconnect_and_close_quiesce_headless() {
         }
         assert!(saw_eof, "display::close() must send EOF on the active helper socket");
     });
+}
+
+fn make_mode(w: u16, h: u16, hz: u32, name: &str) -> kms::ModeInfo {
+    let mut m = kms::ModeInfo { hdisplay: w, vdisplay: h, vrefresh: hz, ..Default::default() };
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(m.name.len());
+    m.name[..n].copy_from_slice(&bytes[..n]);
+    m
+}
+
+/// Atomic initial modeset (`DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`): verifies the property array
+/// layout (connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`, primary plane `FB_ID`/`CRTC_ID` and 16.16 fixed-point
+/// `SRC_W`/`SRC_H` + integer `CRTC_W`/`CRTC_H`) and `ModeInfo::name` formatting.
+#[test]
+fn kms_atomic_modeset_arrays_and_mode_name() {
+    use kms::{build_modeset_arrays, mode_name, AtomicModesetProps, AtomicTarget};
+    let props = AtomicModesetProps {
+        conn_crtc_id: 20,
+        crtc_active: 22,
+        crtc_mode_id: 23,
+        target: AtomicTarget { plane: 93, fb_prop: 17, out_fence_prop: 19 },
+        plane_crtc_id: 20,
+        plane_src_x: 9,
+        plane_src_y: 10,
+        plane_src_w: 11,
+        plane_src_h: 12,
+        plane_crtc_x: 13,
+        plane_crtc_y: 14,
+        plane_crtc_w: 15,
+        plane_crtc_h: 16,
+    };
+    let arr = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120);
+    assert_eq!(arr.objs, [68, 201, 93]);
+    assert_eq!(arr.count_props, [1, 2, 10]);
+    assert_eq!(arr.count_props.iter().sum::<u32>() as usize, arr.props.len());
+    assert_eq!(arr.props, [20, 22, 23, 17, 20, 9, 10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(
+        arr.values,
+        [201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]
+    );
+
+    let m = make_mode(1440, 3120, 120, "1440x3120x120xcmdHS");
+    assert_eq!(mode_name(&m), "1440x3120x120xcmdHS");
+    let empty = kms::ModeInfo::default();
+    assert_eq!(mode_name(&empty), "");
+    let full = make_mode(1440, 3120, 120, "0123456789abcdef0123456789abcdef");
+    assert_eq!(mode_name(&full), "0123456789abcdef0123456789abcdef");
+}
+
+/// Samsung LTPO `msm_drm` modeset bounce guard: verifies `pick_bounce_mode` selects a same-resolution alternate
+/// refresh mode (avoiding both target and stuck VRR rate when possible, never picking a different resolution) and
+/// `panel_vrr::needs_modeset_bounce` / `read_vrr_hz_at` trigger only when VRR is strictly below the target Hz.
+#[test]
+fn kms_pick_bounce_mode_and_vrr_bounce_trigger() {
+    use kms::{mode_name, pick_bounce_mode, pick_mode};
+    let s24u_modes = [
+        make_mode(1440, 3120, 120, "1440x3120x120xcmdHS"),
+        make_mode(1440, 3120, 80, "1440x3120x80xcmdHS"),
+        make_mode(1440, 3120, 60, "1440x3120x60xcmdHS"),
+        make_mode(1440, 3120, 30, "1440x3120x30xcmdHS"),
+        make_mode(1080, 2340, 120, "1080x2340x120xcmdHS"),
+    ];
+    let target = pick_mode(&s24u_modes).expect("pick 1440x3120@120");
+    assert_eq!(mode_name(&target), "1440x3120x120xcmdHS");
+
+    // Stuck at 30 Hz -> picks 80 Hz (same res, != 120, != 30, highest).
+    let b1 = pick_bounce_mode(&s24u_modes, &target, Some(30)).expect("bounce mode");
+    assert_eq!(mode_name(&b1), "1440x3120x80xcmdHS");
+
+    // Stuck at 80 Hz -> avoids 80 Hz and picks 60 Hz.
+    let b2 = pick_bounce_mode(&s24u_modes, &target, Some(80)).expect("bounce mode");
+    assert_eq!(mode_name(&b2), "1440x3120x60xcmdHS");
+
+    // 2-rate panel [120, 60] stuck at 60 Hz -> still bounces via 60 Hz.
+    let two_rate = [s24u_modes[0], s24u_modes[2]];
+    let b3 = pick_bounce_mode(&two_rate, &target, Some(60)).expect("2-rate fallback bounce");
+    assert_eq!(mode_name(&b3), "1440x3120x60xcmdHS");
+
+    // Different-resolution modes are never picked (would mismatch fb dimensions).
+    let diff_res = [s24u_modes[0], s24u_modes[4]];
+    assert!(pick_bounce_mode(&diff_res, &target, Some(30)).is_none());
+
+    // VRR bounce trigger checks.
+    assert!(panel_vrr::needs_modeset_bounce(Some(30), 120));
+    assert!(panel_vrr::needs_modeset_bounce(Some(60), 120));
+    assert!(!panel_vrr::needs_modeset_bounce(Some(120), 120));
+    assert!(!panel_vrr::needs_modeset_bounce(None, 120));
+
+    // Sysfs `read_vrr_hz_at` with temporary directory.
+    let dir = std::env::temp_dir().join(format!("oneios-vrr-bounce-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(panel_vrr::read_vrr_hz_at(&dir), None);
+    std::fs::write(dir.join("vrr"), "30 1\n").unwrap();
+    assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(30));
+    std::fs::write(dir.join("vrr"), "120 1\n").unwrap();
+    assert_eq!(panel_vrr::read_vrr_hz_at(&dir), Some(120));
+    let _ = std::fs::remove_dir_all(&dir);
 }

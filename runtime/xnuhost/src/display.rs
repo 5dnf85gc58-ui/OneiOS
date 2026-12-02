@@ -1101,6 +1101,8 @@ mod kms {
     pub const GETPLANE: u32 = iowr(0xb6, std::mem::size_of::<GetPlane>());
     pub const OBJ_GETPROPERTIES: u32 = iowr(0xb9, std::mem::size_of::<ObjGetProperties>());
     pub const ATOMIC: u32 = iowr(0xbc, std::mem::size_of::<Atomic>());
+    pub const CREATEPROPBLOB: u32 = iowr(0xbd, std::mem::size_of::<CreateBlob>());
+    pub const DESTROYPROPBLOB: u32 = iowr(0xbe, std::mem::size_of::<DestroyBlob>());
     pub const CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
     pub const CLIENT_CAP_ATOMIC: u64 = 3;
     pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
@@ -1109,6 +1111,7 @@ mod kms {
     pub const PLANE_TYPE_PRIMARY: u64 = 1;
     pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
     pub const ATOMIC_NONBLOCK: u32 = 0x0200;
+    pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
     pub const PROP_RANGE: u32 = 1 << 1;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
@@ -1146,6 +1149,11 @@ mod kms {
         flip_completed_seq(buf).is_some()
     }
 
+    /// NUL-terminated mode name from `ModeInfo::name`.
+    pub fn mode_name(m: &ModeInfo) -> &str {
+        prop_name(&m.name)
+    }
+
     /// Refresh rate of a DRM mode in Hz: `vrefresh`, else derived from `clock / (htotal * vtotal)`.
     pub fn mode_hz(m: &ModeInfo) -> u32 {
         if m.vrefresh != 0 {
@@ -1163,6 +1171,28 @@ mod kms {
             .filter(|m| m.hdisplay != 0 && m.vdisplay != 0)
             .max_by_key(|m| {
                 (m.hdisplay as u32 * m.vdisplay as u32, mode_hz(m), (m.kind & MODE_TYPE_PREFERRED != 0) as u32)
+            })
+            .copied()
+    }
+
+    /// Picks a same-resolution (`hdisplay x vdisplay`) mode with a different refresh rate than `target` for a 2-step
+    /// atomic modeset bounce (`bounce -> target`) when a panel DDIC stayed at a lower VRR rate while DRM's cached CRTC
+    /// mode already matched `target`. Prefers a rate that also differs from `avoid_hz` (the stuck VRR rate) and is as
+    /// fast as possible (e.g. `1440x3120x80xcmdHS` on S24 Ultra when bouncing from 30 Hz to 120 Hz).
+    pub fn pick_bounce_mode(modes: &[ModeInfo], target: &ModeInfo, avoid_hz: Option<u32>) -> Option<ModeInfo> {
+        let target_hz = mode_hz(target);
+        modes
+            .iter()
+            .filter(|m| {
+                m.hdisplay == target.hdisplay
+                    && m.vdisplay == target.vdisplay
+                    && mode_hz(m) != 0
+                    && mode_hz(m) != target_hz
+            })
+            .max_by_key(|m| {
+                let hz = mode_hz(m);
+                let avoids_current = (avoid_hz != Some(hz)) as u8;
+                (avoids_current, hz)
             })
             .copied()
     }
@@ -1362,6 +1392,18 @@ mod kms {
         pub reserved: u64,
         pub user_data: u64,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct CreateBlob {
+        pub data: u64,
+        pub length: u32,
+        pub blob_id: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct DestroyBlob {
+        pub blob_id: u32,
+    }
     // drm_mode.h's sizes
     const _: () = assert!(std::mem::size_of::<CardRes>() == 64 && std::mem::size_of::<ModeInfo>() == 68);
     const _: () = assert!(std::mem::size_of::<Connector>() == 80 && std::mem::size_of::<Encoder>() == 20);
@@ -1372,6 +1414,7 @@ mod kms {
         assert!(std::mem::size_of::<GetProperty>() == 64 && std::mem::size_of::<ConnectorSetProperty>() == 16);
     const _: () = assert!(std::mem::size_of::<SetClientCap>() == 16 && std::mem::size_of::<PlaneRes>() == 16);
     const _: () = assert!(std::mem::size_of::<GetPlane>() == 32 && std::mem::size_of::<Atomic>() == 56);
+    const _: () = assert!(std::mem::size_of::<CreateBlob>() == 16 && std::mem::size_of::<DestroyBlob>() == 4);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
 
@@ -1381,6 +1424,82 @@ mod kms {
         pub plane: u32,
         pub fb_prop: u32,
         pub out_fence_prop: u32,
+    }
+
+    /// Object and property IDs needed for a synchronous `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`
+    /// initial modeset (and subsequent non-blocking `Present::Atomic` flips via [`AtomicTarget`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicModesetProps {
+        pub conn_crtc_id: u32,
+        pub crtc_active: u32,
+        pub crtc_mode_id: u32,
+        pub target: AtomicTarget,
+        pub plane_crtc_id: u32,
+        pub plane_src_x: u32,
+        pub plane_src_y: u32,
+        pub plane_src_w: u32,
+        pub plane_src_h: u32,
+        pub plane_crtc_x: u32,
+        pub plane_crtc_y: u32,
+        pub plane_crtc_w: u32,
+        pub plane_crtc_h: u32,
+    }
+
+    /// Flat arrays ready to pass into `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ModesetArrays {
+        pub objs: [u32; 3],
+        pub count_props: [u32; 3],
+        pub props: [u32; 13],
+        pub values: [u64; 13],
+    }
+
+    /// Builds the `(objs, count_props, props, values)` arrays for an atomic modeset binding `connector -> crtc` with
+    /// `ACTIVE = 1`, `MODE_ID = mode_blob_id`, and `p.target.plane` scanning out `fb` across `0..w x 0..h` (16.16
+    /// fixed point for `SRC_W`/`SRC_H`).
+    pub fn build_modeset_arrays(
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode_blob_id: u32,
+        fb: u32,
+        w: u32,
+        h: u32,
+    ) -> ModesetArrays {
+        ModesetArrays {
+            objs: [connector, crtc, p.target.plane],
+            count_props: [1, 2, 10],
+            props: [
+                p.conn_crtc_id,
+                p.crtc_active,
+                p.crtc_mode_id,
+                p.target.fb_prop,
+                p.plane_crtc_id,
+                p.plane_src_x,
+                p.plane_src_y,
+                p.plane_src_w,
+                p.plane_src_h,
+                p.plane_crtc_x,
+                p.plane_crtc_y,
+                p.plane_crtc_w,
+                p.plane_crtc_h,
+            ],
+            values: [
+                crtc as u64,
+                1,
+                mode_blob_id as u64,
+                fb as u64,
+                crtc as u64,
+                0,
+                0,
+                (w as u64) << 16,
+                (h as u64) << 16,
+                0,
+                0,
+                w as u64,
+                h as u64,
+            ],
+        }
     }
 
     /// One discovered plane candidate for [`select_primary_plane`].
@@ -1394,10 +1513,11 @@ mod kms {
         pub fb_prop: Option<u32>,
     }
 
-    /// Selects the primary plane for `crtc` (at `crtc_idx`) after `SETCRTC` bound `initial_fb`:
-    /// 1. Exact active plane bound to `(crtc, initial_fb)` (matches the SSPP `SETCRTC` configured on Qualcomm SDE);
+    /// Selects the primary plane for `crtc` (at `crtc_idx`):
+    /// 1. Exact active plane bound to `(crtc, initial_fb)` when `initial_fb != 0` (matches the SSPP `SETCRTC` bound);
     /// 2. Active plane bound to `crtc` with `type == PRIMARY`;
-    /// 3. Any compatible plane (`possible_crtcs & (1 << crtc_idx) != 0`) with `type == PRIMARY`.
+    /// 3. Any compatible plane (`possible_crtcs & (1 << crtc_idx) != 0`) with `type == PRIMARY` (preferring a plane
+    ///    dedicated solely to `crtc_idx`, then lowest `plane_id`).
     pub fn select_primary_plane(
         candidates: &[PlaneCandidate],
         crtc: u32,
@@ -1421,14 +1541,17 @@ mod kms {
                 } else {
                     return None;
                 };
-                Some((rank, p.plane_id, fb_prop))
+                let dedicated = (p.possible_crtcs == crtc_bit) as u8;
+                Some((rank, dedicated, p.plane_id, fb_prop))
             })
-            .max_by_key(|&(rank, _, _)| rank)
-            .map(|(_, plane_id, fb_prop)| (plane_id, fb_prop))
+            .max_by_key(|&(rank, dedicated, plane_id, _)| (rank, dedicated, std::cmp::Reverse(plane_id)))
+            .map(|(_, _, plane_id, fb_prop)| (plane_id, fb_prop))
     }
 
+    type PropEntry = (u32, u64, String);
+
     /// Reads `(prop_id, current_value, name)` pairs for a DRM object via `OBJ_GETPROPERTIES` + `GETPROPERTY`.
-    fn object_props(raw: RawFd, obj_id: u32, obj_type: u32) -> Vec<(u32, u64, String)> {
+    fn object_props(raw: RawFd, obj_id: u32, obj_type: u32) -> Vec<PropEntry> {
         let mut prop_ids = vec![0u32; 64];
         let mut prop_vals = vec![0u64; 64];
         let mut obj = ObjGetProperties {
@@ -1463,9 +1586,15 @@ mod kms {
         out
     }
 
-    /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the CRTC's `OUT_FENCE_PTR` property and active primary plane
-    /// (`FB_ID` property), and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
-    pub fn probe_atomic(raw: RawFd, crtc: u32, crtc_idx: usize, initial_fb: u32) -> Result<AtomicTarget, String> {
+    fn find_prop(props: &[PropEntry], obj_label: &str, want: &str) -> Result<u32, String> {
+        props
+            .iter()
+            .find(|(_, _, name)| name == want)
+            .map(|&(id, _, _)| id)
+            .ok_or_else(|| format!("{obj_label} has no {want} property"))
+    }
+
+    fn enable_atomic_caps(raw: RawFd) -> Result<(), String> {
         let mut cap = SetClientCap { capability: CLIENT_CAP_UNIVERSAL_PLANES, value: 1 };
         if !call(raw, SET_CLIENT_CAP, &mut cap) {
             return Err(format!("SET_CLIENT_CAP(UNIVERSAL_PLANES): {}", std::io::Error::last_os_error()));
@@ -1474,12 +1603,15 @@ mod kms {
         if !call(raw, SET_CLIENT_CAP, &mut cap) {
             return Err(format!("SET_CLIENT_CAP(ATOMIC): {}", std::io::Error::last_os_error()));
         }
-        let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
-        let Some((out_fence_prop, _, _)) = crtc_props.iter().find(|(_, _, name)| name == "OUT_FENCE_PTR") else {
-            return Err(format!("CRTC {crtc} has no OUT_FENCE_PTR property"));
-        };
-        let out_fence_prop = *out_fence_prop;
+        Ok(())
+    }
 
+    fn discover_primary_plane(
+        raw: RawFd,
+        crtc: u32,
+        crtc_idx: usize,
+        initial_fb: u32,
+    ) -> Result<(u32, u32, Vec<PropEntry>), String> {
         let mut plane_ids = vec![0u32; 64];
         let mut pres =
             PlaneRes { plane_id_ptr: plane_ids.as_mut_ptr() as u64, count_planes: plane_ids.len() as u32, pad: 0 };
@@ -1498,6 +1630,7 @@ mod kms {
         let count = (pres.count_planes as usize).min(plane_ids.len());
         let crtc_bit = 1u32.checked_shl(crtc_idx as u32).ok_or_else(|| format!("crtc_idx {crtc_idx} out of range"))?;
         let mut candidates = Vec::new();
+        let mut plane_props_list = Vec::new();
         for &plane_id in &plane_ids[..count] {
             let mut gp = GetPlane { plane_id, ..Default::default() };
             if !call(raw, GETPLANE, &mut gp) || (gp.possible_crtcs & crtc_bit) == 0 {
@@ -1514,16 +1647,99 @@ mod kms {
                 plane_type,
                 fb_prop,
             });
+            plane_props_list.push((plane_id, props));
         }
         let Some((plane, fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, initial_fb) else {
             return Err(format!("no primary plane with FB_ID for CRTC {crtc} (idx {crtc_idx})"));
         };
+        let props = plane_props_list.into_iter().find(|(id, _)| *id == plane).map(|(_, p)| p).unwrap_or_default();
+        Ok((plane, fb_prop, props))
+    }
 
-        // Sanity-check a no-op TEST_ONLY atomic commit (OUT_FENCE_PTR is omitted under TEST_ONLY per DRM UAPI).
-        let mut objs = [plane];
+    /// Enables `UNIVERSAL_PLANES` + `ATOMIC` and resolves all connector, CRTC, and primary plane properties needed
+    /// for an initial `DRM_MODE_ATOMIC_ALLOW_MODESET` commit and subsequent pipelined `Present::Atomic` flips.
+    pub fn probe_atomic_modeset(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        crtc_idx: usize,
+    ) -> Result<AtomicModesetProps, String> {
+        enable_atomic_caps(raw)?;
+        let conn_label = format!("connector {connector}");
+        let crtc_label = format!("CRTC {crtc}");
+        let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
+        let conn_crtc_id = find_prop(&conn_props, &conn_label, "CRTC_ID")?;
+        let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
+        let crtc_active = find_prop(&crtc_props, &crtc_label, "ACTIVE")?;
+        let crtc_mode_id = find_prop(&crtc_props, &crtc_label, "MODE_ID")?;
+        let out_fence_prop = find_prop(&crtc_props, &crtc_label, "OUT_FENCE_PTR")?;
+
+        let (plane, fb_prop, plane_props) = discover_primary_plane(raw, crtc, crtc_idx, 0)?;
+        let plane_label = format!("plane {plane}");
+        Ok(AtomicModesetProps {
+            conn_crtc_id,
+            crtc_active,
+            crtc_mode_id,
+            target: AtomicTarget { plane, fb_prop, out_fence_prop },
+            plane_crtc_id: find_prop(&plane_props, &plane_label, "CRTC_ID")?,
+            plane_src_x: find_prop(&plane_props, &plane_label, "SRC_X")?,
+            plane_src_y: find_prop(&plane_props, &plane_label, "SRC_Y")?,
+            plane_src_w: find_prop(&plane_props, &plane_label, "SRC_W")?,
+            plane_src_h: find_prop(&plane_props, &plane_label, "SRC_H")?,
+            plane_crtc_x: find_prop(&plane_props, &plane_label, "CRTC_X")?,
+            plane_crtc_y: find_prop(&plane_props, &plane_label, "CRTC_Y")?,
+            plane_crtc_w: find_prop(&plane_props, &plane_label, "CRTC_W")?,
+            plane_crtc_h: find_prop(&plane_props, &plane_label, "CRTC_H")?,
+        })
+    }
+
+    /// Performs a synchronous `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` commit binding `connector`
+    /// and `p.target.plane` (`fb`) to `crtc` with a `MODE_ID` property blob for `mode`, destroying the user blob
+    /// immediately afterwards (kernel retains its own refcount while attached to the CRTC).
+    pub fn atomic_modeset(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+        fb: u32,
+    ) -> Result<(), String> {
+        let mut blob = CreateBlob {
+            data: mode as *const ModeInfo as u64,
+            length: std::mem::size_of::<ModeInfo>() as u32,
+            blob_id: 0,
+        };
+        if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
+            return Err(format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()));
+        }
+        let mut arrays =
+            build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32);
+        let mut req = Atomic {
+            flags: ATOMIC_ALLOW_MODESET,
+            count_objs: arrays.objs.len() as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        let ok = call(raw, ATOMIC, &mut req);
+        let err = (!ok).then(std::io::Error::last_os_error);
+        let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+        let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+        if let Some(e) = err {
+            return Err(format!("ATOMIC(ALLOW_MODESET, '{}'): {e}", mode_name(mode)));
+        }
+        Ok(())
+    }
+
+    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (`OUT_FENCE_PTR` omitted per DRM UAPI).
+    pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
+        let mut objs = [target.plane];
         let mut count_props = [1u32];
-        let mut props = [fb_prop];
-        let mut values = [initial_fb as u64];
+        let mut props = [target.fb_prop];
+        let mut values = [fb as u64];
         let mut test = Atomic {
             flags: ATOMIC_TEST_ONLY,
             count_objs: 1,
@@ -1535,9 +1751,21 @@ mod kms {
             user_data: 0,
         };
         if !call(raw, ATOMIC, &mut test) {
-            return Err(format!("ATOMIC(TEST_ONLY) plane {plane}: {}", std::io::Error::last_os_error()));
+            return Err(format!("ATOMIC(TEST_ONLY) plane {}: {}", target.plane, std::io::Error::last_os_error()));
         }
-        Ok(AtomicTarget { plane, fb_prop, out_fence_prop })
+        Ok(())
+    }
+
+    /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the CRTC's `OUT_FENCE_PTR` property and active primary plane
+    /// (`FB_ID` property) after a legacy `SETCRTC`, and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
+    pub fn probe_atomic(raw: RawFd, crtc: u32, crtc_idx: usize, initial_fb: u32) -> Result<AtomicTarget, String> {
+        enable_atomic_caps(raw)?;
+        let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
+        let out_fence_prop = find_prop(&crtc_props, &format!("CRTC {crtc}"), "OUT_FENCE_PTR")?;
+        let (plane, fb_prop, _) = discover_primary_plane(raw, crtc, crtc_idx, initial_fb)?;
+        let target = AtomicTarget { plane, fb_prop, out_fence_prop };
+        test_atomic_flip(raw, target, initial_fb)?;
+        Ok(target)
     }
 
     /// Submits a non-blocking atomic flip updating `target.plane`'s `FB_ID` to `fb` and requesting a CRTC
@@ -1813,6 +2041,23 @@ mod panel_vrr {
         (hz > 0).then_some((hz, mode))
     }
 
+    /// Reads the panel's current VRR refresh rate in Hz from `/sys/class/lcd/panel/vrr`, or `None` on non-Samsung
+    /// panels / unreadable sysfs.
+    pub(super) fn read_vrr_hz() -> Option<u32> {
+        read_vrr_hz_at(Path::new(DEFAULT_DIR))
+    }
+
+    pub(super) fn read_vrr_hz_at(dir: &Path) -> Option<u32> {
+        let raw = std::fs::read_to_string(dir.join("vrr")).ok()?;
+        parse_vrr(&raw).map(|(hz, _)| hz)
+    }
+
+    /// Whether `current_vrr_hz` (from `/sys/class/lcd/panel/vrr`) is strictly below `target_hz`, indicating the panel
+    /// DDIC stayed at a lower VRR rate after an initial modeset and needs an alternate-rate bounce commit.
+    pub(super) fn needs_modeset_bounce(current_vrr_hz: Option<u32>, target_hz: u32) -> bool {
+        matches!(current_vrr_hz, Some(hz) if hz > 0 && target_hz > 0 && hz < target_hz)
+    }
+
     /// Extracts the summary line (e.g. `scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2`) from `vrr_lfd`.
     pub(super) fn parse_lfd_summary(text: &str) -> Option<String> {
         let line = text
@@ -2062,18 +2307,103 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             bufs.push(DrmBuf { fb: fb.fb_id, map: p as *mut u8 });
         }
         let pre_power = if treble { kms::ensure_connector_on(raw, *connector, false) } else { Vec::new() };
-        let mut set = kms::Crtc {
-            crtc_id: crtc,
-            fb_id: bufs[0].fb,
-            set_connectors_ptr: connector as *const u32 as u64,
-            count_connectors: 1,
-            mode,
-            mode_valid: 1,
-            ..Default::default()
-        };
-        if !kms::call(raw, kms::SETCRTC, &mut set) {
-            loge!("display: mode set {}x{}: {}", mode.hdisplay, mode.vdisplay, std::io::Error::last_os_error());
-            return Err(());
+        let avail_modes = &modes[..conn.count_modes as usize];
+        let target_hz = kms::mode_hz(&mode);
+        let mut used_atomic_modeset = false;
+        let mut atomic_target: Option<kms::AtomicTarget> = None;
+        let mut atomic_err: Option<String> = None;
+
+        // Perform the initial modeset via `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` (with a `MODE_ID`
+        // blob) whenever atomic is available: on Qualcomm `msm_drm` + Samsung `mcd_panel` LTPO panels, legacy
+        // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
+        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx) {
+            Ok(ms_props) => match kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb) {
+                Ok(()) => {
+                    used_atomic_modeset = true;
+                    logi!(
+                        "display: KMS atomic modeset {}x{}@{} ('{}', clock {} kHz, vrefresh {}) on connector {}, crtc \
+                         {}, plane {}",
+                        mode.hdisplay,
+                        mode.vdisplay,
+                        target_hz,
+                        kms::mode_name(&mode),
+                        mode.clock,
+                        mode.vrefresh,
+                        connector,
+                        crtc,
+                        ms_props.target.plane
+                    );
+                    // If a Samsung LTPO panel DDIC is still below `target_hz` (e.g. DRM's cached CRTC mode already
+                    // matched via `drm_mode_equal()` while `mcd_panel` sat at 30 Hz), bounce through a different
+                    // same-resolution mode and back to force a real `dsi_display_set_mode` transition.
+                    let vrr_after = panel_vrr::read_vrr_hz();
+                    if panel_vrr::needs_modeset_bounce(vrr_after, target_hz) {
+                        let before_hz = vrr_after.unwrap_or(0);
+                        if let Some(bounce) = kms::pick_bounce_mode(avail_modes, &mode, vrr_after) {
+                            let bounce_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb)
+                                .and_then(|()| kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb));
+                            match bounce_res {
+                                Ok(()) => {
+                                    let after_hz = panel_vrr::read_vrr_hz().unwrap_or(0);
+                                    logi!(
+                                        "display: KMS atomic modeset bounce '{}' ({} Hz) -> '{}' ({} Hz): panel VRR \
+                                         {} Hz -> {} Hz",
+                                        kms::mode_name(&bounce),
+                                        kms::mode_hz(&bounce),
+                                        kms::mode_name(&mode),
+                                        target_hz,
+                                        before_hz,
+                                        after_hz
+                                    );
+                                }
+                                Err(e) => {
+                                    loge!(
+                                        "display: KMS atomic modeset bounce '{}' -> '{}' failed ({}); continuing on {}",
+                                        kms::mode_name(&bounce),
+                                        kms::mode_name(&mode),
+                                        e,
+                                        kms::mode_name(&mode)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    match kms::test_atomic_flip(raw, ms_props.target, bufs[0].fb) {
+                        Ok(()) => atomic_target = Some(ms_props.target),
+                        Err(why) => atomic_err = Some(why),
+                    }
+                }
+                Err(why) => {
+                    logi!("display: KMS atomic modeset failed ({why}); falling back to legacy SETCRTC");
+                    atomic_err = Some(why);
+                }
+            },
+            Err(why) => {
+                atomic_err = Some(why);
+            }
+        }
+
+        if !used_atomic_modeset {
+            let mut set = kms::Crtc {
+                crtc_id: crtc,
+                fb_id: bufs[0].fb,
+                set_connectors_ptr: connector as *const u32 as u64,
+                count_connectors: 1,
+                mode,
+                mode_valid: 1,
+                ..Default::default()
+            };
+            if !kms::call(raw, kms::SETCRTC, &mut set) {
+                loge!("display: mode set {}x{}: {}", mode.hdisplay, mode.vdisplay, std::io::Error::last_os_error());
+                return Err(());
+            }
+            match kms::probe_atomic(raw, crtc, crtc_idx, bufs[0].fb) {
+                Ok(target) => {
+                    atomic_target = Some(target);
+                    atomic_err = None;
+                }
+                Err(why) => atomic_err = Some(why),
+            }
         }
         if treble {
             let post_power = kms::ensure_connector_on(raw, *connector, true);
@@ -2086,8 +2416,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 );
             }
         }
-        let (present, atomic, max_inflight) = match kms::probe_atomic(raw, crtc, crtc_idx, bufs[0].fb) {
-            Ok(target) => {
+        let (present, atomic, max_inflight) = match atomic_target {
+            Some(target) => {
                 let depth = if bufs.len() >= 3 { MAX_INFLIGHT } else { 1 };
                 logi!(
                     "display: KMS atomic ready: primary plane {} (FB_ID prop {}), crtc {} (OUT_FENCE_PTR prop {}), {} \
@@ -2101,15 +2431,19 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 );
                 (Present::Atomic, Some(target), depth)
             }
-            Err(why) => {
+            None => {
+                let why = atomic_err.as_deref().unwrap_or("unknown");
                 logi!("display: KMS atomic unavailable ({why}); using legacy PAGE_FLIP");
                 (Present::Flip, None, 1)
             }
         };
         logi!(
-            "display: KMS {}x{}@{} on connector {}, crtc {} ({} buffers: {})",
+            "display: KMS {}x{}@{} ('{}', clock {} kHz, vrefresh {}) on connector {}, crtc {} ({} buffers: {})",
             mode.hdisplay,
             mode.vdisplay,
+            target_hz,
+            kms::mode_name(&mode),
+            mode.clock,
             mode.vrefresh,
             connector,
             crtc,
