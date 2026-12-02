@@ -953,3 +953,18 @@ fn mid_swipe_burst_keeps_120hz_budget_and_top_clock() {
     assert_eq!(p.level, Level::Governor, "20 fps idle stream must step down to Governor");
     assert_eq!(p.misses, 0, "no governor misses on 20 fps idle stream");
 }
+
+#[test]
+fn quiesce_drops_top_level_immediately() {
+    let mut p = Policy::new(Mode::Deadline);
+    let (a, f) = p.frame_start(Class::Render, 1000 * MS, 0);
+    assert_eq!(a, Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.told, Level::Top);
+    p.frame_done(&f, 1000);
+    p.quiesce();
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.told, Level::Governor);
+    assert_eq!(p.easy, 0);
+    assert_eq!(p.fast_at_top, 0);
+}

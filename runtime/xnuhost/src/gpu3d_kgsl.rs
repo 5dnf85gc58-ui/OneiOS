@@ -30,6 +30,22 @@ pub static DOWN_AT_BOTTOM: std::sync::atomic::AtomicBool = std::sync::atomic::At
 pub static UI_RB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// gpu-off-level=1 (docs/switches.md), set once by session.rs before the GPU opens.
 pub static OFF_LEVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// True once `open()` has initialized `drm2kgsl` in this process, so `quiesce()` never touches uninitialized C state.
+static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Drops any active KGSL top-level clock hold, stops `oneios_hold_thread` keep-alives, and clears vCPU GPU boost
+/// immediately without blocking on renderer locks (safe on session teardown and display-helper disconnect).
+pub fn quiesce() {
+    crate::cpu::clear_gpu_boost();
+    if OPENED.load(Ordering::Acquire) {
+        d2k::set_level(false);
+    }
+    if let Ok(mut g) = ST.try_lock() {
+        if let Some(s) = g.as_mut() {
+            s.pol.quiesce();
+        }
+    }
+}
 
 /// A line to the sink set at the open: at most 511 bytes, line breaks at its end dropped (as say() did).
 fn say(level: u8, line: &str) {
@@ -764,7 +780,8 @@ impl Gpu3d for Kgsl {
                     Some(i) => {
                         let now = now_us() * 1000;
                         let c = s.ctx[i];
-                        let display_off = OFF_LEVEL.load(Ordering::Relaxed) && !onebridges::brightness::display_on();
+                        let display_off = OFF_LEVEL.load(Ordering::Relaxed)
+                            && (!onebridges::brightness::display_on() || crate::display::is_headless());
                         let (action, next, lowest) = if display_off {
                             let (action, lowest) = s.pol.display_off(now, s.priority_on);
                             (action, Frame::default(), lowest)
@@ -922,6 +939,10 @@ impl Gpu3d for Kgsl {
         if let Some(s) = st().as_mut() {
             s.retire = Some(retire);
         }
+    }
+
+    fn shutdown(&self) {
+        quiesce();
     }
 }
 
@@ -1081,6 +1102,7 @@ pub fn open(
         context_lines: 0,
     };
     level_start(&mut s);
+    OPENED.store(true, Ordering::Release);
     *st() = Some(s);
     say!(
         1,

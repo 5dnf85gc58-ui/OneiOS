@@ -1901,6 +1901,8 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
         eprintln!("usage: oneios-audio SOCKET_FD (started by xnuhost)");
         return 2;
     }
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd: i32 = xh_core::parse::leading_i64(&args[1], 10).map_or(0, |(v, _)| v as i32);
     // SAFETY: the descriptor xnuhost handed this process (its end of the pair), owned from here.
     let sock = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };

@@ -865,11 +865,12 @@ mod machine {
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
         own_uclamp(v, 0);
+        if session::stopping() {
+            park_stopping(v);
+        }
         while v.cpu.irq_pending.load(Acquire) == 0 {
             if session::stopping() {
-                // SAFETY: waits for a signal.
-                unsafe { libc::pause() };
-                continue;
+                park_stopping(v);
             }
             // Sleep until woken, but no longer than to the timer's deadline: inside an emulated WFI the timer's
             // signal is blocked, so the deadline is watched here.
@@ -1214,6 +1215,15 @@ mod machine {
         }
         if signo == sig_kick() || signo == sig_timer() {
             let Some(v) = v else { return restore() };
+            if session::stopping() && v.cpu.in_host.load(Relaxed) == 0 {
+                // Safe to park immediately: `in_host == 0` means the vCPU was running guest kernel code and holds no
+                // host Rust locks. Disarm the guest timer flag so nothing re-raises and wait for process exit.
+                v.timer_armed.store(false, Release);
+                loop {
+                    // SAFETY: parks this vCPU until end_session() exits the process.
+                    unsafe { libc::pause() };
+                }
+            }
             if signo == sig_timer() {
                 if v.timer_programming.load(Acquire) {
                     v.timer_signal_pending.store(true, Release);
@@ -1540,6 +1550,55 @@ mod machine {
         Ok(())
     }
 
+    fn park_stopping(v: &Vcpu) -> ! {
+        v.timer_armed.store(false, Release);
+        own_uclamp(v, 0);
+        loop {
+            // SAFETY: parks this vCPU until end_session() exits the process.
+            unsafe { libc::pause() };
+        }
+    }
+
+    /// Clears `GPU_VCPU_BOOST` and resets every started vCPU thread's `uclamp.min` to 0 so no stale animation/GPU
+    /// boost pins host CPU clocks during shutdown or while headless.
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            let tid = v.tid.load(Acquire);
+            if !v.started.load(Acquire) || tid <= 0 {
+                continue;
+            }
+            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN: policy stays SCHED_OTHER.
+            let _ = crate::task::sched_setattr_uclamp(tid, 0x18 | 0x20, 0, 0);
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+
+    /// Halts all started vCPUs during `end_session()`: clears vCPU uclamps, disarms every vCPU's host POSIX timer,
+    /// and kicks running vCPUs/tasks so no vCPU keeps executing guest kernel code while bridges close and disks sync.
+    pub fn stop_all() {
+        clear_gpu_boost();
+        let pid = getpid();
+        for v in vcpus() {
+            if !v.started.load(Acquire) {
+                continue;
+            }
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+            if v.timer.load(Acquire) >= 0 {
+                let _ = settime(v, &ZERO_SPEC);
+            }
+            if v.idle.load(Acquire) != 0 {
+                futex(&v.cpu.irq_pending, libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, 1, None);
+            } else if !crate::task::kick(v) {
+                let tid = v.tid.load(Acquire);
+                if tid > 0 {
+                    tgkill(pid, tid, sig_kick());
+                }
+            }
+        }
+    }
+
     pub fn dump_all() {
         for v in vcpus() {
             if v.started.load(Acquire) {
@@ -1624,6 +1683,19 @@ mod machine {
         Ok(())
     }
     pub fn dump_all() {}
+    pub fn clear_gpu_boost() {
+        GPU_VCPU_BOOST.store(0, Relaxed);
+        for v in vcpus() {
+            v.own_uclamp.store(0, Relaxed);
+        }
+    }
+    pub fn stop_all() {
+        clear_gpu_boost();
+        for v in vcpus() {
+            v.timer_armed.store(false, Release);
+            v.timer_host_at.store(0, Release);
+        }
+    }
     pub fn start(index: usize, _entry: u64, _a0: u64, _a1: u64, _a2: u64) -> Result<(), StartError> {
         if index >= ncpu() {
             return Err(StartError::Invalid);
@@ -1884,5 +1956,29 @@ int main(void)
         assert_eq!(calls, 2);
         assert!(!v.timer_programming.load(Acquire));
         assert!(!v.timer_signal_pending.load(Acquire));
+    }
+
+    #[test]
+    fn stop_all_clears_boost_and_timers() {
+        use super::{init, stop_all, vcpu, GPU_VCPU_BOOST};
+        use std::sync::atomic::Ordering::*;
+
+        let _m = machine();
+        init(2).unwrap();
+        GPU_VCPU_BOOST.store(1024, Relaxed);
+        for i in 0..2 {
+            let v = vcpu(i);
+            v.own_uclamp.store(1024, Relaxed);
+            v.timer_armed.store(true, Release);
+            v.timer_host_at.store(99_999, Release);
+        }
+        stop_all();
+        assert_eq!(GPU_VCPU_BOOST.load(Relaxed), 0);
+        for i in 0..2 {
+            let v = vcpu(i);
+            assert_eq!(v.own_uclamp.load(Relaxed), 0);
+            assert!(!v.timer_armed.load(Acquire));
+            assert_eq!(v.timer_host_at.load(Acquire), 0);
+        }
     }
 }

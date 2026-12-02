@@ -311,6 +311,7 @@ fn pin_by_index(config: &Config) {
 /// What the session keeps of the bridges, to close them at the stop.
 #[derive(Default)]
 pub struct Bridges {
+    pub audio: Option<Arc<AudioHelper>>,
     pub haptic: Option<Arc<Haptic>>,
     pub camera: Option<Arc<Camera>>,
     pub brightness: Option<Arc<Bright>>,
@@ -774,7 +775,11 @@ impl Bridges {
         // Sound: the helper's stream (bin/oneios-audio), else silence.
         let audio: Arc<dyn AudioBackend> =
             match runtime_path(&config.runtime, "oneios-audio").and_then(|p| AudioHelper::spawn(&p)) {
-                Some(h) => Arc::new(h),
+                Some(h) => {
+                    let h = Arc::new(h);
+                    self.audio = Some(Arc::clone(&h));
+                    h
+                }
                 None => Arc::new(NullAudio),
             };
         let (base, spi) = slots.next();
@@ -948,6 +953,15 @@ impl Bridges {
         }
         if let Some(c) = self.camera.take() {
             c.close(); // the helper closes the camera and exits
+        }
+        if let Some(a) = self.audio.take() {
+            let _ = a.stop(true);
+            let _ = a.stop(false);
+            let pid = a.pid();
+            if pid > 0 {
+                // SAFETY: our audio helper child process (spawned by AudioHelper::spawn).
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
         }
         if let Some(b) = self.brightness.take() {
             b.shutdown(); // One UI's backlight level again, the touch and pen ICs awake, the light sensor as it was

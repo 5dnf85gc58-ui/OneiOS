@@ -608,6 +608,15 @@ impl Policy {
         (action, priority_on)
     }
 
+    /// Drops any active top-level state immediately on session teardown or display-helper disconnect so the GPU is
+    /// never left pinned at TOP.
+    pub fn quiesce(&mut self) {
+        self.level = Level::Governor;
+        self.told = Level::Governor;
+        self.easy = 0;
+        self.fast_at_top = 0;
+    }
+
     /// Whether background contexts get the lowest level now: no counted frame for quiet_us (the screen is still).
     pub fn background_min(&mut self, now_ns: u64) -> bool {
         if self.mode != Mode::Deadline

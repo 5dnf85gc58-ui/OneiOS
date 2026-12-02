@@ -483,7 +483,7 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     };
     let mut q = DrmQueue::default();
     // Case A: untaken BGRA job superseded by a newer sync frame -> popped for damage union & fence retirement
-    let g1 = q.post(make_job(10, (0, 0, 100, 100)));
+    let g1 = q.post(make_job(10, (0, 0, 100, 100))).unwrap();
     assert!(q.is_current(g1));
     let old = q.supersede().expect("untaken job returned");
     assert_eq!(old.seq, 10);
@@ -492,7 +492,7 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(!q.is_current(g1));
 
     // Case B: xh-drm-copy already popped job 11, then sync frame supersedes before copy acquires drm_write
-    let g2 = q.post(make_job(11, (10, 20, 30, 40)));
+    let g2 = q.post(make_job(11, (10, 20, 30, 40))).unwrap();
     let (popped_gen, popped_job) = q.take().unwrap();
     assert_eq!((popped_gen, popped_job.seq), (g2, 11));
     assert!(q.is_current(popped_gen));
@@ -500,12 +500,20 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
     // Case C: two rapid async posts union their damage rects
-    let g3 = q.post(make_job(12, (0, 0, 50, 50)));
-    let g4 = q.post(make_job(13, (50, 50, 50, 50)));
+    let g3 = q.post(make_job(12, (0, 0, 50, 50))).unwrap();
+    let g4 = q.post(make_job(13, (50, 50, 50, 50))).unwrap();
     assert!(!q.is_current(g3) && q.is_current(g4));
     let (_, merged) = q.take().unwrap();
     assert_eq!(merged.seq, 13);
     assert_eq!(merged.rect, (0, 0, 100, 100));
+
+    // Case D: close() retires any queued job and rejects subsequent posts so `xh-drm-copy` exits cleanly.
+    let g5 = q.post(make_job(14, (0, 0, 10, 10))).unwrap();
+    assert!(q.is_current(g5));
+    let closed_job = q.close().expect("queued job returned on close");
+    assert_eq!(closed_job.seq, 14);
+    assert!(q.closed);
+    assert!(q.post(make_job(15, (0, 0, 10, 10))).is_none());
 }
 
 /// Samsung LTPO panel VRR / LFD sysfs helper: silent no-op on non-Samsung devices, read-only when already
@@ -859,4 +867,67 @@ fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
     c.finish_submit_setcrtc(3);
     assert_eq!(c.submitting, None);
     assert_eq!(c.front, 3);
+}
+
+/// Issue #109 teardown / headless quiesce: when an SHM display helper disconnects (EOF), xnuhost marks the display
+/// headless and drops GPU/vCPU boost immediately; reconnecting clears headless; and `display::close()` shuts down the
+/// active helper socket so `oneios-display` sees EOF immediately and outstanding direct frames are retired.
+#[test]
+fn helper_disconnect_and_close_quiesce_headless() {
+    in_child("helper_disconnect_and_close_quiesce_headless", "shm", |dir| {
+        let c = config(dir, Mode::Takeover, (DW, DH, 120), None);
+        let ram_fd = dsys::memfd("test-ram", RAM_BYTES).unwrap();
+        let _map = Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap();
+        init(&c).expect("display init");
+        set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
+        assert!(!is_headless(), "fresh SHM display before any helper disconnect is not headless");
+
+        // 1. Helper connects, becomes direct, then drops its socket -> headless=true + GPU_VCPU_BOOST cleared.
+        let path = dir.join("display.sock");
+        let fd1 = dsys::seqpacket_connect(&path).expect("helper 1 connect");
+        let mut buf = [0u8; Message::BYTES];
+        let _ = dsys::recv_packet(fd1.as_fd(), &mut buf, 0).expect("hello 1");
+        Message::new(Kind::Panel, DW, DH, 120, PANEL_DIRECT).send(fd1.as_fd(), &[], 0).unwrap();
+        assert!(wait_for(direct), "helper 1 direct");
+        assert!(!is_headless());
+        crate::cpu::GPU_VCPU_BOOST.store(1024, Ordering::Relaxed);
+        drop(fd1);
+        assert!(wait_for(is_headless), "disconnect must mark display headless");
+        assert_eq!(crate::cpu::GPU_VCPU_BOOST.load(Ordering::Relaxed), 0, "disconnect must clear GPU_VCPU_BOOST");
+
+        // 2. Replacement helper reconnects -> headless clears; display::close() must immediately EOF peer & retire frames.
+        let fd2 = dsys::seqpacket_connect(&path).expect("helper 2 connect");
+        let _ = dsys::recv_packet(fd2.as_fd(), &mut buf, 0).expect("hello 2");
+        Message::new(Kind::Panel, DW, DH, 120, PANEL_DIRECT).send(fd2.as_fd(), &[], 0).unwrap();
+        assert!(wait_for(|| direct() && !is_headless()), "reconnected helper clears headless");
+
+        let done: Done = std::sync::Arc::new(|seq| {
+            ANSWERED_SEQ.store(seq, Ordering::SeqCst);
+            ANSWERED.fetch_add(1, Ordering::SeqCst);
+        });
+        let segs = [Entry::new(RAM_PA, 0x3000)];
+        assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 42, &done));
+        close();
+        assert!(is_headless(), "display::close() marks headless");
+        assert_eq!(ANSWERED_SEQ.load(Ordering::SeqCst), 42, "display::close() must retire outstanding frames");
+
+        // Drain any already-queued packets (options/memory/flush/frame) and verify peer gets EOF immediately.
+        let mut saw_eof = false;
+        for _ in 0..16 {
+            let (ready, _) = dsys::poll(&[(fd2.as_fd(), libc::POLLIN)], 500, false).unwrap();
+            assert!(ready > 0, "helper socket must wake immediately on display::close()");
+            match dsys::recv_packet(fd2.as_fd(), &mut buf, libc::MSG_DONTWAIT) {
+                Ok(r) if r.length == 0 => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_eof, "display::close() must send EOF on the active helper socket");
+    });
 }

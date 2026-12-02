@@ -14,7 +14,7 @@
 //! commands stay.
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use xh_core::thread::lock;
 
@@ -913,6 +913,8 @@ pub struct Gpu {
     slow_cv: Condvar,
     /// bumped at every device reset, under the device's lock
     gen: AtomicU64,
+    /// set by [`shutdown`] so fast/slow worker threads stop accepting commands, tear down contexts, and exit cleanly
+    stopping: AtomicBool,
     /// eventfd: the control queue was kicked (written from the trap handler)
     wake: Option<OwnedFd>,
     dev: OnceLock<Weak<Virtio<Gpu>>>,
@@ -1974,12 +1976,18 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
         let job = {
             let mut l = lock(&g.lanes);
             loop {
+                if g.stopping.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Some(j) = l.slow.pop_front() {
                     break j;
                 }
                 l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if g.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let current = {
             let _d = dev.lock();
             job.gen == g.gen.load(Ordering::Acquire) // a chain from before a reset is the old queue's: dropped
@@ -1988,8 +1996,14 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             {
                 let mut l = lock(&g.lanes);
                 while l.fast_waiting != 0 {
+                    if g.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
                     l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner()); // the fast lane first
                 }
+            }
+            if g.stopping.load(Ordering::Acquire) {
+                return;
             }
             g.work(job.head, &job.iov, job.gen, false);
         }
@@ -2005,10 +2019,16 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
     loop {
+        if g.stopping.load(Ordering::Acquire) {
+            break;
+        }
         let mut count = [0u8; 8];
         // SAFETY: reads 8 bytes into ours from our eventfd.
         let r = unsafe { libc::read(wake, count.as_mut_ptr().cast(), 8) };
         if r < 0 && xh_core::sys::errno() != libc::EINTR {
+            break;
+        }
+        if g.stopping.load(Ordering::Acquire) {
             break;
         }
         let (upto, reset) = {
@@ -2022,6 +2042,9 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
             g.teardown(&mut c);
         }
         loop {
+            if g.stopping.load(Ordering::Acquire) {
+                break;
+            }
             let (gen, popped) = {
                 let _d = dev.lock();
                 (g.gen.load(Ordering::Acquire), dev.pop(0, &mut iov))
@@ -2044,8 +2067,15 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                     // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
                     let before = l.slow_queued;
                     while l.slow_done < before {
+                        if g.stopping.load(Ordering::Acquire) {
+                            break;
+                        }
                         l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
                     }
+                }
+                if g.stopping.load(Ordering::Acquire) {
+                    g.fast_want(true);
+                    break;
                 }
                 g.fast_want(true);
                 g.work(head, chain, gen, false);
@@ -2054,6 +2084,13 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
         g.fast_want(false);
         let mut l = lock(&g.lanes);
         l.served = upto;
+        g.idle.notify_all();
+    }
+    if g.stopping.load(Ordering::Acquire) {
+        let mut c = lock(&g.core);
+        g.teardown(&mut c);
+        drop(c);
+        g.slow_cv.notify_all();
         g.idle.notify_all();
     }
 }
@@ -2085,7 +2122,9 @@ impl virtio::Device for Gpu {
     }
 
     fn kick(&self, _dev: &Virtio<Self>, _queue: u32) {
-        self.wake(false);
+        if !self.stopping.load(Ordering::Acquire) {
+            self.wake(false);
+        }
     }
 }
 
@@ -2164,6 +2203,7 @@ pub fn create_in(
         idle: Condvar::new(),
         slow_cv: Condvar::new(),
         gen: AtomicU64::new(0),
+        stopping: AtomicBool::new(false),
         wake,
         dev: OnceLock::new(),
         done: OnceLock::new(),
@@ -2200,6 +2240,29 @@ pub fn create_in(
         std::thread::Builder::new().spawn(move || slow_worker(d2)).ok()?;
     }
     Some(dev)
+}
+
+/// Stops the 3D device's fast/slow worker threads, drops renderer power holds immediately, and tears down all open
+/// GPU contexts and blobs (non-blocking if a worker is currently stuck inside a host ioctl: that worker runs the
+/// idempotent `teardown()` as soon as it returns).
+pub fn shutdown(dev: &GpuDev) {
+    let g = dev.device();
+    g.stopping.store(true, Ordering::Release);
+    if let Some(b) = g.b.as_deref() {
+        b.shutdown();
+    }
+    {
+        let mut l = lock(&g.lanes);
+        let dropped = l.slow.len() as u64;
+        l.slow.clear();
+        l.slow_done = l.slow_done.saturating_add(dropped);
+    }
+    g.slow_cv.notify_all();
+    g.idle.notify_all();
+    g.wake(false);
+    if let Ok(mut c) = g.core.try_lock() {
+        g.teardown(&mut c);
+    }
 }
 
 /// Test hook: waits until the 3D device's threads have nothing left to do.

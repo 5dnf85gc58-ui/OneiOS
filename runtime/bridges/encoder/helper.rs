@@ -404,6 +404,8 @@ fn warm_up(link: Link) {
 
 /// The helper's main: its exit code.
 pub fn main() -> i32 {
+    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd = std::env::args().nth(1).map_or(3, |a| a.trim().parse().unwrap_or(0));
     // encoder-10bit= and encoder-warmup= of xnuhost (docs/switches.md): its words after the fd
     let words: Vec<String> = std::env::args().skip(2).collect();

@@ -400,6 +400,7 @@ struct FakeGpu {
     hints: u32,
     hint_ctx: u32,
     hint: [u8; 3],
+    shutdowns: u32,
     events: Vec<(&'static str, u32)>,
 }
 
@@ -536,6 +537,9 @@ impl Gpu3d for Arc<Fake> {
     }
     fn set_retire(&self, retire: gpu3d::Retire) {
         *self.retire.lock().unwrap() = Some(retire);
+    }
+    fn shutdown(&self) {
+        self.st().shutdowns += 1;
     }
 }
 
@@ -1798,4 +1802,58 @@ fn parallel_striped_blob_rows_bgrx_matches_reference() {
             "truncated blob in parallel strip must be rejected"
         );
     }
+}
+
+/// Issue #109 teardown: `virtio_gpu::shutdown` stops fast/slow worker threads, invokes `Gpu3d::shutdown()`, destroys
+/// all open 3D contexts before unreffing blobs, and ignores subsequent guest kicks.
+#[test]
+fn shutdown_stops_workers_and_tears_down_gpu() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 44, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 8, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create one context (ctx 5, "test") and one host3d blob (res 10) inside it.
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 5), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    assert_eq!(g.g(24, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (4, 5), (6, 10), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 16384)] {
+        g.cmd(i, v);
+    }
+    assert_eq!(g.g(14, 0, 24), 1);
+    assert_eq!(g.resp(0), RESP_OK_NODATA);
+    assert_eq!(fake.st().contexts, 1);
+    assert_eq!(fake.st().blobs, 1);
+
+    // Shutdown must call renderer shutdown, destroy ctx 5 BEFORE unreffing blob 10, and stop workers cleanly.
+    shutdown(&dev);
+    assert_eq!(fake.st().shutdowns, 1);
+    assert_eq!(fake.st().contexts, 0);
+    assert_eq!(fake.st().blobs, 0);
+    let events = fake.st().events.clone();
+    let destroy_pos = events.iter().position(|&e| e == ("ctx_destroy", 5)).expect("ctx_destroy called");
+    let unref_pos = events.iter().position(|&e| e == ("unref", 10)).expect("unref called");
+    assert!(destroy_pos < unref_pos, "contexts must be destroyed before blobs are unreffed");
+
+    // Subsequent guest kick after shutdown is ignored and does not create new contexts.
+    g.clear();
+    for (i, v) in [(0, CMD_CTX_CREATE), (4, 6), (6, 4), (7, 6)] {
+        g.cmd(i, v);
+    }
+    g.cmd_bytes(8, b"test");
+    g.d.send(0, &[(g.pa(0x30000), 24 * 4, false), (g.pa(0x31000), 24, true)], false);
+    g.d.kick(0);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(fake.st().contexts, 0, "stopped workers must not process commands after shutdown");
 }

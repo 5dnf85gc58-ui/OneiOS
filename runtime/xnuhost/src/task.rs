@@ -1982,6 +1982,13 @@ mod machine {
 
     /// Runs the thread from `state` until it traps; `state` is then the trapped state. Blocks the vCPU.
     pub fn thread_run(v: &Vcpu, handle: u64, state: &mut XhUserState, trap: &mut XhTrap) -> i64 {
+        if session::stopping() {
+            cpu::own_uclamp(v, 0);
+            loop {
+                // SAFETY: parks this vCPU until end_session() exits the process.
+                unsafe { libc::pause() };
+            }
+        }
         let Some(th) = thread_of(handle) else { return neg(libc::ESRCH) };
         let t = &TASKS[th.task.load(Relaxed) as usize];
         let tp = trap_page(handle as u32);

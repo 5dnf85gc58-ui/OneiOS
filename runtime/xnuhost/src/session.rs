@@ -449,6 +449,7 @@ struct Session {
     sensors: Option<std::sync::Arc<onebridges::sensors::Hub>>,
     memory: memory::MemoryWatch,
     bridges: bridges::Bridges,
+    gpu: Option<crate::virtio_gpu::GpuDev>,
     usb: UsbWatch,
     usb_source: Option<Box<dyn PropSource + Send>>,
     usb_last: Option<u64>,
@@ -860,6 +861,7 @@ pub fn main() -> i32 {
         return EXIT_SETUP;
     }
     let _ = ARGV.set(argv);
+    *xh_core::thread::lock(&GPU) = s.gpu.take();
     *xh_core::thread::lock(&BRIDGES) = Some(std::mem::take(&mut s.bridges));
     *xh_core::thread::lock(&SESSION) = Some(s);
     run(config)
@@ -869,6 +871,9 @@ pub fn main() -> i32 {
 /// The main loop holds it only around its own ticks, so a stop path on the stop watch finds it free unless the main
 /// thread is blocked in one of those.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// The virtio-gpu device, apart from `SESSION` so the stop path can always drop GPU clock holds, stop the 3D worker
+/// threads, and destroy KGSL draw contexts even when the main thread holds `SESSION`.
+static GPU: Mutex<Option<crate::virtio_gpu::GpuDev>> = Mutex::new(None);
 /// The bridges, apart from the rest of the session: the stop path closes them (the motor, the backlight, the network
 /// as One UI had them) even while the main thread is blocked in a memory or USB report or the console's copy.
 static BRIDGES: Mutex<Option<bridges::Bridges>> = Mutex::new(None);
@@ -973,6 +978,8 @@ fn end_session() -> i32 {
             unsafe { libc::pause() };
         }
     }
+    // Drop KGSL top-level clock holds and vCPU GPU boosts immediately (non-blocking) before any slow teardown step.
+    crate::gpu3d_kgsl::quiesce();
     let ret = *xh_core::thread::lock(&RET);
     let mut request = stop_request().unwrap_or_default();
     // A return was asked: a guest-initiated restart in the window is iOS finishing its shutdown, not a reboot to re-run
@@ -1048,6 +1055,12 @@ fn end_session() -> i32 {
         }
     }
     step(Step::StopTasksBridges);
+    // Halt vCPUs, disarm POSIX timers, stop virtio-gpu workers, and tear down KGSL contexts BEFORE closing bridges
+    // or syncing disks so neither vCPUs nor GPU workers keep pinning the SoC during shutdown.
+    cpu::stop_all();
+    if let Some(gpu) = xh_core::thread::lock(&GPU).take() {
+        crate::virtio_gpu::shutdown(&gpu);
+    }
     oneencoder::backend_helper::stop(); // the encoder helper, also one that hangs in MediaCodec
     task::shutdown();
     if let Some(mut b) = xh_core::thread::lock(&BRIDGES).take() {

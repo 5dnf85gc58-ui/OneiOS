@@ -34,7 +34,7 @@
 //! order.
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use xh_core::bytes::le;
 
@@ -623,6 +623,9 @@ struct Display {
     serial_post: bool,
     /// display-present=ahb: the helper posts into write-only buffers on a child of its layer (docs/switches.md)
     present_ahb: bool,
+    /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
+    /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
+    headless: AtomicBool,
     drm: Option<Mutex<Drm>>,
     /// signalled by the flip thread when a flip completed (a frame with two buffers waits for it)
     drm_flipped: Condvar,
@@ -649,6 +652,12 @@ fn now_us() -> i64 {
 /// The frame, once init made it.
 pub fn get() -> Option<Frame> {
     DISPLAY.get().map(|d| d.frame)
+}
+
+/// True when the SHM display backend lost its helper (disconnect/EOF or `close()`) and no replacement has connected.
+/// Always false for DRM, headless-by-design (`none`), and unit tests where no SHM display helper was disconnected.
+pub fn is_headless() -> bool {
+    DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
 }
 
 impl Client {
@@ -775,8 +784,25 @@ pub fn post(
         return posted;
     }
     let mut over = Taken::new();
-    let posted = post_locked(d, &mut client(d), entries, offset, stride, width, height, rect, seq, done, &mut over);
+    let mut dropped_helper = false;
+    let posted = post_locked(
+        d,
+        &mut client(d),
+        entries,
+        offset,
+        stride,
+        width,
+        height,
+        rect,
+        seq,
+        done,
+        &mut over,
+        &mut dropped_helper,
+    );
     over.answer();
+    if dropped_helper {
+        crate::gpu3d_kgsl::quiesce();
+    }
     // input.rs's touch-to-frame measurement, as flush() does for a copied frame. Without it a session with direct
     // frames (the default since the helper copies them) said "no guest frame after the touch-down" for every gesture
     // (out/session-logs/2026-11-22/kbd-debug: all 66 gestures, the helper showing 153 frames in 10 s).
@@ -799,6 +825,7 @@ fn post_locked(
     seq: u64,
     done: &Done,
     over: &mut Taken,
+    dropped_helper: &mut bool,
 ) -> bool {
     if d.backend != DisplayBackend::Shm || c.fd.is_none() || !c.direct || !c.memory {
         return false;
@@ -843,7 +870,14 @@ fn post_locked(
     let sent = now_us();
     let m = Message::new(Kind::Frame, (seq % DIRECT_SLOTS as u64) as u32, seq as u32, (seq >> 32) as u32, sent as u32);
     let fd = c.fd.as_ref().unwrap();
-    if m.send(fd.as_fd(), &[], libc::MSG_DONTWAIT).is_err() {
+    if let Err(e) = m.send(fd.as_fd(), &[], libc::MSG_DONTWAIT) {
+        if matches!(e, Errno(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)) {
+            logi!("display: the helper's socket is gone ({}): closed", e);
+            c.take_done(u64::MAX, 0, over, true);
+            c.drop_helper();
+            d.headless.store(true, Ordering::Release);
+            *dropped_helper = true;
+        }
         return false;
     }
     c.out.push(Outstanding { seq, posted_us: sent, done: done.clone() });
@@ -931,14 +965,21 @@ fn reader_main(fd: OwnedFd, gen: u64) {
     }
     // The helper is gone or another one took over: what it was shown is answered for. (A helper that took over has had
     // the frames already: helper_attach answered for them, and later ones are its own.)
-    {
+    let lost_current = {
         let mut c = client(d);
         if gen == c.gen {
             c.take_done(u64::MAX, 0, &mut done, true);
             c.drop_helper();
+            d.headless.store(true, Ordering::Release);
+            true
+        } else {
+            false
         }
-    }
+    };
     done.answer();
+    if lost_current {
+        crate::gpu3d_kgsl::quiesce();
+    }
 }
 
 fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
@@ -964,6 +1005,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         let reader = fd.try_clone();
         c.fd = Some(fd);
         c.gen += 1;
+        d.headless.store(false, Ordering::Release);
         c.direct = d.direct_enabled && flags & PANEL_DIRECT != 0;
         c.memory = false;
         let raw = c.fd.as_ref().unwrap().as_raw_fd();
@@ -2693,17 +2735,21 @@ struct DrmJob {
 struct DrmQueue {
     next_gen: u64,
     job: Option<(u64, DrmJob)>,
+    closed: bool,
 }
 
 impl DrmQueue {
-    fn post(&mut self, mut job: DrmJob) -> u64 {
+    fn post(&mut self, mut job: DrmJob) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
         self.next_gen = self.next_gen.wrapping_add(1);
         if let Some((_, old)) = self.job.as_ref() {
             job.rect = rect_union(old.rect, job.rect);
         }
         let gen = self.next_gen;
         self.job = Some((gen, job));
-        gen
+        Some(gen)
     }
 
     fn take(&mut self) -> Option<(u64, DrmJob)> {
@@ -2713,6 +2759,11 @@ impl DrmQueue {
     fn supersede(&mut self) -> Option<DrmJob> {
         self.next_gen = self.next_gen.wrapping_add(1);
         self.job.take().map(|(_, j)| j)
+    }
+
+    fn close(&mut self) -> Option<DrmJob> {
+        self.closed = true;
+        self.supersede()
     }
 
     fn is_current(&self, gen: u64) -> bool {
@@ -2741,7 +2792,7 @@ fn drm_post(
         return false;
     }
     let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
-    q.post(DrmJob {
+    if q.post(DrmJob {
         entries: entries.to_vec(),
         offset,
         stride,
@@ -2750,7 +2801,11 @@ fn drm_post(
         seq,
         posted_us: now_us(),
         done: done.clone(),
-    });
+    })
+    .is_none()
+    {
+        return false;
+    }
     d.drm_job_posted.notify_one();
     true
 }
@@ -2769,6 +2824,9 @@ fn drm_copy_main() {
         let (gen, job) = {
             let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
             loop {
+                if q.closed {
+                    return;
+                }
                 if let Some(j) = q.take() {
                     break j;
                 }
@@ -2911,6 +2969,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         direct_enabled: c.display_direct,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
+        headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
             let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -3018,38 +3077,66 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
     if d.backend != DisplayBackend::Shm {
         return;
     }
-    let mut c = client(d);
-    c.stats.copies += 1;
-    let Some(fd) = c.fd.as_ref() else { return };
-    // Only a helper that is gone loses its socket. A full queue (EAGAIN) or a passing shortage (ENOBUFS, ENOMEM) drops
-    // this flush only: the next one names the damage again. On 2026-11-12 (15:35 session) the helper's socket was
-    // closed after 7 frames with no line saying why, and the panel stayed dark while iOS drew.
-    let m = Message::new(Kind::Flush, x, y, w, h);
-    match m.send(fd.as_fd(), &[], libc::MSG_DONTWAIT) {
-        Ok(()) => {}
-        Err(Errno(e)) if e == libc::EAGAIN || e == libc::EINTR => {}
-        Err(e @ Errno(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)) => {
-            logi!("display: the helper's socket is gone ({}): closed", e);
-            c.drop_helper(); // its reader answers for its frames
-        }
-        Err(e) => {
-            let n = DROPPED.fetch_add(1, Ordering::Relaxed);
-            if n % 1000 == 0 {
-                logi!("display: a flush to the helper failed ({}): dropped, the socket kept ({} so far)", e, n + 1);
+    let mut dropped_helper = false;
+    {
+        let mut c = client(d);
+        c.stats.copies += 1;
+        let Some(fd) = c.fd.as_ref() else { return };
+        // Only a helper that is gone loses its socket. A full queue (EAGAIN) or a passing shortage (ENOBUFS, ENOMEM) drops
+        // this flush only: the next one names the damage again. On 2026-11-12 (15:35 session) the helper's socket was
+        // closed after 7 frames with no line saying why, and the panel stayed dark while iOS drew.
+        let m = Message::new(Kind::Flush, x, y, w, h);
+        match m.send(fd.as_fd(), &[], libc::MSG_DONTWAIT) {
+            Ok(()) => {}
+            Err(Errno(e)) if e == libc::EAGAIN || e == libc::EINTR => {}
+            Err(e @ Errno(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)) => {
+                logi!("display: the helper's socket is gone ({}): closed", e);
+                c.drop_helper(); // its reader answers for its frames
+                d.headless.store(true, Ordering::Release);
+                dropped_helper = true;
+            }
+            Err(e) => {
+                let n = DROPPED.fetch_add(1, Ordering::Relaxed);
+                if n % 1000 == 0 {
+                    logi!("display: a flush to the helper failed ({}): dropped, the socket kept ({} so far)", e, n + 1);
+                }
             }
         }
     }
+    if dropped_helper {
+        crate::gpu3d_kgsl::quiesce();
+    }
 }
 
-/// The socket removed, the DRM master given back.
+/// The socket removed, the active helper socket shut down, the DRM copy/flip threads woken to exit, and the DRM master
+/// given back.
 pub fn close() {
     let Some(d) = DISPLAY.get() else { return };
+    d.headless.store(true, Ordering::Release);
     if let Some(listen) = d.listen.as_ref() {
         // SAFETY: shuts the listening socket down (the accept thread's accept returns), its descriptor kept.
         unsafe { libc::shutdown(listen.as_raw_fd(), libc::SHUT_RDWR) };
         let _ = std::fs::remove_file(&d.socket_path);
     }
+    // Shut down any active SHM display helper socket so `oneios-display` receives EOF immediately (even while
+    // `reader_main` still holds its cloned fd) and retire all outstanding posted frames.
+    let mut done = Taken::new();
+    {
+        let mut c = client(d);
+        if let Some(fd) = c.fd.as_ref() {
+            // SAFETY: shuts the helper's socket down so both peer and reader_main wake immediately.
+            unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        c.take_done(u64::MAX, 0, &mut done, true);
+        c.drop_helper();
+    }
+    done.answer();
     if let Some(drm) = d.drm.as_ref() {
+        let pending_job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).close();
+        d.drm_job_posted.notify_all();
+        if let Some(old) = pending_job {
+            (old.done)(old.seq);
+        }
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
             drm.closed = true;
