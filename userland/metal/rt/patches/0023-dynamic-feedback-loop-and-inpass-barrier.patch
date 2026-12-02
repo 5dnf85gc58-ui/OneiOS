@@ -14,6 +14,9 @@
 #    (COLOR_ATTACHMENT_OUTPUT/COLOR_ATTACHMENT_WRITE -> FRAGMENT_SHADER/SHADER_SAMPLED_READ|INPUT_ATTACHMENT_READ)
 #    without ending/restarting dynamic rendering or counting RenderPassSplits/RenderPassBarrierSplits, and update
 #    ends_rendering() accordingly.
+#    Cross-pixel sampled attachment reads (`!(table == FRAGMENT && draws.own_pixel.contains(&slot))`) set
+#    `cross_pixel_reads = true` and fall back to full `ordered()` splits since `BY_REGION` only guarantees
+#    same-pixel visibility (fixes Liquid Glass 9:01 speckles and cross-pixel feedback hazards on Adreno 750).
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 52fbb38af..81a820d6b 100644
@@ -415,10 +418,22 @@ index 723bd569f..61fb54e10 100644
  thread_local! {
      /// The calls of [`RenderPipelineState::without_colors`] on this thread, each of which takes the
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 8fc36188a..42430bd11 100644
+index 8fc36188a..82ea117f7 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -724,6 +724,10 @@ pub struct RenderCommandEncoder {
+@@ -435,6 +435,11 @@ fn shared_writes<'a>(
+ struct AttachmentReads {
+     /// Through the feedback loop: a texture reaches an attachment's level and layer.
+     reads: bool,
++    /// Through the feedback loop: a sampled texture reads an attachment at coordinates not proven
++    /// to be the fragment's own pixel (`!(table == FRAGMENT && draws.own_pixel.contains(&slot))`).
++    /// `VK_DEPENDENCY_BY_REGION_BIT` only guarantees same-pixel visibility, so cross-pixel reads
++    /// must take a full render-pass split (`ordered()`) instead of an in-pass barrier.
++    cross_pixel_reads: bool,
+     /// The images the draw moves to the feedback layout first.
+     moves: Vec<Move>,
+     /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
+@@ -724,6 +729,10 @@ pub struct RenderCommandEncoder {
      dirty: u32,
      /// The topology and primitive restart the last draw set.
      topology: Option<(vk::PrimitiveTopology, bool)>,
@@ -429,7 +444,7 @@ index 8fc36188a..42430bd11 100644
      /// The pass's visibility result buffer and its `visibilityResultType`.
      visibility: Option<Visibility>,
      /// The visibility results' segments and their queries.
-@@ -816,6 +820,7 @@ impl CommandBuffer {
+@@ -816,6 +825,7 @@ impl CommandBuffer {
                      recorded: None,
                      dirty: ALL,
                      topology: None,
@@ -437,7 +452,7 @@ index 8fc36188a..42430bd11 100644
                      visibility,
                      results: Results::default(),
                      wrote: false,
-@@ -1824,6 +1829,35 @@ impl RenderCommandEncoder {
+@@ -1824,6 +1834,35 @@ impl RenderCommandEncoder {
          })
      }
  
@@ -473,7 +488,7 @@ index 8fc36188a..42430bd11 100644
      /// Moves each image of `moves` whole to the feedback layout: the rendering ends, one barrier
      /// orders every earlier command before every later one and moves them, and the rendering
      /// begins again with their attachments in that layout.
-@@ -1849,6 +1883,7 @@ impl RenderCommandEncoder {
+@@ -1849,6 +1888,7 @@ impl RenderCommandEncoder {
          self.declared.held |= held;
          self.moved.extend(moves.into_iter().map(|m| m.moved));
          self.push_filled = false;
@@ -481,7 +496,7 @@ index 8fc36188a..42430bd11 100644
          (self.drew, self.owed) = (false, false);
          self.interrupt(|building, core| {
              let command = building.ordered_command()?;
-@@ -2551,6 +2586,7 @@ impl RenderCommandEncoder {
+@@ -2551,6 +2591,7 @@ impl RenderCommandEncoder {
              true => Some(self.attachment_reads(draws)?),
              false => None,
          };
@@ -489,7 +504,7 @@ index 8fc36188a..42430bd11 100644
          if !self.facts.held {
              // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
              // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
-@@ -2826,7 +2862,7 @@ impl RenderCommandEncoder {
+@@ -2826,7 +2867,7 @@ impl RenderCommandEncoder {
                      core.device.cmd_set_rasterizer_discard_enable(command, true);
                  }
              }
@@ -498,7 +513,30 @@ index 8fc36188a..42430bd11 100644
              // A mode's query begins at its first draw, after what that draw ended the rendering
              // to record first: the command buffer is inside the pass's rendering, and keeps the
              // query's pool until it retires.
-@@ -3357,8 +3393,17 @@ impl RenderCommandEncoder {
+@@ -3207,6 +3248,7 @@ impl RenderCommandEncoder {
+         let tables = &self.tables;
+         let mut found = AttachmentReads {
+             reads: false,
++            cross_pixel_reads: false,
+             moves: Vec::new(),
+             shadow_reads: Vec::new(),
+             shadow_slots: Vec::new(),
+@@ -3256,7 +3298,13 @@ impl RenderCommandEncoder {
+                 found.shadow_slots.push((table, slot));
+                 continue;
+             }
+-            found.reads |= reaches;
++            if reaches {
++                found.reads = true;
++                let own_px = table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok();
++                if !own_px {
++                    found.cross_pixel_reads = true;
++                }
++            }
+             if !moved {
+                 found.moves.push(Move {
+                     moved: Moved {
+@@ -3357,8 +3405,18 @@ impl RenderCommandEncoder {
              Some(found) => {
                  if !found.moves.is_empty() {
                      self.feedback_moves(found.moves)?;
@@ -508,6 +546,7 @@ index 8fc36188a..42430bd11 100644
 +                    match feedback_barrier_plan(
 +                        found.reads,
 +                        self.owed,
++                        found.cross_pixel_reads,
 +                        self.core.dynamic_rendering_local_read,
 +                        self.wrote,
 +                    ) {
@@ -518,7 +557,7 @@ index 8fc36188a..42430bd11 100644
                  }
                  if !found.shadow_reads.is_empty() {
                      self.shadow_copies(&found.shadow_reads)?;
-@@ -3518,8 +3563,17 @@ impl RenderCommandEncoder {
+@@ -3518,8 +3576,18 @@ impl RenderCommandEncoder {
                      .find(|s| s.hazard == hazard)
                      .map_or_else(|| Held::default().holds(areas), |s| s.held.holds(areas))
              };
@@ -526,6 +565,7 @@ index 8fc36188a..42430bd11 100644
 +                feedback_barrier_plan(
 +                    found.reads,
 +                    self.owed,
++                    found.cross_pixel_reads,
 +                    self.core.dynamic_rendering_local_read,
 +                    self.wrote,
 +                ),
@@ -537,7 +577,7 @@ index 8fc36188a..42430bd11 100644
                  || !found.shadow_reads.iter().all(held)
              {
                  return true;
-@@ -3570,6 +3624,7 @@ impl RenderCommandEncoder {
+@@ -3570,6 +3638,7 @@ impl RenderCommandEncoder {
          topology: vk::PrimitiveTopology,
          restart: bool,
          hidden: bool,
@@ -545,7 +585,7 @@ index 8fc36188a..42430bd11 100644
      ) {
          let device = &self.core.device;
          let command = self.command;
-@@ -3645,6 +3700,13 @@ impl RenderCommandEncoder {
+@@ -3645,6 +3714,13 @@ impl RenderCommandEncoder {
                  device.cmd_set_primitive_restart_enable(command, restart);
                  self.topology = Some((topology, restart));
              }
@@ -559,7 +599,7 @@ index 8fc36188a..42430bd11 100644
          }
      }
  
-@@ -3712,6 +3774,7 @@ impl RenderCommandEncoder {
+@@ -3712,6 +3788,7 @@ impl RenderCommandEncoder {
          // barriers of its own.
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.wrote = false;
@@ -567,7 +607,7 @@ index 8fc36188a..42430bd11 100644
          recorded
      }
  
-@@ -4140,6 +4203,50 @@ pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved:
+@@ -4140,6 +4217,51 @@ pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved:
      }
  }
  
@@ -587,19 +627,20 @@ index 8fc36188a..42430bd11 100644
 +}
 +
 +/// Decides how a draw that may read an attachment (`reads`) pays an owed feedback-loop barrier
-+/// (`owed`): an in-pass `BY_REGION` barrier where `VK_KHR_dynamic_rendering_local_read` is enabled
-+/// and no draw since the rendering began wrote storage memory (`!wrote`), else a full render-pass
-+/// split (`ordered`).
++/// (`owed`): an in-pass `BY_REGION` barrier where `VK_KHR_dynamic_rendering_local_read` is enabled,
++/// no draw since the rendering began wrote storage memory (`!wrote`), and every feedback-loop read
++/// is framebuffer-local (`!cross_pixel_reads`), else a full render-pass split (`ordered`).
 +pub(crate) fn feedback_barrier_plan(
 +    reads: bool,
 +    owed: bool,
++    cross_pixel_reads: bool,
 +    dynamic_rendering_local_read: bool,
 +    wrote: bool,
 +) -> FeedbackBarrierPlan {
 +    if !reads || !owed {
 +        return FeedbackBarrierPlan::None;
 +    }
-+    if dynamic_rendering_local_read && !wrote {
++    if dynamic_rendering_local_read && !wrote && !cross_pixel_reads {
 +        FeedbackBarrierPlan::InPass
 +    } else {
 +        FeedbackBarrierPlan::Split
@@ -636,31 +677,10 @@ index d4c020e6f..430c800cf 100644
          if from_image {
              expected.extend(floor::BORDER_SWIZZLE_EXTENSIONS);
 diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
-index 7db1fcc02..c711d1163 100644
+index 7db1fcc02..073ea0c7d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/draw.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
-@@ -3011,11 +3011,17 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
-                 };
-                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
-                 // The rendering ended and began again twice inside the one pass: through the
--                // loop, around the move and around the memory barrier's barrier; through a copy,
--                // around the shadow's clear and around its copy.
-+                // loop, around the move and around the memory barrier's barrier (or once when
-+                // `VK_KHR_dynamic_rendering_local_read` keeps the feedback barrier in-pass);
-+                // through a copy, around the shadow's clear and around its copy.
-+                let expected_interrupts = match looped && device.core().dynamic_rendering_local_read
-+                {
-+                    true => 1,
-+                    false => 2,
-+                };
-                 assert_eq!(
-                     after.rendering_interrupts - before.rendering_interrupts,
--                    2,
-+                    expected_interrupts,
-                     "{name} {case}: renderings ended and begun again in the encoder"
-                 );
-                 // The whole target, after the memory barrier: its own pixels under a scissor over
-@@ -3080,7 +3086,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -3080,7 +3080,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
      /// second's.
      #[test]
      fn every_device_makes_every_render_pipeline_with_the_loop_s_flag_where_it_has_the_loop() {
@@ -668,7 +688,7 @@ index 7db1fcc02..c711d1163 100644
          let Some(library) = examples() else {
              return;
          };
-@@ -3088,10 +3093,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+@@ -3088,10 +3087,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
          let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
          each_device("loop_flags", |name, _, device| {
              let looped = device.core().feedback_loop;
@@ -861,7 +881,7 @@ index 52dcfeee7..3d2ecc898 100644
              || enabled(ash::ext::vertex_attribute_divisor::NAME)
          {
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-index f3afb8bc8..e656f8864 100644
+index f3afb8bc8..b505f16e5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 @@ -5,7 +5,11 @@
@@ -877,7 +897,7 @@ index f3afb8bc8..e656f8864 100644
  
  #[test]
  fn a_texture_barrier_never_splits_the_pass() {
-@@ -45,6 +49,83 @@ fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
+@@ -45,6 +49,87 @@ fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
      assert!(!plan.split && !plan.clear_shadows && !plan.owe, "no draw: nothing");
  }
  
@@ -938,20 +958,24 @@ index f3afb8bc8..e656f8864 100644
 +fn owed_feedback_barrier_stays_in_pass_with_local_read_when_no_storage_written() {
 +    for reads in [false, true] {
 +        for owed in [false, true] {
-+            for local_read in [false, true] {
-+                for wrote in [false, true] {
-+                    let plan = feedback_barrier_plan(reads, owed, local_read, wrote);
-+                    let expected = if !reads || !owed {
-+                        FeedbackBarrierPlan::None
-+                    } else if local_read && !wrote {
-+                        FeedbackBarrierPlan::InPass
-+                    } else {
-+                        FeedbackBarrierPlan::Split
-+                    };
-+                    assert_eq!(
-+                        plan, expected,
-+                        "reads={reads} owed={owed} local_read={local_read} wrote={wrote}"
-+                    );
++            for cross_pixel in [false, true] {
++                for local_read in [false, true] {
++                    for wrote in [false, true] {
++                        let plan =
++                            feedback_barrier_plan(reads, owed, cross_pixel, local_read, wrote);
++                        let expected = if !reads || !owed {
++                            FeedbackBarrierPlan::None
++                        } else if local_read && !wrote && !cross_pixel {
++                            FeedbackBarrierPlan::InPass
++                        } else {
++                            FeedbackBarrierPlan::Split
++                        };
++                        assert_eq!(
++                            plan, expected,
++                            "reads={reads} owed={owed} cross_pixel={cross_pixel} \
++                             local_read={local_read} wrote={wrote}"
++                        );
++                    }
 +                }
 +            }
 +        }

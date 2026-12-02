@@ -1960,12 +1960,25 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
     refresh the facade; `oneios_awdl_active()` exposes a lock-free atomic flag for Bluetooth coexistence.
   - Subclasses only kernel-builtin `IOService` / `IOUserClient` (not `IONetworkingFamily`), keeping `OneiOSWifi.late.o`
     vtable bindings untouched.
-- **Host Wonder 1.5 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
+- **Host Wonder 1.5/1.6 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
   - `OW_HELLO` triggers a read-only `probe()` (`OW_AWDL_CAPS`); Wonder is never opened until `wifip2pd` sends
     `OW_AWDL_ENABLE { enable: 1 }`.
-  - On enable, `AwdlSession` opens `wonder0`, applies Samsung Wonder 1.5's required order (`SET_REGULATORY` with
-    `wlan0`'s own country, `SET_FREQUENCY`, `SET_FIXED_TX_RATE` HT MCS 0, `SET_FILTER` `00:25:00:ff:94:73`), brings
-    `wonder0` up (`wondertap0`), reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
+  - On enable, `AwdlSession` opens `wonder0`, applies Samsung Wonder's required order (`SET_REGULATORY` with
+    `wlan0`'s own country — falling back from per-wiphy `"00"` to global `GET_REG` before defaulting to `"US"` —
+    `SET_FREQUENCY`, `SET_FIXED_TX_RATE` HT MCS 0, `SET_FILTER` `00:25:00:ff:94:73`), logs optional `GET_CAP` (subcmd
+    8), enables `SET_FEATURES(CH_HOPPING=1)` (subcmd 11, feature 0) on Wonder 1.6+, brings `wonder0` up (`wondertap0`),
+    reads `GET_IF_MAC_ADDR`, and replies `OW_AWDL_STATE`.
+  - **S24 Ultra One UI 8 STA MCC `-EINVAL` (`-22`) fix (2026-12-03):** On SM-S928B (`qca_cld3_kiwi_v2.ko` +
+    `wonder.ko` 1.6.4), live Batch 9a boots showed every `OW_AWDL_ENABLE` on 5745 MHz failing after 2.5–3.15 s with
+    `ONEIOS AWDL: Wonder stopped (error -22)` while `wlan0` was associated on 5220 MHz. Disassembly of
+    `qca_cld3_kiwi_v2.ko` (`__wlan_hdd_start_wondertap_intf`) and `wonder.ko` (`wonder_start` / `wondertap_init`)
+    proved the cause: `wonder_mac80211_init` defaults `ch_hopping` to 0, and `qca_cld3_kiwi_v2.ko` rejects same-band
+    STA MCC (`policy_mgr_will_freq_lead_to_mcc(5745) == true && !(features & BIT(3))`) with `"STA MCC, CH hopping
+    disabled, dont allow connection"` -> `-22` across 6 retries (`msleep(400)`). Both `AwdlSession::open_wonder()` and
+    `wonder::run()` (`wifictl wonder`) now send `SET_FEATURES(0 /* CH_HOPPING */, 1)` when subcmd 11 is advertised, and
+    `AwdlSession::open_wonder()` also falls back across non-MCC AWDL social channels (`sta.freq_mhz` if AWDL-valid for
+    SCC, then `2437` DBS, `5220`, `5745`) if `set_up(true)` still returns `-EINVAL` (e.g. Wonder 1.5 or countries
+    disallowing ch 149), with step-level `xnuhost E awdl:` error logging.
   - The `oneios-awdl` worker sleeps on `poll([wake_pipe, rx_fd], -1)` (no polling loops or `sleep`), filters incoming
     radiotap frames via `wonder::radiotap_rx` (stripping FCS, dropping bad-FCS, non-AWDL, and self-echoed frames
     matching either Wonder's `vdev_mac` or the guest's `guest_awdl_mac`), forwards AWDL action & data frames as

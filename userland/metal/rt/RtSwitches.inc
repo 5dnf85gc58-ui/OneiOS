@@ -178,16 +178,33 @@ __attribute__((constructor)) static void rtSwitches() {
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "8", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "15000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "15000", 0);
-    } else {
-        // A client's pooled GPU memory (rt 0019 + 0026): 4 MiB blocks instead of 16, and both reserves and surplus
-        // long allocations given back after 5 s idle instead of 250 ms churn. Small resident daemons/extensions
-        // (iconservicesagent) stay well below jetsam limits while interactive foreground apps and WidgetRenderer
-        // avoid 250 ms blob churn during animations; backboardd keeps 16 MiB and the warm reserve. overwrite=0,
-        // and /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
-        // too) still wins when the file is there.
+    } else if (name && !strcmp(name, "iconservicesagent")) {
+        // iconservicesagent has a tight 15 MiB InactiveHard jetsam limit and renders icons in short bursts before
+        // going inactive: holding 5 s pool reserves/surplus blocks or a 16+8 MiB Turnip freed-BO cache triggered
+        // JETSAM_REASON_MEMORY_PERPROCESSLIMIT kills (93.5 MiB / 27.0 MiB in Batch 6). Keep 2 MiB blocks, fast
+        // reserve/surplus eviction (300 ms / 100 ms), and a 4+2 MiB Turnip BO cache so it returns below 15 MiB
+        // immediately after icon generation.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "2", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "300", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "100", 0);
+        setenv("TU_DARWIN_BO_CACHE_MB", "4", 0);
+        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "2", 0);
+    } else if (name && !strncmp(name, "WidgetRenderer", 14)) {
+        // WidgetRenderer extensions re-render live widgets across Home Screen swipes: 4 MiB blocks and 5 s
+        // reserve/surplus idle age avoid 250 ms udmabuf churn during animations without affecting jetsam-capped
+        // system daemons.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
+    } else {
+        // Default client/daemon pooled GPU memory (rt 0019 + 0026): 4 MiB blocks, 1 s reserve age, and the
+        // default 250 ms surplus idle age (METAL2VULKAN_IDLE_MS unset) so memory-capped background daemons
+        // (cameracaptured, extensions) release idle GPU allocations promptly and stay below per-process jetsam
+        // limits; backboardd keeps 16 MiB and 5 s idle + 96/16 MiB BO cache. overwrite=0, and
+        // /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
+        // too) still wins when the file is there.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "1000", 0);
     }
     const char *tu = getenv("TU_DEBUG");
     const char *dc = getenv("METAL2VULKAN_DONT_CARE_STORES");

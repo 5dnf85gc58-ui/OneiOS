@@ -93,6 +93,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
                 // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
                 a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
+                // userland/metal/turnip-dynamic-feedback-gmem.patch: prevent tu6_draw_common early exit skipping dynamic feedback-loop disable_gmem on Adreno 750.
+                a.push(Value::String("patches/mesa/turnip-dynamic-feedback-gmem.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },

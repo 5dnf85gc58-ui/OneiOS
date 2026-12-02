@@ -334,8 +334,14 @@ paravirtualized decoder had nothing to use. The guest's side and 24A446's messag
 - With only decoder sessions open the worker sleeps until woken. The 50 ms guard is for encoder sessions alone (and an
   event that waits for a guest buffer); the 1 ms busy look, since 2026-11-25, only for an encoder backend that cannot
   wake the worker ("The worker waits for the encoder" below).
-- In the helper, MediaCodec runs in asynchronous mode. Its callbacks feed the waiting frames and place the waiting
-  pictures. The helper's main thread only reads the socket.
+- In the helper, MediaCodec runs in asynchronous mode. Because `libmediandk.so` dispatches `AMediaCodec`'s async
+  callbacks on the same `"NDK MediaCodec_"` `ALooper` thread that services `AMediaCodec_queueInputBuffer`,
+  `AMediaCodec_releaseOutputBuffer`, `AMediaCodec_getOutputFormat`, `AMediaCodec_flush`, and `AMediaCodec_stop` via
+  `AMessage::postAndAwaitResponse` (calling any of them inside a callback self-deadlocks the looper permanently and then
+  blocks `AMediaCodec_stop` in `futex_wait_queue`, fixed 2026-12-03), the NDK callbacks only push lightweight events
+  into an `AsyncInbox` (reading `on_format` keys directly from its `AMediaFormat*` argument) and wake a per-session
+  `dec-worker` thread sleeping on a `Condvar` (zero polling). `dec-worker` owns all `AMediaCodec_*` calls and discards
+  stale pre-flush callback indices via a generation counter on `Restart`. The helper's main thread only reads the socket.
 
 **The pictures' copies.**
 - The helper maps the media pool: xnuhost sends its RAM memfd by SCM_RIGHTS in the first message after the HELLO
@@ -350,7 +356,11 @@ paravirtualized decoder had nothing to use. The guest's side and 24A446's messag
   done.
 
 **After a drain.**
-- MediaCodec ends a drain with an EOS buffer. In asynchronous mode it then wants a flush and a start.
+- MediaCodec ends a drain with an EOS buffer (on `c2.qti.*.decoder`, a separate 0-byte output buffer with
+  `BUFFER_FLAG_END_OF_STREAM` after the last picture). If earlier decoded pictures are still waiting in `Core.ready` for
+  guest CAPTURE buffers, `Core` holds `eos_pending` and emits `DecEvent::Eos` only once `ready` drains completely (fixed
+  2026-12-03; before that, 0-byte EOS bypassed `ready` and dropped 8–11 of 15 frames on drain). In asynchronous mode
+  MediaCodec then wants a flush and a start.
 - After a flush it no longer has the stream's parameter sets, and the guest sends them only before its first frame.
 - So `Core` keeps the last parameter sets a frame carried (H.264 SPS/PPS, HEVC VPS/SPS/PPS, AV1's sequence header;
   `stream_headers`) and puts them before the next frame.
@@ -382,7 +392,12 @@ reordering included.
 - `runtime/build.sh`: the helper and encctl link with `decode_ndk.rs`, and elf-check finds every NDK symbol in the
   API 30 stubs.
 
-**On the phone (not yet run):**
+**On the phone (S24 Ultra, SM8650, `encctl decode`, 2026-12-03):**
+All four Qualcomm hardware decoders passed 15/15 frames with `dropped 0; ok` (`color format 0x15` = NV12):
+- H.264 `426x240` (`c2.qti.avc.decoder`, opened `69 ms`): `15 of 15 frames decoded in 0.05 s (329 a second), pictures 426x240 at a stride of 512, decode time avg 34.2 ms, dropped 0; ok`
+- HEVC `426x240` (`c2.qti.hevc.decoder`, opened `88 ms`): `15 of 15 frames decoded in 0.08 s (185 a second), pictures 426x240 at a stride of 512, decode time avg 70.0 ms, dropped 0; ok`
+- VP9 `640x360` (`c2.qti.vp9.decoder`, opened `94 ms`): `15 of 15 frames decoded in 0.07 s (210 a second), pictures 640x360 at a stride of 640, decode time avg 61.9 ms, dropped 0; ok`
+- AV1 `640x360` (`c2.qti.av1.decoder`, opened `83 ms`): `15 of 15 frames decoded in 0.07 s (201 a second), pictures 640x360 at a stride of 640, decode time avg 63.1 ms, dropped 0; ok`
 
 ```sh
 # on the Mac: test files (any size up to 4096x2304)

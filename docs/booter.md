@@ -1896,22 +1896,42 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), an initial synchronous atomic
   modeset (`DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_CREATEPROPBLOB` for `MODE_ID`,
   and `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` binding connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`,
-  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*`, falling back to legacy `SETCRTC` if atomic modeset is
-  unavailable), and then non-blocking pipelined atomic commits (`Present::Atomic`, updating the active primary plane's
-  `FB_ID` and CRTC `OUT_FENCE_PTR` with `DRM_MODE_ATOMIC_NONBLOCK`). Using `ATOMIC_ALLOW_MODESET` (instead of legacy
-  `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to switch out of idle One UI's 30 Hz/60 Hz VRR
-  rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate after the first modeset (for example if
-  DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init` performs a same-resolution alternate-rate
-  bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to the target refresh rate. All KMS commit
-  ioctls (`ATOMIC`, `PAGE_FLIP`, `SETCRTC`) run on `xh-drm-flip` (`drm_events_main`) **without holding `Mutex<Drm>`**
-  (reserving the buffer as `Chain.submitting` while unlocked), while `xh-drm-copy` only picks a free buffer, runs the
-  4-strip parallel copy (~2 ms), marks it `ready`, wakes `xh-drm-flip`, and returns immediately so the guest's flush
-  never stalls behind `msm_drm` commit waits. With 4 buffers (`front` + up to 2 in-flight/submitting + 1 copy buffer),
-  `xh-drm-copy` never waits for a buffer (`waited == 0`), `xh-drm-flip` polls each in-flight `OUT_FENCE_PTR`
-  `sync_file` fd alongside `drm_wake`, closes each fence immediately on retirement, and submits the next `ready`
-  buffer. If atomic capabilities, plane/property lookup, or the first commit fails permanently (non-`EBUSY`), it logs
-  once and steps down cleanly to legacy `PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` (1 flip in flight), then `SETCRTC`,
-  then `DIRTYFB`. A frame written while one is ready replaces it (a mailbox: that one is never shown). Each buffer
+  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*` — plus Qualcomm connector
+  `frame_trigger_mode = posted_start` (`2`) when present — falling back to legacy `SETCRTC` if atomic modeset is
+  unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`). On Qualcomm `msm_drm` command-mode
+  2-LM panels (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `qcom,lm-split = <720 720>`, `has_src_split=1`), two
+  hardware constraints gate `120 Hz` (`8.32 ms` TE): (1) SM8650's max MDP `core_clk` is `514 MHz`, so a single SSPP
+  fetching `1440x3120` at 1 px/clk takes `8.64 ms` (`320 us` past TE #2, hitting `wr_ptr_line_count [3015 / 3120]` and
+  forcing every active frame to `16.64 ms` / `60 Hz`); (2) DSI `qcom,mdss-mdp-transfer-time-us` is `7,533 us` out of
+  `8,333 us` (only `800 us` margin before the next TE). Matching Samsung/QTI HWC (`libsdmcore.so` `SrcSplitConfig` +
+  `libsdedrm.so`), `probe_atomic_modeset` inspects CRTC/plane `capabilities` blobs (`DRM_IOCTL_MODE_GETPROPBLOB`) and,
+  when `has_src_split=1` and width is even `>= 1024`, pairs two independent physical SSPP planes (skipping SmartDMA
+  virtual slaves with `primary_smart_plane_id=` and duplicate `xin_id`s, validated via `ATOMIC_TEST_ONLY |
+  ATOMIC_ALLOW_MODESET`) covering `0..w/2` and `w/2..w` (`720+720`, normalizing `zpos`, `alpha`, `blend_op = opaque`,
+  `multirect_mode = none`, `rotation = rotate-0`) so each SSPP finishes in `~4.4 ms` and DSI completes in `~7.5 ms <
+  8.32 ms`. Combined with `frame_trigger_mode = posted_start` (`2`) during modeset and pipelined
+  `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) updating both planes' `FB_ID` + Qualcomm CRTC
+  `output_fence` (`CRTC_PROP_OUTPUT_FENCE`, signaling at `ctl_done_irq` / `PP_DONE` once SDE SSPP has completely
+  finished reading the buffer into DDIC GRAM — tear-free buffer release without `RETIRE_FENCE`'s premature `wr_ptr_irq`
+  wakeup, with `RETIRE_FENCE` as fallback; `max_inflight = 2`, NO `OUT_FENCE_PTR` and NO `PAGE_FLIP_EVENT`), Commit N+1
+  enters hardware ahead of TE while Commit N transfers so scanout sustains `120 Hz` (`8.33 ms`). Using
+  `ATOMIC_ALLOW_MODESET` (instead of legacy `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to
+  switch out of idle One UI's 30 Hz/60 Hz VRR rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate
+  after the first modeset (for example if DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init`
+  performs a same-resolution alternate-rate bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to
+  the target refresh rate. On non-Qualcomm atomic drivers without connector `RETIRE_FENCE`, `Present::Atomic` falls back
+  to CRTC `OUT_FENCE_PTR` (`ATOMIC_NONBLOCK`, `max_inflight = 1`) or `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT`
+  (`max_inflight = 1`). All KMS commit ioctls (`ATOMIC`, `PAGE_FLIP`, `SETCRTC`) run on `xh-drm-flip`
+  (`drm_events_main`) **without holding `Mutex<Drm>`** (reserving the buffer as `Chain.submitting` while unlocked),
+  polling `Arc<OwnedFd>` `sync_file` fences / `drm_fd` alongside `drm_wake` with zero fd leaks and zero timer wakeups
+  while idle; `xh-drm-copy` only picks a free buffer, runs the 4-strip parallel copy (~2 ms), marks it `ready`, wakes
+  `xh-drm-flip` when a commit slot is open, and returns immediately so the guest's flush never stalls behind `msm_drm`
+  commit waits. With 4 buffers (`front` + up to 2 pipelined in-flight commits + 1 `ready`/free copy buffer),
+  `xh-drm-copy` never waits for a buffer (`waited == 0`). If atomic capabilities,
+  plane/property lookup, or a commit fails permanently (non-`EBUSY`), it logs once and steps down cleanly to legacy
+  `PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` (where `xh-drm-flip` polls `drm_fd` for `DRM_EVENT_FLIP_COMPLETE`), then
+  `SETCRTC`, then `DIRTYFB`. A frame written while one is ready
+  replaces it (a mailbox: that one is never shown). Each buffer
   copies the frame's damage plus whatever it missed while the others were written (`display.rs` `Chain`). A
   B,G,R,X/A blob scanout's frame is handed to the
   copy thread (`xh-drm-copy`; `display::post`, as a direct display helper is handed one): the GPU device's command
@@ -1949,8 +1969,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   buffers: ...)` at the start, and `display: 10 s: KMS N frames by atomic|page flip|mode set|DIRTYFB, A flipped by the
   flip thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms;
   commit p50/p95/max ... ms; flip p50/p95/max ... ms (E events)[, interval p50/p95 ... ms]` every 10 s while frames
-  come (`commit` reports time inside the unlocked KMS commit ioctl; in `atomic` mode, `interval p50/p95` reports
-  consecutive retirement-to-retirement intervals on glass). Also note that
+  come (`commit` reports time inside the unlocked KMS commit ioctl; `interval p50/p95` reports consecutive
+  retirement-to-retirement intervals on glass for all presenting modes). Also note that
   `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
   `SLOW_INTERVAL_US` (`35 ms`, ~28 fps idle/still screens) so active 44-63 fps swipes stay at TOP clock instead of
   dropping to Governor mid-swipe.

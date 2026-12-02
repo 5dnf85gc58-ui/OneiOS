@@ -1548,8 +1548,12 @@ impl WonderOps for PhoneWonder {
     }
 
     /// The wiphy's own regulatory domain (a self-managed one), else the kernel's: both answer GET_REG with the wiphy
-    /// named.
+    /// named. Falls back to global GET_REG if the per-wiphy query fails or returns a non-country code such as `"00"`.
     fn country(&mut self, wiphy: u32) -> Result<String, i32> {
+        let valid = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase()
+        };
         let mut cc = String::new();
         let get = |nl: &mut Nl80211, attrs: &[u8], cc: &mut String| {
             nl.call(CMD_GET_REG, 0, attrs, |a| {
@@ -1561,8 +1565,15 @@ impl WonderOps for PhoneWonder {
         let mut w = nl::Writer::new(8);
         w.u32(ATTR_WIPHY, wiphy);
         let mut rc = get(&mut self.nl, w.finish().unwrap_or_default(), &mut cc);
-        if rc.is_err() || cc.is_empty() {
-            rc = get(&mut self.nl, &[], &mut cc);
+        if rc.is_err() || !valid(&cc) {
+            let mut global = String::new();
+            let grc = get(&mut self.nl, &[], &mut global);
+            if grc.is_ok() && (valid(&global) || cc.is_empty()) {
+                cc = global;
+                rc = grc;
+            } else if rc.is_err() {
+                rc = grc;
+            }
         }
         rc?;
         if cc.is_empty() {

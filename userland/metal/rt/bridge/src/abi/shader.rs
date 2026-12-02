@@ -914,6 +914,23 @@ pub struct NmbDepthStencilDescriptor {
 }
 
 fn stencil(s: &NmbStencil) -> Result<StencilDescriptor, String> {
+    // `MTLDepthStencilDescriptor.frontFaceStencil` and `.backFaceStencil` default to `nil`
+    // (stencil testing disabled for that face -> `Always`, `Keep`, masks `0xFFFFFFFF`).
+    // Objective-C frontends that read properties directly off a `nil` `MTLStencilDescriptor *`
+    // (e.g. `NativeBridgeMetalFrontend.mm` `newDepthStencilStateWithDescriptor:`) pack all
+    // six fields as 0 (`compare = 0 = MTLCompareFunctionNever`, masks = 0), which otherwise
+    // turns a disabled face into `VK_COMPARE_OP_NEVER` and discards every fragment on that
+    // face whenever the render pass has a stencil attachment (breaking `RenderBox`
+    // `path_interior_fragment` +/-1 winding cancellation on back-facing triangles).
+    if s.compare == 0
+        && s.failure == 0
+        && s.depth_failure == 0
+        && s.pass == 0
+        && s.read_mask == 0
+        && s.write_mask == 0
+    {
+        return Ok(StencilDescriptor::default());
+    }
     let mut out = StencilDescriptor::default();
     out.stencil_compare_function = raw::<CompareFunction>(s.compare, "stencil compare")?;
     out.stencil_failure_operation = raw::<StencilOperation>(s.failure, "stencil operation")?;
@@ -1109,4 +1126,48 @@ pub extern "C" fn nmb_argument_encoder_constant_data(encoder: *const NmbArgument
         // SAFETY: within the mapping (set_argument_buffer).
         Ok(unsafe { base.add((at + offset) as usize) } as *mut c_void)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nil_stencil_descriptor_maps_to_disabled_default() {
+        // Sending ObjC getters to a `nil` MTLStencilDescriptor * yields all zeros.
+        let nil_face = NmbStencil {
+            compare: 0,
+            failure: 0,
+            depth_failure: 0,
+            pass: 0,
+            read_mask: 0,
+            write_mask: 0,
+        };
+        let out = stencil(&nil_face).expect("nil stencil maps to default");
+        let default = StencilDescriptor::default();
+        assert_eq!(out.stencil_compare_function, CompareFunction::Always);
+        assert_eq!(out.stencil_compare_function, default.stencil_compare_function);
+        assert_eq!(out.stencil_failure_operation, StencilOperation::Keep);
+        assert_eq!(out.depth_failure_operation, StencilOperation::Keep);
+        assert_eq!(out.depth_stencil_pass_operation, StencilOperation::Keep);
+        assert_eq!(out.read_mask, u32::MAX);
+        assert_eq!(out.write_mask, u32::MAX);
+    }
+
+    #[test]
+    fn explicit_never_stencil_with_mask_is_preserved() {
+        // Real `[MTLStencilDescriptor new]` starts with readMask = writeMask = 0xFFFFFFFF.
+        let explicit_never = NmbStencil {
+            compare: 0, // MTLCompareFunctionNever
+            failure: 0,
+            depth_failure: 0,
+            pass: 0,
+            read_mask: 0xFFFF_FFFF,
+            write_mask: 0xFFFF_FFFF,
+        };
+        let out = stencil(&explicit_never).expect("explicit Never stencil");
+        assert_eq!(out.stencil_compare_function, CompareFunction::Never);
+        assert_eq!(out.read_mask, u32::MAX);
+        assert_eq!(out.write_mask, u32::MAX);
+    }
 }

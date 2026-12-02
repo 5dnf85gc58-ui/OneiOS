@@ -180,12 +180,20 @@ struct DrmBuf {
 /// refused for good (never for EBUSY: a flip still in flight is waited for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Present {
-    /// Non-blocking atomic commit (`DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_NONBLOCK`) updating primary plane `FB_ID`
-    /// with CRTC `OUT_FENCE_PTR`: allows up to `MAX_INFLIGHT` (2) pipelined commits in flight so `msm_drm` SDE
-    /// command-mode panels prepare Frame N+1 before the next TE (`8.33 ms`, 120 Hz) instead of capping at 2 TEs (60 Hz).
+    /// Non-blocking atomic commit (`DRM_IOCTL_MODE_ATOMIC`) running unlocked on `xh-drm-flip`:
+    /// - On Qualcomm `msm_drm` command-mode SDE (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `2-LM` `720+720`,
+    ///   `has_src_split=1`), SM8650's max MDP `core_clk` is `514 MHz`: a single SSPP fetching `1440x3120` at 1 px/clk
+    ///   takes `8.64 ms` (`> 8.32 ms` 120 Hz TE, hitting `wr_ptr_line_count [3015 / 3120]` and halving scanout to
+    ///   60 Hz). Splitting the framebuffer across two independent physical SSPP planes (`0..720` + `720..1440`,
+    ///   `LM_SPLIT` / `src_split`, skipping SmartDMA virtual slaves) halves per-SSPP fetch time to `~4.4 ms` so DSI
+    ///   finishes in `~7.5 ms < 8.32 ms`. Combined with `frame_trigger_mode = posted_start (2)` and pipelined
+    ///   `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) + connector `RETIRE_FENCE`
+    ///   (`max_inflight = 2`, matching Samsung/QTI `libsdedrm.so`), scanout sustains 120 Hz (`8.33 ms`).
+    /// - On other atomic DRM drivers without Qualcomm's `has_src_split` / connector `RETIRE_FENCE`, uses a single
+    ///   primary plane with CRTC `OUT_FENCE_PTR` or `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT` (`max_inflight = 1`).
     Atomic,
-    /// PAGE_FLIP of a written buffer with DRM_MODE_PAGE_FLIP_EVENT; the flip thread (drm_events_main) reads the event
-    /// and flips the buffer written meanwhile, if any.
+    /// Legacy `PAGE_FLIP` of a written buffer with `DRM_MODE_PAGE_FLIP_EVENT`; the flip thread (`drm_events_main`)
+    /// reads the event and flips the buffer written meanwhile, if any.
     Flip,
     /// SETCRTC of the back buffer: a whole (blocking) commit a frame. A command-mode panel (the S24 Ultra's) is sent a
     /// frame only by a commit [I]: writes into the scanned buffer alone do not reach it.
@@ -210,27 +218,33 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     (x, y, x2 - x, y2 - y)
 }
 
-/// Dumb buffers the DRM back end makes: with 4 buffers and pipelined atomic commits (`MAX_INFLIGHT = 2`), one is on
-/// the panel (`front`), up to two are in flight, and one is being copied into by `xh-drm-copy` with zero waits. Buffers
-/// 2 and 3 are optional spares so 2-buffer and 3-buffer drivers still work.
+/// Dumb buffers the DRM back end makes: with 4 buffers, one is on the panel (`front`), up to two are pipelined in
+/// flight (`MAX_INFLIGHT = 2` for Qualcomm `RETIRE_FENCE` + `posted_start`, or 1 for legacy `PAGE_FLIP`), and the
+/// remaining buffer(s) hold `ready` / let `xh-drm-copy` copy the next frame with zero waits. Buffers 2 and 3 are
+/// optional spares so 2-buffer and 3-buffer drivers still work.
 const DRM_BUFFERS: usize = 4;
-/// Maximum simultaneous commits in flight for `Present::Atomic` (1 for legacy `Present::Flip`).
+/// Maximum simultaneous asynchronous commits in flight (2 for Qualcomm `RETIRE_FENCE` + `posted_start` pipelining so
+/// Commit N+1 enters the kernel while Commit N is still in its 7.53 ms DSI transfer; 1 for `OUT_FENCE_PTR` / legacy
+/// `Present::Flip`).
 const MAX_INFLIGHT: usize = 2;
 
-/// One KMS commit in flight (legacy `PAGE_FLIP` or pipelined `ATOMIC` with an `OUT_FENCE_PTR` sync_file fd).
-#[derive(Clone, Debug)]
+/// One asynchronous KMS commit in flight (completed by a sync_file `fence` or by `DRM_EVENT_FLIP_COMPLETE`).
+#[derive(Debug)]
 struct InFlight {
     buf: usize,
     seq: u64,
     since_us: i64,
+    /// Optional `sync_file` fence (`RETIRE_FENCE` / `OUT_FENCE_PTR`), wrapped in `Arc<OwnedFd>` so `drm_events_main`
+    /// can clone a strong ref before `poll(2)` without risking an fd-reuse race if another thread retires it.
     fence: Option<Arc<OwnedFd>>,
 }
 
 /// Which dumb buffer is where. Each frame is written into a buffer that is neither on the panel (`front`) nor the
-/// target of any commit in `inflight`. When `inflight_len < max_inflight` and no `EBUSY` backoff is active, it is
-/// submitted immediately (`Present::Atomic` pipelines up to 2 commits in flight so command-mode DSI hits 120 Hz);
-/// otherwise it waits as `ready` and the flip thread submits it as soon as the oldest commit retires (or `BUSY_RETRY_MS`
-/// elapses). A newer frame written while one is already `ready` replaces it (a mailbox).
+/// target of any commit in `submitting`/`inflight` (preferring a 4th free buffer over replacing `ready` mid-copy).
+/// When `inflight_len < max_inflight` and no `EBUSY` backoff is active, `drm_events_main` submits it immediately;
+/// otherwise it waits as `ready` (a mailbox: a newer completed frame replaces an older unsubmitted `ready` buffer)
+/// and the flip thread submits the freshest buffer as soon as the in-flight commit completes (or `BUSY_RETRY_MS`
+/// elapses).
 ///
 /// `stale[b]`: what of buffer b is older than the frame (the union of the damage since b was last written), so a
 /// frame copies its damage plus whatever the buffer missed while the others were written.
@@ -348,11 +362,12 @@ impl Chain {
     fn finish_submit_ok(&mut self, b: usize, seq: u64, since_us: i64, fence: Option<Arc<OwnedFd>>) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
-        self.flipped_with_fence(b, seq, since_us, fence);
+        self.flipped_commit(b, seq, since_us, fence);
     }
 
-    /// Finishes a successful blocking `SETCRTC` commit for `b` (`b` is now on the panel).
-    fn finish_submit_setcrtc(&mut self, b: usize) {
+    /// Finishes a successful synchronous commit (`Present::Atomic` with `flags = 0`, or `SETCRTC`): `b` has latched
+    /// onto the panel (advancing `front` so the previous `front`, whose DMA finished before this kickoff, is free).
+    fn finish_submit_sync(&mut self, b: usize) {
         debug_assert_eq!(self.submitting, Some(b));
         self.submitting = None;
         self.front = b;
@@ -408,8 +423,8 @@ impl Chain {
         self.flip_seq
     }
 
-    /// A commit to `b` was queued with sequence `seq` and optional atomic `OUT_FENCE_PTR` `fence`.
-    fn flipped_with_fence(&mut self, b: usize, seq: u64, now_us: i64, fence: Option<Arc<OwnedFd>>) {
+    /// A commit to `b` was queued with sequence `seq` and optional sync_file `fence`.
+    fn flipped_commit(&mut self, b: usize, seq: u64, now_us: i64, fence: Option<Arc<OwnedFd>>) {
         debug_assert!(self.inflight_len < MAX_INFLIGHT);
         self.inflight[self.inflight_len] = Some(InFlight { buf: b, seq, since_us: now_us, fence });
         self.inflight_len += 1;
@@ -417,10 +432,10 @@ impl Chain {
         self.busy_since_us = 0;
     }
 
-    /// Legacy `PAGE_FLIP` to `b` queued with sequence `seq` (no sync_file fence).
+    /// Test helper: queues a flip to `b` with sequence `seq`.
     #[cfg(test)]
     fn flipped(&mut self, b: usize, seq: u64, now_us: i64) {
-        self.flipped_with_fence(b, seq, now_us, None);
+        self.flipped_commit(b, seq, now_us, None);
     }
 
     /// The commit to `b` was refused with EBUSY: `b` waits as `ready` (preserving any existing `inflight` commits),
@@ -1092,6 +1107,7 @@ mod kms {
     pub const GETCONNECTOR: u32 = iowr(0xa7, std::mem::size_of::<Connector>());
     pub const GETPROPERTY: u32 = iowr(0xaa, std::mem::size_of::<GetProperty>());
     pub const SETPROPERTY: u32 = iowr(0xab, std::mem::size_of::<ConnectorSetProperty>());
+    pub const GETPROPBLOB: u32 = iowr(0xac, std::mem::size_of::<GetBlob>());
     pub const ADDFB: u32 = iowr(0xae, std::mem::size_of::<FbCmd>());
     pub const PAGE_FLIP: u32 = iowr(0xb0, std::mem::size_of::<PageFlip>());
     pub const DIRTYFB: u32 = iowr(0xb1, std::mem::size_of::<FbDirty>());
@@ -1108,11 +1124,16 @@ mod kms {
     pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
     pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
     pub const OBJECT_PLANE: u32 = 0xeeee_eeee;
+    pub const PLANE_TYPE_OVERLAY: u64 = 0;
     pub const PLANE_TYPE_PRIMARY: u64 = 1;
+    /// `DRM_FORMAT_XRGB8888` (`"XR24"`), the format created by `DRM_IOCTL_MODE_ADDFB` with `bpp = 32, depth = 24`.
+    pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
     pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
     pub const ATOMIC_NONBLOCK: u32 = 0x0200;
     pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
     pub const PROP_RANGE: u32 = 1 << 1;
+    /// `DRM_MODE_PROP_BITMASK` (`1 << 5 = 0x20`; `1 << 4 = 0x10` is `DRM_MODE_PROP_BLOB`).
+    pub const PROP_BITMASK: u32 = 1 << 5;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
     pub const PAGE_FLIP_EVENT: u32 = 0x01;
@@ -1394,10 +1415,23 @@ mod kms {
     }
     #[repr(C)]
     #[derive(Default)]
+    pub struct GetBlob {
+        pub blob_id: u32,
+        pub length: u32,
+        pub data: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
     pub struct CreateBlob {
         pub data: u64,
         pub length: u32,
         pub blob_id: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct PropEnum {
+        pub value: u64,
+        pub name: [u8; 32],
     }
     #[repr(C)]
     #[derive(Default)]
@@ -1414,49 +1448,230 @@ mod kms {
         assert!(std::mem::size_of::<GetProperty>() == 64 && std::mem::size_of::<ConnectorSetProperty>() == 16);
     const _: () = assert!(std::mem::size_of::<SetClientCap>() == 16 && std::mem::size_of::<PlaneRes>() == 16);
     const _: () = assert!(std::mem::size_of::<GetPlane>() == 32 && std::mem::size_of::<Atomic>() == 56);
+    const _: () = assert!(std::mem::size_of::<GetBlob>() == 16);
     const _: () = assert!(std::mem::size_of::<CreateBlob>() == 16 && std::mem::size_of::<DestroyBlob>() == 4);
+    const _: () = assert!(std::mem::size_of::<PropEnum>() == 40);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
 
-    /// Primary plane + property IDs needed for non-blocking pipelined `DRM_IOCTL_MODE_ATOMIC` flips.
+    /// Completion mechanism for non-blocking `Present::Atomic` flips.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AtomicFenceKind {
+        /// Qualcomm `msm_drm` CRTC `output_fence` (`CRTC_PROP_OUTPUT_FENCE`, `ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK`
+        /// = `0x600`, pipelined `max_inflight = 2`). Signals at `ctl_done_irq` (`PP_DONE` / `signal_release_fence`),
+        /// proving SDE SSPP has 100% finished reading the buffer into DDIC GRAM (zero tear / zero premature buffer
+        /// reuse) while avoiding `RETIRE_FENCE`'s premature `wr_ptr_irq` wakeup that stalled Commit N+2 inside the
+        /// kernel.
+        CrtcSdeOutputFence { crtc: u32, prop: u32 },
+        /// Qualcomm `msm_drm` connector `RETIRE_FENCE` (`ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK` = `0x600`, pipelined
+        /// `max_inflight = 2`, fallback if CRTC `output_fence` is absent).
+        ConnRetireFence { connector: u32, prop: u32 },
+        /// Standard DRM CRTC `OUT_FENCE_PTR` (`ATOMIC_NONBLOCK`, `max_inflight = 1`).
+        CrtcOutFence { crtc: u32, prop: u32 },
+        /// Fallback: CRTC `ACTIVE = 1` with `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT` (`max_inflight = 1`).
+        PageFlipEvent { crtc: u32, active_prop: u32 },
+    }
+
+    /// Primary plane (or left-half plane when `split_plane` is `Some`), optional right-half physical SSPP plane for
+    /// Qualcomm `2-LM` `src_split` (`LM_SPLIT`), and completion mechanism for `Present::Atomic` flips.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AtomicTarget {
         pub plane: u32,
         pub fb_prop: u32,
-        pub out_fence_prop: u32,
+        /// Optional right-half physical SSPP `(plane_id, fb_id_prop)` sharing the same dumb buffer `FB_ID` on each
+        /// atomic flip so left (`0..w/2`) and right (`w/2..w`) scan out in parallel across both Layer Mixers.
+        pub split_plane: Option<(u32, u32)>,
+        pub fence: AtomicFenceKind,
+    }
+
+    impl AtomicTarget {
+        pub fn max_inflight(&self) -> usize {
+            match self.fence {
+                AtomicFenceKind::CrtcSdeOutputFence { .. } | AtomicFenceKind::ConnRetireFence { .. } => {
+                    super::MAX_INFLIGHT
+                }
+                AtomicFenceKind::CrtcOutFence { .. } | AtomicFenceKind::PageFlipEvent { .. } => 1,
+            }
+        }
+
+        pub fn uses_fence(&self) -> bool {
+            !matches!(self.fence, AtomicFenceKind::PageFlipEvent { .. })
+        }
+
+        pub fn desc(&self) -> &'static str {
+            match self.fence {
+                AtomicFenceKind::CrtcSdeOutputFence { .. } => "output_fence 0x600",
+                AtomicFenceKind::ConnRetireFence { .. } => "RETIRE_FENCE 0x600",
+                AtomicFenceKind::CrtcOutFence { .. } => "OUT_FENCE_PTR",
+                AtomicFenceKind::PageFlipEvent { .. } => "PAGE_FLIP_EVENT",
+            }
+        }
+    }
+
+    /// Flat stack-allocated arrays ready to pass into `DRM_IOCTL_MODE_ATOMIC` for a per-frame flip:
+    /// - Single-plane (`len == 2`): `[plane, conn_or_crtc]`
+    /// - Dual-SSPP `LM_SPLIT` (`len == 3`): `[left_plane, right_plane, conn_or_crtc]`
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FlipArrays {
+        pub len: usize,
+        pub objs: [u32; 3],
+        pub count_props: [u32; 3],
+        pub props: [u32; 3],
+        pub values: [u64; 3],
+    }
+
+    /// Builds the `(objs, count_props, props, values)` arrays for a non-blocking atomic flip updating `target.plane`
+    /// (and `target.split_plane` when dual-SSPP `LM_SPLIT` is active) to `fb`, and attaching `target.fence`
+    /// (`output_fence` pointer, `RETIRE_FENCE` pointer, `OUT_FENCE_PTR` pointer, or CRTC `ACTIVE = 1`).
+    pub fn build_flip_arrays(target: AtomicTarget, fb: u32, fence_ptr: u64) -> FlipArrays {
+        let (fence_obj, fence_prop, fence_val) = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::ConnRetireFence { connector, prop } => (connector, prop, fence_ptr),
+            AtomicFenceKind::CrtcOutFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::PageFlipEvent { crtc, active_prop } => (crtc, active_prop, 1),
+        };
+        if let Some((r_plane, r_fb_prop)) = target.split_plane {
+            FlipArrays {
+                len: 3,
+                objs: [target.plane, r_plane, fence_obj],
+                count_props: [1, 1, 1],
+                props: [target.fb_prop, r_fb_prop, fence_prop],
+                values: [fb as u64, fb as u64, fence_val],
+            }
+        } else {
+            FlipArrays {
+                len: 2,
+                objs: [target.plane, fence_obj, 0],
+                count_props: [1, 1, 0],
+                props: [target.fb_prop, fence_prop, 0],
+                values: [fb as u64, fence_val, 0],
+            }
+        }
+    }
+
+    /// Property IDs (and optional Qualcomm SDE state-normalization values) for one atomic plane.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PlaneProps {
+        pub plane: u32,
+        pub fb_id: u32,
+        pub crtc_id: u32,
+        pub src_x: u32,
+        pub src_y: u32,
+        pub src_w: u32,
+        pub src_h: u32,
+        pub crtc_x: u32,
+        pub crtc_y: u32,
+        pub crtc_w: u32,
+        pub crtc_h: u32,
+        /// Optional `zpos` property ID (set explicitly in dual-SSPP `LM_SPLIT` modeset).
+        pub zpos: Option<u32>,
+        /// Optional `(alpha_prop_id, range_max)` (normalized to opaque max in dual-SSPP modeset).
+        pub alpha: Option<(u32, u64)>,
+        /// Optional `(blend_op_prop_id, opaque_enum_val)` (normalized to `"opaque"` in dual-SSPP modeset).
+        pub blend_op: Option<(u32, u64)>,
+        /// Optional `(multirect_mode_prop_id, none_enum_val)` (normalized to `"none"` in dual-SSPP modeset).
+        pub multirect_mode: Option<(u32, u64)>,
+        /// Optional `(rotation_prop_id, rotate_0_val)` (normalized to `rotate-0` in dual-SSPP modeset).
+        pub rotation: Option<(u32, u64)>,
     }
 
     /// Object and property IDs needed for a synchronous `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`
-    /// initial modeset (and subsequent non-blocking `Present::Atomic` flips via [`AtomicTarget`]).
+    /// initial modeset (single-plane or dual-SSPP `LM_SPLIT`) and subsequent non-blocking `Present::Atomic` flips.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AtomicModesetProps {
         pub conn_crtc_id: u32,
+        /// Optional Qualcomm `frame_trigger_mode`: `(prop_id, old_value, posted_start_value)`.
+        pub conn_frame_trigger: Option<(u32, u64, u64)>,
         pub crtc_active: u32,
         pub crtc_mode_id: u32,
         pub target: AtomicTarget,
-        pub plane_crtc_id: u32,
-        pub plane_src_x: u32,
-        pub plane_src_y: u32,
-        pub plane_src_w: u32,
-        pub plane_src_h: u32,
-        pub plane_crtc_x: u32,
-        pub plane_crtc_y: u32,
-        pub plane_crtc_w: u32,
-        pub plane_crtc_h: u32,
+        /// Primary plane (or left-half `0..w/2` plane when `right_plane` is `Some`).
+        pub left: PlaneProps,
+        /// Optional right-half (`w/2..w`) independent physical SSPP plane for Qualcomm `2-LM` `src_split`.
+        pub right: Option<PlaneProps>,
+        /// Optional `(left_zpos, right_zpos)` when `right` is `Some` (`(0, 0)` for same-stage `src_split`, or
+        /// `(0, 1)` for distinct blend stages).
+        pub split_zpos: Option<(u64, u64)>,
+    }
+
+    impl AtomicModesetProps {
+        /// Returns a single-plane copy keeping `primary` (full-width `0..w`), clearing any dual-SSPP split partner.
+        pub fn without_split(&self, primary: PlaneProps) -> AtomicModesetProps {
+            let mut copy = *self;
+            copy.left = primary;
+            copy.right = None;
+            copy.split_zpos = None;
+            copy.target.plane = primary.plane;
+            copy.target.fb_prop = primary.fb_id;
+            copy.target.split_plane = None;
+            copy
+        }
     }
 
     /// Flat arrays ready to pass into `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ModesetArrays {
-        pub objs: [u32; 3],
-        pub count_props: [u32; 3],
-        pub props: [u32; 13],
-        pub values: [u64; 13],
+        pub objs: Vec<u32>,
+        pub count_props: Vec<u32>,
+        pub props: Vec<u32>,
+        pub values: Vec<u64>,
+    }
+
+    fn push_plane_modeset_props(
+        props: &mut Vec<u32>,
+        values: &mut Vec<u64>,
+        p: &PlaneProps,
+        crtc: u32,
+        fb: u32,
+        (x, w, h): (u32, u32, u32),
+        zpos_and_normalize: Option<u64>,
+    ) -> u32 {
+        let start = props.len();
+        props.extend_from_slice(&[
+            p.fb_id, p.crtc_id, p.src_x, p.src_y, p.src_w, p.src_h, p.crtc_x, p.crtc_y, p.crtc_w, p.crtc_h,
+        ]);
+        values.extend_from_slice(&[
+            fb as u64,
+            crtc as u64,
+            (x as u64) << 16,
+            0,
+            (w as u64) << 16,
+            (h as u64) << 16,
+            x as u64,
+            0,
+            w as u64,
+            h as u64,
+        ]);
+        if let Some(z) = zpos_and_normalize {
+            if let Some(id) = p.zpos {
+                props.push(id);
+                values.push(z);
+            }
+            if let Some((id, val)) = p.alpha {
+                props.push(id);
+                values.push(val);
+            }
+            if let Some((id, val)) = p.blend_op {
+                props.push(id);
+                values.push(val);
+            }
+            if let Some((id, val)) = p.multirect_mode {
+                props.push(id);
+                values.push(val);
+            }
+            if let Some((id, val)) = p.rotation {
+                props.push(id);
+                values.push(val);
+            }
+        }
+        (props.len() - start) as u32
     }
 
     /// Builds the `(objs, count_props, props, values)` arrays for an atomic modeset binding `connector -> crtc` with
-    /// `ACTIVE = 1`, `MODE_ID = mode_blob_id`, and `p.target.plane` scanning out `fb` across `0..w x 0..h` (16.16
-    /// fixed point for `SRC_W`/`SRC_H`).
+    /// optional Qualcomm `frame_trigger_mode = posted_start`, `ACTIVE = 1`, `MODE_ID = mode_blob_id`, and either:
+    /// - single-plane (`p.right.is_none()`): `p.left` scanning out `fb` across `0..w x 0..h`, or
+    /// - dual-SSPP `LM_SPLIT` (`p.right.is_some()`): `p.left` across `0..w/2` and `p.right` across `w/2..w`, both
+    ///   pointing at `fb` with normalized `zpos`/`alpha`/`blend_op`/`multirect_mode`/`rotation`.
     pub fn build_modeset_arrays(
         connector: u32,
         crtc: u32,
@@ -1466,43 +1681,77 @@ mod kms {
         w: u32,
         h: u32,
     ) -> ModesetArrays {
-        ModesetArrays {
-            objs: [connector, crtc, p.target.plane],
-            count_props: [1, 2, 10],
-            props: [
-                p.conn_crtc_id,
-                p.crtc_active,
-                p.crtc_mode_id,
-                p.target.fb_prop,
-                p.plane_crtc_id,
-                p.plane_src_x,
-                p.plane_src_y,
-                p.plane_src_w,
-                p.plane_src_h,
-                p.plane_crtc_x,
-                p.plane_crtc_y,
-                p.plane_crtc_w,
-                p.plane_crtc_h,
-            ],
-            values: [
-                crtc as u64,
-                1,
-                mode_blob_id as u64,
-                fb as u64,
-                crtc as u64,
-                0,
-                0,
-                (w as u64) << 16,
-                (h as u64) << 16,
-                0,
-                0,
-                w as u64,
-                h as u64,
-            ],
+        let mut objs = Vec::with_capacity(4);
+        let mut count_props = Vec::with_capacity(4);
+        let mut props = Vec::with_capacity(34);
+        let mut values = Vec::with_capacity(34);
+
+        objs.push(connector);
+        props.push(p.conn_crtc_id);
+        values.push(crtc as u64);
+        let mut conn_count = 1u32;
+        if let Some((ft_prop, _, ft_val)) = p.conn_frame_trigger {
+            props.push(ft_prop);
+            values.push(ft_val);
+            conn_count = 2;
         }
+        count_props.push(conn_count);
+
+        objs.push(crtc);
+        props.extend_from_slice(&[p.crtc_active, p.crtc_mode_id]);
+        values.extend_from_slice(&[1, mode_blob_id as u64]);
+        count_props.push(2);
+
+        if let Some(right) = p.right.as_ref() {
+            let half = w / 2;
+            let (lz, rz) = p.split_zpos.unwrap_or((0, 0));
+            objs.push(p.left.plane);
+            let lc = push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (0, half, h), Some(lz));
+            count_props.push(lc);
+            objs.push(right.plane);
+            let rc =
+                push_plane_modeset_props(&mut props, &mut values, right, crtc, fb, (half, w - half, h), Some(rz));
+            count_props.push(rc);
+        } else {
+            objs.push(p.left.plane);
+            let lc = push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (0, w, h), None);
+            count_props.push(lc);
+        }
+
+        ModesetArrays { objs, count_props, props, values }
     }
 
-    /// One discovered plane candidate for [`select_primary_plane`].
+    /// Parses one `key=value` entry from a Qualcomm `msm_drm` `"capabilities"` property blob.
+    pub fn caps_key<'a>(caps: &'a str, key: &str) -> Option<&'a str> {
+        for raw in caps.lines() {
+            let line = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == key {
+                    return Some(v.trim());
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a CRTC `"capabilities"` blob advertises Qualcomm SDE source split (`has_src_split=1`).
+    pub fn caps_has_src_split(caps: &str) -> bool {
+        caps_key(caps, "has_src_split").is_some_and(|v| v != "0" && !v.is_empty())
+    }
+
+    /// Whether a plane `"capabilities"` blob identifies a SmartDMA virtual slave plane (`primary_smart_plane_id=<id>`),
+    /// which shares the physical SSPP DMA engine with its master plane and therefore must NOT be paired for 2-SSPP
+    /// bandwidth/pixel-rate splitting.
+    pub fn caps_is_virtual_smart_plane(caps: &str) -> bool {
+        caps_key(caps, "primary_smart_plane_id").is_some()
+    }
+
+    /// Parses `xin_id=<n>` from a plane `"capabilities"` blob, if present.
+    pub fn caps_xin_id(caps: &str) -> Option<u32> {
+        caps_key(caps, "xin_id")?.parse::<u32>().ok()
+    }
+
+    /// One discovered plane candidate for [`select_primary_plane`] and [`select_split_partners`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PlaneCandidate {
         pub plane_id: u32,
@@ -1511,6 +1760,12 @@ mod kms {
         pub possible_crtcs: u32,
         pub plane_type: Option<u64>,
         pub fb_prop: Option<u32>,
+        /// True when the plane is a Qualcomm SmartDMA virtual slave (`primary_smart_plane_id=` in `capabilities`).
+        pub is_virtual_smart_plane: bool,
+        /// Optional hardware SSPP `xin_id` from `capabilities` (two split planes must have distinct `xin_id`).
+        pub xin_id: Option<u32>,
+        /// True when the plane advertises `DRM_FORMAT_XRGB8888` (or its format list was empty/unavailable).
+        pub supports_xrgb8888: bool,
     }
 
     /// Selects the primary plane for `crtc` (at `crtc_idx`):
@@ -1548,7 +1803,52 @@ mod kms {
             .map(|(_, _, plane_id, fb_prop)| (plane_id, fb_prop))
     }
 
+    /// Returns candidate independent physical SSPP partner planes for `primary_plane_id` on `crtc` (`crtc_idx`) in
+    /// preference order:
+    /// - excludes `primary_plane_id`, `CURSOR` planes, planes bound to another active CRTC (`crtc_id != 0 && != crtc`),
+    ///   planes incompatible with `crtc_idx` or `XRGB8888`, SmartDMA virtual slave planes (`is_virtual_smart_plane`),
+    ///   and any plane sharing `primary_xin_id`;
+    /// - prefers `OVERLAY` over unused other-CRTC `PRIMARY`, unused (`crtc_id == 0`) over active, then lowest `plane_id`.
+    pub fn select_split_partners(
+        candidates: &[PlaneCandidate],
+        primary_plane_id: u32,
+        primary_xin_id: Option<u32>,
+        crtc: u32,
+        crtc_idx: usize,
+    ) -> Vec<u32> {
+        let Some(crtc_bit) = 1u32.checked_shl(crtc_idx as u32) else { return Vec::new() };
+        let mut ranked: Vec<(u8, u8, u32)> = candidates
+            .iter()
+            .filter_map(|p| {
+                if p.plane_id == primary_plane_id
+                    || p.fb_prop.is_none()
+                    || (p.possible_crtcs & crtc_bit) == 0
+                    || p.is_virtual_smart_plane
+                    || !p.supports_xrgb8888
+                    || (p.crtc_id != 0 && p.crtc_id != crtc)
+                {
+                    return None;
+                }
+                if let (Some(px), Some(cx)) = (primary_xin_id, p.xin_id) {
+                    if px == cx {
+                        return None;
+                    }
+                }
+                let type_rank = match p.plane_type {
+                    Some(PLANE_TYPE_OVERLAY) => 2u8,
+                    Some(PLANE_TYPE_PRIMARY) => 1u8,
+                    _ => return None,
+                };
+                let unused = (p.crtc_id == 0) as u8;
+                Some((type_rank, unused, p.plane_id))
+            })
+            .collect();
+        ranked.sort_by_key(|&(type_rank, unused, plane_id)| (std::cmp::Reverse(type_rank), std::cmp::Reverse(unused), plane_id));
+        ranked.into_iter().map(|(_, _, id)| id).collect()
+    }
+
     type PropEntry = (u32, u64, String);
+    type PlanePropList = Vec<(u32, Vec<PropEntry>)>;
 
     /// Reads `(prop_id, current_value, name)` pairs for a DRM object via `OBJ_GETPROPERTIES` + `GETPROPERTY`.
     fn object_props(raw: RawFd, obj_id: u32, obj_type: u32) -> Vec<PropEntry> {
@@ -1586,12 +1886,34 @@ mod kms {
         out
     }
 
+    /// Reads a DRM property blob (such as Qualcomm's `"capabilities"` text blob) via `DRM_IOCTL_MODE_GETPROPBLOB`.
+    fn read_prop_blob(raw: RawFd, blob_id: u32) -> Option<String> {
+        if blob_id == 0 {
+            return None;
+        }
+        let mut hdr = GetBlob { blob_id, length: 0, data: 0 };
+        if !call(raw, GETPROPBLOB, &mut hdr) || hdr.length == 0 || hdr.length > 65536 {
+            return None;
+        }
+        let mut buf = vec![0u8; hdr.length as usize];
+        let mut req = GetBlob { blob_id, length: hdr.length, data: buf.as_mut_ptr() as u64 };
+        if !call(raw, GETPROPBLOB, &mut req) {
+            return None;
+        }
+        let len = (req.length as usize).min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
+
     fn find_prop(props: &[PropEntry], obj_label: &str, want: &str) -> Result<u32, String> {
         props
             .iter()
             .find(|(_, _, name)| name == want)
             .map(|&(id, _, _)| id)
             .ok_or_else(|| format!("{obj_label} has no {want} property"))
+    }
+
+    fn find_prop_opt(props: &[PropEntry], want: &str) -> Option<(u32, u64)> {
+        props.iter().find(|(_, _, name)| name == want).map(|&(id, val, _)| (id, val))
     }
 
     fn enable_atomic_caps(raw: RawFd) -> Result<(), String> {
@@ -1606,12 +1928,25 @@ mod kms {
         Ok(())
     }
 
-    fn discover_primary_plane(
-        raw: RawFd,
-        crtc: u32,
-        crtc_idx: usize,
-        initial_fb: u32,
-    ) -> Result<(u32, u32, Vec<PropEntry>), String> {
+    fn plane_supports_xrgb8888(raw: RawFd, plane_id: u32, count_format_types: u32) -> bool {
+        if count_format_types == 0 || count_format_types > 256 {
+            return true;
+        }
+        let mut fmts = vec![0u32; count_format_types as usize];
+        let mut gp = GetPlane {
+            plane_id,
+            count_format_types: fmts.len() as u32,
+            format_type_ptr: fmts.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        if !call(raw, GETPLANE, &mut gp) {
+            return true;
+        }
+        let n = (gp.count_format_types as usize).min(fmts.len());
+        fmts[..n].contains(&DRM_FORMAT_XRGB8888)
+    }
+
+    fn discover_planes(raw: RawFd, crtc_idx: usize) -> Result<(Vec<PlaneCandidate>, PlanePropList), String> {
         let mut plane_ids = vec![0u32; 64];
         let mut pres =
             PlaneRes { plane_id_ptr: plane_ids.as_mut_ptr() as u64, count_planes: plane_ids.len() as u32, pad: 0 };
@@ -1639,6 +1974,10 @@ mod kms {
             let props = object_props(raw, plane_id, OBJECT_PLANE);
             let fb_prop = props.iter().find(|(_, _, name)| name == "FB_ID").map(|&(id, _, _)| id);
             let plane_type = props.iter().find(|(_, _, name)| name == "type").map(|&(_, val, _)| val);
+            let caps = find_prop_opt(&props, "capabilities").and_then(|(_, blob)| read_prop_blob(raw, blob as u32));
+            let is_virtual_smart_plane = caps.as_deref().is_some_and(caps_is_virtual_smart_plane);
+            let xin_id = caps.as_deref().and_then(caps_xin_id);
+            let supports_xrgb8888 = plane_supports_xrgb8888(raw, plane_id, gp.count_format_types);
             candidates.push(PlaneCandidate {
                 plane_id,
                 crtc_id: gp.crtc_id,
@@ -1646,9 +1985,22 @@ mod kms {
                 possible_crtcs: gp.possible_crtcs,
                 plane_type,
                 fb_prop,
+                is_virtual_smart_plane,
+                xin_id,
+                supports_xrgb8888,
             });
             plane_props_list.push((plane_id, props));
         }
+        Ok((candidates, plane_props_list))
+    }
+
+    fn discover_primary_plane(
+        raw: RawFd,
+        crtc: u32,
+        crtc_idx: usize,
+        initial_fb: u32,
+    ) -> Result<(u32, u32, Vec<PropEntry>), String> {
+        let (candidates, plane_props_list) = discover_planes(raw, crtc_idx)?;
         let Some((plane, fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, initial_fb) else {
             return Err(format!("no primary plane with FB_ID for CRTC {crtc} (idx {crtc_idx})"));
         };
@@ -1656,46 +2008,243 @@ mod kms {
         Ok((plane, fb_prop, props))
     }
 
-    /// Enables `UNIVERSAL_PLANES` + `ATOMIC` and resolves all connector, CRTC, and primary plane properties needed
-    /// for an initial `DRM_MODE_ATOMIC_ALLOW_MODESET` commit and subsequent pipelined `Present::Atomic` flips.
+    /// Converts a `PropEnum::value` returned by `DRM_IOCTL_MODE_GETPROPERTY` into the value to pass in
+    /// `DRM_IOCTL_MODE_ATOMIC`: bitmask properties (`DRM_MODE_PROP_BITMASK = 0x20`, e.g. `rotation`) store bit indices
+    /// (`0` for `rotate-0`) and take `1 << bit` (`1`), while ordinary enum properties (`0x08`) take `raw_val` directly.
+    pub fn prop_enum_value(flags: u32, raw_val: u64) -> Option<u64> {
+        if flags & PROP_BITMASK != 0 {
+            1u64.checked_shl(raw_val as u32)
+        } else {
+            Some(raw_val)
+        }
+    }
+
+    /// Looks up the numeric value for enum option `want` (e.g. `"posted_start"`) on property `prop_id`.
+    /// For `DRM_MODE_PROP_BITMASK` properties (e.g. `"rotation"`), returns `1 << bit_index`.
+    fn find_prop_enum(raw: RawFd, prop_id: u32, want: &str) -> Option<u64> {
+        let mut gp = GetProperty { prop_id, ..Default::default() };
+        if !call(raw, GETPROPERTY, &mut gp) || gp.count_enum_blobs == 0 || gp.count_enum_blobs > 64 {
+            return None;
+        }
+        let mut enums = vec![PropEnum::default(); gp.count_enum_blobs as usize];
+        let mut gp2 = GetProperty {
+            prop_id,
+            enum_blob_ptr: enums.as_mut_ptr() as u64,
+            count_enum_blobs: enums.len() as u32,
+            ..Default::default()
+        };
+        if !call(raw, GETPROPERTY, &mut gp2) {
+            return None;
+        }
+        let n = (gp2.count_enum_blobs as usize).min(enums.len());
+        let val = enums[..n].iter().find(|e| prop_name(&e.name) == want).map(|e| e.value)?;
+        prop_enum_value(gp2.flags, val)
+    }
+
+    /// Reads the upper bound (`values[1]`) of a `DRM_MODE_PROP_RANGE` property (e.g. `alpha`: `255` on Qualcomm
+    /// `msm_drm`, `65535` on standard DRM).
+    fn find_prop_range_max(raw: RawFd, prop_id: u32) -> Option<u64> {
+        let mut values = [0u64; 2];
+        let mut gp = GetProperty {
+            prop_id,
+            values_ptr: values.as_mut_ptr() as u64,
+            count_values: values.len() as u32,
+            ..Default::default()
+        };
+        if call(raw, GETPROPERTY, &mut gp) && (gp.flags & PROP_RANGE != 0) && gp.count_values == 2 && values[1] > 0 {
+            Some(values[1])
+        } else {
+            None
+        }
+    }
+
+    fn resolve_plane_props(raw: RawFd, plane: u32, props: &[PropEntry]) -> Result<PlaneProps, String> {
+        let label = format!("plane {plane}");
+        let zpos = find_prop_opt(props, "zpos").map(|(id, _)| id);
+        let alpha = find_prop_opt(props, "alpha").and_then(|(id, _)| find_prop_range_max(raw, id).map(|m| (id, m)));
+        let blend_op =
+            find_prop_opt(props, "blend_op").and_then(|(id, _)| find_prop_enum(raw, id, "opaque").map(|v| (id, v)));
+        let multirect_mode = find_prop_opt(props, "multirect_mode")
+            .and_then(|(id, _)| find_prop_enum(raw, id, "none").map(|v| (id, v)));
+        let rotation =
+            find_prop_opt(props, "rotation").and_then(|(id, _)| find_prop_enum(raw, id, "rotate-0").map(|v| (id, v)));
+        Ok(PlaneProps {
+            plane,
+            fb_id: find_prop(props, &label, "FB_ID")?,
+            crtc_id: find_prop(props, &label, "CRTC_ID")?,
+            src_x: find_prop(props, &label, "SRC_X")?,
+            src_y: find_prop(props, &label, "SRC_Y")?,
+            src_w: find_prop(props, &label, "SRC_W")?,
+            src_h: find_prop(props, &label, "SRC_H")?,
+            crtc_x: find_prop(props, &label, "CRTC_X")?,
+            crtc_y: find_prop(props, &label, "CRTC_Y")?,
+            crtc_w: find_prop(props, &label, "CRTC_W")?,
+            crtc_h: find_prop(props, &label, "CRTC_H")?,
+            zpos,
+            alpha,
+            blend_op,
+            multirect_mode,
+            rotation,
+        })
+    }
+
+    /// Chooses the best atomic completion mechanism supported by `connector` and `crtc`:
+    /// 1. Qualcomm `msm_drm` CRTC `output_fence` (`0x600`, pipelined `max_inflight = 2`, signals at `ctl_done_irq`);
+    /// 2. Qualcomm `msm_drm` connector `RETIRE_FENCE` (`0x600`, pipelined `max_inflight = 2`);
+    /// 3. Standard DRM CRTC `OUT_FENCE_PTR` (`ATOMIC_NONBLOCK`, `max_inflight = 1`);
+    /// 4. Fallback CRTC `ACTIVE` with `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT` (`max_inflight = 1`).
+    pub fn pick_atomic_fence(
+        connector: u32,
+        conn_props: &[PropEntry],
+        crtc: u32,
+        crtc_props: &[PropEntry],
+        crtc_active: u32,
+    ) -> AtomicFenceKind {
+        if let Some(&(prop, _, _)) = crtc_props.iter().find(|(_, _, name)| name == "output_fence") {
+            return AtomicFenceKind::CrtcSdeOutputFence { crtc, prop };
+        }
+        if let Some(&(prop, _, _)) = conn_props.iter().find(|(_, _, name)| name == "RETIRE_FENCE") {
+            return AtomicFenceKind::ConnRetireFence { connector, prop };
+        }
+        if let Some(&(prop, _, _)) = crtc_props.iter().find(|(_, _, name)| name == "OUT_FENCE_PTR") {
+            return AtomicFenceKind::CrtcOutFence { crtc, prop };
+        }
+        AtomicFenceKind::PageFlipEvent { crtc, active_prop: crtc_active }
+    }
+
+    fn test_modeset_arrays(raw: RawFd, arrays: &mut ModesetArrays) -> bool {
+        let mut req = Atomic {
+            flags: ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET,
+            count_objs: arrays.objs.len() as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        call(raw, ATOMIC, &mut req)
+    }
+
+    /// Enables `UNIVERSAL_PLANES` + `ATOMIC` and resolves all connector, CRTC, and plane properties needed for an
+    /// initial `DRM_MODE_ATOMIC_ALLOW_MODESET` commit (including Qualcomm `frame_trigger_mode = posted_start`) and
+    /// subsequent non-blocking `Present::Atomic` flips.
+    ///
+    /// On Qualcomm `msm_drm` displays advertising `has_src_split=1` with even width `>= 1024` (e.g. S24 Ultra
+    /// `1440x3120`, `2-LM` `720+720`), also probes an independent physical SSPP partner plane (skipping SmartDMA
+    /// virtual slaves) and validates the dual-SSPP split modeset with `ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET`.
+    /// Returns `(props, primary_plane_props, split_note)` where `split_note` is `Some(reason)` only when a
+    /// `has_src_split=1` wide CRTC tried dual-SSPP and fell back to single plane (for a one-line diagnostic log).
     pub fn probe_atomic_modeset(
         raw: RawFd,
         connector: u32,
         crtc: u32,
         crtc_idx: usize,
-    ) -> Result<AtomicModesetProps, String> {
+        mode: &ModeInfo,
+        initial_fb: u32,
+    ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
         let conn_label = format!("connector {connector}");
         let crtc_label = format!("CRTC {crtc}");
         let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
         let conn_crtc_id = find_prop(&conn_props, &conn_label, "CRTC_ID")?;
+        let conn_frame_trigger = conn_props
+            .iter()
+            .find(|(_, _, name)| name == "frame_trigger_mode")
+            .and_then(|&(id, cur, _)| find_prop_enum(raw, id, "posted_start").map(|val| (id, cur, val)));
         let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
         let crtc_active = find_prop(&crtc_props, &crtc_label, "ACTIVE")?;
         let crtc_mode_id = find_prop(&crtc_props, &crtc_label, "MODE_ID")?;
-        let out_fence_prop = find_prop(&crtc_props, &crtc_label, "OUT_FENCE_PTR")?;
+        let crtc_has_src_split = find_prop_opt(&crtc_props, "capabilities")
+            .and_then(|(_, blob)| read_prop_blob(raw, blob as u32))
+            .is_some_and(|s| caps_has_src_split(&s));
+        let fence = pick_atomic_fence(connector, &conn_props, crtc, &crtc_props, crtc_active);
 
-        let (plane, fb_prop, plane_props) = discover_primary_plane(raw, crtc, crtc_idx, 0)?;
-        let plane_label = format!("plane {plane}");
-        Ok(AtomicModesetProps {
+        let (candidates, plane_props_list) = discover_planes(raw, crtc_idx)?;
+        let Some((primary_id, primary_fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, 0) else {
+            return Err(format!("no primary plane with FB_ID for CRTC {crtc} (idx {crtc_idx})"));
+        };
+        let primary_xin = candidates.iter().find(|c| c.plane_id == primary_id).and_then(|c| c.xin_id);
+        let primary_raw_props =
+            plane_props_list.iter().find(|(id, _)| *id == primary_id).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
+        let primary = resolve_plane_props(raw, primary_id, primary_raw_props)?;
+
+        let mut base = AtomicModesetProps {
             conn_crtc_id,
+            conn_frame_trigger,
             crtc_active,
             crtc_mode_id,
-            target: AtomicTarget { plane, fb_prop, out_fence_prop },
-            plane_crtc_id: find_prop(&plane_props, &plane_label, "CRTC_ID")?,
-            plane_src_x: find_prop(&plane_props, &plane_label, "SRC_X")?,
-            plane_src_y: find_prop(&plane_props, &plane_label, "SRC_Y")?,
-            plane_src_w: find_prop(&plane_props, &plane_label, "SRC_W")?,
-            plane_src_h: find_prop(&plane_props, &plane_label, "SRC_H")?,
-            plane_crtc_x: find_prop(&plane_props, &plane_label, "CRTC_X")?,
-            plane_crtc_y: find_prop(&plane_props, &plane_label, "CRTC_Y")?,
-            plane_crtc_w: find_prop(&plane_props, &plane_label, "CRTC_W")?,
-            plane_crtc_h: find_prop(&plane_props, &plane_label, "CRTC_H")?,
-        })
+            target: AtomicTarget { plane: primary_id, fb_prop: primary_fb_prop, split_plane: None, fence },
+            left: primary,
+            right: None,
+            split_zpos: None,
+        };
+
+        // On Qualcomm 2-LM panels (`has_src_split=1`, width >= 1024 and even), pair `primary` with a second physical
+        // SSPP plane so each SSPP only fetches half the width (720 px on S24 Ultra -> ~4.4 ms @ 514 MHz instead of
+        // 8.64 ms > 8.32 ms TE). Validated up front with `ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET`.
+        let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
+        let mut split_note: Option<String> = None;
+        if crtc_has_src_split && w >= 1024 && w % 2 == 0 && initial_fb != 0 {
+            let partners = select_split_partners(&candidates, primary_id, primary_xin, crtc, crtc_idx);
+            let n_partners = partners.len();
+            if partners.is_empty() {
+                split_note = Some(format!(
+                    "has_src_split=1 but 0 physical partner planes among {} compatible planes",
+                    candidates.len()
+                ));
+            } else {
+                let mut blob = CreateBlob {
+                    data: mode as *const ModeInfo as u64,
+                    length: std::mem::size_of::<ModeInfo>() as u32,
+                    blob_id: 0,
+                };
+                if call(raw, CREATEPROPBLOB, &mut blob) && blob.blob_id != 0 {
+                    let mut last_err: Option<std::io::Error> = None;
+                    'search: for partner_id in partners {
+                        let Some((_, partner_raw)) = plane_props_list.iter().find(|(id, _)| *id == partner_id) else {
+                            continue;
+                        };
+                        let Ok(partner) = resolve_plane_props(raw, partner_id, partner_raw) else { continue };
+                        // Order lower plane_id on Left and higher on Right for Qualcomm `src_split` pipe order; also
+                        // try `(primary Left, partner Right)` with distinct zpos `(0, 1)` if same-stage is rejected.
+                        let (lo, hi) = if primary.plane < partner.plane { (primary, partner) } else { (partner, primary) };
+                        let tries = [(lo, hi, (0u64, 0u64)), (primary, partner, (0u64, 1u64)), (lo, hi, (0u64, 1u64))];
+                        for (left_p, right_p, zpos) in tries {
+                            let mut cand = base;
+                            cand.left = left_p;
+                            cand.right = Some(right_p);
+                            cand.split_zpos = Some(zpos);
+                            cand.target.plane = left_p.plane;
+                            cand.target.fb_prop = left_p.fb_id;
+                            cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
+                            let mut arrays = build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h);
+                            if test_modeset_arrays(raw, &mut arrays) {
+                                base = cand;
+                                break 'search;
+                            }
+                            last_err = Some(std::io::Error::last_os_error());
+                        }
+                    }
+                    let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+                    let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+                    if base.right.is_none() {
+                        let err_s = last_err.map_or_else(|| "none".into(), |e| e.to_string());
+                        split_note = Some(format!(
+                            "tested {n_partners} physical partner plane(s) with ATOMIC_TEST_ONLY; last err: {err_s}"
+                        ));
+                    }
+                } else {
+                    split_note = Some(format!("CREATEPROPBLOB failed: {}", std::io::Error::last_os_error()));
+                }
+            }
+        }
+        Ok((base, primary, split_note))
     }
 
     /// Performs a synchronous `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` commit binding `connector`
-    /// and `p.target.plane` (`fb`) to `crtc` with a `MODE_ID` property blob for `mode`, destroying the user blob
-    /// immediately afterwards (kernel retains its own refcount while attached to the CRTC).
+    /// and `p.left` (plus `p.right` when dual-SSPP `LM_SPLIT` is active) to `crtc` with a `MODE_ID` property blob for
+    /// `mode`, destroying the user blob immediately afterwards (kernel retains its own refcount while attached).
     pub fn atomic_modeset(
         raw: RawFd,
         connector: u32,
@@ -1734,19 +2283,26 @@ mod kms {
         Ok(())
     }
 
-    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (`OUT_FENCE_PTR` omitted per DRM UAPI).
+    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (and `target.split_plane`, if any) with
+    /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
     pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
-        let mut objs = [target.plane];
-        let mut count_props = [1u32];
-        let mut props = [target.fb_prop];
-        let mut values = [fb as u64];
+        let (count, mut objs, mut counts, mut props, mut vals) = match target.split_plane {
+            Some((r_plane, r_fb_prop)) => (
+                2u32,
+                [target.plane, r_plane],
+                [1u32, 1u32],
+                [target.fb_prop, r_fb_prop],
+                [fb as u64, fb as u64],
+            ),
+            None => (1u32, [target.plane, 0], [1u32, 0], [target.fb_prop, 0], [fb as u64, 0]),
+        };
         let mut test = Atomic {
             flags: ATOMIC_TEST_ONLY,
-            count_objs: 1,
+            count_objs: count,
             objs_ptr: objs.as_mut_ptr() as u64,
-            count_props_ptr: count_props.as_mut_ptr() as u64,
+            count_props_ptr: counts.as_mut_ptr() as u64,
             props_ptr: props.as_mut_ptr() as u64,
-            prop_values_ptr: values.as_mut_ptr() as u64,
+            prop_values_ptr: vals.as_mut_ptr() as u64,
             reserved: 0,
             user_data: 0,
         };
@@ -1756,52 +2312,84 @@ mod kms {
         Ok(())
     }
 
-    /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the CRTC's `OUT_FENCE_PTR` property and active primary plane
-    /// (`FB_ID` property) after a legacy `SETCRTC`, and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
-    pub fn probe_atomic(raw: RawFd, crtc: u32, crtc_idx: usize, initial_fb: u32) -> Result<AtomicTarget, String> {
+    /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the active primary plane and completion fence after a legacy
+    /// `SETCRTC`, and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
+    pub fn probe_atomic(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        crtc_idx: usize,
+        initial_fb: u32,
+    ) -> Result<AtomicTarget, String> {
         enable_atomic_caps(raw)?;
+        let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
         let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
-        let out_fence_prop = find_prop(&crtc_props, &format!("CRTC {crtc}"), "OUT_FENCE_PTR")?;
+        let crtc_active = find_prop(&crtc_props, &format!("CRTC {crtc}"), "ACTIVE")?;
+        let fence = pick_atomic_fence(connector, &conn_props, crtc, &crtc_props, crtc_active);
         let (plane, fb_prop, _) = discover_primary_plane(raw, crtc, crtc_idx, initial_fb)?;
-        let target = AtomicTarget { plane, fb_prop, out_fence_prop };
+        let target = AtomicTarget { plane, fb_prop, split_plane: None, fence };
         test_atomic_flip(raw, target, initial_fb)?;
         Ok(target)
     }
 
-    /// Submits a non-blocking atomic flip updating `target.plane`'s `FB_ID` to `fb` and requesting a CRTC
-    /// `OUT_FENCE_PTR` sync_file fd. Returns `Ok(OwnedFd)` on success, or `Err(io::Error)` (`EBUSY` is retryable).
-    pub fn atomic_flip(raw: RawFd, crtc: u32, target: AtomicTarget, fb: u32) -> Result<OwnedFd, std::io::Error> {
-        let mut out_fence: i32 = -1;
-        let mut objs = [target.plane, crtc];
-        let mut count_props = [1u32, 1u32];
-        let mut props = [target.fb_prop, target.out_fence_prop];
-        let mut values = [fb as u64, (&mut out_fence as *mut i32) as u64];
+    /// Submits a non-blocking fence-tracked atomic flip (`RETIRE_FENCE` with `ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK`
+    /// = `0x600` on Qualcomm `msm_drm`, matching `libsdedrm.so`, or `OUT_FENCE_PTR` with `ATOMIC_NONBLOCK`).
+    /// Returns the kernel-created `sync_file` as an `OwnedFd`.
+    pub fn atomic_flip_fence(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<OwnedFd, std::io::Error> {
+        // 8-byte stack slot initialized to -1: safe whether the kernel writes 32-bit `int` or 64-bit `s64`.
+        let mut fence_slot: i64 = -1;
+        let mut arrays = build_flip_arrays(target, fb, (&mut fence_slot as *mut i64) as u64);
+        let flags = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { .. } | AtomicFenceKind::ConnRetireFence { .. } => {
+                ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK
+            }
+            AtomicFenceKind::CrtcOutFence { .. } => ATOMIC_NONBLOCK,
+            AtomicFenceKind::PageFlipEvent { .. } => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a fence target"));
+            }
+        };
         let mut req = Atomic {
-            flags: ATOMIC_NONBLOCK,
-            count_objs: 2,
-            objs_ptr: objs.as_mut_ptr() as u64,
-            count_props_ptr: count_props.as_mut_ptr() as u64,
-            props_ptr: props.as_mut_ptr() as u64,
-            prop_values_ptr: values.as_mut_ptr() as u64,
+            flags,
+            count_objs: arrays.len as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
             reserved: 0,
             user_data: 0,
         };
         if !call(raw, ATOMIC, &mut req) {
-            let err = std::io::Error::last_os_error();
-            if out_fence >= 0 {
-                // SAFETY: defensive cleanup if kernel ever wrote an fd before failing.
-                unsafe { libc::close(out_fence) };
-            }
-            return Err(err);
+            return Err(std::io::Error::last_os_error());
         }
-        if out_fence < 0 {
+        let fd = fence_slot as i32;
+        if fd < 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "atomic commit succeeded without returning an OUT_FENCE_PTR fd",
+                format!("atomic {} returned invalid fence fd {}", target.desc(), fd),
             ));
         }
-        // SAFETY: `out_fence` is a brand-new sync_file descriptor installed for us by `DRM_IOCTL_MODE_ATOMIC`.
-        Ok(unsafe { OwnedFd::from_raw_fd(out_fence) })
+        // SAFETY: `fd` is a newly created sync_file descriptor returned by `DRM_IOCTL_MODE_ATOMIC`.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Submits a non-blocking `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT` flip (fallback on drivers without `RETIRE_FENCE` or
+    /// `OUT_FENCE_PTR`).
+    pub fn atomic_flip_event(raw: RawFd, target: AtomicTarget, fb: u32, seq: u64) -> Result<(), std::io::Error> {
+        let mut arrays = build_flip_arrays(target, fb, 0);
+        let mut req = Atomic {
+            flags: ATOMIC_NONBLOCK | PAGE_FLIP_EVENT,
+            count_objs: arrays.len as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: seq,
+        };
+        if !call(raw, ATOMIC, &mut req) {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// NUL-terminated property name from `GetProperty::name`.
@@ -2316,68 +2904,122 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // Perform the initial modeset via `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` (with a `MODE_ID`
         // blob) whenever atomic is available: on Qualcomm `msm_drm` + Samsung `mcd_panel` LTPO panels, legacy
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
-        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx) {
-            Ok(ms_props) => match kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb) {
-                Ok(()) => {
-                    used_atomic_modeset = true;
-                    logi!(
-                        "display: KMS atomic modeset {}x{}@{} ('{}', clock {} kHz, vrefresh {}) on connector {}, crtc \
-                         {}, plane {}",
-                        mode.hdisplay,
-                        mode.vdisplay,
-                        target_hz,
-                        kms::mode_name(&mode),
-                        mode.clock,
-                        mode.vrefresh,
-                        connector,
-                        crtc,
-                        ms_props.target.plane
-                    );
-                    // If a Samsung LTPO panel DDIC is still below `target_hz` (e.g. DRM's cached CRTC mode already
-                    // matched via `drm_mode_equal()` while `mcd_panel` sat at 30 Hz), bounce through a different
-                    // same-resolution mode and back to force a real `dsi_display_set_mode` transition.
-                    let vrr_after = panel_vrr::read_vrr_hz();
-                    if panel_vrr::needs_modeset_bounce(vrr_after, target_hz) {
-                        let before_hz = vrr_after.unwrap_or(0);
-                        if let Some(bounce) = kms::pick_bounce_mode(avail_modes, &mode, vrr_after) {
-                            let bounce_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb)
-                                .and_then(|()| kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb));
-                            match bounce_res {
-                                Ok(()) => {
-                                    let after_hz = panel_vrr::read_vrr_hz().unwrap_or(0);
-                                    logi!(
-                                        "display: KMS atomic modeset bounce '{}' ({} Hz) -> '{}' ({} Hz): panel VRR \
-                                         {} Hz -> {} Hz",
-                                        kms::mode_name(&bounce),
-                                        kms::mode_hz(&bounce),
-                                        kms::mode_name(&mode),
-                                        target_hz,
-                                        before_hz,
-                                        after_hz
-                                    );
-                                }
-                                Err(e) => {
-                                    loge!(
-                                        "display: KMS atomic modeset bounce '{}' -> '{}' failed ({}); continuing on {}",
-                                        kms::mode_name(&bounce),
-                                        kms::mode_name(&mode),
-                                        e,
-                                        kms::mode_name(&mode)
-                                    );
+        // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
+        // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
+        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb) {
+            Ok((mut ms_props, primary_plane, split_note)) => {
+                if let Some(ref note) = split_note {
+                    logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
+                }
+                let mut modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb);
+                if let Err(ref why) = modeset_res {
+                    if ms_props.right.is_some() {
+                        logi!(
+                            "display: KMS dual-SSPP atomic modeset failed ({why}); retrying single plane {}",
+                            primary_plane.plane
+                        );
+                        ms_props = ms_props.without_split(primary_plane);
+                        modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb);
+                    }
+                }
+                match modeset_res {
+                    Ok(()) => {
+                        used_atomic_modeset = true;
+                        if let Some((ft_prop, old_val, new_val)) = ms_props.conn_frame_trigger {
+                            logi!(
+                                "display: KMS connector {} frame_trigger_mode (prop {}): {} -> posted_start ({})",
+                                connector,
+                                ft_prop,
+                                old_val,
+                                new_val
+                            );
+                        }
+                        if let Some(right) = ms_props.right {
+                            let half = mode.hdisplay as u32 / 2;
+                            let (lz, rz) = ms_props.split_zpos.unwrap_or((0, 0));
+                            logi!(
+                                "display: KMS atomic modeset {}x{}@{} ('{}', clock {} kHz, vrefresh {}) on connector \
+                                 {}, crtc {}, dual-SSPP split planes L={} (0..{}) + R={} ({}..{}, zpos {}/{})",
+                                mode.hdisplay,
+                                mode.vdisplay,
+                                target_hz,
+                                kms::mode_name(&mode),
+                                mode.clock,
+                                mode.vrefresh,
+                                connector,
+                                crtc,
+                                ms_props.left.plane,
+                                half,
+                                right.plane,
+                                half,
+                                mode.hdisplay,
+                                lz,
+                                rz
+                            );
+                        } else {
+                            logi!(
+                                "display: KMS atomic modeset {}x{}@{} ('{}', clock {} kHz, vrefresh {}) on connector \
+                                 {}, crtc {}, plane {}",
+                                mode.hdisplay,
+                                mode.vdisplay,
+                                target_hz,
+                                kms::mode_name(&mode),
+                                mode.clock,
+                                mode.vrefresh,
+                                connector,
+                                crtc,
+                                ms_props.target.plane
+                            );
+                        }
+                        // If a Samsung LTPO panel DDIC is still below `target_hz` (e.g. DRM's cached CRTC mode already
+                        // matched via `drm_mode_equal()` while `mcd_panel` sat at 30 Hz), bounce through a different
+                        // same-resolution mode and back to force a real `dsi_display_set_mode` transition.
+                        let vrr_after = panel_vrr::read_vrr_hz();
+                        if panel_vrr::needs_modeset_bounce(vrr_after, target_hz) {
+                            let before_hz = vrr_after.unwrap_or(0);
+                            if let Some(bounce) = kms::pick_bounce_mode(avail_modes, &mode, vrr_after) {
+                                let bounce_res =
+                                    kms::atomic_modeset(raw, *connector, crtc, &ms_props, &bounce, bufs[0].fb)
+                                        .and_then(|()| {
+                                            kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb)
+                                        });
+                                match bounce_res {
+                                    Ok(()) => {
+                                        let after_hz = panel_vrr::read_vrr_hz().unwrap_or(0);
+                                        logi!(
+                                            "display: KMS atomic modeset bounce '{}' ({} Hz) -> '{}' ({} Hz): panel VRR \
+                                             {} Hz -> {} Hz",
+                                            kms::mode_name(&bounce),
+                                            kms::mode_hz(&bounce),
+                                            kms::mode_name(&mode),
+                                            target_hz,
+                                            before_hz,
+                                            after_hz
+                                        );
+                                    }
+                                    Err(e) => {
+                                        loge!(
+                                            "display: KMS atomic modeset bounce '{}' -> '{}' failed ({}); continuing on {}",
+                                            kms::mode_name(&bounce),
+                                            kms::mode_name(&mode),
+                                            e,
+                                            kms::mode_name(&mode)
+                                        );
+                                    }
                                 }
                             }
                         }
+                        match kms::test_atomic_flip(raw, ms_props.target, bufs[0].fb) {
+                            Ok(()) => atomic_target = Some(ms_props.target),
+                            Err(why) => atomic_err = Some(why),
+                        }
                     }
-                    match kms::test_atomic_flip(raw, ms_props.target, bufs[0].fb) {
-                        Ok(()) => atomic_target = Some(ms_props.target),
-                        Err(why) => atomic_err = Some(why),
+                    Err(why) => {
+                        logi!("display: KMS atomic modeset failed ({why}); falling back to legacy SETCRTC");
+                        atomic_err = Some(why);
                     }
                 }
-                Err(why) => {
-                    logi!("display: KMS atomic modeset failed ({why}); falling back to legacy SETCRTC");
-                    atomic_err = Some(why);
-                }
-            },
+            }
             Err(why) => {
                 atomic_err = Some(why);
             }
@@ -2397,7 +3039,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 loge!("display: mode set {}x{}: {}", mode.hdisplay, mode.vdisplay, std::io::Error::last_os_error());
                 return Err(());
             }
-            match kms::probe_atomic(raw, crtc, crtc_idx, bufs[0].fb) {
+            match kms::probe_atomic(raw, *connector, crtc, crtc_idx, bufs[0].fb) {
                 Ok(target) => {
                     atomic_target = Some(target);
                     atomic_err = None;
@@ -2418,18 +3060,33 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         }
         let (present, atomic, max_inflight) = match atomic_target {
             Some(target) => {
-                let depth = if bufs.len() >= 3 { MAX_INFLIGHT } else { 1 };
-                logi!(
-                    "display: KMS atomic ready: primary plane {} (FB_ID prop {}), crtc {} (OUT_FENCE_PTR prop {}), {} \
-                     buffers (pipelined max {} in-flight)",
-                    target.plane,
-                    target.fb_prop,
-                    crtc,
-                    target.out_fence_prop,
-                    bufs.len(),
-                    depth
-                );
-                (Present::Atomic, Some(target), depth)
+                let max_inf = target.max_inflight();
+                if let Some((r_plane, r_fb_prop)) = target.split_plane {
+                    logi!(
+                        "display: KMS atomic ready: planes {}+{} (dual-SSPP split, FB_ID props {}/{}), crtc {}, {} \
+                         (max {} in-flight), {} buffers",
+                        target.plane,
+                        r_plane,
+                        target.fb_prop,
+                        r_fb_prop,
+                        crtc,
+                        target.desc(),
+                        max_inf,
+                        bufs.len()
+                    );
+                } else {
+                    logi!(
+                        "display: KMS atomic ready: primary plane {} (FB_ID prop {}), crtc {}, {} (max {} in-flight), \
+                         {} buffers",
+                        target.plane,
+                        target.fb_prop,
+                        crtc,
+                        target.desc(),
+                        max_inf,
+                        bufs.len()
+                    );
+                }
+                (Present::Atomic, Some(target), max_inf)
             }
             None => {
                 let why = atomic_err.as_deref().unwrap_or("unknown");
@@ -2448,8 +3105,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             connector,
             crtc,
             bufs.len(),
-            if present == Present::Atomic && bufs.len() >= 4 {
-                "pipelined atomic commits (up to 2 in flight) with zero copy waits"
+            if bufs.len() >= 4 {
+                "pipelined commits with zero copy waits"
             } else if bufs.len() > 2 {
                 "a frame is copied while the flip before it waits for its vblank"
             } else {
@@ -2521,7 +3178,7 @@ struct PendingCommit {
 }
 
 enum CommitResult {
-    AtomicOk(OwnedFd),
+    AtomicFenceOk(Arc<OwnedFd>),
     FlipOk,
     SetCrtcOk,
     Busy,
@@ -2529,7 +3186,7 @@ enum CommitResult {
 }
 
 /// Runs one KMS commit ioctl (`DRM_IOCTL_MODE_ATOMIC`, `PAGE_FLIP`, or `SETCRTC`) **without holding `Mutex<Drm>`**
-/// so `xh-drm-copy` is never blocked if `msm_drm` sleeps inside an atomic commit ioctl.
+/// so `xh-drm-copy` is never blocked if `msm_drm` sleeps inside a commit ioctl.
 fn drm_commit_unlocked(raw: RawFd, c: PendingCommit) -> CommitResult {
     match c.present {
         Present::Atomic => {
@@ -2539,10 +3196,18 @@ fn drm_commit_unlocked(raw: RawFd, c: PendingCommit) -> CommitResult {
                     "missing atomic target",
                 ));
             };
-            match kms::atomic_flip(raw, c.crtc, target, c.fb) {
-                Ok(fd) => CommitResult::AtomicOk(fd),
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => CommitResult::Busy,
-                Err(e) => CommitResult::Failed(e),
+            if target.uses_fence() {
+                match kms::atomic_flip_fence(raw, target, c.fb) {
+                    Ok(fd) => CommitResult::AtomicFenceOk(Arc::new(fd)),
+                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) => CommitResult::Busy,
+                    Err(e) => CommitResult::Failed(e),
+                }
+            } else {
+                match kms::atomic_flip_event(raw, target, c.fb, c.flip_seq) {
+                    Ok(()) => CommitResult::FlipOk,
+                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) => CommitResult::Busy,
+                    Err(e) => CommitResult::Failed(e),
+                }
             }
         }
         Present::Flip => {
@@ -2594,15 +3259,14 @@ fn drm_apply_commit(d: &Display, drm: &mut Drm, c: PendingCommit, result: Commit
         return;
     }
     match result {
-        CommitResult::AtomicOk(fence_fd) => {
-            let seq = drm.chain.next_flip_seq();
-            drm.chain.finish_submit_ok(c.buf, seq, t0, Some(Arc::new(fence_fd)));
+        CommitResult::AtomicFenceOk(fence) => {
+            drm.chain.finish_submit_ok(c.buf, c.flip_seq, t0, Some(fence));
         }
         CommitResult::FlipOk => {
             drm.chain.finish_submit_ok(c.buf, c.flip_seq, t0, None);
         }
         CommitResult::SetCrtcOk => {
-            drm.chain.finish_submit_setcrtc(c.buf);
+            drm.chain.finish_submit_sync(c.buf);
             drm_record_retire(drm, t0, t1);
         }
         CommitResult::Busy => {
@@ -2756,12 +3420,15 @@ fn drm_frame_locked(
         return false;
     }
     drm_take_overdue(&mut drm);
-    if !drm.chain.queue_ready(b) {
+    let ready_now = drm.chain.queue_ready(b);
+    if !ready_now {
         drm.flipped_later += 1;
     }
     drm_note(&mut drm);
     drop(drm);
-    drm_wake_flip_thread(d);
+    if ready_now {
+        drm_wake_flip_thread(d);
+    }
     true
 }
 
@@ -2798,7 +3465,7 @@ fn drm_note(drm: &mut Drm) {
             String::new()
         };
         let flip_ms = if drm.flip_hist.n > 0 {
-            let interval_ms = if drm.present == Present::Atomic && drm.interval_hist.n > 0 {
+            let interval_ms = if drm.interval_hist.n > 0 {
                 format!(
                     ", interval p50/p95 {:.1}/{:.1} ms",
                     drm.interval_hist.quantile(0.5) as f64 / 1e6,
@@ -2843,56 +3510,82 @@ fn drm_note(drm: &mut Drm) {
     }
 }
 
-/// The flip thread: owns all KMS commit ioctls (`ATOMIC` / `PAGE_FLIP` / `SETCRTC`, executed without holding
-/// `Mutex<Drm>`) and polls atomic `OUT_FENCE_PTR` sync_file fds or `DRM_EVENT_FLIP_COMPLETE` events alongside
-/// `drm_wake`. Sleeps in `poll(2)` with zero timer wakeups while idle.
+fn drm_take_commit(drm: &mut Drm) -> Option<PendingCommit> {
+    if drm.present == Present::Dirty {
+        return None;
+    }
+    drm.chain.begin_submit().map(|buf| PendingCommit {
+        present: drm.present,
+        buf,
+        fb: drm.bufs[buf].fb,
+        crtc: drm.crtc,
+        connector: drm.connector,
+        mode: drm.mode,
+        atomic: drm.atomic,
+        flip_seq: if matches!(drm.present, Present::Atomic | Present::Flip) {
+            drm.chain.next_flip_seq()
+        } else {
+            0
+        },
+    })
+}
+
+/// The flip thread: owns all KMS commit ioctls (pipelined non-blocking `ATOMIC` with Qualcomm `RETIRE_FENCE` /
+/// `OUT_FENCE_PTR` / `PAGE_FLIP_EVENT`, legacy `PAGE_FLIP`, or `SETCRTC`, executed without holding `Mutex<Drm>`) and
+/// polls `sync_file` fences / `DRM_EVENT_FLIP_COMPLETE` alongside `drm_wake`. Sleeps in `poll(2)` with zero timer
+/// wakeups while idle.
 fn drm_events_main() {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
     let drm_fd = lock_drm(m).fd.as_raw_fd();
     let wake = d.drm_wake.as_ref().map_or(-1, |w| w.as_raw_fd());
     loop {
-        let (present, timeout, fences) = {
+        let (uses_drm_events, uses_fences, polled_fences, timeout) = {
             let drm = lock_drm(m);
             if drm.closed {
                 d.drm_flipped.notify_all();
                 return;
             }
             let now = now_us();
-            // If a frame is ready and a commit slot is open, do a non-blocking poll(0) to reap any already-signaled
-            // fences first without sleeping; otherwise wait until the next fence/wake/deadline (or -1 when idle).
+            let uses_fences = drm.present == Present::Atomic && drm.atomic.is_some_and(|t| t.uses_fence());
+            let uses_drm_events =
+                drm.present == Present::Flip || (drm.present == Present::Atomic && !uses_fences);
+            // Clone `Arc<OwnedFd>` refs before dropping `Mutex<Drm>` so the polled sync_file fds remain open even if
+            // another thread (`drm_take_overdue` or `close`) retires them concurrently.
+            let mut fences: [Option<(u64, Arc<OwnedFd>)>; MAX_INFLIGHT] = Default::default();
+            if uses_fences {
+                for (slot, dst) in drm.chain.inflight[..drm.chain.inflight_len].iter().zip(fences.iter_mut()) {
+                    if let Some(inf) = slot.as_ref() {
+                        if let Some(fd) = inf.fence.as_ref() {
+                            *dst = Some((inf.seq, Arc::clone(fd)));
+                        }
+                    }
+                }
+            }
+            // If a frame is ready and a commit slot is open, do a non-blocking poll(0) to reap any already-signalled
+            // fence or flip event first without sleeping; otherwise wait until a fence/event, wake, or deadline (-1 idle).
             let timeout = if drm.present != Present::Dirty && drm.chain.can_submit() {
                 0
-            } else if matches!(drm.present, Present::Atomic | Present::Flip) {
+            } else if drm.present != Present::Dirty {
                 drm.chain
                     .next_deadline_us(now)
                     .map_or(-1, |left| ((left + 999) / 1000).clamp(0, FLIP_WAIT_MS as i64) as i32)
             } else {
                 -1
             };
-            let mut fences: [Option<(u64, Arc<OwnedFd>)>; MAX_INFLIGHT] = Default::default();
-            if drm.present == Present::Atomic {
-                for (slot, inf) in fences.iter_mut().zip(drm.chain.inflight.iter().take(drm.chain.inflight_len)) {
-                    if let Some(inf) = inf.as_ref() {
-                        if let Some(f) = inf.fence.as_ref() {
-                            *slot = Some((inf.seq, Arc::clone(f)));
-                        }
-                    }
-                }
-            }
-            (drm.present, timeout, fences)
+            (uses_drm_events, uses_fences, fences, timeout)
         };
         let mut p = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 2 + MAX_INFLIGHT];
         p[0].fd = wake;
-        if present == Present::Flip {
+        if uses_drm_events {
             p[1].fd = drm_fd;
         }
-        for (i, slot) in fences.iter().enumerate() {
-            if let Some((_, f)) = slot.as_ref() {
-                p[2 + i].fd = f.as_raw_fd();
+        for (i, entry) in polled_fences.iter().enumerate() {
+            if let Some((_, fd)) = entry {
+                p[2 + i].fd = fd.as_raw_fd();
             }
         }
-        // SAFETY: `p` holds valid fds owned by `d`, `Drm`, or local `Arc<OwnedFd>` clones in `fences` (or -1).
+        // SAFETY: `p` holds valid fds owned by `d` / `Drm` / `polled_fences` (or -1).
         let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout) };
         if n < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -2904,7 +3597,7 @@ fn drm_events_main() {
             );
             return;
         }
-        if present == Present::Flip && p[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if uses_drm_events && p[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             loge!("display: the DRM descriptor reports an error ({:#x}): the flip thread ends", p[1].revents);
             return;
         }
@@ -2913,20 +3606,8 @@ fn drm_events_main() {
             // SAFETY: reads 8 bytes into ours from our eventfd.
             unsafe { libc::read(wake, (&mut v as *mut u64).cast(), 8) };
         }
-        let mut signaled_seqs = [0u64; MAX_INFLIGHT];
-        let mut n_signaled = 0usize;
-        for (i, slot) in fences.iter().enumerate() {
-            if let Some((seq, _)) = slot.as_ref() {
-                if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                    signaled_seqs[n_signaled] = *seq;
-                    n_signaled += 1;
-                }
-            }
-        }
-        // Drop local fence Arcs before retiring commits in `drm` so each signaled sync_file fd closes immediately.
-        drop(fences);
         let mut event_seq = None;
-        if present == Present::Flip && p[1].revents & libc::POLLIN != 0 {
+        if uses_drm_events && p[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 1024];
             // SAFETY: reads into the buffer, at most its length.
             let got = unsafe { libc::read(drm_fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -2934,6 +3615,17 @@ fn drm_events_main() {
                 event_seq = kms::flip_completed_seq(&buf[..got as usize]);
             }
         }
+        let mut fence_seq: Option<u64> = None;
+        if uses_fences {
+            for (i, entry) in polled_fences.iter().enumerate() {
+                if let Some((seq, _)) = entry {
+                    if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                        fence_seq = Some(fence_seq.map_or(*seq, |prev| prev.max(*seq)));
+                    }
+                }
+            }
+        }
+        drop(polled_fences);
         let commit = {
             let mut drm = lock_drm(m);
             if drm.closed {
@@ -2942,10 +3634,17 @@ fn drm_events_main() {
             }
             let now = now_us();
             let mut retired = false;
-            if drm.present == Present::Atomic {
-                for &seq in &signaled_seqs[..n_signaled] {
-                    while let Some(done) = drm.chain.retire_up_to_seq(seq) {
-                        drm_record_retire(&mut drm, done.since_us, now);
+            let still_fences = drm.present == Present::Atomic && drm.atomic.is_some_and(|t| t.uses_fence());
+            let still_events = drm.present == Present::Flip || (drm.present == Present::Atomic && !still_fences);
+            if still_fences {
+                if let Some(seq) = fence_seq {
+                    while let Some(inf) = drm.chain.retire_up_to_seq(seq) {
+                        drm_record_retire(&mut drm, inf.since_us, now);
+                        retired = true;
+                    }
+                    if !retired && drm.chain.pending_busy {
+                        drm.chain.pending_busy = false;
+                        drm.chain.busy_since_us = 0;
                         retired = true;
                     }
                 }
@@ -2959,7 +3658,7 @@ fn drm_events_main() {
                     drm.chain.busy_since_us = 0;
                     retired = true;
                 }
-            } else if drm.present == Present::Flip {
+            } else if still_events {
                 let done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
                 if done {
                     if let Some(inf) = drm.chain.retire_oldest() {
@@ -2978,24 +3677,15 @@ fn drm_events_main() {
                     drm.chain.busy_since_us = 0;
                     retired = true;
                 }
+            } else if drm.chain.busy_overdue(now) {
+                drm.chain.pending_busy = false;
+                drm.chain.busy_since_us = 0;
+                retired = true;
             }
             if retired {
                 d.drm_flipped.notify_all();
             }
-            if drm.present != Present::Dirty {
-                drm.chain.begin_submit().map(|buf| PendingCommit {
-                    present: drm.present,
-                    buf,
-                    fb: drm.bufs[buf].fb,
-                    crtc: drm.crtc,
-                    connector: drm.connector,
-                    mode: drm.mode,
-                    atomic: drm.atomic,
-                    flip_seq: if drm.present == Present::Flip { drm.chain.next_flip_seq() } else { 0 },
-                })
-            } else {
-                None
-            }
+            drm_take_commit(&mut drm)
         };
         if let Some(c) = commit {
             // Execute the KMS commit ioctl completely unlocked so `xh-drm-copy` never stalls behind it.

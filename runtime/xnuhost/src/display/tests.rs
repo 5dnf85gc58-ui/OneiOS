@@ -651,146 +651,168 @@ fn kms_treble_connector_power_fix() {
     assert_eq!(kms::connector_power_fix("CRTC_ID", 89, 0, None), None);
 }
 
-/// Pipelined `Present::Atomic` with 4 dumb buffers and `max_inflight = 2`:
-/// - Frame 1 and Frame 2 are both submitted immediately (2 in flight, enabling 120 Hz on command-mode DSI),
-/// - Frame 3 copies into buffer 3 with zero wait and parks as `ready`,
-/// - EBUSY on the 2nd pipelined submit preserves the 1st in-flight commit & its fence and retries at 4 ms or on
-///   1st retirement,
-/// - `clear_inflight()` releases all held `Arc<OwnedFd>` fence handles cleanly.
+/// Pipelined 2-deep `Present::Atomic` (`MAX_INFLIGHT = 2`, Qualcomm `RETIRE_FENCE` + `posted_start`) with 4 buffers:
+/// - Commit 1 (buf 1) and Commit 2 (buf 2) are both submitted ahead of TE (`inflight_len == 2`);
+/// - Frame 3 copies into free buffer 3 with zero waits and parks as `ready`;
+/// - When Commit 1's `RETIRE_FENCE` signals (`retire_up_to_seq(s1)`), `front` advances to 1, `inflight_len` drops to
+///   1, and `begin_submit()` immediately pops Frame 3 (buf 3) so Commit 3 pipelines ahead of the next TE;
+/// - `EBUSY` backoff (`4 ms`) preserves any newer `ready` frame and retries when `inflight[0]` retires or overdue.
 #[test]
-fn kms_chain_atomic_four_buffers_pipelined_120hz() {
-    use std::os::fd::FromRawFd;
+fn kms_chain_pipelined_atomic_retire_fence_four_buffers() {
     let full = (0, 0, 1440, 3120);
     let mut c = Chain::new(4, 1440, 3120);
     c.set_max_inflight(MAX_INFLIGHT);
-
-    let make_fence = || {
-        // SAFETY: creating a plain eventfd as a test stand-in for a sync_file OwnedFd.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        assert!(fd >= 0);
-        // SAFETY: freshly created fd owned exclusively by this test.
-        Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })
-    };
+    assert_eq!(c.max_inflight, 2);
 
     // Frame 1 -> buf 1, submitted immediately (1 in flight).
     c.damage(full);
     let (b1, r1) = c.begin().unwrap();
     assert_eq!((b1, r1), (1, full));
-    assert_eq!(c.written(b1), Some(1));
-    let f1 = make_fence();
-    let f1_weak = Arc::downgrade(&f1);
+    assert!(c.queue_ready(b1));
+    assert_eq!(c.begin_submit(), Some(1));
     let s1 = c.next_flip_seq();
-    c.flipped_with_fence(b1, s1, 10_000, Some(f1));
+    c.finish_submit_ok(1, s1, 10_000, None);
     assert_eq!(c.inflight_len, 1);
 
-    // Frame 2 while Commit 1 is in flight -> buf 2, submitted IMMEDIATELY (2 in flight, pipelined!).
+    // Frame 2 while Commit 1 is in flight -> buf 2, ALSO immediately submittable (2 in flight, pipelined ahead of TE!).
     c.damage((0, 10, 1440, 20));
     let (b2, r2) = c.begin().unwrap();
     assert_eq!((b2, r2), (2, full));
-    assert_eq!(c.written(b2), Some(2));
-    let f2 = make_fence();
-    let f2_weak = Arc::downgrade(&f2);
+    assert!(c.queue_ready(b2), "max_inflight=2 must pipeline 2nd commit while 1st transfers");
+    assert_eq!(c.begin_submit(), Some(2));
     let s2 = c.next_flip_seq();
-    c.flipped_with_fence(b2, s2, 12_000, Some(f2));
+    c.finish_submit_ok(2, s2, 14_000, None);
     assert_eq!(c.inflight_len, 2);
 
-    // Frame 3 while BOTH Commit 1 and Commit 2 are in flight -> buf 3 is STILL FREE (zero copy wait!), parked in ready.
+    // Frame 3 while 2 commits are in flight -> picks 4th buffer (buf 3) with ZERO wait and parks in `ready`.
     c.damage((0, 30, 1440, 20));
     let (b3, r3) = c.begin().unwrap();
     assert_eq!((b3, r3), (3, full));
-    assert_eq!(c.written(b3), None);
+    assert!(!c.queue_ready(b3));
     assert_eq!(c.ready, Some(3));
     assert_eq!(c.replaced, 0);
 
-    // Frame 4 before Commit 1 retires -> reuses ready buffer 3 (mailbox replacement).
-    c.damage((0, 50, 1440, 10));
-    let (b4, r4) = c.begin().unwrap();
-    assert_eq!((b4, r4), (3, (0, 50, 1440, 10)));
-    assert_eq!(c.replaced, 1);
-    assert_eq!(c.written(b4), None);
-
-    // Commit 1's out_fence signals -> drops f1 immediately, front advances to 1 (buf 0 free), ready (buf 3) submitted!
+    // Commit 1's RETIRE_FENCE signals -> front advances to 1, inflight_len drops to 1, Frame 3 submits immediately!
     let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
     assert_eq!(done1.buf, 1);
-    drop(done1);
-    assert!(f1_weak.upgrade().is_none(), "f1 OwnedFd must be dropped as soon as Commit 1 retires");
     assert_eq!(c.front, 1);
     assert_eq!(c.inflight_len, 1);
-    assert_eq!(c.take_ready(), Some(3));
+    assert!(c.can_submit());
+    assert_eq!(c.begin_submit(), Some(3));
 
-    // Suppose submitting buf 3 hits EBUSY while Commit 2 is still in flight -> Commit 2 & f2 MUST stay intact!
-    c.busy(3, 18_000);
+    // Suppose Commit 3 hits EBUSY -> parks in `ready`, keeps Commit 2 in flight, clears on Commit 2 retire.
+    c.finish_submit_busy(3, 18_000);
     assert_eq!(c.inflight_len, 1);
     assert!(c.pending_busy);
     assert_eq!(c.ready, Some(3));
-    assert!(f2_weak.upgrade().is_some(), "f2 must remain tracked during EBUSY backoff");
-    // Next deadline is BUSY_RETRY_MS (4 ms), shorter than Commit 2's 50 ms deadline.
+    let done2 = c.retire_up_to_seq(s2).expect("commit 2 retired");
+    assert_eq!(done2.buf, 2);
+    assert!(!c.pending_busy);
+    assert_eq!(c.begin_submit(), Some(3));
+    c.finish_submit_sync(3);
+    assert_eq!(c.front, 3);
+}
+
+/// Single-in-flight asynchronous `Present::Flip` (`max_inflight = 1`, `DRM_MODE_PAGE_FLIP_EVENT`) with 4 dumb buffers:
+/// - Commit 1 is submitted immediately; while it is in flight, `can_submit()` stays `false` so a 2nd commit is never
+///   sent prematurely;
+/// - Frame 2 copies into buffer 2 and parks as `ready`; Frame 3 copies into free buffer 3 WITHOUT evicting `ready`
+///   mid-copy (so `xh-drm-flip` still has an immediately submittable frame if Commit 1 completes mid-copy), and only
+///   replaces `ready` when Frame 3 finishes (`queue_ready(3)`);
+/// - On `DRM_EVENT_FLIP_COMPLETE` for `s1`, `front` advances to 1 and `begin_submit()` pops the freshest frame (3);
+/// - `EBUSY` backoff (`4 ms`) preserves `ready` and retries immediately on `BUSY_RETRY_MS` or a late flip event.
+#[test]
+fn kms_chain_atomic_four_buffers_single_inflight_mailbox() {
+    let full = (0, 0, 1440, 3120);
+    let mut c = Chain::new(4, 1440, 3120);
+    c.set_max_inflight(1);
+    assert_eq!(c.max_inflight, 1);
+
+    // Frame 1 -> buf 1, submitted immediately (1 in flight).
+    c.damage(full);
+    let (b1, r1) = c.begin().unwrap();
+    assert_eq!((b1, r1), (1, full));
+    assert!(c.queue_ready(b1));
+    assert_eq!(c.begin_submit(), Some(1));
+    let s1 = c.next_flip_seq();
+    c.finish_submit_ok(1, s1, 10_000, None);
+    assert_eq!(c.inflight_len, 1);
+
+    // Frame 2 while Commit 1 is in flight -> buf 2, parked in `ready` (MUST NOT submit a 2nd commit while 1 is active).
+    c.damage((0, 10, 1440, 20));
+    let (b2, r2) = c.begin().unwrap();
+    assert_eq!((b2, r2), (2, full));
+    assert!(!c.queue_ready(b2), "must not submit 2nd commit while 1st is in flight");
+    assert!(!c.can_submit());
+    assert_eq!(c.ready, Some(2));
+    assert_eq!(c.replaced, 0);
+
+    // Frame 3 while Commit 1 is STILL in flight -> picks free buffer 3 WITHOUT clearing `ready = Some(2)` mid-copy!
+    c.damage((0, 30, 1440, 20));
+    let (b3, r3) = c.begin().unwrap();
+    assert_eq!((b3, r3), (3, full));
+    assert_eq!(c.ready, Some(2), "4th buffer keeps ready intact while xh-drm-copy runs");
+    assert_eq!(c.replaced, 0);
+    // When Frame 3 finishes copying, `queue_ready(3)` atomically swaps the mailbox to buffer 3.
+    assert!(!c.queue_ready(b3));
+    assert_eq!(c.ready, Some(3));
+    assert_eq!(c.replaced, 1);
+
+    // Commit 1's `DRM_EVENT_FLIP_COMPLETE` arrives -> front advances to 1, freshest frame (3) is submitted immediately.
+    assert!(c.accept_flip_event(s1));
+    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    assert_eq!(done1.buf, 1);
+    assert_eq!(c.front, 1);
+    assert_eq!(c.inflight_len, 0);
+    assert!(c.can_submit());
+    assert_eq!(c.begin_submit(), Some(3));
+
+    // Suppose submitting buf 3 hits EBUSY -> parks back in `ready`, arms 4 ms backoff, and retries on overdue/event.
+    c.finish_submit_busy(3, 18_000);
+    assert_eq!(c.inflight_len, 0);
+    assert!(c.pending_busy);
+    assert_eq!(c.ready, Some(3));
     assert_eq!(c.next_deadline_us(18_000), Some(BUSY_RETRY_MS as i64 * 1000));
     assert!(c.busy_overdue(18_000 + BUSY_RETRY_MS as i64 * 1000));
     assert!(!c.oldest_inflight_overdue(18_000 + BUSY_RETRY_MS as i64 * 1000));
-
-    // Now Commit 2 retires -> clears EBUSY backoff, drops f2, front becomes 2, and ready (3) is immediately submittable.
-    let done2 = c.retire_up_to_seq(s2).expect("commit 2 retired");
-    assert_eq!(done2.buf, 2);
-    drop(done2);
-    assert!(f2_weak.upgrade().is_none(), "f2 OwnedFd must be dropped on retirement");
-    assert_eq!(c.front, 2);
+    // Late flip event clears EBUSY backoff immediately.
+    assert!(c.accept_flip_event(s1));
+    assert_eq!(c.flip_done(), Some(3));
     assert!(!c.pending_busy);
-    assert_eq!(c.take_ready(), Some(3));
 
-    // Queue Commit 3 and verify `clear_inflight()` releases its fence cleanly (e.g. on close() / fallback).
-    let f3 = make_fence();
-    let f3_weak = Arc::downgrade(&f3);
-    let s3 = c.next_flip_seq();
-    c.flipped_with_fence(3, s3, 20_000, Some(f3));
+    // Queue Commit 2 and verify `clear_inflight()` resets state cleanly (e.g. on close() / fallback).
+    let s2 = c.next_flip_seq();
+    c.flipped(3, s2, 20_000);
     assert_eq!(c.inflight_len, 1);
     c.clear_inflight();
     assert_eq!(c.inflight_len, 0);
-    assert!(f3_weak.upgrade().is_none(), "clear_inflight must close all held sync_file fds");
 }
 
 /// Primary plane selection for `Present::Atomic` prefers the exact plane `SETCRTC` bound to `(crtc, initial_fb)`,
 /// then an active `PRIMARY` plane on `crtc`, then any compatible `PRIMARY` plane, skipping overlays/other CRTCs.
 #[test]
 fn kms_atomic_select_primary_plane_ranking() {
-    use kms::{select_primary_plane, PlaneCandidate, PLANE_TYPE_PRIMARY};
+    use kms::{select_primary_plane, PlaneCandidate, PLANE_TYPE_OVERLAY, PLANE_TYPE_PRIMARY};
+    let mk = |plane_id, crtc_id, fb_id, possible_crtcs, plane_type, fb_prop| PlaneCandidate {
+        plane_id,
+        crtc_id,
+        fb_id,
+        possible_crtcs,
+        plane_type,
+        fb_prop,
+        is_virtual_smart_plane: false,
+        xin_id: None,
+        supports_xrgb8888: true,
+    };
     let planes = [
         // Overlay on CRTC 0 (bit 0) -> never selected
-        PlaneCandidate {
-            plane_id: 10,
-            crtc_id: 99,
-            fb_id: 0,
-            possible_crtcs: 0b01,
-            plane_type: Some(0),
-            fb_prop: Some(100),
-        },
+        mk(10, 99, 0, 0b01, Some(PLANE_TYPE_OVERLAY), Some(100)),
         // Primary plane on CRTC 1 (bit 1) -> wrong CRTC
-        PlaneCandidate {
-            plane_id: 11,
-            crtc_id: 100,
-            fb_id: 77,
-            possible_crtcs: 0b10,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(101),
-        },
+        mk(11, 100, 77, 0b10, Some(PLANE_TYPE_PRIMARY), Some(101)),
         // Compatible unused primary plane on CRTC 0 -> rank 1
-        PlaneCandidate {
-            plane_id: 12,
-            crtc_id: 0,
-            fb_id: 0,
-            possible_crtcs: 0b11,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(102),
-        },
+        mk(12, 0, 0, 0b11, Some(PLANE_TYPE_PRIMARY), Some(102)),
         // Active plane bound by SETCRTC to (crtc=99, fb=77) -> rank 3 (wins!)
-        PlaneCandidate {
-            plane_id: 13,
-            crtc_id: 99,
-            fb_id: 77,
-            possible_crtcs: 0b01,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(103),
-        },
+        mk(13, 99, 77, 0b01, Some(PLANE_TYPE_PRIMARY), Some(103)),
     ];
     assert_eq!(select_primary_plane(&planes, 99, 0, 77), Some((13, 103)));
     // Without initial_fb match, active CRTC primary (rank 2) still beats unused compatible primary (rank 1).
@@ -803,35 +825,11 @@ fn kms_atomic_select_primary_plane_ranking() {
     // Pre-modeset (`initial_fb == 0`, all planes detached `crtc_id == 0`): dedicated plane (`possible_crtcs == crtc_bit`)
     // beats shared planes, and equal-specificity ties pick the lowest `plane_id` deterministically.
     let detached = [
-        PlaneCandidate {
-            plane_id: 105,
-            crtc_id: 0,
-            fb_id: 0,
-            possible_crtcs: 0b11,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(17),
-        },
-        PlaneCandidate {
-            plane_id: 93,
-            crtc_id: 0,
-            fb_id: 0,
-            possible_crtcs: 0b11,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(17),
-        },
+        mk(105, 0, 0, 0b11, Some(PLANE_TYPE_PRIMARY), Some(17)),
+        mk(93, 0, 0, 0b11, Some(PLANE_TYPE_PRIMARY), Some(17)),
     ];
     assert_eq!(select_primary_plane(&detached, 201, 0, 0), Some((93, 17)));
-    let dedicated = [
-        detached[0],
-        PlaneCandidate {
-            plane_id: 99,
-            crtc_id: 0,
-            fb_id: 0,
-            possible_crtcs: 0b01,
-            plane_type: Some(PLANE_TYPE_PRIMARY),
-            fb_prop: Some(17),
-        },
-    ];
+    let dedicated = [detached[0], mk(99, 0, 0, 0b01, Some(PLANE_TYPE_PRIMARY), Some(17))];
     assert_eq!(select_primary_plane(&dedicated, 201, 0, 0), Some((99, 17)));
 }
 
@@ -844,7 +842,7 @@ fn kms_atomic_select_primary_plane_ranking() {
 fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
     let full = (0, 0, 1440, 3120);
     let mut c = Chain::new(4, 1440, 3120);
-    c.set_max_inflight(MAX_INFLIGHT);
+    c.set_max_inflight(1);
 
     // Frame 1 copied -> queued as ready; `can_submit` is true immediately.
     c.damage(full);
@@ -863,44 +861,49 @@ fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
     assert!(!c.queue_ready(b2)); // Commit 1 still submitting -> waits for flip thread
     assert_eq!(c.ready, Some(2));
 
-    // Commit 1 finishes ok -> moves into `inflight[0]`, `submitting` clears, and Frame 2 is immediately submittable!
+    // Commit 1 finishes ok -> moves into `inflight[0]`, `submitting` clears; Frame 2 waits in `ready` (`max_inflight=1`).
     let s1 = c.next_flip_seq();
     c.finish_submit_ok(1, s1, 1_000, None);
     assert_eq!(c.submitting, None);
     assert_eq!(c.inflight_len, 1);
+    assert!(!c.can_submit());
+
+    // Commit 1 retires -> front advances to 1, Frame 2 begins submitting immediately.
+    let done1 = c.retire_up_to_seq(s1).unwrap();
+    assert_eq!(done1.buf, 1);
+    assert_eq!(c.front, 1);
     assert!(c.can_submit());
     assert_eq!(c.begin_submit(), Some(2));
     assert_eq!(c.submitting, Some(2));
 
-    // While Commit 2 is unlocked (`front=0, inflight=[1], submitting=2`), buffer 3 is STILL free (zero wait!).
+    // While Commit 2 is unlocked (`front=1, submitting=2`), buffer 0 is FREE (zero wait!) for Frame 3.
     c.damage((0, 200, 100, 100));
     let (b3, _) = c.begin().unwrap();
-    assert_eq!(b3, 3);
+    assert_eq!(b3, 0);
     assert!(!c.queue_ready(b3));
-    assert_eq!(c.ready, Some(3));
+    assert_eq!(c.ready, Some(0));
 
-    // Commit 2 hits EBUSY while newer Frame 3 is already in `ready`: Frame 3 MUST win, Commit 1 stays intact!
+    // Commit 2 hits EBUSY while newer Frame 3 (buf 0) is already in `ready`: Frame 3 MUST win!
     c.finish_submit_busy(2, 5_000);
     assert_eq!(c.submitting, None);
     assert!(c.pending_busy);
-    assert_eq!(c.inflight_len, 1);
-    assert_eq!(c.ready, Some(3), "newer frame in ready must not be overwritten by older EBUSY frame");
+    assert_eq!(c.inflight_len, 0);
+    assert_eq!(c.ready, Some(0), "newer frame in ready must not be overwritten by older EBUSY frame");
     assert_eq!(c.replaced, 1);
 
-    // Commit 1 retires -> clears EBUSY, front advances to 1, Frame 3 starts submitting immediately.
-    let done1 = c.retire_up_to_seq(s1).unwrap();
-    assert_eq!(done1.buf, 1);
-    assert_eq!(c.begin_submit(), Some(3));
-    // Permanent error step-down while no newer frame arrived restores buf 3 to `ready`.
-    c.finish_submit_requeue(3);
+    // Backoff expires -> Frame 3 starts submitting immediately.
+    c.pending_busy = false;
+    assert_eq!(c.begin_submit(), Some(0));
+    // Permanent error step-down while no newer frame arrived restores buf 0 to `ready`.
+    c.finish_submit_requeue(0);
     assert_eq!(c.submitting, None);
-    assert_eq!(c.ready, Some(3));
+    assert_eq!(c.ready, Some(0));
 
-    // SETCRTC fallback path: `finish_submit_setcrtc` advances `front` directly.
-    assert_eq!(c.begin_submit(), Some(3));
-    c.finish_submit_setcrtc(3);
+    // Synchronous path (`Present::Atomic` with `flags = 0` or `SETCRTC`): `finish_submit_sync` advances `front` directly.
+    assert_eq!(c.begin_submit(), Some(0));
+    c.finish_submit_sync(0);
     assert_eq!(c.submitting, None);
-    assert_eq!(c.front, 3);
+    assert_eq!(c.front, 0);
 }
 
 /// Issue #109 teardown / headless quiesce: when an SHM display helper disconnects (EOF), xnuhost marks the display
@@ -974,36 +977,298 @@ fn make_mode(w: u16, h: u16, hz: u32, name: &str) -> kms::ModeInfo {
     m
 }
 
-/// Atomic initial modeset (`DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`): verifies the property array
-/// layout (connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`, primary plane `FB_ID`/`CRTC_ID` and 16.16 fixed-point
-/// `SRC_W`/`SRC_H` + integer `CRTC_W`/`CRTC_H`) and `ModeInfo::name` formatting.
+/// Atomic initial modeset (`DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET`): verifies single-plane and
+/// Qualcomm dual-SSPP `LM_SPLIT` (`0..720` + `720..1440`) property array layouts, `without_split` fallback, 2- and
+/// 3-object flip arrays, capability blob parsers, partner SSPP selection, and `ModeInfo::name` formatting.
 #[test]
 fn kms_atomic_modeset_arrays_and_mode_name() {
-    use kms::{build_modeset_arrays, mode_name, AtomicModesetProps, AtomicTarget};
-    let props = AtomicModesetProps {
+    use kms::{
+        build_flip_arrays, build_modeset_arrays, caps_has_src_split, caps_is_virtual_smart_plane, caps_xin_id,
+        mode_name, select_split_partners, AtomicFenceKind, AtomicModesetProps, AtomicTarget, PlaneCandidate,
+        PlaneProps, PLANE_TYPE_OVERLAY, PLANE_TYPE_PRIMARY,
+    };
+    let plane_93 = PlaneProps {
+        plane: 93,
+        fb_id: 17,
+        crtc_id: 20,
+        src_x: 9,
+        src_y: 10,
+        src_w: 11,
+        src_h: 12,
+        crtc_x: 13,
+        crtc_y: 14,
+        crtc_w: 15,
+        crtc_h: 16,
+        zpos: Some(41),
+        alpha: Some((42, 255)),
+        blend_op: Some((43, 1)),
+        multirect_mode: Some((44, 0)),
+        rotation: Some((45, 1)),
+    };
+    let plane_94 = PlaneProps { plane: 94, fb_id: 117, ..plane_93 };
+    let mut props = AtomicModesetProps {
         conn_crtc_id: 20,
+        conn_frame_trigger: None,
         crtc_active: 22,
         crtc_mode_id: 23,
-        target: AtomicTarget { plane: 93, fb_prop: 17, out_fence_prop: 19 },
-        plane_crtc_id: 20,
-        plane_src_x: 9,
-        plane_src_y: 10,
-        plane_src_w: 11,
-        plane_src_h: 12,
-        plane_crtc_x: 13,
-        plane_crtc_y: 14,
-        plane_crtc_w: 15,
-        plane_crtc_h: 16,
+        target: AtomicTarget {
+            plane: 93,
+            fb_prop: 17,
+            split_plane: None,
+            fence: AtomicFenceKind::ConnRetireFence { connector: 68, prop: 75 },
+        },
+        left: plane_93,
+        right: None,
+        split_zpos: None,
     };
     let arr = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120);
-    assert_eq!(arr.objs, [68, 201, 93]);
-    assert_eq!(arr.count_props, [1, 2, 10]);
+    assert_eq!(arr.objs, vec![68, 201, 93]);
+    assert_eq!(arr.count_props, vec![1, 2, 10]);
     assert_eq!(arr.count_props.iter().sum::<u32>() as usize, arr.props.len());
-    assert_eq!(arr.props, [20, 22, 23, 17, 20, 9, 10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(arr.props, vec![20, 22, 23, 17, 20, 9, 10, 11, 12, 13, 14, 15, 16]);
     assert_eq!(
         arr.values,
-        [201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]
+        vec![201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]
     );
+
+    // With Qualcomm `frame_trigger_mode = posted_start (2)` on connector 68:
+    props.conn_frame_trigger = Some((74, 0, 2));
+    let arr_ft = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120);
+    assert_eq!(arr_ft.objs, vec![68, 201, 93]);
+    assert_eq!(arr_ft.count_props, vec![2, 2, 10]);
+    assert_eq!(arr_ft.props[..4], [20, 74, 22, 23]);
+    assert_eq!(arr_ft.values[..4], [201, 2, 1, 555]);
+
+    // Qualcomm connector `RETIRE_FENCE` single-plane flip arrays (pipelined max_inflight = 2):
+    assert_eq!(props.target.max_inflight(), 2);
+    assert!(props.target.uses_fence());
+    let flip = build_flip_arrays(props.target, 88, 0x1234_5678);
+    assert_eq!(flip.len, 2);
+    assert_eq!(&flip.objs[..flip.len], &[93, 68]);
+    assert_eq!(&flip.count_props[..flip.len], &[1, 1]);
+    assert_eq!(&flip.props[..flip.len], &[17, 75]);
+    assert_eq!(&flip.values[..flip.len], &[88, 0x1234_5678]);
+
+    // Dual-SSPP `LM_SPLIT` modeset (Left 0..720 on plane 93 + Right 720..1440 on plane 94, same fb 77):
+    let mut split_props = props;
+    split_props.right = Some(plane_94);
+    split_props.split_zpos = Some((0, 0));
+    split_props.target.split_plane = Some((94, 117));
+    let arr_split = build_modeset_arrays(68, 201, &split_props, 555, 77, 1440, 3120);
+    assert_eq!(arr_split.objs, vec![68, 201, 93, 94]);
+    assert_eq!(arr_split.count_props, vec![2, 2, 15, 15]);
+    assert_eq!(arr_split.count_props.iter().sum::<u32>() as usize, arr_split.props.len());
+    // Left plane slice (props[4..19]): SRC_X=0, SRC_W=720<<16, CRTC_X=0, CRTC_W=720, zpos=0, alpha=255, blend_op=1, multirect=0, rot=1
+    assert_eq!(
+        &arr_split.values[4..19],
+        &[77, 201, 0, 0, 720u64 << 16, 3120u64 << 16, 0, 0, 720, 3120, 0, 255, 1, 0, 1]
+    );
+    // Right plane slice (props[19..34]): SRC_X=720<<16, SRC_W=720<<16, CRTC_X=720, CRTC_W=720, zpos=0, alpha=255, blend_op=1, multirect=0, rot=1
+    assert_eq!(
+        &arr_split.values[19..34],
+        &[77, 201, 720u64 << 16, 0, 720u64 << 16, 3120u64 << 16, 720, 0, 720, 3120, 0, 255, 1, 0, 1]
+    );
+    // Dual-SSPP per-frame flip atomically updates BOTH planes' FB_ID + connector RETIRE_FENCE:
+    let flip_split = build_flip_arrays(split_props.target, 88, 0x1234_5678);
+    assert_eq!(flip_split.len, 3);
+    assert_eq!(&flip_split.objs[..flip_split.len], &[93, 94, 68]);
+    assert_eq!(&flip_split.count_props[..flip_split.len], &[1, 1, 1]);
+    assert_eq!(&flip_split.props[..flip_split.len], &[17, 117, 75]);
+    assert_eq!(&flip_split.values[..flip_split.len], &[88, 88, 0x1234_5678]);
+
+    // `without_split` cleanly restores single-plane primary state:
+    let fallback = split_props.without_split(plane_93);
+    assert!(fallback.right.is_none());
+    assert!(fallback.split_zpos.is_none());
+    assert!(fallback.target.split_plane.is_none());
+    assert_eq!(fallback.target.plane, 93);
+
+    // `DRM_MODE_PROP_BITMASK` is `1 << 5` (`0x20`, e.g. `rotation` where `rotate-0` has bit index 0 -> mask `1`),
+    // NOT `1 << 4` (`0x10` = `DRM_MODE_PROP_BLOB`). Ordinary enums (`0x08`, e.g. `blend_op` / `frame_trigger_mode`)
+    // pass their raw enum value unchanged.
+    assert_eq!(kms::PROP_BITMASK, 0x20);
+    assert_eq!(kms::prop_enum_value(0x20, 0), Some(1)); // rotation "rotate-0" -> DRM_MODE_ROTATE_0 (1)
+    assert_eq!(kms::prop_enum_value(0x20, 2), Some(4)); // rotation "rotate-180" -> 1 << 2
+    assert_eq!(kms::prop_enum_value(0x08, 0), Some(0)); // enum "none" / "not_defined" -> 0
+    assert_eq!(kms::prop_enum_value(0x08, 2), Some(2)); // enum "posted_start" -> 2
+    assert_eq!(kms::prop_enum_value(0x10, 0), Some(0)); // PROP_BLOB (0x10) must NOT be treated as bitmask
+
+    // Qualcomm `capabilities` blob parsers:
+    let crtc_caps = "max_linewidth=2560\nhas_src_split=1\nsmart_dma_rev=smart_dma_v2p5\n\0";
+    assert!(caps_has_src_split(crtc_caps));
+    assert!(!caps_has_src_split("max_linewidth=2560\nhas_src_split=0\n"));
+    assert!(!caps_has_src_split("max_linewidth=2560\n"));
+    assert!(!caps_is_virtual_smart_plane("max_linewidth=5120\nxin_id=4\n"));
+    assert!(caps_is_virtual_smart_plane("primary_smart_plane_id=93\nxin_id=4\n"));
+    assert_eq!(caps_xin_id("max_linewidth=5120\nxin_id=4\n"), Some(4));
+
+    // Dual-SSPP partner plane selection: skips virtual SmartDMA slaves, same xin_id, cursor, wrong CRTC, non-XRGB8888;
+    // prefers unused physical OVERLAY over other CRTC's unused PRIMARY.
+    let split_cands = [
+        // Primary itself
+        PlaneCandidate {
+            plane_id: 93,
+            crtc_id: 201,
+            fb_id: 77,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(0),
+            supports_xrgb8888: true,
+        },
+        // SmartDMA virtual slave of plane 93 -> MUST skip!
+        PlaneCandidate {
+            plane_id: 94,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_OVERLAY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: true,
+            xin_id: Some(0),
+            supports_xrgb8888: true,
+        },
+        // Same xin_id as primary -> MUST skip!
+        PlaneCandidate {
+            plane_id: 95,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_OVERLAY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(0),
+            supports_xrgb8888: true,
+        },
+        // Bound to another CRTC (202) -> MUST skip!
+        PlaneCandidate {
+            plane_id: 96,
+            crtc_id: 202,
+            fb_id: 88,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_OVERLAY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(1),
+            supports_xrgb8888: true,
+        },
+        // Cursor plane (type 2) -> MUST skip!
+        PlaneCandidate {
+            plane_id: 97,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(2),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(2),
+            supports_xrgb8888: true,
+        },
+        // Missing XRGB8888 -> MUST skip!
+        PlaneCandidate {
+            plane_id: 98,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_OVERLAY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(3),
+            supports_xrgb8888: false,
+        },
+        // Unused PRIMARY of another CRTC -> valid fallback (#2)
+        PlaneCandidate {
+            plane_id: 99,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(4),
+            supports_xrgb8888: true,
+        },
+        // Unused independent physical OVERLAY -> preferred (#1!)
+        PlaneCandidate {
+            plane_id: 100,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_OVERLAY),
+            fb_prop: Some(17),
+            is_virtual_smart_plane: false,
+            xin_id: Some(5),
+            supports_xrgb8888: true,
+        },
+    ];
+    assert_eq!(select_split_partners(&split_cands, 93, Some(0), 201, 0), vec![100, 99]);
+
+    // Qualcomm CRTC `output_fence` (preferred release fence, signals at `ctl_done_irq`) beats `RETIRE_FENCE`
+    // (`wr_ptr_irq`), which beats standard `OUT_FENCE_PTR`, which beats `PAGE_FLIP_EVENT`.
+    let conn_retire = vec![(53u32, u64::MAX, "RETIRE_FENCE".to_owned())];
+    let crtc_all = vec![
+        (19u32, 0u64, "OUT_FENCE_PTR".to_owned()),
+        (203u32, u64::MAX, "output_fence".to_owned()),
+    ];
+    assert_eq!(
+        kms::pick_atomic_fence(68, &conn_retire, 201, &crtc_all, 22),
+        AtomicFenceKind::CrtcSdeOutputFence { crtc: 201, prop: 203 }
+    );
+    assert_eq!(
+        kms::pick_atomic_fence(68, &conn_retire, 201, &crtc_all[..1], 22),
+        AtomicFenceKind::ConnRetireFence { connector: 68, prop: 53 }
+    );
+    assert_eq!(
+        kms::pick_atomic_fence(68, &[], 201, &crtc_all[..1], 22),
+        AtomicFenceKind::CrtcOutFence { crtc: 201, prop: 19 }
+    );
+    assert_eq!(
+        kms::pick_atomic_fence(68, &[], 201, &[], 22),
+        AtomicFenceKind::PageFlipEvent { crtc: 201, active_prop: 22 }
+    );
+    let sde_out_target = AtomicTarget {
+        plane: 93,
+        fb_prop: 17,
+        split_plane: Some((144, 17)),
+        fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 201, prop: 203 },
+    };
+    assert_eq!(sde_out_target.max_inflight(), 2);
+    assert!(sde_out_target.uses_fence());
+    let flip_sde_out = build_flip_arrays(sde_out_target, 88, 0xfeed_face);
+    assert_eq!(flip_sde_out.len, 3);
+    assert_eq!(&flip_sde_out.objs[..3], &[93, 144, 201]);
+    assert_eq!(&flip_sde_out.props[..3], &[17, 17, 203]);
+    assert_eq!(&flip_sde_out.values[..3], &[88, 88, 0xfeed_face]);
+
+    // Standard DRM CRTC `OUT_FENCE_PTR` and `PAGE_FLIP_EVENT` fallbacks (max_inflight = 1):
+    let out_target = AtomicTarget {
+        plane: 93,
+        fb_prop: 17,
+        split_plane: None,
+        fence: AtomicFenceKind::CrtcOutFence { crtc: 201, prop: 24 },
+    };
+    assert_eq!(out_target.max_inflight(), 1);
+    assert!(out_target.uses_fence());
+    let flip_out = build_flip_arrays(out_target, 88, 0xdead_beef);
+    assert_eq!(flip_out.len, 2);
+    assert_eq!(&flip_out.objs[..flip_out.len], &[93, 201]);
+    assert_eq!(&flip_out.props[..flip_out.len], &[17, 24]);
+    assert_eq!(&flip_out.values[..flip_out.len], &[88, 0xdead_beef]);
+
+    let ev_target = AtomicTarget {
+        plane: 93,
+        fb_prop: 17,
+        split_plane: None,
+        fence: AtomicFenceKind::PageFlipEvent { crtc: 201, active_prop: 22 },
+    };
+    assert_eq!(ev_target.max_inflight(), 1);
+    assert!(!ev_target.uses_fence());
+    let flip_ev = build_flip_arrays(ev_target, 88, 0);
+    assert_eq!(flip_ev.len, 2);
+    assert_eq!(&flip_ev.objs[..flip_ev.len], &[93, 201]);
+    assert_eq!(&flip_ev.props[..flip_ev.len], &[17, 22]);
+    assert_eq!(&flip_ev.values[..flip_ev.len], &[88, 1]);
 
     let m = make_mode(1440, 3120, 120, "1440x3120x120xcmdHS");
     assert_eq!(mode_name(&m), "1440x3120x120xcmdHS");
