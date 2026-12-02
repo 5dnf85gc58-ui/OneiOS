@@ -638,3 +638,13 @@
 # argument nothing changes (the S24 Ultra's boot arguments do not carry it). `oneios-cpufreq:` line. README.md,
 # "0115". Not booted.
 0115-cpufreq-classes.patch
+# 0116 (2026-12-02): skip advisory MADV_FREE_REUSABLE / MADV_FREE refmod unmaps while system RAM (>= 1024 MiB
+# memorystatus available) and the task's phys_footprint (< 50% of its jetsam limit) both have generous headroom, for
+# ranges <= 4 MiB. Eliminates the madvise -> refmod task_unmap -> immediate fast-fill + user-TLB-lock storm in
+# backboardd and SpringBoard. Boot-arg oneios-madv-reusable-skip=0 restores stock behavior. README.md, "0116".
+0116-madvise-reusable-skip.patch
+# 0117 (2026-12-02): opt-in libmalloc deferred reclamation (oneios-malloc-reclaim=NAME[,NAME...]) for named
+# processes (ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf). Injects MallocNanoZone=1,
+# MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
+# frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
+0117-malloc-deferred-reclaim.patch

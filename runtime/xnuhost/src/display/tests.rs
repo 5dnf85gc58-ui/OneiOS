@@ -410,8 +410,10 @@ fn kms_chain_two_buffers_and_busy() {
     assert_eq!((b, r), (0, (0, 0, 100, 100)));
     // EBUSY: the panel keeps 1, 0 waits as ready, retries at BUSY_RETRY_MS (4 ms, not 50 ms)
     c.busy(0, 5_000);
-    assert_eq!(c.pending, Some(1));
+    assert_eq!(c.front, 1);
+    assert_eq!(c.inflight_len, 0);
     assert!(c.pending_busy);
+    assert_eq!(c.ready, Some(0));
     assert_eq!(c.pending_deadline_ms(), BUSY_RETRY_MS);
     assert!(!c.overdue(5_000 + BUSY_RETRY_MS as i64 * 1000 - 1));
     assert!(c.overdue(5_000 + BUSY_RETRY_MS as i64 * 1000));
@@ -533,6 +535,23 @@ client=input, scope=normal: fix=0, scalability=0, min_div=0, max_div=0
         panel_vrr::parse_lfd_summary(unrestricted).as_deref(),
         Some("scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2")
     );
+    // Multi-block S24 Ultra mcd_panel vrr_lfd format where early client blocks have blank `scope=normal:` lines.
+    let s24_lfd = "\
+- client: fac
+scope=normal: 
+scope=lpm: 
+
+- client: disp
+scope=normal: 
+
+[result]
+scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2
+scope=lpm: LFD freq: 1.0hz ~ 30.0hz, div: 30 ~ 1
+";
+    assert_eq!(
+        panel_vrr::parse_lfd_summary(s24_lfd).as_deref(),
+        Some("scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2")
+    );
     let mut pv = panel_vrr::PanelVrr::init_at(&dir, true).expect("Samsung panel detected");
     assert_eq!(std::fs::read_to_string(&lfd_path).unwrap(), unrestricted);
     pv.restore();
@@ -622,4 +641,222 @@ fn kms_treble_connector_power_fix() {
     assert_eq!(kms::connector_power_fix("sv_bl_scale", 0, kms::PROP_RANGE, Some(65535)), Some(65535));
     assert_eq!(kms::connector_power_fix("bl_scale", 0, 0, Some(1024)), None); // not a range prop
     assert_eq!(kms::connector_power_fix("CRTC_ID", 89, 0, None), None);
+}
+
+/// Pipelined `Present::Atomic` with 4 dumb buffers and `max_inflight = 2`:
+/// - Frame 1 and Frame 2 are both submitted immediately (2 in flight, enabling 120 Hz on command-mode DSI),
+/// - Frame 3 copies into buffer 3 with zero wait and parks as `ready`,
+/// - EBUSY on the 2nd pipelined submit preserves the 1st in-flight commit & its fence and retries at 4 ms or on
+///   1st retirement,
+/// - `clear_inflight()` releases all held `Arc<OwnedFd>` fence handles cleanly.
+#[test]
+fn kms_chain_atomic_four_buffers_pipelined_120hz() {
+    use std::os::fd::FromRawFd;
+    let full = (0, 0, 1440, 3120);
+    let mut c = Chain::new(4, 1440, 3120);
+    c.set_max_inflight(MAX_INFLIGHT);
+
+    let make_fence = || {
+        // SAFETY: creating a plain eventfd as a test stand-in for a sync_file OwnedFd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        // SAFETY: freshly created fd owned exclusively by this test.
+        Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+
+    // Frame 1 -> buf 1, submitted immediately (1 in flight).
+    c.damage(full);
+    let (b1, r1) = c.begin().unwrap();
+    assert_eq!((b1, r1), (1, full));
+    assert_eq!(c.written(b1), Some(1));
+    let f1 = make_fence();
+    let f1_weak = Arc::downgrade(&f1);
+    let s1 = c.next_flip_seq();
+    c.flipped_with_fence(b1, s1, 10_000, Some(f1));
+    assert_eq!(c.inflight_len, 1);
+
+    // Frame 2 while Commit 1 is in flight -> buf 2, submitted IMMEDIATELY (2 in flight, pipelined!).
+    c.damage((0, 10, 1440, 20));
+    let (b2, r2) = c.begin().unwrap();
+    assert_eq!((b2, r2), (2, full));
+    assert_eq!(c.written(b2), Some(2));
+    let f2 = make_fence();
+    let f2_weak = Arc::downgrade(&f2);
+    let s2 = c.next_flip_seq();
+    c.flipped_with_fence(b2, s2, 12_000, Some(f2));
+    assert_eq!(c.inflight_len, 2);
+
+    // Frame 3 while BOTH Commit 1 and Commit 2 are in flight -> buf 3 is STILL FREE (zero copy wait!), parked in ready.
+    c.damage((0, 30, 1440, 20));
+    let (b3, r3) = c.begin().unwrap();
+    assert_eq!((b3, r3), (3, full));
+    assert_eq!(c.written(b3), None);
+    assert_eq!(c.ready, Some(3));
+    assert_eq!(c.replaced, 0);
+
+    // Frame 4 before Commit 1 retires -> reuses ready buffer 3 (mailbox replacement).
+    c.damage((0, 50, 1440, 10));
+    let (b4, r4) = c.begin().unwrap();
+    assert_eq!((b4, r4), (3, (0, 50, 1440, 10)));
+    assert_eq!(c.replaced, 1);
+    assert_eq!(c.written(b4), None);
+
+    // Commit 1's out_fence signals -> drops f1 immediately, front advances to 1 (buf 0 free), ready (buf 3) submitted!
+    let done1 = c.retire_up_to_seq(s1).expect("commit 1 retired");
+    assert_eq!(done1.buf, 1);
+    drop(done1);
+    assert!(f1_weak.upgrade().is_none(), "f1 OwnedFd must be dropped as soon as Commit 1 retires");
+    assert_eq!(c.front, 1);
+    assert_eq!(c.inflight_len, 1);
+    assert_eq!(c.take_ready(), Some(3));
+
+    // Suppose submitting buf 3 hits EBUSY while Commit 2 is still in flight -> Commit 2 & f2 MUST stay intact!
+    c.busy(3, 18_000);
+    assert_eq!(c.inflight_len, 1);
+    assert!(c.pending_busy);
+    assert_eq!(c.ready, Some(3));
+    assert!(f2_weak.upgrade().is_some(), "f2 must remain tracked during EBUSY backoff");
+    // Next deadline is BUSY_RETRY_MS (4 ms), shorter than Commit 2's 50 ms deadline.
+    assert_eq!(c.next_deadline_us(18_000), Some(BUSY_RETRY_MS as i64 * 1000));
+    assert!(c.busy_overdue(18_000 + BUSY_RETRY_MS as i64 * 1000));
+    assert!(!c.oldest_inflight_overdue(18_000 + BUSY_RETRY_MS as i64 * 1000));
+
+    // Now Commit 2 retires -> clears EBUSY backoff, drops f2, front becomes 2, and ready (3) is immediately submittable.
+    let done2 = c.retire_up_to_seq(s2).expect("commit 2 retired");
+    assert_eq!(done2.buf, 2);
+    drop(done2);
+    assert!(f2_weak.upgrade().is_none(), "f2 OwnedFd must be dropped on retirement");
+    assert_eq!(c.front, 2);
+    assert!(!c.pending_busy);
+    assert_eq!(c.take_ready(), Some(3));
+
+    // Queue Commit 3 and verify `clear_inflight()` releases its fence cleanly (e.g. on close() / fallback).
+    let f3 = make_fence();
+    let f3_weak = Arc::downgrade(&f3);
+    let s3 = c.next_flip_seq();
+    c.flipped_with_fence(3, s3, 20_000, Some(f3));
+    assert_eq!(c.inflight_len, 1);
+    c.clear_inflight();
+    assert_eq!(c.inflight_len, 0);
+    assert!(f3_weak.upgrade().is_none(), "clear_inflight must close all held sync_file fds");
+}
+
+/// Primary plane selection for `Present::Atomic` prefers the exact plane `SETCRTC` bound to `(crtc, initial_fb)`,
+/// then an active `PRIMARY` plane on `crtc`, then any compatible `PRIMARY` plane, skipping overlays/other CRTCs.
+#[test]
+fn kms_atomic_select_primary_plane_ranking() {
+    use kms::{select_primary_plane, PlaneCandidate, PLANE_TYPE_PRIMARY};
+    let planes = [
+        // Overlay on CRTC 0 (bit 0) -> never selected
+        PlaneCandidate {
+            plane_id: 10,
+            crtc_id: 99,
+            fb_id: 0,
+            possible_crtcs: 0b01,
+            plane_type: Some(0),
+            fb_prop: Some(100),
+        },
+        // Primary plane on CRTC 1 (bit 1) -> wrong CRTC
+        PlaneCandidate {
+            plane_id: 11,
+            crtc_id: 100,
+            fb_id: 77,
+            possible_crtcs: 0b10,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(101),
+        },
+        // Compatible unused primary plane on CRTC 0 -> rank 1
+        PlaneCandidate {
+            plane_id: 12,
+            crtc_id: 0,
+            fb_id: 0,
+            possible_crtcs: 0b11,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(102),
+        },
+        // Active plane bound by SETCRTC to (crtc=99, fb=77) -> rank 3 (wins!)
+        PlaneCandidate {
+            plane_id: 13,
+            crtc_id: 99,
+            fb_id: 77,
+            possible_crtcs: 0b01,
+            plane_type: Some(PLANE_TYPE_PRIMARY),
+            fb_prop: Some(103),
+        },
+    ];
+    assert_eq!(select_primary_plane(&planes, 99, 0, 77), Some((13, 103)));
+    // Without initial_fb match, active CRTC primary (rank 2) still beats unused compatible primary (rank 1).
+    assert_eq!(select_primary_plane(&planes, 99, 0, 55), Some((13, 103)));
+    // With only rank-1 plane remaining, selects plane 12.
+    assert_eq!(select_primary_plane(&planes[..3], 99, 0, 77), Some((12, 102)));
+    // Wrong crtc_idx bit -> None.
+    assert_eq!(select_primary_plane(&planes, 99, 2, 77), None);
+}
+
+/// Async unlocked KMS commit ownership (`drm_events_main` submits while `xh-drm-copy` only copies):
+/// - `submitting` reserves a buffer while `Mutex<Drm>` is dropped across `kms::atomic_flip`/`PAGE_FLIP`/`SETCRTC`,
+///   so `begin()` never overwrites it and 4 buffers still leave a free buffer for `xh-drm-copy` with zero waits;
+/// - if a newer frame lands in `ready` while an older commit is unlocked and hits `EBUSY` (or permanent fallback),
+///   `finish_submit_busy` / `finish_submit_requeue` keeps the newer `ready` frame and counts the older one as replaced.
+#[test]
+fn kms_chain_async_submitting_reservation_and_newer_ready_wins() {
+    let full = (0, 0, 1440, 3120);
+    let mut c = Chain::new(4, 1440, 3120);
+    c.set_max_inflight(MAX_INFLIGHT);
+
+    // Frame 1 copied -> queued as ready; `can_submit` is true immediately.
+    c.damage(full);
+    let (b1, _) = c.begin().unwrap();
+    assert_eq!(b1, 1);
+    assert!(c.queue_ready(b1));
+    assert_eq!(c.begin_submit(), Some(1));
+    assert_eq!(c.submitting, Some(1));
+    assert!(c.is_busy(1));
+    assert!(!c.can_submit());
+
+    // While Commit 1 is unlocked (`submitting == Some(1)`), `xh-drm-copy` copies Frame 2 into buffer 2 (not 0 or 1!).
+    c.damage((0, 0, 100, 100));
+    let (b2, _) = c.begin().unwrap();
+    assert_eq!(b2, 2);
+    assert!(!c.queue_ready(b2)); // Commit 1 still submitting -> waits for flip thread
+    assert_eq!(c.ready, Some(2));
+
+    // Commit 1 finishes ok -> moves into `inflight[0]`, `submitting` clears, and Frame 2 is immediately submittable!
+    let s1 = c.next_flip_seq();
+    c.finish_submit_ok(1, s1, 1_000, None);
+    assert_eq!(c.submitting, None);
+    assert_eq!(c.inflight_len, 1);
+    assert!(c.can_submit());
+    assert_eq!(c.begin_submit(), Some(2));
+    assert_eq!(c.submitting, Some(2));
+
+    // While Commit 2 is unlocked (`front=0, inflight=[1], submitting=2`), buffer 3 is STILL free (zero wait!).
+    c.damage((0, 200, 100, 100));
+    let (b3, _) = c.begin().unwrap();
+    assert_eq!(b3, 3);
+    assert!(!c.queue_ready(b3));
+    assert_eq!(c.ready, Some(3));
+
+    // Commit 2 hits EBUSY while newer Frame 3 is already in `ready`: Frame 3 MUST win, Commit 1 stays intact!
+    c.finish_submit_busy(2, 5_000);
+    assert_eq!(c.submitting, None);
+    assert!(c.pending_busy);
+    assert_eq!(c.inflight_len, 1);
+    assert_eq!(c.ready, Some(3), "newer frame in ready must not be overwritten by older EBUSY frame");
+    assert_eq!(c.replaced, 1);
+
+    // Commit 1 retires -> clears EBUSY, front advances to 1, Frame 3 starts submitting immediately.
+    let done1 = c.retire_up_to_seq(s1).unwrap();
+    assert_eq!(done1.buf, 1);
+    assert_eq!(c.begin_submit(), Some(3));
+    // Permanent error step-down while no newer frame arrived restores buf 3 to `ready`.
+    c.finish_submit_requeue(3);
+    assert_eq!(c.submitting, None);
+    assert_eq!(c.ready, Some(3));
+
+    // SETCRTC fallback path: `finish_submit_setcrtc` advances `front` directly.
+    assert_eq!(c.begin_submit(), Some(3));
+    c.finish_submit_setcrtc(3);
+    assert_eq!(c.submitting, None);
+    assert_eq!(c.front, 3);
 }

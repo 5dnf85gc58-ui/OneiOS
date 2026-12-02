@@ -2736,6 +2736,44 @@ DroidVMCpufreq's own `thread groups prefer cluster 0 (E), classes 0x3c8 cluster 
 Checked: `git apply --check` on `oneios_host.c` as 0026 leaves it, and the file compiled with the recorded DEVELOPMENT
 compile command (`-fsyntax-only`, the `HOSTED_OUT=v0155-24b` tree's record). No kernel built; **not booted.**
 
+## 0116-madvise-reusable-skip.patch (2026-12-02)
+
+On hosted XNU, every `madvise(MADV_FREE_REUSABLE)` / `madvise(MADV_FREE)` clears referenced+modified bits in the pmap,
+flushing the host mapping (`task_unmap` + synchronous `order: unmap` + `user TLB word` contention), and `libmalloc`
+immediately touches ~95% of those pages again on the next frame (`fast fills` + `maps by release`). On the Galaxy S24
+Ultra (`s24u-batch2-120hz`, 5888 MiB locked RAM, 2250-2660 MiB `memorystatus_available_pages`, 0 jetsam kills), 30 s of
+swiping triggered 66,209 `madvise` calls (`backboardd` alone: 35,709 x 334 us = 11.93 s), 144,636 `refmod` unmaps,
+134,744 `fast fills`, 18.94 s of `user TLB word` contention, 51.19 s of host `maps by release`, and 7.38 s of
+synchronous `order: unmap`.
+
+**The change** (`osfmk/vm/vm_map.c`, `osfmk/arm64/hosted/hosted_user.c`, under `#if XNU_HOSTED`): when
+`oneios-madv-reusable-skip` (default `1`; `0` restores stock behavior) is enabled, advisory `MADV_FREE_REUSABLE`
+(after `vm_map_range_sh_lock` validates the range) and `MADV_FREE` skip deactivating/unmapping pages when:
+- the range is at most 4 MiB (large explicit reclaims still run),
+- `memorystatus_available_pages >= 1024 MiB`, and
+- if the map's `phys_footprint` ledger has a finite jetsam limit, `balance + bytes < limit / 2` (tight-limit daemons
+  still reclaim normally).
+
+Leaving pages dirty/non-reusable is spec-compliant for both `MADV_FREE_REUSABLE` and `MADV_FREE` with zero data-loss
+risk (pageout compresses dirty pages normally if RAM ever tightens). `oneios-perf` reports skipped counts in
+`oneios-perf:   0116: madvise skipped reusable R free F (oneios-madv-reusable-skip=V)`.
+
+**Phone-booted (Galaxy S24 Ultra `s24u-batch3b-120hz`, 2026-12-02):** `madvise` mean latency dropped from 334 us to
+12-24 us (`79,455-107,816` reusable calls skipped per 30 s), `backboardd` `fills`/`own unmaps` dropped from
+84,843/89,359 to 1,404/2,198 (-98%), `user TLB word` wait dropped from 18.94 s to 0.12-0.59 s (-97%), boot dropped to
+59.4 s, idle SoC dropped to 45.5 C, and Home Screen 120 Hz swipes jumped from 37.5 fps to **55.5-63.0 fps** (`interval
+p50 = 10.5-12.6 ms`).
+
+## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
+
+Ported from `DriftCore647/OneiOS-S25-Ultra@2c07baaf`. Even with `0116` skipping `MADV_FREE_REUSABLE` unmaps in the
+kernel, `backboardd` still issues ~58,000 `madvise` syscalls per 30 s (~4 s of host trap overhead at ~70 us/syscall).
+When `oneios-malloc-reclaim=NAME[,NAME...]` is set in boot-args (default empty: nothing added), `exec_extract_strings`
+in `bsd/kern/kern_exec.c` adds `MallocNanoZone=1`, `MallocAllowInternalSecurity=1`, and `MallocDeferredReclaim=1` to
+exact basename matches (preserving any already-present variable), letting `libmalloc`'s xzone batch freed pages in the
+kernel's `vm_reclaim` ring. Logs `oneios-malloc: PATH gets libmalloc's deferred reclaim (N of 3 variables added;
+oneios-malloc-reclaim)`. Host-tested (`kernel/tests/host.sh`); pending phone A/B boot.
+
 ## storage/OneiOSHostedDisk.cpp: the `oneios-disk:` line (2026-11-29)
 
 After `YumikoHayamato/OneiOS` `0432e7df`'s disk counters (its disk part only; its chunk-hash timing has no

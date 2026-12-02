@@ -2774,3 +2774,49 @@ fn ram_fit_device_table_overrides_and_s24u_invariance() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn input_script_merged_from_user_config_and_cli_override() {
+    let dir = testdir("input-script-conf");
+    let image = image_set(&dir, "image");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let user_dir = dir.join("config");
+    fs::create_dir_all(&user_dir).unwrap();
+    let user_conf = user_dir.join("xnuhost.conf");
+
+    // 1. `<stage>/config/xnuhost.conf` sets `input-script=`, which must merge into `Config::input_script`.
+    write(&user_conf, "input-script=/data/local/tmp/oneios/config/bench.script\n");
+    let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
+    assert_eq!(c.input_script, "/data/local/tmp/oneios/config/bench.script");
+
+    // 2. CLI `--input-script` overrides `<stage>/config/xnuhost.conf`.
+    let c = run(&[
+        "--image",
+        &image,
+        "--data",
+        data.to_str().unwrap(),
+        "--ram",
+        "4G",
+        "--input-script",
+        "/cli/override.script",
+    ])
+    .unwrap();
+    assert_eq!(c.input_script, "/cli/override.script");
+
+    // 3. CLI `--set input-script=...` also overrides `<stage>/config/xnuhost.conf`.
+    let c = run(&[
+        "--image",
+        &image,
+        "--data",
+        data.to_str().unwrap(),
+        "--ram",
+        "4G",
+        "--set",
+        "input-script=/cli/set.script",
+    ])
+    .unwrap();
+    assert_eq!(c.input_script, "/cli/set.script");
+
+    let _ = fs::remove_dir_all(&dir);
+}

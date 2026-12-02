@@ -1892,16 +1892,28 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   `/product artwork-device-subtype` stays the identity's (2868). The Data seed's `identity.expect` holds the
   scale the image was built with; a `--set scale=` that differs from the image's makes `oneios-mg` report it.
 - **`drm`.** Direct KMS: DRM master on `/dev/dri/card0`, the connected panel's largest mode (then the fastest, then
-  the preferred one; up to 256 modes read, since the kernel copies none of a list that does not fit), three dumb
-  buffers (two if the driver refuses the third), a legacy `SETCRTC`, then each frame is written into a buffer that is
-  neither on the panel nor the target of the flip in flight and `PAGE_FLIP`ped with `DRM_MODE_PAGE_FLIP_EVENT` at
-  once when no flip is in flight; otherwise it waits as *ready*, and the flip thread (`xh-drm-flip`, asleep in
-  `poll(2)` on the DRM descriptor; it alone reads the events) flips it when the event comes. A frame written while
-  one is ready replaces it (a mailbox: that one is never shown). Each buffer copies the frame's damage plus whatever
-  it missed while the others were written (`display.rs` `Chain`). A B,G,R,X/A blob scanout's frame is handed to the
+  the preferred one; up to 256 modes read, since the kernel copies none of a list that does not fit), up to four dumb
+  buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), a legacy `SETCRTC`, and then
+  non-blocking pipelined atomic commits (`Present::Atomic`: `DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`,
+  updating the active primary plane's `FB_ID` and CRTC `OUT_FENCE_PTR` with `DRM_MODE_ATOMIC_NONBLOCK`). All KMS commit
+  ioctls (`ATOMIC`, `PAGE_FLIP`, `SETCRTC`) run on `xh-drm-flip` (`drm_events_main`) **without holding `Mutex<Drm>`**
+  (reserving the buffer as `Chain.submitting` while unlocked), while `xh-drm-copy` only picks a free buffer, runs the
+  4-strip parallel copy (~2 ms), marks it `ready`, wakes `xh-drm-flip`, and returns immediately so the guest's flush
+  never stalls behind `msm_drm` commit waits. With 4 buffers (`front` + up to 2 in-flight/submitting + 1 copy buffer),
+  `xh-drm-copy` never waits for a buffer (`waited == 0`), `xh-drm-flip` polls each in-flight `OUT_FENCE_PTR`
+  `sync_file` fd alongside `drm_wake`, closes each fence immediately on retirement, and submits the next `ready`
+  buffer. If atomic capabilities, plane/property lookup, or the first commit fails permanently (non-`EBUSY`), it logs
+  once and steps down cleanly to legacy `PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` (1 flip in flight), then `SETCRTC`,
+  then `DIRTYFB`. A frame written while one is ready replaces it (a mailbox: that one is never shown). Each buffer
+  copies the frame's damage plus whatever it missed while the others were written (`display.rs` `Chain`). A
+  B,G,R,X/A blob scanout's frame is handed to the
   copy thread (`xh-drm-copy`; `display::post`, as a direct display helper is handed one): the GPU device's command
-  lane holds the flush's answer and goes on with the next commands (the render server's submissions) while the thread
-  copies the rows from the guest's pages straight into the buffer and answers. A half-float scanout and the 2D device
+  lane holds the flush's answer and goes on with the next commands (the render server's submissions) while `xh-drm-copy`
+  copies the rows from the guest's pages straight into the buffer and answers. For large BGRX rectangles (`h >= 256` and
+  `w * h >= 262,144` pixels, such as full `1440x3120` frames with mismatched strides), `blob_rows_bgrx` fans out across
+  a persistent zero-allocation 4-strip copy pool (`xh-drm-copy` plus three worker threads `xh-drm-cp1..3`, all
+  non-realtime `SCHED_OTHER` with the UI `uclamp.min = 1024` hint), falling back to single-threaded copies for small
+  dirty rects. A half-float scanout and the 2D device
   are copied on the lane, also straight into the buffer (`display::scanout_write`). Synchronous DRM writes
   (`scanout_write` and `display::flush`) serialize on `drm_write` and bump a monotonic queue generation in `DrmQueue`,
   superseding any untaken or in-flight-popped older `DrmJob` (keeping its damage rect and retiring its flush) so an
@@ -1927,9 +1939,14 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a
   command-mode panel needs [I]), then to one buffer with `DIRTYFB`. `display: KMS WxH@HZ on connector C, crtc K (N
-  buffers: ...)` at the start, and `display: 10 s: KMS N frames by page flip|mode set|DIRTYFB, A flipped by the flip
-  thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms`
-  every 10 s while frames come.
+  buffers: ...)` at the start, and `display: 10 s: KMS N frames by atomic|page flip|mode set|DIRTYFB, A flipped by the
+  flip thread at a later vblank, R replaced before their flip, W copies waited for a buffer, M flips later than 50 ms;
+  commit p50/p95/max ... ms; flip p50/p95/max ... ms (E events)[, interval p50/p95 ... ms]` every 10 s while frames
+  come (`commit` reports time inside the unlocked KMS commit ioctl; in `atomic` mode, `interval p50/p95` reports
+  consecutive retirement-to-retirement intervals on glass). Also note that
+  `gpu3d_kgsl/policy.rs` only widens the frame budget above `8333 us` (120 Hz) when the render interval exceeds
+  `SLOW_INTERVAL_US` (`35 ms`, ~28 fps idle/still screens) so active 44-63 fps swipes stay at TOP clock instead of
+  dropping to Governor mid-swipe.
   Until 2026-11-28 the flush copied the guest's rows into xnuhost's frame, then the frame into the back buffer, and
   first waited for the flip before it, all on the GPU device's command lane under its lock: the render server's
   next submissions, queued behind the flush, waited for two 17.9 MB copies and up to a vblank (v0.1.40 session of

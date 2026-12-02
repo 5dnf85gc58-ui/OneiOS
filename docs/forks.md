@@ -1,12 +1,19 @@
-# Devices and forks (2026-11-29)
+# Devices and forks (2026-12-02)
 
 One project, many phones. This file maps every known OneiOS device fork: what runs where,
-what already flowed back into `main`, and what is still fork-only. Status as of 2026-11-29;
+what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-02;
 fork contents move fast and this file will go stale — the dates say when it was true.
 
 Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+
+## New forks & branches tracked on 2026-12-02
+
+| Repository | Default / active branch | Pushed | Device & summary | Status vs `main` |
+|---|---|---|---|---|
+| [`jinkun1998/OneiOS`](https://github.com/jinkun1998/OneiOS) (fork of this repo) | `feat/fold4-iphone-duo-27.2.1` (`main` is upstream mirror `293a8faf`) | 2026-12-02 | **Galaxy Z Fold4** + iOS 27.2.1 (`24B91034`, `iPhone19,4` Duo), 5 commits ahead of `293a8faf`: `0fd7724d` (Fold4 host support, KGSL SVM floor probe, `24B91034` iPhone Duo profiles), `dee7b472` (`24B91034` wiring, HIDL Wi-Fi, dual-touch/hinge), `922084ce` (`dyld_shared_cache_arm64e_x1` TBDs + `24B91034` Metal bundle doc), `9f32db49` (stub system LLVM fallback when NDK absent), `a3349337` (`0116-arm64e-grade-hosted.patch`: allow `arm64e` binaries in `ml_grade_binary`/`grade_arm64e_binary` on 39-bit VA non-PAC hosts when `hosted_arm64e_slices_on()` is true; fixes `EBADARCH` on `/sbin/newfs_apfs`, marked not booted yet) | Fork-only (not yet audited for backport; `a3349337` only affects 39-bit VA non-PAC hosts, not the 48-bit/PAC S24 Ultra) |
+| [`DriftCore647/OneiOS-S25-Ultra`](https://github.com/DriftCore647/OneiOS-S25-Ultra) (fork of this repo) | `s25-ultra` (default branch; `main` is upstream mirror `293a8faf`) | 2026-12-02 | **Galaxy S25 Ultra** (`SM-S938B`, SM8750, Adreno 830) port on `v0.1.55`, 2 commits ahead of `293a8faf`: `2c07baaf` (runtime `0.1.55-s25u.1`, sessions 1–19 on device: `880x1912 @2x` scaled to `1080x2340` @60 Hz, `ahb` child `SurfaceControl` for Android 17, `ONEIOS_CPU_FAST_FIRST=1`/`ONEIOS_CPU_PIN_CORE_CTL=1`/`ONEIOS_CPU_ALL_P=1`, stub 32-bit `x16` mach timebase fast-path, hosted patches `0115-malloc-deferred-reclaim`, `0116-disable-jobs-add`, `0117-service-manager-boot-addon`, `0118-reusable-keep-mapped`, `oneios-fault-around=8` [not booted], `sensors-hz=25` [not booted], Turnip A8XX `double-pvtmem` + `descriptor-set-align` on `624bab3`, Wi-Fi/DNS tap relay, `userland/appinst/` C/ObjC installer) and `30364869` (iOSOnAnd tracker setup) | Fork-only (tracked 2026-12-02; candidate for S25 Ultra / general backport audit, esp. Turnip A8XX patches and `ahb` child `SurfaceControl`) |
 
 ## The follow-up audit of 2026-11-29 (PRs #99, #101–#104, OneOS PR #15)
 

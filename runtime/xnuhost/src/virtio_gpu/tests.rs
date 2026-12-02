@@ -1653,3 +1653,149 @@ fn full_width_contiguous_rows_into() {
     assert_eq!(&f16_dst_buf[72..72 + 2 * 72 + 64], &f16_guest[72..72 + 2 * 72 + 64], "208 RGBA16F bytes copied");
     assert_eq!(&f16_dst_buf[3 * 72 + 64..4 * 72], &[0xaau8; 8], "last row trailing padding untouched");
 }
+
+/// Parallel 4-strip `blob_rows_bgrx` (`xh-drm-copy` + `xh-drm-cp1..3`) matches single-threaded `Gpu::rows_into`
+/// byte-for-byte across S24 Ultra dimensions/mismatched strides (`1440x3120`, `scan.stride 5888 != d.stride 5760`),
+/// multi-segment guest backings including mid-pixel segment splits, partial dirty rects, matching strides with
+/// non-zero offset, repeated dispatches, and truncated blobs.
+#[test]
+fn parallel_striped_blob_rows_bgrx_matches_reference() {
+    testing::install();
+    drm_copy_init();
+
+    // Helper: fill a linear byte stream into non-contiguous guest segments of varied lengths (including non-4-byte
+    // aligned lengths so segments split rows mid-pixel!).
+    let build_segmented = |ram: &GuestRam, base_off: usize, data: &[u8], chunk_lens: &[usize]| -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        let mut ram_off = base_off;
+        let mut ci = 0usize;
+        while pos < data.len() {
+            let len = chunk_lens[ci % chunk_lens.len()].min(data.len() - pos);
+            ci += 1;
+            ram.write(ram_off, &data[pos..pos + len]);
+            entries.push(Entry::new(ram.pa(ram_off), len as u32));
+            pos += len;
+            // Leave a 64-byte gap between segments so contiguous-memory accidents would read wrong bytes.
+            ram_off += len + 64;
+        }
+        entries
+    };
+
+    // 1. S24 Ultra full-frame dimensions with mismatched strides (1440x3120, scan.stride=5888, d.stride=5760)
+    //    over multi-segment guest backing including mid-pixel splits (e.g. 16381, 16387, 4093 bytes).
+    {
+        let (w, h) = (1440u32, 3120u32);
+        let scan_stride = w * 4 + 128; // 5888
+        let dst_stride = w * 4; // 5760
+        let total_guest = (scan_stride as usize) * (h as usize);
+        let mut guest_linear = vec![0u8; total_guest];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31)) ^ (i >> 9) ^ 0x5a) as u8;
+        }
+        // ~1200 segments with 64-byte inter-segment gaps fits comfortably in 20 MiB.
+        let ram = GuestRam::new(total_guest + 2 * 1024 * 1024);
+        let entries = build_segmented(&ram, 0, &guest_linear, &[16381, 16387, 4093, 32768, 8191]);
+
+        let mut par_buf = vec![0x33u8; (dst_stride as usize) * (h as usize)];
+        let mut ref_buf = vec![0x33u8; (dst_stride as usize) * (h as usize)];
+        // SAFETY: `par_buf` stays alive for this block.
+        let par_dst =
+            unsafe { Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, dst_stride, BGRX8) };
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, dst_stride, BGRX8) };
+
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride: scan_stride, offset: 0 };
+        assert!(blob_rows_bgrx(&entries, 0, scan_stride, (w, h), [0, 0, w, h], &par_dst));
+        assert_eq!(Gpu::rows_into(&scan, &entries, &Rect { x: 0, y: 0, w, h }, &ref_dst, BGRX8), RESP_OK_NODATA);
+        assert_eq!(par_buf, ref_buf, "1440x3120 mismatched-stride parallel copy must match single-threaded reference");
+    }
+
+    // 2. Partial dirty rect (x=73, y=111, w=900, h=400 -> 360_000 px >= 262_144) on 1024x600 with mismatched strides,
+    //    mid-pixel segment splits, non-zero blob offset, plus repeated back-to-back dispatches.
+    {
+        let (w, h) = (1024u32, 600u32);
+        let scan_stride = w * 4 + 128; // 4224
+        let dst_stride = w * 4 + 64; // 4160 (also padded differently from scan_stride)
+        let blob_offset = 173u32; // non-zero, non-4-byte-aligned offset into first segment
+        let total_guest = blob_offset as usize + (scan_stride as usize) * (h as usize);
+        let mut guest_linear = vec![0u8; total_guest];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17)).wrapping_add(i >> 7) ^ 0xa5) as u8;
+        }
+        let ram = GuestRam::new(total_guest + 512 * 1024);
+        let entries = build_segmented(&ram, 128, &guest_linear, &[4093, 4099, 12287, 2045]);
+
+        let rect = [73u32, 111, 900, 400];
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride: scan_stride, offset: blob_offset };
+        let mut ref_buf = vec![0x77u8; (dst_stride as usize) * (h as usize)];
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, dst_stride, BGRX8) };
+        assert_eq!(
+            Gpu::rows_into(
+                &scan,
+                &entries,
+                &Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] },
+                &ref_dst,
+                BGRX8,
+            ),
+            RESP_OK_NODATA
+        );
+
+        // Run 4 consecutive parallel dispatches to exercise pool generation cycling and wakeup reuse.
+        for iter in 0..4 {
+            let mut par_buf = vec![0x77u8; (dst_stride as usize) * (h as usize)];
+            // SAFETY: `par_buf` stays alive for this iteration.
+            let par_dst = unsafe {
+                Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, dst_stride, BGRX8)
+            };
+            assert!(
+                blob_rows_bgrx(&entries, blob_offset as u64, scan_stride, (w, h), rect, &par_dst),
+                "partial dirty rect dispatch {iter} should succeed"
+            );
+            assert_eq!(par_buf, ref_buf, "partial dirty rect dispatch {iter} must match reference (including borders)");
+        }
+    }
+
+    // 3. Matching stride (1024x512, scan.stride == d.stride == 4224) with exact-end backing omitting final trailing
+    //    stride padding, plus truncated-blob rejection in a later strip.
+    {
+        let (w, h) = (1024u32, 512u32);
+        let stride = w * 4 + 128; // 4224
+        let exact_bytes = (h as usize - 1) * (stride as usize) + (w as usize) * 4;
+        let mut guest_linear = vec![0u8; exact_bytes];
+        for (i, b) in guest_linear.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29)) ^ 0xc3) as u8;
+        }
+        let ram = GuestRam::new(exact_bytes + 512 * 1024);
+        let entries = build_segmented(&ram, 0, &guest_linear, &[16384, 8191, 16385]);
+
+        let mut par_buf = vec![0xeeu8; (stride as usize) * (h as usize)];
+        let mut ref_buf = vec![0xeeu8; (stride as usize) * (h as usize)];
+        // SAFETY: `par_buf` stays alive for this block.
+        let par_dst =
+            unsafe { Frame::new(NonNull::new(par_buf.as_mut_ptr()).unwrap(), par_buf.len(), w, h, stride, BGRX8) };
+        // SAFETY: `ref_buf` stays alive for this block.
+        let ref_dst =
+            unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, stride, BGRX8) };
+
+        let scan = Scan { width: w, height: h, format: FMT_BGRX, stride, offset: 0 };
+        assert!(blob_rows_bgrx(&entries, 0, stride, (w, h), [0, 0, w, h], &par_dst));
+        assert_eq!(Gpu::rows_into(&scan, &entries, &Rect { x: 0, y: 0, w, h }, &ref_dst, BGRX8), RESP_OK_NODATA);
+        assert_eq!(par_buf, ref_buf, "matching-stride parallel copy must match single-threaded reference");
+        // Final row's 128 trailing padding bytes must stay untouched.
+        assert!(
+            par_buf[exact_bytes..].iter().all(|&b| b == 0xee),
+            "last row trailing padding must stay untouched"
+        );
+
+        // Drop the last segment so strip 3 runs past the end of the blob -> must return false cleanly.
+        let short_entries = &entries[..entries.len() - 1];
+        assert!(
+            !blob_rows_bgrx(short_entries, 0, stride, (w, h), [0, 0, w, h], &par_dst),
+            "truncated blob in parallel strip must be rejected"
+        );
+    }
+}

@@ -180,10 +180,11 @@ fn levels() {
         frame(&mut p, Class::Render, t, 0, 3500);
     }
     assert!(p.level == Level::Top && p.frames_top == 200 && p.late == 0);
-    // The same frames at 60 Hz fit at the bottom (12 ms of 16.7): the governor's after 8.
+    // At slow idle cadence (20 Hz, 50 ms > SLOW_INTERVAL_US), the budget widens to slow_budget_us (16.7 ms) so 3 ms
+    // TOP / 12 ms Governor frames fit at the governor after 8 frames.
     let mut p = Policy::new(Mode::Deadline);
     for _ in 0..100 {
-        t += 16667 * US;
+        t += 50_000 * US;
         let gpu = if p.level == Level::Top { 3000 } else { 12000 };
         frame(&mut p, Class::Render, t, 0, gpu);
     }
@@ -191,8 +192,8 @@ fn levels() {
         p.level == Level::Governor
             && p.frames_top < 12
             && p.misses == 0
-            && p.interval_us > 16000
-            && p.interval_us < 17000
+            && p.interval_us > 49_000
+            && p.interval_us < 51_000
     );
 
     // After a pause the governor is at its bottom: a frame known to be easy there stays with it (a clock tick), a heavy
@@ -227,7 +228,15 @@ fn levels() {
     let (_, f) = p.frame_start(Class::Render, 32000 * MS, 200);
     assert_eq!(f.budget_us, 1000); // at least 1 ms
     let (_, f) = p.frame_start(Class::Render, 32000 * MS + 10 * MS, 0);
-    assert_eq!(f.budget_us, 10000); // the cadence: 10 ms apart
+    assert_eq!(f.budget_us, 8333); // 10 ms active burst (<= SLOW_INTERVAL_US) keeps 120 Hz budget
+    // Sustained slow idle cadence (50 ms apart > SLOW_INTERVAL_US) widens the budget to slow_budget_us (16.7 ms).
+    let mut t_slow = 32000 * MS + 10 * MS;
+    let mut f_slow = Frame::default();
+    for _ in 0..6 {
+        t_slow += 50 * MS;
+        (_, f_slow) = p.frame_start(Class::Render, t_slow, 0);
+    }
+    assert_eq!(f_slow.budget_us, 16667);
 
     // Background contexts never count and never take the top; the lowest level for them once the screen is still
     // 500 ms; the first render-server frame after that gets the top (KGSL keeps the lowest until it expires otherwise).
@@ -900,4 +909,47 @@ fn take_step_down_consumes_top_to_governor_transition() {
     t += 8333 * US;
     let (a, _) = p.frame_start(Class::Render, t, 0);
     assert_eq!(a, Action::None);
+}
+
+/// Active 45-60 fps interactive bursts (`interval_us = 15_000..25_000 <= SLOW_INTERVAL_US`) must keep the 120 Hz
+/// `budget_us = 8333` and stay on `Level::Top` when Governor frames exceed `80% of 8333 us`, preventing a mid-swipe
+/// clock-drop spiral; slow 20 fps idle/still screens (`interval_us = 50_000 > SLOW_INTERVAL_US`) still widen to
+/// `slow_budget_us = 16667` and step down to `Level::Governor`.
+#[test]
+fn mid_swipe_burst_keeps_120hz_budget_and_top_clock() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 64; // x4.0
+    let mut t = 100_000 * MS;
+    // Simulate a 45-60 fps swipe with intervals varying across 15..25 ms and 3.7 ms TOP / 12 ms Governor GPU work.
+    for i in 0..120u64 {
+        let step_us = 15_000 + (i % 6) * 2_000; // 15..25 ms (40..66 fps)
+        t += step_us * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(
+            f.budget_us, 8333,
+            "active interactive burst (interval {} us) must keep 8333 us 120 Hz budget",
+            p.interval_us
+        );
+        let gpu_us = if f.level == Level::Top { 3700 } else { 12_000 };
+        p.frame_done(&f, gpu_us);
+    }
+    assert_eq!(p.level, Level::Top, "swipe burst must stay at TOP instead of clock-drop spiraling");
+    assert_eq!(p.downs, 0, "3.7 ms TOP frames (7.4 ms at x2 guess > 6.66 ms fit) must never drop to Governor");
+    assert_eq!(p.frames_top, 120);
+
+    // Transition to a slow 20 fps idle screen (50 ms interval > SLOW_INTERVAL_US): budget widens to 16667 us and
+    // frames that fit at Governor (12 ms <= 80% of 16667 = 13.3 ms) step down cleanly to Level::Governor.
+    let mut saw_wide_budget = false;
+    for _ in 0..40 {
+        t += 50_000 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.budget_us == 16667 {
+            saw_wide_budget = true;
+        }
+        let gpu_us = if f.level == Level::Top { 3000 } else { 12_000 };
+        p.frame_done(&f, gpu_us);
+    }
+    assert!(saw_wide_budget, "20 fps idle stream (50 ms interval) must widen budget to slow_budget_us (16667 us)");
+    assert_eq!(p.level, Level::Governor, "20 fps idle stream must step down to Governor");
+    assert_eq!(p.misses, 0, "no governor misses on 20 fps idle stream");
 }

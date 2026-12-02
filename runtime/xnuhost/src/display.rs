@@ -35,7 +35,7 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
@@ -180,6 +180,10 @@ struct DrmBuf {
 /// refused for good (never for EBUSY: a flip still in flight is waited for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Present {
+    /// Non-blocking atomic commit (`DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_NONBLOCK`) updating primary plane `FB_ID`
+    /// with CRTC `OUT_FENCE_PTR`: allows up to `MAX_INFLIGHT` (2) pipelined commits in flight so `msm_drm` SDE
+    /// command-mode panels prepare Frame N+1 before the next TE (`8.33 ms`, 120 Hz) instead of capping at 2 TEs (60 Hz).
+    Atomic,
     /// PAGE_FLIP of a written buffer with DRM_MODE_PAGE_FLIP_EVENT; the flip thread (drm_events_main) reads the event
     /// and flips the buffer written meanwhile, if any.
     Flip,
@@ -206,33 +210,46 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     (x, y, x2 - x, y2 - y)
 }
 
-/// Dumb buffers the DRM back end makes: one on the panel, one a flip in flight goes to, and one the next frame is
-/// written into meanwhile. With two (the third refused) a frame waits for the flip in flight, as before 2026-11-28.
-const DRM_BUFFERS: usize = 3;
+/// Dumb buffers the DRM back end makes: with 4 buffers and pipelined atomic commits (`MAX_INFLIGHT = 2`), one is on
+/// the panel (`front`), up to two are in flight, and one is being copied into by `xh-drm-copy` with zero waits. Buffers
+/// 2 and 3 are optional spares so 2-buffer and 3-buffer drivers still work.
+const DRM_BUFFERS: usize = 4;
+/// Maximum simultaneous commits in flight for `Present::Atomic` (1 for legacy `Present::Flip`).
+const MAX_INFLIGHT: usize = 2;
 
-/// Which dumb buffer is where (2026-11-28). Until then each flush waited, on the GPU device's command lane and under
-/// its lock, for the vblank of the flip before it (up to 8.3 ms at 120 Hz), then copied the frame into the back buffer:
-/// the render server's next submissions, queued behind the flush on the same virtqueue, waited for both (session of
-/// 2026-11-27, v0.1.40: "flush -> the next frame's first GPU submission" 16.8 ms at the median, 23-34 frames a second
-/// on a 120 Hz panel). Now a frame is written into a buffer that is neither on the panel nor the target of the flip in
-/// flight; it is flipped at once when no flip is in flight, else it waits as `ready` and the flip thread flips it when
-/// the event comes. A frame written while one is already ready replaces it (that one is never shown: a mailbox).
+/// One KMS commit in flight (legacy `PAGE_FLIP` or pipelined `ATOMIC` with an `OUT_FENCE_PTR` sync_file fd).
+#[derive(Clone, Debug)]
+struct InFlight {
+    buf: usize,
+    seq: u64,
+    since_us: i64,
+    fence: Option<Arc<OwnedFd>>,
+}
+
+/// Which dumb buffer is where. Each frame is written into a buffer that is neither on the panel (`front`) nor the
+/// target of any commit in `inflight`. When `inflight_len < max_inflight` and no `EBUSY` backoff is active, it is
+/// submitted immediately (`Present::Atomic` pipelines up to 2 commits in flight so command-mode DSI hits 120 Hz);
+/// otherwise it waits as `ready` and the flip thread submits it as soon as the oldest commit retires (or `BUSY_RETRY_MS`
+/// elapses). A newer frame written while one is already `ready` replaces it (a mailbox).
 ///
 /// `stale[b]`: what of buffer b is older than the frame (the union of the damage since b was last written), so a
 /// frame copies its damage plus whatever the buffer missed while the others were written.
 #[derive(Debug)]
 struct Chain {
     n: usize,
+    max_inflight: usize,
     front: usize,
-    /// the buffer a flip in flight shows (front itself: a commit of the driver's own, whose EBUSY gave no event)
-    pending: Option<usize>,
-    /// sequence number tagged in PageFlip.user_data for the flip in flight (0 when idle or EBUSY backoff)
-    pending_seq: u64,
-    /// true when pending is an EBUSY backoff (retried after BUSY_RETRY_MS) rather than a queued PAGE_FLIP
+    /// Buffer popped from `ready` by `drm_events_main` and currently inside an unlocked KMS commit ioctl (`begin()`
+    /// never touches it until the ioctl returns and moves it to `inflight`, `front`, or back to `ready`).
+    submitting: Option<usize>,
+    /// FIFO queue of in-flight commits (`inflight[0]` is oldest, `inflight[inflight_len - 1]` is newest).
+    inflight: [Option<InFlight>; MAX_INFLIGHT],
+    inflight_len: usize,
+    /// true when the most recent submit hit EBUSY and waits for either `BUSY_RETRY_MS` or an in-flight retirement.
     pending_busy: bool,
-    /// monotonic sequence counter for PAGE_FLIP.user_data (starts at 1 on first flip)
+    busy_since_us: i64,
+    /// monotonic sequence counter for `PageFlip.user_data` and atomic fence tracking (starts at 1 on first flip).
     flip_seq: u64,
-    pending_since_us: i64,
     ready: Option<usize>,
     stale: [Rect; DRM_BUFFERS],
     /// ready frames written over before they were flipped, for the 10 s line
@@ -244,16 +261,30 @@ impl Chain {
         let n = n.clamp(1, DRM_BUFFERS);
         Chain {
             n,
+            max_inflight: 1,
             front: 0,
-            pending: None,
-            pending_seq: 0,
+            submitting: None,
+            inflight: Default::default(),
+            inflight_len: 0,
             pending_busy: false,
+            busy_since_us: 0,
             flip_seq: 0,
-            pending_since_us: 0,
             ready: None,
             stale: [(0, 0, w, h); DRM_BUFFERS],
             replaced: 0,
         }
+    }
+
+    fn set_max_inflight(&mut self, max: usize) {
+        self.max_inflight = max.clamp(1, MAX_INFLIGHT);
+    }
+
+    /// Whether buffer `b` is currently scanned out (`front`), being submitted in an unlocked ioctl (`submitting`),
+    /// or targeted by an unretired commit (`inflight`).
+    fn is_busy(&self, b: usize) -> bool {
+        b == self.front
+            || self.submitting == Some(b)
+            || self.inflight[..self.inflight_len].iter().any(|slot| slot.as_ref().is_some_and(|f| f.buf == b))
     }
 
     /// A frame changed `r`: every buffer misses it until it is written.
@@ -264,10 +295,12 @@ impl Chain {
     }
 
     /// The buffer to write the frame into and the rectangle to copy into it (then counted as written); None: every
-    /// buffer is on the panel or the target of the flip in flight (two buffers), the flip's event frees one.
+    /// buffer is on the panel, being submitted, or in flight, so the flip thread's next completion frees one.
     fn begin(&mut self) -> Option<(usize, Rect)> {
-        let free = |b: &usize| *b != self.front && Some(*b) != self.pending;
-        let b = (0..self.n).filter(free).find(|b| Some(*b) != self.ready).or(self.ready.filter(free))?;
+        let b = (0..self.n)
+            .filter(|&b| !self.is_busy(b))
+            .find(|&b| Some(b) != self.ready)
+            .or_else(|| self.ready.filter(|&b| !self.is_busy(b)))?;
         if self.ready == Some(b) {
             self.ready = None;
             self.replaced += 1;
@@ -281,10 +314,85 @@ impl Chain {
         self.stale[b] = full;
     }
 
-    /// Buffer b is written: Some(b) when it is to be flipped now (no flip in flight), None when it waits for the flip
-    /// in flight (the flip thread flips it).
+    /// Marks buffer `b` as `ready` for `drm_events_main` to submit (mailbox: replaces any older unsubmitted `ready`
+    /// buffer). Returns `true` when `drm_events_main` can start submitting it immediately, `false` when it must wait
+    /// for an in-flight commit or EBUSY backoff (counted as `flipped_later`).
+    fn queue_ready(&mut self, b: usize) -> bool {
+        if self.ready.is_some_and(|r| r != b) {
+            self.replaced += 1;
+        }
+        self.ready = Some(b);
+        self.can_submit()
+    }
+
+    /// Whether `drm_events_main` has a `ready` buffer and an available commit slot right now.
+    fn can_submit(&self) -> bool {
+        self.ready.is_some()
+            && self.submitting.is_none()
+            && !self.pending_busy
+            && self.inflight_len < self.max_inflight
+    }
+
+    /// Pops the waiting `ready` buffer and reserves it as `submitting` so `drm_events_main` can drop `Mutex<Drm>`
+    /// across the KMS commit ioctl without `xh-drm-copy` overwriting `b`.
+    fn begin_submit(&mut self) -> Option<usize> {
+        if !self.can_submit() {
+            return None;
+        }
+        let b = self.ready.take()?;
+        self.submitting = Some(b);
+        Some(b)
+    }
+
+    /// Finishes a successful unlocked `ATOMIC` or `PAGE_FLIP` commit for `b`.
+    fn finish_submit_ok(&mut self, b: usize, seq: u64, since_us: i64, fence: Option<Arc<OwnedFd>>) {
+        debug_assert_eq!(self.submitting, Some(b));
+        self.submitting = None;
+        self.flipped_with_fence(b, seq, since_us, fence);
+    }
+
+    /// Finishes a successful blocking `SETCRTC` commit for `b` (`b` is now on the panel).
+    fn finish_submit_setcrtc(&mut self, b: usize) {
+        debug_assert_eq!(self.submitting, Some(b));
+        self.submitting = None;
+        self.front = b;
+        self.pending_busy = false;
+        self.busy_since_us = 0;
+    }
+
+    /// Finishes an unlocked commit for `b` that returned `EBUSY`: preserves any newer frame that arrived in `ready`
+    /// while unlocked (discarding older `b` as `replaced`), otherwise puts `b` back in `ready`, and arms EBUSY backoff.
+    fn finish_submit_busy(&mut self, b: usize, now_us: i64) {
+        debug_assert_eq!(self.submitting, Some(b));
+        self.submitting = None;
+        self.pending_busy = true;
+        self.busy_since_us = now_us;
+        if self.ready.is_some() {
+            self.replaced += 1;
+        } else {
+            self.ready = Some(b);
+        }
+    }
+
+    /// Releases `submitting` after a permanent error step-down (`Atomic -> Flip` or `Flip -> SetCrtc`), keeping any
+    /// newer `ready` frame or restoring `b` so the fallback path submits immediately.
+    fn finish_submit_requeue(&mut self, b: usize) {
+        debug_assert_eq!(self.submitting, Some(b));
+        self.submitting = None;
+        if self.ready.is_some() {
+            self.replaced += 1;
+        } else {
+            self.ready = Some(b);
+        }
+    }
+
+    /// Legacy test helper: returns `Some(b)` if submittable immediately, else parks in `ready`.
+    #[cfg(test)]
     fn written(&mut self, b: usize) -> Option<usize> {
-        if self.pending.is_none() {
+        if !self.pending_busy && self.inflight_len < self.max_inflight {
+            if self.ready.take().is_some_and(|r| r != b) {
+                self.replaced += 1;
+            }
             return Some(b);
         }
         if self.ready.is_some_and(|r| r != b) {
@@ -294,52 +402,141 @@ impl Chain {
         None
     }
 
-    /// Next monotonic sequence number (always non-zero) for `kms::PageFlip::user_data`.
+    /// Next monotonic sequence number (always non-zero) for `PageFlip::user_data` and atomic fence tracking.
     fn next_flip_seq(&mut self) -> u64 {
         self.flip_seq = self.flip_seq.wrapping_add(1).max(1);
         self.flip_seq
     }
 
-    /// A PAGE_FLIP to b was queued with sequence `seq`.
-    fn flipped(&mut self, b: usize, seq: u64, now_us: i64) {
-        self.pending = Some(b);
-        self.pending_seq = seq;
+    /// A commit to `b` was queued with sequence `seq` and optional atomic `OUT_FENCE_PTR` `fence`.
+    fn flipped_with_fence(&mut self, b: usize, seq: u64, now_us: i64, fence: Option<Arc<OwnedFd>>) {
+        debug_assert!(self.inflight_len < MAX_INFLIGHT);
+        self.inflight[self.inflight_len] = Some(InFlight { buf: b, seq, since_us: now_us, fence });
+        self.inflight_len += 1;
         self.pending_busy = false;
-        self.pending_since_us = now_us;
+        self.busy_since_us = 0;
     }
 
-    /// The flip to b was refused with EBUSY (a commit of the driver's own still in flight, which sends no event): b
-    /// waits as ready, and the flip thread retries after BUSY_RETRY_MS (or immediately if a prior flip event arrives).
+    /// Legacy `PAGE_FLIP` to `b` queued with sequence `seq` (no sync_file fence).
+    #[cfg(test)]
+    fn flipped(&mut self, b: usize, seq: u64, now_us: i64) {
+        self.flipped_with_fence(b, seq, now_us, None);
+    }
+
+    /// The commit to `b` was refused with EBUSY: `b` waits as `ready` (preserving any existing `inflight` commits),
+    /// and the flip thread retries after `BUSY_RETRY_MS` (or immediately when an in-flight commit retires).
+    #[cfg(test)]
     fn busy(&mut self, b: usize, now_us: i64) {
         if self.ready.is_some_and(|r| r != b) {
             self.replaced += 1;
         }
-        self.pending = Some(self.front);
-        self.pending_seq = 0;
         self.pending_busy = true;
-        self.pending_since_us = now_us;
+        self.busy_since_us = now_us;
         self.ready = Some(b);
     }
 
-    /// Whether a `DRM_EVENT_FLIP_COMPLETE` carrying `seq` (`user_data`) completes the current pending state.
-    /// A stale event from an earlier overdue flip (`seq < pending_seq`) is ignored so it never frees a buffer that
-    /// is still being scanned out. During EBUSY backoff, any flip event indicates the blocking commit just finished.
+    /// Whether a legacy `DRM_EVENT_FLIP_COMPLETE` carrying `seq` (`user_data`) completes the current pending state.
+    /// A stale event from an earlier overdue flip (`seq < oldest.seq`) is ignored so it never frees a buffer still
+    /// scanning out. During EBUSY backoff with no tracked flip, any flip event indicates the blocking commit finished.
     fn accept_flip_event(&self, seq: u64) -> bool {
-        self.pending.is_some() && (self.pending_busy || seq >= self.pending_seq)
-    }
-
-    /// The flip in flight completed (its matching event, or its deadline passed): its buffer is on the panel. Returns
-    /// the ready buffer to flip next.
-    fn flip_done(&mut self) -> Option<usize> {
-        if let Some(p) = self.pending.take() {
-            self.front = p;
+        if self.inflight_len > 0 {
+            let oldest_seq = self.inflight[0].as_ref().map_or(0, |f| f.seq);
+            seq >= oldest_seq
+        } else {
+            self.pending_busy
         }
-        self.pending_seq = 0;
-        self.pending_busy = false;
-        self.ready.take()
     }
 
-    /// Timeout in ms for the current pending state: short retry for EBUSY, full FLIP_WAIT_MS for a queued PAGE_FLIP.
+    /// Retires the oldest in-flight commit (advancing `front` to its buffer and clearing any EBUSY backoff).
+    fn retire_oldest(&mut self) -> Option<InFlight> {
+        if self.inflight_len == 0 {
+            return None;
+        }
+        let done = self.inflight[0].take();
+        for i in 1..self.inflight_len {
+            self.inflight[i - 1] = self.inflight[i].take();
+        }
+        self.inflight_len -= 1;
+        if let Some(ref d) = done {
+            self.front = d.buf;
+        }
+        self.pending_busy = false;
+        self.busy_since_us = 0;
+        done
+    }
+
+    /// Retires the oldest in-flight commit if its sequence is `<= seq` (FIFO order on a single CRTC).
+    fn retire_up_to_seq(&mut self, seq: u64) -> Option<InFlight> {
+        let oldest_seq = self.inflight[0].as_ref()?.seq;
+        if oldest_seq <= seq {
+            self.retire_oldest()
+        } else {
+            None
+        }
+    }
+
+    /// Drops all in-flight commits and their held `OwnedFd` fences (used on close or permanent atomic fallback).
+    fn clear_inflight(&mut self) {
+        for slot in self.inflight.iter_mut() {
+            *slot = None;
+        }
+        self.inflight_len = 0;
+        self.pending_busy = false;
+        self.busy_since_us = 0;
+    }
+
+    /// Takes the waiting `ready` buffer when a commit slot is available and EBUSY backoff is not active.
+    #[cfg(test)]
+    fn take_ready(&mut self) -> Option<usize> {
+        if !self.pending_busy && self.inflight_len < self.max_inflight {
+            self.ready.take()
+        } else {
+            None
+        }
+    }
+
+    /// Legacy single-flip helper (also used by unit tests): retires oldest in-flight commit (or clears EBUSY backoff)
+    /// and returns the ready buffer to submit next, if any.
+    #[cfg(test)]
+    fn flip_done(&mut self) -> Option<usize> {
+        if self.retire_oldest().is_none() {
+            self.pending_busy = false;
+            self.busy_since_us = 0;
+        }
+        self.take_ready()
+    }
+
+    /// Microseconds remaining until the earliest active deadline (EBUSY retry or oldest in-flight commit timeout).
+    fn next_deadline_us(&self, now_us: i64) -> Option<i64> {
+        let mut best: Option<i64> = None;
+        if self.pending_busy {
+            let left = self.busy_since_us + BUSY_RETRY_MS as i64 * 1000 - now_us;
+            best = Some(left);
+        }
+        if self.inflight_len > 0 {
+            if let Some(oldest) = self.inflight[0].as_ref() {
+                let left = oldest.since_us + FLIP_WAIT_MS as i64 * 1000 - now_us;
+                best = Some(best.map_or(left, |cur| cur.min(left)));
+            }
+        }
+        best
+    }
+
+    /// Microseconds remaining until the oldest in-flight commit's `FLIP_WAIT_MS` deadline (for buffer-wait in `begin`).
+    fn oldest_inflight_left_us(&self, now_us: i64) -> Option<i64> {
+        let oldest = self.inflight[0].as_ref()?;
+        Some(oldest.since_us + FLIP_WAIT_MS as i64 * 1000 - now_us)
+    }
+
+    fn oldest_inflight_overdue(&self, now_us: i64) -> bool {
+        self.oldest_inflight_left_us(now_us).is_some_and(|left| left <= 0)
+    }
+
+    fn busy_overdue(&self, now_us: i64) -> bool {
+        self.pending_busy && now_us - self.busy_since_us >= BUSY_RETRY_MS as i64 * 1000
+    }
+
+    #[cfg(test)]
     fn pending_deadline_ms(&self) -> i32 {
         if self.pending_busy {
             BUSY_RETRY_MS
@@ -348,9 +545,9 @@ impl Chain {
         }
     }
 
-    /// Whether the flip in flight (or EBUSY backoff) has waited its deadline or more.
+    #[cfg(test)]
     fn overdue(&self, now_us: i64) -> bool {
-        self.pending.is_some() && now_us - self.pending_since_us >= self.pending_deadline_ms() as i64 * 1000
+        self.oldest_inflight_overdue(now_us) || self.busy_overdue(now_us)
     }
 }
 
@@ -363,6 +560,8 @@ struct Drm {
     bufs: Vec<DrmBuf>,
     chain: Chain,
     present: Present,
+    /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
+    atomic: Option<kms::AtomicTarget>,
     w: u32,
     h: u32,
     stride: u32,
@@ -376,6 +575,13 @@ struct Drm {
     late: u64,
     flipped_later: u64,
     waited: u64,
+    /// Time spent inside the unlocked KMS commit ioctl (`DRM_IOCTL_MODE_ATOMIC` / `PAGE_FLIP` / `SETCRTC`, ns).
+    commit_hist: crate::perf::Hist,
+    /// Submit-to-retire latency histogram (ns).
+    flip_hist: crate::perf::Hist,
+    /// Consecutive retirement-to-retirement interval histogram (ns, active frames <= 200 ms apart) for physical glass Hz.
+    interval_hist: crate::perf::Hist,
+    last_retire_us: i64,
     last_note_us: i64,
 }
 
@@ -826,12 +1032,16 @@ fn helper_report(listen: Option<&OwnedFd>, first: &mut Option<OwnedFd>) -> Optio
 // ---- drm ---------------------------------------------------------------------------------------------------------------
 mod kms {
     //! The few KMS ioctls of the DRM back end (drm/drm_mode.h's structures, by hand).
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use xh_core::ioctl::{io, ioctl};
 
+    const fn iow(nr: u8, size: usize) -> u32 {
+        xh_core::ioctl::iow(b'd', nr, size)
+    }
     const fn iowr(nr: u8, size: usize) -> u32 {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
+    pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
     pub const SET_MASTER: u32 = io(b'd', 0x1e);
     pub const DROP_MASTER: u32 = io(b'd', 0x1f);
     pub const GETRESOURCES: u32 = iowr(0xa0, std::mem::size_of::<CardRes>());
@@ -845,8 +1055,18 @@ mod kms {
     pub const DIRTYFB: u32 = iowr(0xb1, std::mem::size_of::<FbDirty>());
     pub const CREATE_DUMB: u32 = iowr(0xb2, std::mem::size_of::<CreateDumb>());
     pub const MAP_DUMB: u32 = iowr(0xb3, std::mem::size_of::<MapDumb>());
+    pub const GETPLANERESOURCES: u32 = iowr(0xb5, std::mem::size_of::<PlaneRes>());
+    pub const GETPLANE: u32 = iowr(0xb6, std::mem::size_of::<GetPlane>());
     pub const OBJ_GETPROPERTIES: u32 = iowr(0xb9, std::mem::size_of::<ObjGetProperties>());
+    pub const ATOMIC: u32 = iowr(0xbc, std::mem::size_of::<Atomic>());
+    pub const CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+    pub const CLIENT_CAP_ATOMIC: u64 = 3;
+    pub const OBJECT_CRTC: u32 = 0xcccc_cccc;
     pub const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+    pub const OBJECT_PLANE: u32 = 0xeeee_eeee;
+    pub const PLANE_TYPE_PRIMARY: u64 = 1;
+    pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
+    pub const ATOMIC_NONBLOCK: u32 = 0x0200;
     pub const PROP_RANGE: u32 = 1 << 1;
     pub const MODE_TYPE_PREFERRED: u32 = 1 << 3;
     /// drm_mode.h's DRM_MODE_PAGE_FLIP_EVENT: the flip's completion is read from the descriptor.
@@ -1064,6 +1284,42 @@ mod kms {
         pub obj_id: u32,
         pub obj_type: u32,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct SetClientCap {
+        pub capability: u64,
+        pub value: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct PlaneRes {
+        pub plane_id_ptr: u64,
+        pub count_planes: u32,
+        pub pad: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct GetPlane {
+        pub plane_id: u32,
+        pub crtc_id: u32,
+        pub fb_id: u32,
+        pub possible_crtcs: u32,
+        pub gamma_size: u32,
+        pub count_format_types: u32,
+        pub format_type_ptr: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Atomic {
+        pub flags: u32,
+        pub count_objs: u32,
+        pub objs_ptr: u64,
+        pub count_props_ptr: u64,
+        pub props_ptr: u64,
+        pub prop_values_ptr: u64,
+        pub reserved: u64,
+        pub user_data: u64,
+    }
     // drm_mode.h's sizes
     const _: () = assert!(std::mem::size_of::<CardRes>() == 64 && std::mem::size_of::<ModeInfo>() == 68);
     const _: () = assert!(std::mem::size_of::<Connector>() == 80 && std::mem::size_of::<Encoder>() == 20);
@@ -1072,8 +1328,211 @@ mod kms {
     const _: () = assert!(std::mem::size_of::<PageFlip>() == 24 && std::mem::size_of::<FbDirty>() == 24);
     const _: () =
         assert!(std::mem::size_of::<GetProperty>() == 64 && std::mem::size_of::<ConnectorSetProperty>() == 16);
+    const _: () = assert!(std::mem::size_of::<SetClientCap>() == 16 && std::mem::size_of::<PlaneRes>() == 16);
+    const _: () = assert!(std::mem::size_of::<GetPlane>() == 32 && std::mem::size_of::<Atomic>() == 56);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
+
+    /// Primary plane + property IDs needed for non-blocking pipelined `DRM_IOCTL_MODE_ATOMIC` flips.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicTarget {
+        pub plane: u32,
+        pub fb_prop: u32,
+        pub out_fence_prop: u32,
+    }
+
+    /// One discovered plane candidate for [`select_primary_plane`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PlaneCandidate {
+        pub plane_id: u32,
+        pub crtc_id: u32,
+        pub fb_id: u32,
+        pub possible_crtcs: u32,
+        pub plane_type: Option<u64>,
+        pub fb_prop: Option<u32>,
+    }
+
+    /// Selects the primary plane for `crtc` (at `crtc_idx`) after `SETCRTC` bound `initial_fb`:
+    /// 1. Exact active plane bound to `(crtc, initial_fb)` (matches the SSPP `SETCRTC` configured on Qualcomm SDE);
+    /// 2. Active plane bound to `crtc` with `type == PRIMARY`;
+    /// 3. Any compatible plane (`possible_crtcs & (1 << crtc_idx) != 0`) with `type == PRIMARY`.
+    pub fn select_primary_plane(
+        candidates: &[PlaneCandidate],
+        crtc: u32,
+        crtc_idx: usize,
+        initial_fb: u32,
+    ) -> Option<(u32, u32)> {
+        let crtc_bit = 1u32.checked_shl(crtc_idx as u32)?;
+        candidates
+            .iter()
+            .filter_map(|p| {
+                let fb_prop = p.fb_prop?;
+                if p.possible_crtcs & crtc_bit == 0 {
+                    return None;
+                }
+                let rank = if p.crtc_id == crtc && initial_fb != 0 && p.fb_id == initial_fb {
+                    3u8
+                } else if p.crtc_id == crtc && p.plane_type == Some(PLANE_TYPE_PRIMARY) {
+                    2u8
+                } else if p.plane_type == Some(PLANE_TYPE_PRIMARY) {
+                    1u8
+                } else {
+                    return None;
+                };
+                Some((rank, p.plane_id, fb_prop))
+            })
+            .max_by_key(|&(rank, _, _)| rank)
+            .map(|(_, plane_id, fb_prop)| (plane_id, fb_prop))
+    }
+
+    /// Reads `(prop_id, current_value, name)` pairs for a DRM object via `OBJ_GETPROPERTIES` + `GETPROPERTY`.
+    fn object_props(raw: RawFd, obj_id: u32, obj_type: u32) -> Vec<(u32, u64, String)> {
+        let mut prop_ids = vec![0u32; 64];
+        let mut prop_vals = vec![0u64; 64];
+        let mut obj = ObjGetProperties {
+            props_ptr: prop_ids.as_mut_ptr() as u64,
+            prop_values_ptr: prop_vals.as_mut_ptr() as u64,
+            count_props: prop_ids.len() as u32,
+            obj_id,
+            obj_type,
+        };
+        if !call(raw, OBJ_GETPROPERTIES, &mut obj) {
+            return Vec::new();
+        }
+        let n = obj.count_props as usize;
+        if n > prop_ids.len() && n <= 256 {
+            prop_ids.resize(n, 0);
+            prop_vals.resize(n, 0);
+            obj.props_ptr = prop_ids.as_mut_ptr() as u64;
+            obj.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+            obj.count_props = n as u32;
+            if !call(raw, OBJ_GETPROPERTIES, &mut obj) {
+                return Vec::new();
+            }
+        }
+        let count = (obj.count_props as usize).min(prop_ids.len());
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut gp = GetProperty { prop_id: prop_ids[i], ..Default::default() };
+            if call(raw, GETPROPERTY, &mut gp) {
+                out.push((prop_ids[i], prop_vals[i], prop_name(&gp.name).to_owned()));
+            }
+        }
+        out
+    }
+
+    /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the CRTC's `OUT_FENCE_PTR` property and active primary plane
+    /// (`FB_ID` property), and verifies a no-op `ATOMIC_TEST_ONLY` commit succeeds.
+    pub fn probe_atomic(raw: RawFd, crtc: u32, crtc_idx: usize, initial_fb: u32) -> Result<AtomicTarget, String> {
+        let mut cap = SetClientCap { capability: CLIENT_CAP_UNIVERSAL_PLANES, value: 1 };
+        if !call(raw, SET_CLIENT_CAP, &mut cap) {
+            return Err(format!("SET_CLIENT_CAP(UNIVERSAL_PLANES): {}", std::io::Error::last_os_error()));
+        }
+        let mut cap = SetClientCap { capability: CLIENT_CAP_ATOMIC, value: 1 };
+        if !call(raw, SET_CLIENT_CAP, &mut cap) {
+            return Err(format!("SET_CLIENT_CAP(ATOMIC): {}", std::io::Error::last_os_error()));
+        }
+        let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
+        let Some((out_fence_prop, _, _)) = crtc_props.iter().find(|(_, _, name)| name == "OUT_FENCE_PTR") else {
+            return Err(format!("CRTC {crtc} has no OUT_FENCE_PTR property"));
+        };
+        let out_fence_prop = *out_fence_prop;
+
+        let mut plane_ids = vec![0u32; 64];
+        let mut pres =
+            PlaneRes { plane_id_ptr: plane_ids.as_mut_ptr() as u64, count_planes: plane_ids.len() as u32, pad: 0 };
+        if !call(raw, GETPLANERESOURCES, &mut pres) {
+            return Err(format!("GETPLANERESOURCES: {}", std::io::Error::last_os_error()));
+        }
+        let n_planes = pres.count_planes as usize;
+        if n_planes > plane_ids.len() && n_planes <= 256 {
+            plane_ids.resize(n_planes, 0);
+            pres.plane_id_ptr = plane_ids.as_mut_ptr() as u64;
+            pres.count_planes = n_planes as u32;
+            if !call(raw, GETPLANERESOURCES, &mut pres) {
+                return Err(format!("GETPLANERESOURCES(retry): {}", std::io::Error::last_os_error()));
+            }
+        }
+        let count = (pres.count_planes as usize).min(plane_ids.len());
+        let crtc_bit = 1u32.checked_shl(crtc_idx as u32).ok_or_else(|| format!("crtc_idx {crtc_idx} out of range"))?;
+        let mut candidates = Vec::new();
+        for &plane_id in &plane_ids[..count] {
+            let mut gp = GetPlane { plane_id, ..Default::default() };
+            if !call(raw, GETPLANE, &mut gp) || (gp.possible_crtcs & crtc_bit) == 0 {
+                continue;
+            }
+            let props = object_props(raw, plane_id, OBJECT_PLANE);
+            let fb_prop = props.iter().find(|(_, _, name)| name == "FB_ID").map(|&(id, _, _)| id);
+            let plane_type = props.iter().find(|(_, _, name)| name == "type").map(|&(_, val, _)| val);
+            candidates.push(PlaneCandidate {
+                plane_id,
+                crtc_id: gp.crtc_id,
+                fb_id: gp.fb_id,
+                possible_crtcs: gp.possible_crtcs,
+                plane_type,
+                fb_prop,
+            });
+        }
+        let Some((plane, fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, initial_fb) else {
+            return Err(format!("no primary plane with FB_ID for CRTC {crtc} (idx {crtc_idx})"));
+        };
+
+        // Sanity-check a no-op TEST_ONLY atomic commit (OUT_FENCE_PTR is omitted under TEST_ONLY per DRM UAPI).
+        let mut objs = [plane];
+        let mut count_props = [1u32];
+        let mut props = [fb_prop];
+        let mut values = [initial_fb as u64];
+        let mut test = Atomic {
+            flags: ATOMIC_TEST_ONLY,
+            count_objs: 1,
+            objs_ptr: objs.as_mut_ptr() as u64,
+            count_props_ptr: count_props.as_mut_ptr() as u64,
+            props_ptr: props.as_mut_ptr() as u64,
+            prop_values_ptr: values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        if !call(raw, ATOMIC, &mut test) {
+            return Err(format!("ATOMIC(TEST_ONLY) plane {plane}: {}", std::io::Error::last_os_error()));
+        }
+        Ok(AtomicTarget { plane, fb_prop, out_fence_prop })
+    }
+
+    /// Submits a non-blocking atomic flip updating `target.plane`'s `FB_ID` to `fb` and requesting a CRTC
+    /// `OUT_FENCE_PTR` sync_file fd. Returns `Ok(OwnedFd)` on success, or `Err(io::Error)` (`EBUSY` is retryable).
+    pub fn atomic_flip(raw: RawFd, crtc: u32, target: AtomicTarget, fb: u32) -> Result<OwnedFd, std::io::Error> {
+        let mut out_fence: i32 = -1;
+        let mut objs = [target.plane, crtc];
+        let mut count_props = [1u32, 1u32];
+        let mut props = [target.fb_prop, target.out_fence_prop];
+        let mut values = [fb as u64, (&mut out_fence as *mut i32) as u64];
+        let mut req = Atomic {
+            flags: ATOMIC_NONBLOCK,
+            count_objs: 2,
+            objs_ptr: objs.as_mut_ptr() as u64,
+            count_props_ptr: count_props.as_mut_ptr() as u64,
+            props_ptr: props.as_mut_ptr() as u64,
+            prop_values_ptr: values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        if !call(raw, ATOMIC, &mut req) {
+            let err = std::io::Error::last_os_error();
+            if out_fence >= 0 {
+                // SAFETY: defensive cleanup if kernel ever wrote an fd before failing.
+                unsafe { libc::close(out_fence) };
+            }
+            return Err(err);
+        }
+        if out_fence < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "atomic commit succeeded without returning an OUT_FENCE_PTR fd",
+            ));
+        }
+        // SAFETY: `out_fence` is a brand-new sync_file descriptor installed for us by `DRM_IOCTL_MODE_ATOMIC`.
+        Ok(unsafe { OwnedFd::from_raw_fd(out_fence) })
+    }
 
     /// NUL-terminated property name from `GetProperty::name`.
     pub fn prop_name(raw: &[u8; 32]) -> &str {
@@ -1317,7 +1776,8 @@ mod panel_vrr {
         let line = text
             .lines()
             .map(str::trim)
-            .find(|l| l.contains("LFD freq:") || l.starts_with("scope=normal"))
+            .find(|l| l.contains("LFD freq:"))
+            .or_else(|| text.lines().map(str::trim).find(|l| l.starts_with("scope=normal")))
             .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))?;
         Some(line.to_owned())
     }
@@ -1500,10 +1960,12 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         if crtc == 0 {
             continue;
         }
+        let crtc_idx = crtcs.iter().take(res.count_crtcs.min(16) as usize).position(|&c| c == crtc).unwrap_or(0);
         let mut bufs = Vec::with_capacity(DRM_BUFFERS);
         let mut pitch = 0u32;
         for k in 0..DRM_BUFFERS {
-            // Two are needed; a third the driver refuses leaves two (each frame then waits for the flip before it).
+            // Two are needed; buffers 2 and 3 are optional spares (4 enables 2-deep pipelined atomic commits with zero
+            // copy waits; 3 enables non-waiting legacy flips; 2 waits for the flip in flight).
             let spare = k >= 2;
             let mut dumb = kms::CreateDumb {
                 width: mode.hdisplay as u32,
@@ -1582,6 +2044,26 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 );
             }
         }
+        let (present, atomic, max_inflight) = match kms::probe_atomic(raw, crtc, crtc_idx, bufs[0].fb) {
+            Ok(target) => {
+                let depth = if bufs.len() >= 3 { MAX_INFLIGHT } else { 1 };
+                logi!(
+                    "display: KMS atomic ready: primary plane {} (FB_ID prop {}), crtc {} (OUT_FENCE_PTR prop {}), {} \
+                     buffers (pipelined max {} in-flight)",
+                    target.plane,
+                    target.fb_prop,
+                    crtc,
+                    target.out_fence_prop,
+                    bufs.len(),
+                    depth
+                );
+                (Present::Atomic, Some(target), depth)
+            }
+            Err(why) => {
+                logi!("display: KMS atomic unavailable ({why}); using legacy PAGE_FLIP");
+                (Present::Flip, None, 1)
+            }
+        };
         logi!(
             "display: KMS {}x{}@{} on connector {}, crtc {} ({} buffers: {})",
             mode.hdisplay,
@@ -1590,7 +2072,9 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             connector,
             crtc,
             bufs.len(),
-            if bufs.len() > 2 {
+            if present == Present::Atomic && bufs.len() >= 4 {
+                "pipelined atomic commits (up to 2 in flight) with zero copy waits"
+            } else if bufs.len() > 2 {
                 "a frame is copied while the flip before it waits for its vblank"
             } else {
                 "a frame waits for the flip before it"
@@ -1598,14 +2082,17 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         );
         let panel_vrr = panel_vrr::PanelVrr::init(panel_vrr::vrr_auto(c));
         let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
+        let mut chain = Chain::new(bufs.len(), w, h);
+        chain.set_max_inflight(max_inflight);
         return Ok(Drm {
             fd,
             crtc,
             connector: *connector,
             mode,
-            chain: Chain::new(bufs.len(), w, h),
+            chain,
             bufs,
-            present: Present::Flip,
+            present,
+            atomic,
             w,
             h,
             stride: pitch,
@@ -1615,6 +2102,10 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             late: 0,
             flipped_later: 0,
             waited: 0,
+            commit_hist: crate::perf::Hist::default(),
+            flip_hist: crate::perf::Hist::default(),
+            interval_hist: crate::perf::Hist::default(),
+            last_retire_us: 0,
             last_note_us: now_us(),
         });
     }
@@ -1640,80 +2131,166 @@ fn drm_wake_flip_thread(d: &Display) {
     }
 }
 
-/// Puts buffer `b` on the panel the way `drm.present` says; steps down (once, logged) when the driver refuses it for
-/// good. With the drm lock held; never waits for a vblank (a flip's event is the flip thread's). When
-/// `wake_flip_thread` is true (called outside `drm_events_main`), wakes the flip thread so it arms its poll deadline.
-fn drm_show(d: &Display, drm: &mut Drm, b: usize, wake_flip_thread: bool) {
-    if drm.closed {
-        return;
-    }
-    let raw = drm.fd.as_raw_fd();
-    let fb = drm.bufs[b].fb;
-    if drm.present == Present::Flip {
-        let seq = drm.chain.next_flip_seq();
-        let mut flip = kms::PageFlip {
-            crtc_id: drm.crtc,
-            fb_id: fb,
-            flags: kms::PAGE_FLIP_EVENT,
-            user_data: seq,
-            ..Default::default()
-        };
-        if kms::call(raw, kms::PAGE_FLIP, &mut flip) {
-            drm.chain.flipped(b, seq, now_us());
-            if wake_flip_thread {
-                drm_wake_flip_thread(d);
+/// Parameters extracted under `Mutex<Drm>` for one unlocked KMS commit ioctl on `drm_events_main`.
+#[derive(Clone, Copy)]
+struct PendingCommit {
+    present: Present,
+    buf: usize,
+    fb: u32,
+    crtc: u32,
+    connector: u32,
+    mode: kms::ModeInfo,
+    atomic: Option<kms::AtomicTarget>,
+    flip_seq: u64,
+}
+
+enum CommitResult {
+    AtomicOk(OwnedFd),
+    FlipOk,
+    SetCrtcOk,
+    Busy,
+    Failed(std::io::Error),
+}
+
+/// Runs one KMS commit ioctl (`DRM_IOCTL_MODE_ATOMIC`, `PAGE_FLIP`, or `SETCRTC`) **without holding `Mutex<Drm>`**
+/// so `xh-drm-copy` is never blocked if `msm_drm` sleeps inside an atomic commit ioctl.
+fn drm_commit_unlocked(raw: RawFd, c: PendingCommit) -> CommitResult {
+    match c.present {
+        Present::Atomic => {
+            let Some(target) = c.atomic else {
+                return CommitResult::Failed(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "missing atomic target",
+                ));
+            };
+            match kms::atomic_flip(raw, c.crtc, target, c.fb) {
+                Ok(fd) => CommitResult::AtomicOk(fd),
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => CommitResult::Busy,
+                Err(e) => CommitResult::Failed(e),
             }
-            return;
         }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EBUSY) {
-            // A commit in flight that sends this descriptor no event (or a prior overdue flip still landing): b waits
-            // as ready, and the flip thread retries after BUSY_RETRY_MS (or sooner if a flip event arrives).
-            drm.chain.busy(b, now_us());
-            if wake_flip_thread {
-                drm_wake_flip_thread(d);
+        Present::Flip => {
+            let mut flip = kms::PageFlip {
+                crtc_id: c.crtc,
+                fb_id: c.fb,
+                flags: kms::PAGE_FLIP_EVENT,
+                user_data: c.flip_seq,
+                ..Default::default()
+            };
+            if kms::call(raw, kms::PAGE_FLIP, &mut flip) {
+                CommitResult::FlipOk
+            } else {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EBUSY) {
+                    CommitResult::Busy
+                } else {
+                    CommitResult::Failed(e)
+                }
             }
-            return;
         }
-        loge!("display: KMS page flip refused ({}): a mode set (SETCRTC) a frame from now on", e);
-        drm.present = Present::SetCrtc;
-    }
-    if drm.present == Present::SetCrtc {
-        let mut set = kms::Crtc {
-            crtc_id: drm.crtc,
-            fb_id: fb,
-            set_connectors_ptr: &drm.connector as *const u32 as u64,
-            count_connectors: 1,
-            mode: drm.mode,
-            mode_valid: 1,
-            ..Default::default()
-        };
-        if kms::call(raw, kms::SETCRTC, &mut set) {
-            drm.chain.front = b; // a whole commit: b is on the panel when it returns
-            return;
+        Present::SetCrtc => {
+            let mut set = kms::Crtc {
+                crtc_id: c.crtc,
+                fb_id: c.fb,
+                set_connectors_ptr: &c.connector as *const u32 as u64,
+                count_connectors: 1,
+                mode: c.mode,
+                mode_valid: 1,
+                ..Default::default()
+            };
+            if kms::call(raw, kms::SETCRTC, &mut set) {
+                CommitResult::SetCrtcOk
+            } else {
+                CommitResult::Failed(std::io::Error::last_os_error())
+            }
         }
-        loge!(
-            "display: KMS mode set a frame refused ({}): one buffer written in place with DIRTYFB from now on",
-            std::io::Error::last_os_error()
-        );
-        drm.present = Present::Dirty;
-        // The panel scans the front buffer from now on, written in place: all of it is older than the frame.
-        let (front, full) = (drm.chain.front, drm.full(&d.frame));
-        drm.chain.failed(front, full);
+        Present::Dirty => CommitResult::Failed(std::io::Error::new(std::io::ErrorKind::Unsupported, "DIRTYFB")),
     }
 }
 
-/// A flip in flight past its deadline (its event lost, or an EBUSY backoff) is taken as done; the frame that waited
-/// for it is dropped (a newer one is being written). With the drm lock held.
-fn drm_take_overdue(drm: &mut Drm) {
-    if drm.chain.overdue(now_us()) {
-        if !drm.chain.pending_busy {
-            drm.late += 1;
+/// Applies the result of an unlocked KMS commit back into `Drm` under `Mutex<Drm>`, stepping down once on permanent
+/// errors (`Atomic -> Flip -> SetCrtc -> Dirty`).
+fn drm_apply_commit(d: &Display, drm: &mut Drm, c: PendingCommit, result: CommitResult, t0: i64, t1: i64) {
+    let dt_us = (t1 - t0).max(0) as u64;
+    drm.commit_hist.add(dt_us.saturating_mul(1000));
+    if drm.closed {
+        drm.chain.submitting = None;
+        return;
+    }
+    match result {
+        CommitResult::AtomicOk(fence_fd) => {
+            let seq = drm.chain.next_flip_seq();
+            drm.chain.finish_submit_ok(c.buf, seq, t0, Some(Arc::new(fence_fd)));
         }
-        if drm.chain.flip_done().is_some() {
-            drm.chain.replaced += 1;
+        CommitResult::FlipOk => {
+            drm.chain.finish_submit_ok(c.buf, c.flip_seq, t0, None);
+        }
+        CommitResult::SetCrtcOk => {
+            drm.chain.finish_submit_setcrtc(c.buf);
+            drm_record_retire(drm, t0, t1);
+        }
+        CommitResult::Busy => {
+            drm.chain.finish_submit_busy(c.buf, t1);
+        }
+        CommitResult::Failed(e) => match c.present {
+            Present::Atomic => {
+                loge!("display: KMS atomic commit refused ({}): falling back to PAGE_FLIP", e);
+                drm.chain.clear_inflight();
+                drm.chain.set_max_inflight(1);
+                drm.present = Present::Flip;
+                drm.atomic = None;
+                drm.chain.finish_submit_requeue(c.buf);
+            }
+            Present::Flip => {
+                loge!("display: KMS page flip refused ({}): a mode set (SETCRTC) a frame from now on", e);
+                drm.present = Present::SetCrtc;
+                drm.chain.finish_submit_requeue(c.buf);
+            }
+            Present::SetCrtc => {
+                loge!(
+                    "display: KMS mode set a frame refused ({}): one buffer written in place with DIRTYFB from now on",
+                    e
+                );
+                drm.chain.submitting = None;
+                drm.present = Present::Dirty;
+                let (front, full) = (drm.chain.front, drm.full(&d.frame));
+                drm.chain.failed(front, full);
+            }
+            Present::Dirty => {
+                drm.chain.submitting = None;
+            }
+        },
+    }
+}
+
+/// Retires any overdue in-flight commits (`FLIP_WAIT_MS`) and clears expired EBUSY backoffs (`BUSY_RETRY_MS`).
+/// With the drm lock held.
+fn drm_take_overdue(drm: &mut Drm) {
+    let now = now_us();
+    while drm.chain.oldest_inflight_overdue(now) {
+        drm.late += 1;
+        drm.chain.retire_oldest();
+    }
+    if drm.chain.busy_overdue(now) {
+        drm.chain.pending_busy = false;
+        drm.chain.busy_since_us = 0;
+    }
+}
+
+/// Records one retired flip/atomic commit in the submit-to-retire (`flip_hist`) and consecutive inter-retire
+/// (`interval_hist`) histograms.
+fn drm_record_retire(drm: &mut Drm, since_us: i64, now: i64) {
+    if since_us > 0 {
+        let dt_us = (now - since_us).max(0) as u64;
+        drm.flip_hist.add(dt_us.saturating_mul(1000));
+    }
+    if drm.last_retire_us > 0 {
+        let gap_us = now - drm.last_retire_us;
+        if gap_us > 0 && gap_us <= 200_000 {
+            drm.interval_hist.add((gap_us as u64).saturating_mul(1000));
         }
     }
+    drm.last_retire_us = now;
 }
 
 /// The rectangle clipped to the frame.
@@ -1722,10 +2299,9 @@ fn clip_to(f: &Frame, (x, y, w, h): Rect) -> Rect {
     (x, y, w.min(f.width - x), h.min(f.height - y))
 }
 
-/// Writes a frame into the panel's next buffer with `write(view, rect)` and puts it on the panel. Caller holds
-/// `d.drm_write` so writers are serialized in strict FIFO order. `rect` is what of that buffer is older than the frame
-/// (this frame's `damage` and whatever it missed while the other buffers were written), in the frame's coordinates;
-/// `view` is the buffer as a frame of the guest frame's size. False: the copy failed.
+/// Copies a frame into a free dumb buffer with `write(view, rect)` and wakes `drm_events_main` to commit it. Never
+/// issues `ATOMIC` / `PAGE_FLIP` / `SETCRTC` ioctls on `xh-drm-copy` and never holds `Mutex<Drm>` across a copy or
+/// commit, so `xh-drm-copy` returns as soon as the 4-strip copy finishes (~2 ms). Caller holds `d.drm_write`.
 fn drm_frame_locked(
     d: &Display,
     m: &Mutex<Drm>,
@@ -1761,27 +2337,38 @@ fn drm_frame_locked(
         if let Some(x) = drm.chain.begin() {
             break x;
         }
-        // Two buffers: one on the panel, the other the target of the flip in flight; its event frees one.
+        // Every buffer is currently on the panel, being submitted unlocked, or in flight; wait for a completion.
         waited = true;
-        let deadline_us = drm.chain.pending_deadline_ms() as i64 * 1000;
-        let left = deadline_us - (now_us() - drm.chain.pending_since_us);
-        if left <= 0 || drm.chain.pending.is_none() {
-            if !drm.chain.pending_busy {
-                drm.late += 1;
-            }
-            drm.chain.flip_done();
+        if drm.chain.inflight_len == 0 && drm.chain.submitting.is_some() {
+            drm = d
+                .drm_flipped
+                .wait_timeout(drm, std::time::Duration::from_millis(FLIP_WAIT_MS as u64))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
             continue;
         }
-        drm = d
-            .drm_flipped
-            .wait_timeout(drm, std::time::Duration::from_micros(left as u64))
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        match drm.chain.oldest_inflight_left_us(now_us()) {
+            Some(left) if left > 0 => {
+                drm = d
+                    .drm_flipped
+                    .wait_timeout(drm, std::time::Duration::from_micros(left as u64))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            Some(_) => {
+                drm.late += 1;
+                drm.chain.retire_oldest();
+            }
+            None => {
+                // Only reachable if `n == 1`; break out of wait to avoid spinning.
+                return false;
+            }
+        }
     };
     drm.waited += waited as u64;
     let Some(view) = drm.view(&d.frame, b) else { return false };
     drop(drm);
-    // The copy runs without the drm lock (drm_write stays held): the flip thread flips the frame before this one meanwhile.
+    // The 4-strip copy runs without Mutex<Drm> (drm_write stays held): `xh-drm-flip` commits/retires in parallel.
     let ok = write(&view, clip_to(&d.frame, r));
     let mut drm = lock_drm(m);
     if drm.closed {
@@ -1793,10 +2380,12 @@ fn drm_frame_locked(
         return false;
     }
     drm_take_overdue(&mut drm);
-    if let Some(b) = drm.chain.written(b) {
-        drm_show(d, &mut drm, b, true);
+    if !drm.chain.queue_ready(b) {
+        drm.flipped_later += 1;
     }
     drm_note(&mut drm);
+    drop(drm);
+    drm_wake_flip_thread(d);
     true
 }
 
@@ -1822,11 +2411,43 @@ fn drm_note(drm: &mut Drm) {
     drm.shown += 1;
     let t = now_us();
     if t - drm.last_note_us >= 10_000_000 {
+        let commit_ms = if drm.commit_hist.n > 0 {
+            format!(
+                "; commit p50/p95/max {:.1}/{:.1}/{:.1} ms",
+                drm.commit_hist.quantile(0.5) as f64 / 1e6,
+                drm.commit_hist.quantile(0.95) as f64 / 1e6,
+                drm.commit_hist.max_ns as f64 / 1e6,
+            )
+        } else {
+            String::new()
+        };
+        let flip_ms = if drm.flip_hist.n > 0 {
+            let interval_ms = if drm.present == Present::Atomic && drm.interval_hist.n > 0 {
+                format!(
+                    ", interval p50/p95 {:.1}/{:.1} ms",
+                    drm.interval_hist.quantile(0.5) as f64 / 1e6,
+                    drm.interval_hist.quantile(0.95) as f64 / 1e6,
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "; flip p50/p95/max {:.1}/{:.1}/{:.1} ms ({} events){}",
+                drm.flip_hist.quantile(0.5) as f64 / 1e6,
+                drm.flip_hist.quantile(0.95) as f64 / 1e6,
+                drm.flip_hist.max_ns as f64 / 1e6,
+                drm.flip_hist.n,
+                interval_ms,
+            )
+        } else {
+            String::new()
+        };
         logi!(
             "display: 10 s: KMS {} frames by {}, {} flipped by the flip thread at a later vblank, {} replaced before \
-             their flip, {} copies waited for a buffer, {} flips later than {} ms",
+             their flip, {} copies waited for a buffer, {} flips later than {} ms{}{}",
             drm.shown,
             match drm.present {
+                Present::Atomic => "atomic",
                 Present::Flip => "page flip",
                 Present::SetCrtc => "mode set",
                 Present::Dirty => "DIRTYFB",
@@ -1835,41 +2456,68 @@ fn drm_note(drm: &mut Drm) {
             drm.chain.replaced,
             drm.waited,
             drm.late,
-            FLIP_WAIT_MS
+            FLIP_WAIT_MS,
+            commit_ms,
+            flip_ms
         );
         (drm.shown, drm.late, drm.flipped_later, drm.waited, drm.chain.replaced, drm.last_note_us) = (0, 0, 0, 0, 0, t);
+        drm.commit_hist = crate::perf::Hist::default();
+        drm.flip_hist = crate::perf::Hist::default();
+        drm.interval_hist = crate::perf::Hist::default();
     }
 }
 
-/// The flip thread: reads the flip events from the DRM descriptor (it alone reads them) and flips the frame written
-/// while the flip before it was in flight. Sleeps in poll(2) on the descriptor (and on drm_wake, which arms the
-/// FLIP_WAIT_MS deadline of a commit that sends no event); it never wakes on a timer while no flip is in flight.
+/// The flip thread: owns all KMS commit ioctls (`ATOMIC` / `PAGE_FLIP` / `SETCRTC`, executed without holding
+/// `Mutex<Drm>`) and polls atomic `OUT_FENCE_PTR` sync_file fds or `DRM_EVENT_FLIP_COMPLETE` events alongside
+/// `drm_wake`. Sleeps in `poll(2)` with zero timer wakeups while idle.
 fn drm_events_main() {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
-    let fd = lock_drm(m).fd.as_raw_fd();
+    let drm_fd = lock_drm(m).fd.as_raw_fd();
     let wake = d.drm_wake.as_ref().map_or(-1, |w| w.as_raw_fd());
     loop {
-        let timeout = {
+        let (present, timeout, fences) = {
             let drm = lock_drm(m);
             if drm.closed {
                 d.drm_flipped.notify_all();
                 return;
             }
-            if drm.chain.pending.is_some() && drm.present == Present::Flip {
-                let deadline_ms = drm.chain.pending_deadline_ms();
-                let left = deadline_ms as i64 * 1000 - (now_us() - drm.chain.pending_since_us);
-                ((left + 999) / 1000).clamp(0, deadline_ms as i64) as i32
+            let now = now_us();
+            // If a frame is ready and a commit slot is open, do a non-blocking poll(0) to reap any already-signaled
+            // fences first without sleeping; otherwise wait until the next fence/wake/deadline (or -1 when idle).
+            let timeout = if drm.present != Present::Dirty && drm.chain.can_submit() {
+                0
+            } else if matches!(drm.present, Present::Atomic | Present::Flip) {
+                drm.chain
+                    .next_deadline_us(now)
+                    .map_or(-1, |left| ((left + 999) / 1000).clamp(0, FLIP_WAIT_MS as i64) as i32)
             } else {
                 -1
+            };
+            let mut fences: [Option<(u64, Arc<OwnedFd>)>; MAX_INFLIGHT] = Default::default();
+            if drm.present == Present::Atomic {
+                for (slot, inf) in fences.iter_mut().zip(drm.chain.inflight.iter().take(drm.chain.inflight_len)) {
+                    if let Some(inf) = inf.as_ref() {
+                        if let Some(f) = inf.fence.as_ref() {
+                            *slot = Some((inf.seq, Arc::clone(f)));
+                        }
+                    }
+                }
             }
+            (drm.present, timeout, fences)
         };
-        let mut p = [
-            libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
-        ];
-        // SAFETY: our pollfds (a negative fd is ignored by poll).
-        let n = unsafe { libc::poll(p.as_mut_ptr(), 2, timeout) };
+        let mut p = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 2 + MAX_INFLIGHT];
+        p[0].fd = wake;
+        if present == Present::Flip {
+            p[1].fd = drm_fd;
+        }
+        for (i, slot) in fences.iter().enumerate() {
+            if let Some((_, f)) = slot.as_ref() {
+                p[2 + i].fd = f.as_raw_fd();
+            }
+        }
+        // SAFETY: `p` holds valid fds owned by `d`, `Drm`, or local `Arc<OwnedFd>` clones in `fences` (or -1).
+        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout) };
         if n < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -1880,42 +2528,112 @@ fn drm_events_main() {
             );
             return;
         }
-        if p[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            loge!("display: the DRM descriptor reports an error ({:#x}): the flip thread ends", p[0].revents);
+        if present == Present::Flip && p[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            loge!("display: the DRM descriptor reports an error ({:#x}): the flip thread ends", p[1].revents);
             return;
         }
-        if p[1].revents & libc::POLLIN != 0 {
+        if p[0].revents & libc::POLLIN != 0 {
             let mut v = 0u64;
             // SAFETY: reads 8 bytes into ours from our eventfd.
             unsafe { libc::read(wake, (&mut v as *mut u64).cast(), 8) };
         }
+        let mut signaled_seqs = [0u64; MAX_INFLIGHT];
+        let mut n_signaled = 0usize;
+        for (i, slot) in fences.iter().enumerate() {
+            if let Some((seq, _)) = slot.as_ref() {
+                if p[2 + i].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                    signaled_seqs[n_signaled] = *seq;
+                    n_signaled += 1;
+                }
+            }
+        }
+        // Drop local fence Arcs before retiring commits in `drm` so each signaled sync_file fd closes immediately.
+        drop(fences);
         let mut event_seq = None;
-        if p[0].revents & libc::POLLIN != 0 {
+        if present == Present::Flip && p[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 1024];
             // SAFETY: reads into the buffer, at most its length.
-            let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            let got = unsafe { libc::read(drm_fd, buf.as_mut_ptr().cast(), buf.len()) };
             if got > 0 {
                 event_seq = kms::flip_completed_seq(&buf[..got as usize]);
             }
         }
-        let mut drm = lock_drm(m);
-        if drm.closed {
-            d.drm_flipped.notify_all();
-            return;
-        }
-        let mut done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
-        if !done && drm.chain.overdue(now_us()) {
-            if !drm.chain.pending_busy {
-                drm.late += 1;
+        let commit = {
+            let mut drm = lock_drm(m);
+            if drm.closed {
+                d.drm_flipped.notify_all();
+                return;
             }
-            done = true;
-        }
-        if done && drm.chain.pending.is_some() {
-            if let Some(next) = drm.chain.flip_done() {
-                drm.flipped_later += 1;
-                drm_show(d, &mut drm, next, false);
+            let now = now_us();
+            let mut retired = false;
+            if drm.present == Present::Atomic {
+                for &seq in &signaled_seqs[..n_signaled] {
+                    while let Some(done) = drm.chain.retire_up_to_seq(seq) {
+                        drm_record_retire(&mut drm, done.since_us, now);
+                        retired = true;
+                    }
+                }
+                while drm.chain.oldest_inflight_overdue(now) {
+                    drm.late += 1;
+                    drm.chain.retire_oldest();
+                    retired = true;
+                }
+                if drm.chain.busy_overdue(now) {
+                    drm.chain.pending_busy = false;
+                    drm.chain.busy_since_us = 0;
+                    retired = true;
+                }
+            } else if drm.present == Present::Flip {
+                let done = event_seq.is_some_and(|seq| drm.chain.accept_flip_event(seq));
+                if done {
+                    if let Some(inf) = drm.chain.retire_oldest() {
+                        drm_record_retire(&mut drm, inf.since_us, now);
+                    } else {
+                        drm.chain.pending_busy = false;
+                        drm.chain.busy_since_us = 0;
+                    }
+                    retired = true;
+                } else if drm.chain.oldest_inflight_overdue(now) {
+                    drm.late += 1;
+                    drm.chain.retire_oldest();
+                    retired = true;
+                } else if drm.chain.busy_overdue(now) {
+                    drm.chain.pending_busy = false;
+                    drm.chain.busy_since_us = 0;
+                    retired = true;
+                }
             }
+            if retired {
+                d.drm_flipped.notify_all();
+            }
+            if drm.present != Present::Dirty {
+                drm.chain.begin_submit().map(|buf| PendingCommit {
+                    present: drm.present,
+                    buf,
+                    fb: drm.bufs[buf].fb,
+                    crtc: drm.crtc,
+                    connector: drm.connector,
+                    mode: drm.mode,
+                    atomic: drm.atomic,
+                    flip_seq: if drm.present == Present::Flip { drm.chain.next_flip_seq() } else { 0 },
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(c) = commit {
+            // Execute the KMS commit ioctl completely unlocked so `xh-drm-copy` never stalls behind it.
+            let t0 = now_us();
+            let result = drm_commit_unlocked(drm_fd, c);
+            let t1 = now_us();
+            let mut drm = lock_drm(m);
+            drm_apply_commit(d, &mut drm, c, result, t0, t1);
+            let closed = drm.closed;
+            drop(drm);
             d.drm_flipped.notify_all();
+            if closed {
+                return;
+            }
         }
     }
 }
@@ -2038,11 +2756,14 @@ fn drm_post(
 }
 
 /// The DRM copy thread: takes the posted frame (asleep on drm_job_posted while there is none), copies it into the
-/// panel's next buffer and puts that on the panel (drm_frame_locked), answers the guest's flush. The copy's 10 s line
-/// is the GPU device's own (`display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`).
+/// panel's next buffer (fanning large rectangles across a persistent 4-strip copy pool: `xh-drm-copy` + `xh-drm-cp1..3`,
+/// all non-realtime `SCHED_OTHER` with UI `uclamp.min`) and puts that on the panel (drm_frame_locked), then answers
+/// the guest's flush. The copy's 10 s line is the GPU device's own
+/// (`display: 10 s: flushes N, copy mean X us max Y us (Z MiB)`).
 fn drm_copy_main() {
     let Some(d) = DISPLAY.get() else { return };
     let Some(m) = d.drm.as_ref() else { return };
+    crate::virtio_gpu::drm_copy_init();
     let mut note = crate::virtio_gpu::FlushNote::default();
     loop {
         let (gen, job) = {
@@ -2332,6 +3053,19 @@ pub fn close() {
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
             drm.closed = true;
+            drm.chain.clear_inflight();
+            let deadline = now_us() + FLIP_WAIT_MS as i64 * 1000;
+            while drm.chain.submitting.is_some() {
+                let left = deadline - now_us();
+                if left <= 0 {
+                    break;
+                }
+                drm = d
+                    .drm_flipped
+                    .wait_timeout(drm, std::time::Duration::from_micros(left as u64))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
             if let Some(vrr) = drm.panel_vrr.as_mut() {
                 vrr.restore();
             }

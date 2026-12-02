@@ -357,6 +357,11 @@ pub const FENCE_SLOW_US: u64 = 100_000;
 /// the real ratio ([`Policy::gov_x16`]); a frame that (nearly) misses there sends the level back up at once.
 pub const DOWN_GUESS_X16: u32 = 32;
 
+/// Only widen the frame budget above `budget_us` (`8333 us`, 120 Hz) when frames arrive slower than this interval
+/// (`~28 fps`, idle / still screens). Faster interactive bursts (e.g. 44-63 fps swipes at 15-25 ms intervals) keep
+/// the 120 Hz `budget_us` so KGSL stays at TOP instead of stepping down to Governor and entering a clock-drop spiral.
+pub const SLOW_INTERVAL_US: u32 = 35_000;
+
 /// Consecutive fast frames at TOP required after a governor miss (`misses > 0`) before `gov_x16` begins decaying back
 /// toward [`DOWN_GUESS_X16`]: strictly above short heavy bursts so genuinely heavy workloads stay stably at TOP, while
 /// a single boot-time miss can no longer pin the GPU at TOP (and vCPU `uclamp.min 1024`) for the entire session.
@@ -448,7 +453,7 @@ impl Policy {
         let mut budget = self.budget_us;
         if deadline_us != 0 {
             budget = deadline_us.max(1000);
-        } else if !cold && self.interval_us > budget {
+        } else if !cold && self.interval_us > SLOW_INTERVAL_US {
             budget = self.interval_us.min(self.slow_budget_us);
         }
         let fit = self.fit(budget);

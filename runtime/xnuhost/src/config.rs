@@ -1680,6 +1680,9 @@ impl Config {
         if self.boot_args.is_empty() {
             self.boot_args = image.boot_args.clone();
         }
+        if self.input_script.is_empty() {
+            self.input_script = image.input_script.clone();
+        }
         if self.width == 0 {
             self.width = image.width;
         }
