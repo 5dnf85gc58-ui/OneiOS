@@ -9,9 +9,12 @@
 //!
 //! Why: the real com.apple.driver.FairPlayIOKit is FORCE_OUT (obfuscated computed tables); without a service,
 //! fairplayd's IOKit channel hangs lockdownd and the apps behind it (droidvm's evidence; docs/userland.md 4a).
-//! This archive registers the class and answers/logs every IOConnectCallMethod selector instead. Default off
-//! (oneios-fairplay=1; no booted A/B comparison yet): an S24 Ultra default is not flipped. Not a security
-//! boundary; no FairPlay DRM key operations.
+//! This archive registers the class and answers/logs every IOConnectCallMethod selector: the open/init
+//! handshake (0-5), the device-identity provisioning surface (selector 6 device identity, 7 keyseed, 8 verify
+//! identity; per-device root from the Data store's identity, HMAC self-signed certificate), and a logged
+//! refusal for everything else. Default off (oneios-fairplay=1; no booted A/B comparison yet): an S24 Ultra
+//! default is not flipped. Not a security boundary; no DRM key operations. The selector map is mirrored in
+//! tools/oneios-tool/crates/oneios-corefp/src/selectors.rs (kernel/tests/host.sh checks the two agree).
 //!
 //! The classes subclass IOService and IOUserClient of the kernel itself, so unlike the software AES no binding to
 //! the kernel collection is generated. The static initializer (the OSDefineMetaClassAndStructors register the two
@@ -25,8 +28,10 @@
 use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 
+// The symbols the archive must define. The two class-meta symbols are mangled C++ (FairPlayIOKit::gMetaClass etc.)
+// with Mach-O's added leading underscore — the names `llvm-nm` prints for the archive this generates.
 const REQUIRED: [&str; 5] = ["_oneios_fairplay_start", "_native_fairplay_allocate", "__GLOBAL__sub_I_OneiOSFairPlay.cpp",
-                             "_ZN14FairPlayIOKit14gMetaClassE", "_ZN25FairPlayIOKitUserClient14gMetaClassE"];
+                             "__ZN13FairPlayIOKit10gMetaClassE", "__ZN23FairPlayIOKitUserClient10gMetaClassE"];
 
 pub fn main() -> Result<()> {
     let ctx = Ctx::new("build-oneios-fairplay", "run through the kernel build")?;

@@ -2821,17 +2821,29 @@ service of that name fairplayd's IOKit channel had nothing to connect to, and dr
 `lockdownd` and the apps behind it. The archive of `fairplay/` (`oneios-tool kernel gen fairplay`,
 `kernel/build-hosted.sh` adds it to the link like keystore) stands the service back up in software — the pattern
 of the software `AppleKeyStore` (`keystore/`, 0022): an `IOService` of class **`FairPlayIOKit`** with a user
-client whose `externalMethod` answers **every** selector at once, logged once per selector and process
-(`oneios-fairplay: selector N from NAME: 0x...`), so the channel completes and the boot log maps the real ABI;
-selectors 0-5 answer as an open handshake, everything else `0xe00002c7` "not answered by this service".
+client whose `externalMethod` answers selectors 0-5 as the open/init handshake, answers the **device-identity
+provisioning** surface in software (selector 6 device identity — a self-signed, per-device certificate whose
+root is derived from the Data store's identity; selector 7 keyseed — a per-device, per-label 32-byte key;
+selector 8 verify identity — check a blob's self-signature), and logs every other selector once per selector and
+process (`oneios-fairplay: selector N from NAME: 0x...`), returning `0xe00002c7` "not answered by this service".
+A start self-test (RFC 4231 HMAC vector, derivations repeat and differ, blob sign/verify and tamper rejection)
+starts nothing if it fails; the identity is published in the registry (`OneiOSFairPlayDeviceId` etc.).
 
+- **Selector numbers are provisional**: the real kext is obfuscated, so 6-8 are OneiOS's own until a staged
+  boot's `oneios-fairplay: selector N from fairplayd` lines map the real ABI; the tool mirrors the table
+  (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two agree.
 - **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
   not flipped without one — host.sh enforces the off default).
 - Not a security boundary and **not the real FairPlay**: the DRM key/attestation operations need Apple's
-  per-device key material (no SEP here), so they are not claimed; the extracted `libCoreFP.so` (Apple Music
-  Android) is the staged audit artifact of the mapping, not the crypto (it imports only bionic libc).
-- Host-tested: `kernel/tests/host.sh` (the archive in the build list and the defconfig's force-loads, the call
-  from `oneios_board_late_start`, the gate before allocation, the off default, in the series), `cargo test` of
-  the generator wiring. The archive itself compiles inside a kernel build (`kernel gen fairplay`); **not booted
-  here**: what a staged boot must show is the start line, the selector map, and `corefp boot LOG` free of
+  per-device key material (no SEP here), so they are not claimed; the device certificate is self-signed, not
+  Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only); the extracted `libCoreFP.so` /
+  `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
+  the crypto (they name the client-side device-identity interface, not the kernel ABI).
+- Host-tested: `kernel/tests/host.sh` (archive in the build list and defconfig force-loads, the call from
+  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the off default, the
+  in-series entry, the selector constants, the self-test and the mirrored tool table), `cargo test` of the
+  generator wiring and the `corefp boot` selector report, `tools/oneios-tool/tests/corefp/run.sh` (synthetic
+  fairplay boot-log checks). The archive itself compiles inside a kernel build (`kernel gen fairplay`, the
+  `iokit` record's flags), against the kernel headers; **not booted here**: what a staged boot must show is the
+  start line, the selector map, `OneiOSFairPlayDeviceId` in the registry, and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang.

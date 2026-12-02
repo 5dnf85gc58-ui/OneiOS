@@ -163,7 +163,14 @@ installed from an IPA runs".
 
 **Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; daemon
 policy group extra, above) [F, section 4 and the handoff of 2026-11-23]. The kernel's enabling list
-keeps it on for a Data store from an older seed (hosted 0092).
+keeps it on for a Data store from an older seed (hosted 0092). The session of 2026-11-23 18:24
+(`out/session-logs/2026-11-23-mac-s1824/`, before any bridge) shows it alive but restarting: 22 distinct
+fairplayd.H2 PIDs in ~7 guest minutes, each re-unnesting the same `0x1e8a00000->0x1eaa00000` DYLD shared
+region, at 17-18 % CPU in the busiest 10 s window — the shape of a daemon that finds no `FairPlayIOKit`
+service and is relaunched, not a happy channel (the unnest is a host-map artifact, not the FairPlay
+channel) [F for the lines; the restart reading is [U]]. The bridge has never booted: there is no
+`oneios-fairplay:` line anywhere in `out/` (checked 2026-12-03), so the selector map below is provisional
+until the first staged boot (kernel/patches/oneios-hosted/fairplay/README.md "The first staged boot").
 
 **The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
 carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
@@ -181,18 +188,27 @@ software `AppleKeyStore` (keystore/, 0022):
 
 - `kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp` + series **0118**: an `IOService` of
   class **`FairPlayIOKit`** (with the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit`)
-  whose user client answers **every** `IOConnectCallMethod` selector at once and logs it once per
-  selector and process (`oneios-fairplay: selector N from NAME: 0x...`), selectors 0-5 as the open
-  handshake, everything else `0xe00002c7` "not answered by this service" — so the channel completes
-  instead of hanging, and the boot log maps the real selector ABI for the follow-up.
+  in the exact shape of the software `AppleKeyStore` (keystore/0022). Its user client answers selectors
+  0-5 as the open handshake and then the **device-identity provisioning** surface in software — the
+  numbers are OneiOS's own and provisional until a staged boot maps the real ABI:
+  - selector **6** device identity: a self-signed, per-device certificate (device root derived from the
+    Data store's identity, so stable across boots and per phone; published in the registry as
+    `OneiOSFairPlayDeviceId`/`OneiOSFairPlaySelfSigned`);
+  - selector **7** keyseed: a 32-byte per-device, per-label key (the keyseed handling);
+  - selector **8** verify identity: check a presented blob's self-signature;
+  - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
+    process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
+    hanging and the boot log maps what remains. A start self-test (RFC 4231 HMAC vector, derivation
+    determinism, blob sign/verify and tamper rejection) starts nothing if it fails.
 - `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
   `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
   comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
-  enforces the off default).
+  enforces the off default and that the gate precedes the identity crypto).
 - **Honest limits:** this is not a security boundary and not the real FairPlay. The DRM
   key/attestation operations need Apple's per-device key material (a Secure Enclave / attestation
-  this phone has no path to), so they are not claimed; a full App Store sign-in stays out of reach
-  until the staged boots' logs (and Apple's services answering) prove more.
+  this phone has no path to), so they are not claimed; the device certificate is self-signed, not
+  Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only). A full App Store sign-in
+  stays out of reach until the staged boots' logs (and Apple's services answering) prove more.
 
 **How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
 
@@ -208,14 +224,18 @@ software `AppleKeyStore` (keystore/, 0022):
 - `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
   boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
   fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no
-  storefront/network), itunescloudd and amsengagementd. What a staged boot must show for the bridge:
-  `oneios-fairplay: FairPlayIOKit started in software: ...`, then `oneios-fairplay: selector N from
-  fairplayd: 0x...` lines (the selector map), and the report free of fairplayd's `error = 3` and the
-  lockdownd/accountsd hang.
+  storefront/network), itunescloudd and amsengagementd — and it reports the bridge's own
+  `oneios-fairplay: selector N from NAME: 0x...` lines as the **selector map** (the software
+  surface's names when it is one of ours, else "not answered"). What a staged boot must show for the
+  bridge: `oneios-fairplay: FairPlayIOKit started in software: ...`, then the selector lines (which of
+  the software surface's selectors 6-8 fairplayd reaches and what else it asks), and the report free
+  of fairplayd's `error = 3` and the lockdownd/accountsd hang.
 - Everything above is host-tested (2026-12-03: `cargo test`, `kernel/tests/host.sh` incl. the 0118
-  invariants, `tools/oneios-tool/tests/corefp/run.sh`, 22 checks, on the real cores from Apple Music
-  4.9.7 and a fake already-built set); the kernel archive itself compiles inside a kernel build
-  (`kernel gen fairplay`) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
+  invariants for the selectors, self-test and mirrored table, `tools/oneios-tool/tests/corefp/run.sh`,
+  on the real cores from Apple Music 7.1.0-beta (`inputs/corefp`, git-ignored) and a fake already-built
+  set, plus a synthetic fairplay boot-log check); the kernel archive itself compiles inside a kernel build
+  (`kernel gen fairplay`, the
+  `iokit` record's flags) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
   `inputs/`/`out/`; only the tooling and these docs are in git.
 
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm

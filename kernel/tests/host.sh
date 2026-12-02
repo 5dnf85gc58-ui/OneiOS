@@ -106,7 +106,29 @@ grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOS
   fail "0118: the gate must be checked before the service is allocated"
 grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
 grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
-ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation, off by default, in the series"
+# The software device-identity surface (2026-12-03), mirrored in the corefp crate: the selectors it answers,
+# the self-test, the gate-before-crypto order, and the mirrored table's agreement so a remap of either breaks
+# the other instead of drifting.
+sel=tools/oneios-tool/crates/oneios-corefp/src/selectors.rs
+grep -q 'kSelDeviceIdentity = 6' "$fairplay" && grep -q 'kSelKeySeed        = 7' "$fairplay" && grep -q 'kSelVerifyIdentity = 8' "$fairplay" ||
+  fail "0118: OneiOSFairPlay.cpp must define kSelDeviceIdentity=6, kSelKeySeed=7, kSelVerifyIdentity=8"
+grep -q 'bool selfTest()' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have a start self-test"
+grep -q '0xb0,0x34,0x4c,0x61,0xd8,0xdb' "$fairplay" || fail "0118: the self-test must pin the RFC 4231 HMAC-SHA-256 vector"
+grep -q 'HMAC-SHA-256 of "Hi There"' "$fairplay" || fail "0118: the self-test's HMAC comment"
+grep -q 'bool storeRoot\|storeRoot(' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read the per-device store identity"
+gate_line=$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | head -1 | cut -d: -f1)
+make_line=$(grep -n '|| !selfTest())' "$fairplay" | head -1 | cut -d: -f1)   # the call, not the definition
+[ -n "$gate_line" ] && [ -n "$make_line" ] && [ "$make_line" -gt "$gate_line" ] ||
+  fail "0118: the identity crypto must run only after the enabled gate"
+grep -q 'FairPlayIOKit started in software' "$fairplay" || fail "0118: the start line must say FairPlayIOKit started in software"
+grep -q 'selector 6 device identity' "$fairplay" && grep -q '7 keyseed' "$fairplay" && grep -q '8 verify identity' "$fairplay" ||
+  fail "0118: the start line must list the implemented selectors"
+# The mirrored Rust table agrees with the kernel (same provisional numbers and names).
+grep -q 'pub const DEVICE_IDENTITY: u32 = 6' "$sel" && grep -q 'pub const KEY_SEED: u32 = 7' "$sel" && grep -q 'pub const VERIFY_IDENTITY: u32 = 8' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's numbers (6,7,8)"
+grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; software identity surface (6,7,8) self-tested and mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller

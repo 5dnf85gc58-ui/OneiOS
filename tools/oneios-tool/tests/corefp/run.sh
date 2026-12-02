@@ -133,6 +133,19 @@ check "boot: error = 3 counted" grep -q "fairplayd error = 3: 1" "$W/boot-report
 check "boot: lockdownd hang counted" grep -q "hang: lockdownd/accountsd: 1" "$W/boot-report.log"
 check "boot: AMSErrorDomain counted" grep -q "AMSErrorDomain: 2" "$W/boot-report.log"
 check "boot: no evidence on a clean log" "$TOOL" corefp boot "$W/boot.clean.log" 2>&1 | grep -q "no Store/FairPlay evidence"
+cat > "$W/boot.fairplay.log" <<'EOF'
+13:45:00 launchd: Successfully spawned fairplayd.H2
+13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 6 device identity, 7 keyseed, 8 verify identity (provisional numbers until the first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a security boundary.
+13:45:02 oneios-fairplay: selector 0 (open/init handshake) from fairplayd: 0x0
+13:45:03 oneios-fairplay: selector 6 (device identity) from fairplayd: 0x0
+13:45:04 oneios-fairplay: selector 7 (keyseed) from securityd: 0x0
+13:45:05 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
+EOF
+"$TOOL" corefp boot "$W/boot.fairplay.log" > "$W/boot-fairplay-report.log" 2>&1
+check "boot: the fairplay bridge start line is counted" grep -q "FairPlayIOKit bridge active: 1" "$W/boot-fairplay-report.log"
+check "boot: the bridge's selector map is named" grep -q "sel 6 from fairplayd: 0x0 (device identity)" "$W/boot-fairplay-report.log"
+check "boot: the handshake is named" grep -q "sel 0 from fairplayd: 0x0 (open/init handshake)" "$W/boot-fairplay-report.log"
+check "boot: an unimplemented selector is refused and unannotated" grep -q "sel 17 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 
 # ---- image fairplay-patch: patch an already-built set, local materials only
 PAT=$W/set; SEED=$W/seed

@@ -10,6 +10,8 @@
 
 use std::path::Path;
 
+use crate::selectors;
+
 /// One pattern: its label, the needles it looks for, what a hit proves.
 /// `all`: every needle must be in the line (`fairplayd` AND `error = 3`);
 /// `any`: one of them is a hit.  Plain substrings with case folding.
@@ -88,12 +90,51 @@ fn rules() -> Vec<Rule> {
             all: false,
             meaning: "the kernel's enable-list line (which daemons the seed's policy enables)",
         },
+        Rule {
+            label: "FairPlayIOKit bridge active",
+            needles: vec!["oneios-fairplay: fairplayiokit started in software"],
+            all: false,
+            meaning: "the software FairPlayIOKit bridge's own start line (series 0118) is in the log",
+        },
     ]
+}
+
+/// One `oneios-fairplay: selector N from NAME: 0x...` line the bridge logged,
+/// with the software surface's name when it is one of ours.
+pub struct FairplaySelector {
+    pub number: u32,
+    pub process: String,
+    pub result: String,
+    pub known: Option<&'static str>,
 }
 
 pub struct Report {
     pub hits: Vec<(String, usize, Vec<String>, String)>, /* label, count, first lines, meaning */
+    pub selectors: Vec<FairplaySelector>,                /* the bridge's per-selector log lines */
     pub lines: usize,
+}
+
+/// Pull the bridge's per-selector accounting out of a log so a staged boot's
+/// `oneios-fairplay: selector N from NAME: 0x...` lines become the selector map.
+fn fairplay_selectors(text: &str) -> Vec<FairplaySelector> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        let Some(pos) = lower.find("oneios-fairplay: selector ") else { continue };
+        let rest = &lower[pos + "oneios-fairplay: selector ".len()..];
+        let num_bytes = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if num_bytes == 0 {
+            continue;
+        }
+        let number: u32 = rest[..num_bytes].parse().unwrap_or(0);
+        // ... from NAME: 0xRESULT
+        let from = rest[num_bytes..].find(" from ").map(|i| i + num_bytes + 6).unwrap_or(rest.len());
+        let end = rest[from..].find(':').map(|i| from + i).unwrap_or_else(|| rest[from..].find(' ').map(|i| from + i).unwrap_or(rest.len()));
+        let process = rest[from..end].trim().to_string();
+        let result = rest[end..].trim().trim_start_matches(':').trim().split_whitespace().next().unwrap_or("").to_string();
+        out.push(FairplaySelector { number, process, result, known: selectors::name(number) });
+    }
+    out
 }
 
 /// Scan one text log for the Store/FairPlay chain.
@@ -120,7 +161,7 @@ pub fn scan(text: &str) -> Report {
         }
         hits.push((r.label.to_string(), count, first, r.meaning.to_string()));
     }
-    Report { hits, lines: text.lines().count() }
+    Report { hits, selectors: fairplay_selectors(text), lines: text.lines().count() }
 }
 
 pub fn main(log: &Path) -> i32 {
@@ -143,7 +184,14 @@ pub fn main(log: &Path) -> i32 {
                     println!("    ({meaning})");
                 }
             }
-            if !any {
+            if !rep.selectors.is_empty() {
+                println!("  FairPlayIOKit bridge selectors logged (oneios-fairplay: selector N from NAME: 0x...):");
+                for s in &rep.selectors {
+                    println!("    sel {} from {}: {} {}", s.number, s.process, s.result,
+                             s.known.map(|k| format!("({k})")).unwrap_or_else(|| "(not answered by this service)".into()));
+                }
+            }
+            if !any && rep.selectors.is_empty() {
                 println!("  no Store/FairPlay evidence in this log (nothing to report yet)");
             }
             0

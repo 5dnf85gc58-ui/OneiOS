@@ -12,6 +12,7 @@ pub mod deps;
 pub mod elf;
 pub mod patch;
 pub mod run;
+pub mod selectors;
 pub mod unpack;
 
 use clap::{Args, Subcommand};

@@ -24,7 +24,7 @@ script before it may replace it; the commands and the results are below. What is
 | `ios` | `scripts/ios/{ios-sign,macho-check,make-tbds}.py` (over the `ipsw` program), `userland/metal/shim/codesign` and `userland/metal/build.sh`'s inline Python (**retired 2026-11-21**: deleted) | done; the callers (`scripts/setup/ios-toolchain.sh`, `userland/helpers`, `userland/camera`, `userland/metal`) run it | yes: `sign` 96 of 96 byte for byte, `macho-check` 11 of 11 reports, `tbds` every exported name of 24A446's 4723 stubs (4.5 s; no `ipsw`), the Metal steps' tree, record and sidecar ("ios", below) |
 | `json` | the inline `python3 -c 'import json ...'` lines of the shell scripts (new, 2026-11-21) | done | not applicable; 4 unit tests (the edited file as Python's `json.dump(indent=2)` wrote it) |
 | `a64` | ported from `akshaynexus/iOSPlus10` `op10tool` (`laurel-sprout`, MIT) for non-PAC ARMv8.0–8.2 Project Treble targets | host-tested only (`census`, `lower`, `verify`, `preflight`, `selftest`) | unit tests + `a64 selftest` (`qemu-aarch64` native `-cpu max` vs lowered `-cpu cortex-a53`); S24 Ultra defaults untouched |
-| `corefp` (2026-12-03) | nothing (new): Apple Music Android's libCoreFP.so set — unpack, deps (the ELF surface: an ARM64 Android ELF, bionic-only, BIND_NOW), run (load + init under the bootstrap stub, qemu-aarch64), boot (the Store/FairPlay chain of a log), and `image fairplay-patch` (the App Store/FairPlay patch of an already-built set, local materials only) | host-tested only; the patch is a canary for evaluation, not booted on a phone | 6 unit tests + `tests/corefp/run.sh` (19 checks: synthetic object, the real Apple cores, a fake set; no S24 Ultra default changes) |
+| `corefp` (2026-12-03) | nothing (new): Apple Music Android's libCoreFP.so set — unpack, deps (the ELF surface: an ARM64 Android ELF, bionic-only, BIND_NOW), run (load + init under the bootstrap stub, qemu-aarch64), boot (the Store/FairPlay chain of a log, incl. the bridge's selector map), and `image fairplay-patch` (the App Store/FairPlay patch of an already-built set, local materials only) | host-tested only; the patch is a canary for evaluation, not booted on a phone | 8 unit tests + `tests/corefp/run.sh` (26 checks: synthetic object, the real Apple cores, a fake set, a synthetic fairplay boot; no S24 Ultra default changes) |
 
 **No Python of this repository is left** (2026-11-21: the owner retired it; the last were `scripts/ios/`, the root tweaks' frozen original and the comparisons' Python halves, which went with it). The Python that still runs is other projects' pinned code inside the kernel and Metal builds (todo_rust.md section 7, "external"). The image scripts call `oneios-tool image`
 (`IMAGETOOL_IMPL` is gone; `scripts/image/imagetool.py` is left in the tree, unused), as do the retired tools' callers (`kernel/prelink/build.sh`
@@ -3969,7 +3969,9 @@ oneios-tool corefp run SO [--stub DIR] [--ndk PATH] [--qemu PATH]
                                             #  on the two Apple cores) and exits 0 when the init ran
 oneios-tool corefp boot LOG                 # the Store/FairPlay chain of a boot, from a text log (the acceptance
                                             #  proxy): fairplayd spawn + error = 3, the lockdownd/accountsd hang
-                                            #  evidence, AMSErrorDomain, itunescloudd/amsengagementd, MobileStore
+                                            #  evidence, AMSErrorDomain, itunescloudd/amsengagementd, MobileStore;
+                                            #  reports the bridge's per-selector log lines as the selector map
+                                            #  (the software surface's names when they are ours)
 oneios-tool image fairplay-patch SET        # patch an ALREADY-BUILT image set in place: verify the local materials,
      [--libs DIR|APK] [--kernel P] [--kernel-out DIR] [--seed-tree DATA] [--overlay O]
                                             #  inject into SET/overlay/userland/corefp (+ the seed tree's
@@ -3987,20 +3989,28 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
   user mode, the same mechanism `a64 selftest` uses; it is not a boot, kernel or otherwise. The same numbers are
   what say the .so cannot be the bridge: it has no IOKit and no FairPlay code to bridge with.
 - The bridge (`kernel gen fairplay` + `image fairplay-patch --kernel`): the kernel's `FairPlayIOKit` service is
-  the real fix for the hang — the IOKit channel completes (IOServiceOpen succeeds, every selector is answered and
-  logged once per process: `oneios-fairplay: selector N from NAME: 0x...`), and the boot log maps the selector
-  ABI. Default off (`oneios-fairplay=1`), no S24 Ultra default flipped without a booted A/B comparison.
+  the real fix for the hang — the IOKit channel completes (IOServiceOpen succeeds). The user client answers the
+  software **device-identity provisioning** surface — selector 6 device identity (a self-signed, per-device
+  certificate; root derived from the Data store's identity), 7 keyseed (a per-device, per-label 32-byte key),
+  8 verify identity — and logs every other selector once per process: `oneios-fairplay: selector N from NAME:
+  0x...`, so the boot log maps the selector ABI. The numbers 6-8 are OneiOS's own and provisional until the
+  first staged boot names the real ones; the tool's selector table (`crates/oneios-corefp/src/selectors.rs`)
+  mirrors the kernel and `kernel/tests/host.sh` checks the two agree. Default off (`oneios-fairplay=1`), no S24
+  Ultra default flipped without a booted A/B comparison.
 - `run` exits 0 only when the object loaded, every import bound, and JNI_OnLoad returned; 3 when the stub refused it
   (an import without a binding, no JNI_OnLoad, a map failure) or qemu failed. `deps --check` is the static half of
   that guarantee (the binding table below is compared with `stub/loader.c`'s by `tests/corefp/run.sh`, so the two
   cannot drift).
-- **Status (2026-12-03):** all host-tested on the build laptop — `cargo test` (6 tests: the binding-table parity, the
-  boot scan, the record), `kernel/tests/host.sh` (the 0118 invariants: archive in the build list and the defconfig's
-  force-loads, the call from `oneios_board_late_start`, the gate before allocation, the off default), and
-  `tests/corefp/run.sh` (22 checks) against the synthetic aarch64 object built by the test, the real
-  `libCoreFP.so`/`libCoreLSKD.so` of Apple Music 4.9.7 in `inputs/corefp` (git-ignored; the APK fetched to
-  `out/apk` via apkeep, not in git), and a fake already-built set for `fairplay-patch` (overlay, seed tree, and
-  `--kernel`). Not booted on a phone: the kernel archive compiles inside a kernel build (`kernel gen fairplay`),
-  and what a staged boot must show is the start line, the selector map, and `corefp boot LOG` free of fairplayd's
-  `error = 3` and the lockdownd/accountsd hang. No S24 Ultra defaults changed; `--patch-fairplay` stays off in
-  build.sh and `oneios-fairplay=1` is needed on the evaluation boot.
+- **Status (2026-12-03):** all host-tested on the build laptop — `cargo test` (7 tests: the binding-table parity, the
+  boot scan, the record, the selector map, the fairplay selector report), `kernel/tests/host.sh` (the 0118
+  invariants: archive in the build list and the defconfig's force-loads, the call from `oneios_board_late_start`,
+  the gate before allocation **and before the identity crypto**, the off default, the selector constants, the
+  self-test's RFC 4231 vector, and the mirrored `selectors.rs` table), and `tests/corefp/run.sh` (26 checks)
+  against the synthetic aarch64 object built by the test, the real `libCoreFP.so`/`libCoreLSKD.so` of Apple Music
+  7.1.0-beta in `inputs/corefp` (git-ignored; the APK fetched to `out/apk` via apkeep, not in git), a fake already-built
+  set for `fairplay-patch` (overlay, seed tree, and `--kernel`), and a synthetic fairplay boot-log for the selector
+  report. Not booted on a phone: the kernel archive compiles inside a kernel build (`kernel gen fairplay`, the
+  `iokit` record's flags), and what a staged boot must show is the start line, the selector map (which of the
+  software surface's selectors 6-8 fairplayd reaches, and what else it asks), and `corefp boot LOG` free of
+  fairplayd's `error = 3` and the lockdownd/accountsd hang. No S24 Ultra defaults changed; `--patch-fairplay` stays
+  off in build.sh and `oneios-fairplay=1` is needed on the evaluation boot.
