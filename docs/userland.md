@@ -155,6 +155,69 @@ symptomsd-diag [F, the report of the real root]. In the PC boot of 2026-11-11 no
 the 7 minutes after launchd came up, launchd logged no such line, and backboardd's lookup of
 `com.apple.analyticsd` found no service; whether one of them starts later is [U].
 
+## 4a. App Store and FairPlay (the FairPlayIOKit bridge, `--patch-fairplay`)
+
+What the App Store/FairPlay chain needs on this device, what is already there, and what the FairPlay
+kit of 2026-12-03 does and does not change. Acceptance proxy (docs/plan.md): "one App Store app
+installed from an IPA runs".
+
+**Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; daemon
+policy group extra, above) [F, section 4 and the handoff of 2026-11-23]. The kernel's enabling list
+keeps it on for a Data store from an older seed (hosted 0092).
+
+**The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
+carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
+through computed tables; kernel/prelink/README.md "Which kexts") [F]. fairplayd looks the service up
+through IOKit and found nothing, and droidvm saw its services hang `lockdownd` and `accountsd` — the
+apps behind them — without it (2026-11-23 handoff; the same shape here [U]).
+`oneios-disable-jobs=` with 0053's three labels and `com.apple.fairplayd.H2` remains the off-switch
+for a boot. It was never about Apple Music's `libCoreFP.so`: that library is Apple Music Android's
+CoreFoundation port — an ARM64 **Android ELF** (BIND_NOW+SYMBOLIC) importing only 31 bionic `@LIBC`
+functions and exporting `JNI_OnLoad` (`oneios-tool corefp deps`, reading the real file) [F] — which
+iOS's dyld cannot load (Mach-O) and which contains no FairPlay key code.
+
+**The kit (2026-12-03).** A hosted **FairPlayIOKit bridge** in the kernel, in the exact shape of the
+software `AppleKeyStore` (keystore/, 0022):
+
+- `kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp` + series **0118**: an `IOService` of
+  class **`FairPlayIOKit`** (with the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit`)
+  whose user client answers **every** `IOConnectCallMethod` selector at once and logs it once per
+  selector and process (`oneios-fairplay: selector N from NAME: 0x...`), selectors 0-5 as the open
+  handshake, everything else `0xe00002c7` "not answered by this service" — so the channel completes
+  instead of hanging, and the boot log maps the real selector ABI for the follow-up.
+- `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
+  `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
+  comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
+  enforces the off default).
+- **Honest limits:** this is not a security boundary and not the real FairPlay. The DRM
+  key/attestation operations need Apple's per-device key material (a Secure Enclave / attestation
+  this phone has no path to), so they are not claimed; a full App Store sign-in stays out of reach
+  until the staged boots' logs (and Apple's services answering) prove more.
+
+**How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
+
+- kernel: build with the fairplay archive (series 0118; or the standalone kernel build that
+  `image fairplay-patch --kernel` verifies).
+- `scripts/image/build.sh --patch-fairplay` (make-image) and `oneios-tool image fairplay-patch SET`
+  (an **already-built** set, in place): verify the local materials, inject
+  `overlay/userland/corefp` (the overlay files the runtime hands to the guest —
+  docs/image-format.md section 6) and the seed tree's `/private/var/oneios/corefp`, and with
+  `--kernel /path/kernel.kc` verify + stage the fairplay kernel beside the set and print the phone
+  swap commands (the repo's documented kernel-swap step; the old kernel's sha256 is kept in
+  `phone sums`). Not a release payload; no S24 Ultra default changes.
+- `oneios-tool corefp boot LOG` is the acceptance proxy between boots: from a text log of a staged
+  boot (`phone log --save FILE`, a pulled ioslog.txt) it counts the chain — fairplayd spawn lines,
+  fairplayd `error = 3`, `Hang detected` on lockdownd/accountsd, `AMSErrorDomain` (Code=205: no
+  storefront/network), itunescloudd and amsengagementd. What a staged boot must show for the bridge:
+  `oneios-fairplay: FairPlayIOKit started in software: ...`, then `oneios-fairplay: selector N from
+  fairplayd: 0x...` lines (the selector map), and the report free of fairplayd's `error = 3` and the
+  lockdownd/accountsd hang.
+- Everything above is host-tested (2026-12-03: `cargo test`, `kernel/tests/host.sh` incl. the 0118
+  invariants, `tools/oneios-tool/tests/corefp/run.sh`, 22 checks, on the real cores from Apple Music
+  4.9.7 and a fake already-built set); the kernel archive itself compiles inside a kernel build
+  (`kernel gen fairplay`) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
+  `inputs/`/`out/`; only the tooling and these docs are in git.
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

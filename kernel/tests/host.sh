@@ -79,10 +79,10 @@ if [ -x "$tool" ]; then
   t=$(mktemp -d)
   cp kernel/device/board.toml kernel/device/configs/oneios_hosted_defconfig "$t/"
   "$tool" kernel hosted-series "$t/board.toml" "$ROOT/kernel/patches/oneios-hosted/series" || fail "hosted-series"
-  entries=(); for name in storage board aes keystore net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
+  entries=(); for name in storage board aes keystore fairplay net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
   "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" "${entries[@]}" || fail "hosted-archives"
   grep -q "\"$ROOT/kernel/patches/oneios-hosted/series\"\]" "$t/board.toml" || fail "hosted-series: no hosted series in board.toml"
-  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 9 ] || fail "hosted-archives: not the nine archives"
+  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 10 ] || fail "hosted-archives: not the ten archives"
   [ "$(tail -1 "$t/oneios_hosted_defconfig")" = CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y ] || fail "hosted-archives: defconfig"
   ! "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" x 2> /dev/null || fail "hosted-archives took an edited board.toml again"
   rm -rf "$t"
@@ -90,6 +90,23 @@ if [ -x "$tool" ]; then
 else
   echo "skipped: patch series and profile, build record (no $tool: cargo build --release --manifest-path tools/oneios-tool/Cargo.toml)"
 fi
+# Hosted 0118's FairPlayIOKit bridge (kernel/patches/oneios-hosted/fairplay): the archive is in the build list and
+# the defconfig's force-load order; the patch wires oneios_fairplay_start into oneios_board_late_start; the start
+# gate is checked before the service is allocated; the boot default is off (an S24 Ultra default is not flipped
+# without a booted A/B comparison).
+fairplay=kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp
+p0118=kernel/patches/oneios-hosted/0118-fairplayiokit.patch
+grep -q 'for name in storage board aes keystore fairplay net' kernel/build-hosted.sh ||
+  fail "0118: build-hosted.sh must add the fairplay archive"
+grep -q 'keystore fairplay net hid audio gpu display' kernel/tests/host.sh ||
+  fail "0118: host.sh must add the fairplay archive"
+grep -q 'oneios_fairplay_start();' "$p0118" || fail "0118 must call oneios_fairplay_start from oneios_board_late_start"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read oneios-fairplay"
+[ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
+  fail "0118: the gate must be checked before the service is allocated"
+grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
+grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation, off by default, in the series"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller

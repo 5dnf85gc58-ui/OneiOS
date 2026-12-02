@@ -2812,3 +2812,26 @@ Fix:
 
 Host-tested (`kernel/tests/host.sh`, `.github/scripts/check-invariants.sh`), built and prelinked for `24B156`
 (`HOSTED_OUT=laurel272-apfsfix`); **not booted** here.
+
+## 0118-fairplayiokit.patch + fairplay/ (2026-12-03)
+
+The opt-in **FairPlayIOKit bridge** (docs/userland.md 4a "App Store and FairPlay"; folder README has the details).
+The real kext `com.apple.driver.FairPlayIOKit` is FORCE_OUT (obfuscated computed tables); without a
+service of that name fairplayd's IOKit channel had nothing to connect to, and droidvm saw its services hang
+`lockdownd` and the apps behind it. The archive of `fairplay/` (`oneios-tool kernel gen fairplay`,
+`kernel/build-hosted.sh` adds it to the link like keystore) stands the service back up in software — the pattern
+of the software `AppleKeyStore` (`keystore/`, 0022): an `IOService` of class **`FairPlayIOKit`** with a user
+client whose `externalMethod` answers **every** selector at once, logged once per selector and process
+(`oneios-fairplay: selector N from NAME: 0x...`), so the channel completes and the boot log maps the real ABI;
+selectors 0-5 answer as an open handshake, everything else `0xe00002c7` "not answered by this service".
+
+- **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
+  not flipped without one — host.sh enforces the off default).
+- Not a security boundary and **not the real FairPlay**: the DRM key/attestation operations need Apple's
+  per-device key material (no SEP here), so they are not claimed; the extracted `libCoreFP.so` (Apple Music
+  Android) is the staged audit artifact of the mapping, not the crypto (it imports only bionic libc).
+- Host-tested: `kernel/tests/host.sh` (the archive in the build list and the defconfig's force-loads, the call
+  from `oneios_board_late_start`, the gate before allocation, the off default, in the series), `cargo test` of
+  the generator wiring. The archive itself compiles inside a kernel build (`kernel gen fairplay`); **not booted
+  here**: what a staged boot must show is the start line, the selector map, and `corefp boot LOG` free of
+  fairplayd's `error = 3` and the lockdownd/accountsd hang.

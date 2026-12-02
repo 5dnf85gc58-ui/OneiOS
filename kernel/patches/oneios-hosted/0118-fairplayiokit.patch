@@ -1,0 +1,33 @@
+diff --git a/osfmk/arm64/oneios_host.c b/osfmk/arm64/oneios_host.c
+index c0eabd8..bb0f002 100644
+--- a/osfmk/arm64/oneios_host.c
++++ b/osfmk/arm64/oneios_host.c
+@@ -55,6 +55,18 @@ __attribute__((weak)) void
+ oneios_software_aes_start(void)
+ {
+ }
++
++/*
++ * FairPlayIOKit (0118-fairplayiokit.patch): the real kext (com.apple.driver.FairPlayIOKit) is obfuscated and
++ * left out of the kernel collection (FORCE_OUT), so fairplayd finds no service and droidvm saw its services hang
++ * lockdownd and the apps behind it (2026-11-23 handoff). This is the Opt-in software bridge of
++ * kernel/patches/oneios-hosted/fairplay: the class registers, IOServiceOpen succeeds and every
++ * IOConnectCallMethod selector is answered and logged (oneios-fairplay: selector N from NAME). Default off
++ * (oneios-fairplay=1): no booted A/B comparison exists yet. Not a security boundary; not the real FairPlay.
++ * Weak, as the others.
++ */
++__attribute__((weak)) void
++oneios_fairplay_start(void)
++{
++}
+ #endif /* XNU_HOSTED */
+ 
+ void oneios_board_late_start(void);
+@@ -73,6 +85,8 @@ oneios_board_late_start(void)
+ 	 * clients and the root mount do not wait for it.
+ 	 */
+ 	oneios_gpu3d_start();
++	/* before the first user process: fairplayd looks the FairPlayIOKit service up when it starts */
++	oneios_fairplay_start();
+ #endif /* XNU_HOSTED */
+ }
