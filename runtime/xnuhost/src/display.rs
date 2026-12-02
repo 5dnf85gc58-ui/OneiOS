@@ -185,11 +185,13 @@ enum Present {
     ///   `has_src_split=1`), SM8650's max MDP `core_clk` is `514 MHz`: a single SSPP fetching `1440x3120` at 1 px/clk
     ///   takes `8.64 ms` (`> 8.32 ms` 120 Hz TE, hitting `wr_ptr_line_count [3015 / 3120]` and halving scanout to
     ///   60 Hz). Splitting the framebuffer across two independent physical SSPP planes (`0..720` + `720..1440`,
-    ///   `LM_SPLIT` / `src_split`, skipping SmartDMA virtual slaves) halves per-SSPP fetch time to `~4.4 ms` so DSI
-    ///   finishes in `~7.5 ms < 8.32 ms`. Combined with `frame_trigger_mode = posted_start (2)` and pipelined
-    ///   `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) + connector `RETIRE_FENCE`
+    ///   `LM_SPLIT` / `src_split`, skipping SmartDMA virtual slaves) halves per-SSPP fetch time so `wr_ptr_irq ->
+    ///   ctl_done_irq` drops to `~6.65 ms` (`1.67 ms` ahead of TE #2). Combined with One UI's native
+    ///   `frame_trigger_mode = default (0)` (so `sde_encoder_phys_cmd_prepare_for_kickoff` waits for prior `PP_DONE`
+    ///   before updating tearcheck/QSync and firing `CTL_START`, instead of `posted_start (2)` overlapping mid-transfer)
+    ///   and pipelined `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) + CRTC `output_fence`
     ///   (`max_inflight = 2`, matching Samsung/QTI `libsdedrm.so`), scanout sustains 120 Hz (`8.33 ms`).
-    /// - On other atomic DRM drivers without Qualcomm's `has_src_split` / connector `RETIRE_FENCE`, uses a single
+    /// - On other atomic DRM drivers without Qualcomm's `has_src_split` / `output_fence` / `RETIRE_FENCE`, uses a single
     ///   primary plane with CRTC `OUT_FENCE_PTR` or `ATOMIC_NONBLOCK | PAGE_FLIP_EVENT` (`max_inflight = 1`).
     Atomic,
     /// Legacy `PAGE_FLIP` of a written buffer with `DRM_MODE_PAGE_FLIP_EVENT`; the flip thread (`drm_events_main`)
@@ -219,13 +221,13 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
 }
 
 /// Dumb buffers the DRM back end makes: with 4 buffers, one is on the panel (`front`), up to two are pipelined in
-/// flight (`MAX_INFLIGHT = 2` for Qualcomm `RETIRE_FENCE` + `posted_start`, or 1 for legacy `PAGE_FLIP`), and the
+/// flight (`MAX_INFLIGHT = 2` for Qualcomm `output_fence` / `RETIRE_FENCE`, or 1 for legacy `PAGE_FLIP`), and the
 /// remaining buffer(s) hold `ready` / let `xh-drm-copy` copy the next frame with zero waits. Buffers 2 and 3 are
 /// optional spares so 2-buffer and 3-buffer drivers still work.
 const DRM_BUFFERS: usize = 4;
-/// Maximum simultaneous asynchronous commits in flight (2 for Qualcomm `RETIRE_FENCE` + `posted_start` pipelining so
-/// Commit N+1 enters the kernel while Commit N is still in its 7.53 ms DSI transfer; 1 for `OUT_FENCE_PTR` / legacy
-/// `Present::Flip`).
+/// Maximum simultaneous asynchronous commits in flight (2 for Qualcomm `output_fence` / `RETIRE_FENCE` pipelining so
+/// Commit N+1 is already queued in `msm_drm` waiting for Commit N's `ctl_done_irq` (`~6.65 ms`) and triggers `CTL_START`
+/// `~1.62 ms` before the next TE; 1 for `OUT_FENCE_PTR` / legacy `Present::Flip`).
 const MAX_INFLIGHT: usize = 2;
 
 /// One asynchronous KMS commit in flight (completed by a sync_file `fence` or by `DRM_EVENT_FLIP_COMPLETE`).
@@ -1580,7 +1582,8 @@ mod kms {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AtomicModesetProps {
         pub conn_crtc_id: u32,
-        /// Optional Qualcomm `frame_trigger_mode`: `(prop_id, old_value, posted_start_value)`.
+        /// Optional Qualcomm `frame_trigger_mode`: `(prop_id, old_value, default_value)` — normalized to `default (0)`
+        /// matching One UI on S24 Ultra (never `serialize_frame_trigger (1)` or mid-transfer `posted_start (2)`).
         pub conn_frame_trigger: Option<(u32, u64, u64)>,
         pub crtc_active: u32,
         pub crtc_mode_id: u32,
@@ -1668,7 +1671,7 @@ mod kms {
     }
 
     /// Builds the `(objs, count_props, props, values)` arrays for an atomic modeset binding `connector -> crtc` with
-    /// optional Qualcomm `frame_trigger_mode = posted_start`, `ACTIVE = 1`, `MODE_ID = mode_blob_id`, and either:
+    /// optional Qualcomm `frame_trigger_mode = default (0)`, `ACTIVE = 1`, `MODE_ID = mode_blob_id`, and either:
     /// - single-plane (`p.right.is_none()`): `p.left` scanning out `fb` across `0..w x 0..h`, or
     /// - dual-SSPP `LM_SPLIT` (`p.right.is_some()`): `p.left` across `0..w/2` and `p.right` across `w/2..w`, both
     ///   pointing at `fb` with normalized `zpos`/`alpha`/`blend_op`/`multirect_mode`/`rotation`.
@@ -2127,7 +2130,8 @@ mod kms {
     }
 
     /// Enables `UNIVERSAL_PLANES` + `ATOMIC` and resolves all connector, CRTC, and plane properties needed for an
-    /// initial `DRM_MODE_ATOMIC_ALLOW_MODESET` commit (including Qualcomm `frame_trigger_mode = posted_start`) and
+    /// initial `DRM_MODE_ATOMIC_ALLOW_MODESET` commit (normalizing Qualcomm `frame_trigger_mode` to One UI's native
+    /// `default (0)` so `prepare_for_kickoff` always waits for prior `PP_DONE` before firing `CTL_START`) and
     /// subsequent non-blocking `Present::Atomic` flips.
     ///
     /// On Qualcomm `msm_drm` displays advertising `has_src_split=1` with even width `>= 1024` (e.g. S24 Ultra
@@ -2151,7 +2155,7 @@ mod kms {
         let conn_frame_trigger = conn_props
             .iter()
             .find(|(_, _, name)| name == "frame_trigger_mode")
-            .and_then(|&(id, cur, _)| find_prop_enum(raw, id, "posted_start").map(|val| (id, cur, val)));
+            .and_then(|&(id, cur, _)| find_prop_enum(raw, id, "default").map(|val| (id, cur, val)));
         let crtc_props = object_props(raw, crtc, OBJECT_CRTC);
         let crtc_active = find_prop(&crtc_props, &crtc_label, "ACTIVE")?;
         let crtc_mode_id = find_prop(&crtc_props, &crtc_label, "MODE_ID")?;
@@ -2927,7 +2931,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         used_atomic_modeset = true;
                         if let Some((ft_prop, old_val, new_val)) = ms_props.conn_frame_trigger {
                             logi!(
-                                "display: KMS connector {} frame_trigger_mode (prop {}): {} -> posted_start ({})",
+                                "display: KMS connector {} frame_trigger_mode (prop {}): {} -> default ({})",
                                 connector,
                                 ft_prop,
                                 old_val,

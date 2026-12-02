@@ -1978,12 +1978,32 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
     `wonder::run()` (`wifictl wonder`) now send `SET_FEATURES(0 /* CH_HOPPING */, 1)` when subcmd 11 is advertised, and
     `AwdlSession::open_wonder()` also falls back across non-MCC AWDL social channels (`sta.freq_mhz` if AWDL-valid for
     SCC, then `2437` DBS, `5220`, `5745`) if `set_up(true)` still returns `-EINVAL` (e.g. Wonder 1.5 or countries
-    disallowing ch 149), with step-level `xnuhost E awdl:` error logging.
+    disallowing ch 149), with step-level `xnuhost E awdl:` error logging. Verified live in Batch 10b on S24 Ultra
+    (`Wonder wonder0 up on 5745 MHz (sta 5220 MHz, country IN, vdev 16:f3:6c:36:fa:f2)`, 208 AWDL Action Frames and
+    incoming AirDrop TCP SYNs received over the air from a Mac).
+  - **S24 Ultra live AirDrop peer-freeze & IPv6 link-local fixes (2026-12-03, host-tested, pending kernel+runtime phone
+    boot):** Batch 10b (`ioslog.txt`) exposed two guest-kernel bugs after Wonder came up:
+    1. **Foreign hardware TSF epoch teleport (`OneiOSAwdl.cpp`, `drivers/net/awdl/awdl_radio.{h,c}`):** `awdl_core`
+       started on guest `mach_absolute_time()` (`~103,131 s`), then `oneios_awdl_host_rx()` anchored `gClock` directly
+       to WCN7851's smaller hardware radiotap `TSFT` on the first received frame, teleporting `gClock` backwards by
+       hours (`awdl_handle_af()` dropped all 208 peer frames on `last_observation - m->tsf > 5 s`, and `armTimer()`
+       slept for hours). `oneios_awdl_host_tx_done()` also re-anchored `gClock` to a stale `done->tsf_us`. Fix:
+       `oneios_awdl_tsf_map_sample()` maps host radiotap TSFT smoothly into `gClock`'s epoch via a modular offset (and
+       re-bases on `>50 ms` discontinuities), and `oneios_awdl_host_tx_done()` uses `nowTsf()` directly.
+    2. **Stale `awdl0` IPv6 link-local after adopting Wonder's `vdev_mac` (`OneiOSAwdl.cpp`, `OneiOSAwdlNeighbor.{h,c}`):**
+       `awdl0` was created with initial MAC `fe:b4:a9:89:bc:d8` (`fe80::fcb4:a9ff:fe89:bcd8`), then `oneios_awdl_host_state()`
+       changed `awdl0`'s MAC to Wonder's `vdev_mac` (`16:f3:6c:36:fa:f2`) via `ifnet_set_lladdr()` without updating
+       IPv6. The Mac discovered the phone over AWDL and sent 9 AirDrop TCP SYNs to `fe80:7::14f3:6cff:fe36:faf2:8770`,
+       all dropped by XNU (`ip6_input_check_interface: no interface match ... received via awdl0`). Fix:
+       `oneios_awdl_refresh_linklocal()` purges stale link-local IPv6 addresses (`in6_purgeaddr`) and re-attaches the
+       new EUI-64 link-local (`in6_ifattach_aliasreq`, immediately non-tentative on `IFEF_IPV6_ND6ALT` and posting
+       `RTM_NEWADDR`/`KEV_INET6_NEW_LL_ADDR`), and `OneiOSAwdl` updates `OneiOSAwdlInterface`'s `IOMACAddress` property.
   - The `oneios-awdl` worker sleeps on `poll([wake_pipe, rx_fd], -1)` (no polling loops or `sleep`), filters incoming
     radiotap frames via `wonder::radiotap_rx` (stripping FCS, dropping bad-FCS, non-AWDL, and self-echoed frames
     matching either Wonder's `vdev_mac` or the guest's `guest_awdl_mac`), forwards AWDL action & data frames as
     `OW_AWDL_RX` with TSFT/RSSI/frequency metadata, wraps outbound guest MPDUs with `wonder::radiotap_tx` (rate-limit
-    logging channel-retune errors), and emits `OW_AWDL_TX_DONE` for unicast AWDL data frames.
+    logging channel-retune errors), emits `OW_AWDL_TX_DONE` for unicast AWDL data frames, and logs a 60 s `awdl:`
+    TX/RX/retune summary while Wonder is active.
   - On `OW_AWDL_ENABLE { enable: 0 }`, `VIRTUAL_IF_DELETE`, or `Wlan::close_session()` / `Drop`, `AwdlSession::disable()`
     closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes `wonder0` so One UI's Wi-Fi and
     Quick Share remain clean.

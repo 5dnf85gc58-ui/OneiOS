@@ -101,7 +101,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set brightness-hold-off=0\|1` (`brightness-hold-off=`, also in `xnuhost.conf`) | `0` | opt-in: hold non-zero brightness writes while iOS's display is off and apply them on wake (docs/switches.md, docs/hardware.md); explicit `ONEIOS_BRIGHTNESS_HOLD_OFF` in the environment still wins |
 | `--set haptic-min-intensity=0..1000` (`haptic-min-intensity=`, also in `xnuhost.conf`) | `0` | opt-in: drop vibration requests weaker than N of 1000 (docs/switches.md, docs/hardware.md 5); explicit `ONEIOS_HAPTIC_MIN_INTENSITY` in the environment still wins |
 | `--set ram-hold-percent=N` | 7 | what holding the guest's RAM costs the host beyond its bytes, % of it, 0 to 50 (2026-11-23) |
-| `--set gpu-level=deadline\|hold\|governor` (`gpu-level=`) | `deadline` | the GPU's level (`docs/gpu.md` 2.2b): the top only for a frame that would miss its deadline; `hold`: every render-server frame at the top to 150 ms after it (the rule before 2026-11-15); `governor`: KGSL's governor alone. Passed to the renderer as `ONEIOS_GPU_LEVEL` |
+| `--set gpu-level=deadline\|hold\|governor` (`gpu-level=`) | `deadline` | the GPU's level (`docs/gpu.md` 2.2b): smooth 3-tier `Governor <-> Interactive Mid (~63% clock via KGSL min_pwrlevel + L3 boost, uclamp 384, touch-down pre-boost + 500 ms hysteresis + touch_wake) <-> Top (PWR_MAX, uclamp 640)` only on sustained Mid budget miss (falls back to 2-tier when `min_pwrlevel` is unavailable); `hold`: every render-server frame at the top to 150 ms after it; `governor`: KGSL's governor alone. Passed to the renderer as `ONEIOS_GPU_LEVEL` |
 | `--set gpu-priority=0\|1` (`gpu-priority=`) | 1 | 1: each GPU context's KGSL priority from its owner's class (render server and front 4, default and background 8), background contexts at KGSL's lowest level at a still screen while no other context has GPU work queued (`docs/gpu.md` 2.2b); 0: the guest's queue priority, as upstream, and no lowest level (`ONEIOS_GPU_PRIORITY=off`) |
 | `--set boot-args-add=oneios-pool-cut=0` (guest boot argument, 2026-11-23) | on | 0: the Metal plug-in's runtime keeps every command buffer a spare command pool made, as before; on: a pool holding more than 8 command buffers past its last 10 s of use is released at its give-back (`docs/gpu.md`, "The command pools held the render server's small blobs"). Read by the plug-in from `kern.bootargs` at its load (`METAL2VULKAN_POOL_USE_WINDOW_S=0`); needs the add-on of 2026-11-23 or later |
 | `--set boot-args-add=oneios-idle-spares=0` \| `oneios-bo-cache-idle=0` (guest boot arguments, 2026-11-23) | on, on | idle-spares=0: the Metal plug-in's runtime ages its parked images and buffers and its spare dedicated image blocks only as another is parked, taken or returned, as before (`METAL2VULKAN_IDLE_SPARES=0`); on: its 2 s idle trim frees those past their 1 s and 10 s. bo-cache-idle=0: no idle trim of Turnip's BO cache; on: every 60 s the BOs cached 30 s unasked go back (`docs/gpu.md`, "The idle memory"). Both read by the plug-in from `kern.bootargs` at its load; need the add-on of 2026-11-23 23:00 or later |
@@ -1896,20 +1896,22 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   buffers (buffers 2 and 3 are optional spares, so 2- and 3-buffer drivers still work), an initial synchronous atomic
   modeset (`DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_CREATEPROPBLOB` for `MODE_ID`,
   and `DRM_IOCTL_MODE_ATOMIC | DRM_MODE_ATOMIC_ALLOW_MODESET` binding connector `CRTC_ID`, CRTC `ACTIVE=1` + `MODE_ID`,
-  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*` — plus Qualcomm connector
-  `frame_trigger_mode = posted_start` (`2`) when present — falling back to legacy `SETCRTC` if atomic modeset is
-  unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`). On Qualcomm `msm_drm` command-mode
-  2-LM panels (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `qcom,lm-split = <720 720>`, `has_src_split=1`), two
-  hardware constraints gate `120 Hz` (`8.32 ms` TE): (1) SM8650's max MDP `core_clk` is `514 MHz`, so a single SSPP
-  fetching `1440x3120` at 1 px/clk takes `8.64 ms` (`320 us` past TE #2, hitting `wr_ptr_line_count [3015 / 3120]` and
-  forcing every active frame to `16.64 ms` / `60 Hz`); (2) DSI `qcom,mdss-mdp-transfer-time-us` is `7,533 us` out of
-  `8,333 us` (only `800 us` margin before the next TE). Matching Samsung/QTI HWC (`libsdmcore.so` `SrcSplitConfig` +
-  `libsdedrm.so`), `probe_atomic_modeset` inspects CRTC/plane `capabilities` blobs (`DRM_IOCTL_MODE_GETPROPBLOB`) and,
-  when `has_src_split=1` and width is even `>= 1024`, pairs two independent physical SSPP planes (skipping SmartDMA
-  virtual slaves with `primary_smart_plane_id=` and duplicate `xin_id`s, validated via `ATOMIC_TEST_ONLY |
-  ATOMIC_ALLOW_MODESET`) covering `0..w/2` and `w/2..w` (`720+720`, normalizing `zpos`, `alpha`, `blend_op = opaque`,
-  `multirect_mode = none`, `rotation = rotate-0`) so each SSPP finishes in `~4.4 ms` and DSI completes in `~7.5 ms <
-  8.32 ms`. Combined with `frame_trigger_mode = posted_start` (`2`) during modeset and pipelined
+  and the primary plane's `FB_ID`/`CRTC_ID`/`SRC_*`/`CRTC_*` — plus normalizing Qualcomm connector
+  `frame_trigger_mode = default` (`0`, matching One UI on S24 Ultra so `prepare_for_kickoff` always waits for prior
+  `PP_DONE` instead of `posted_start` overlapping mid-transfer) when present — falling back to legacy `SETCRTC` if
+  atomic modeset is unavailable), and then pipelined non-blocking atomic commits (`Present::Atomic`). On Qualcomm
+  `msm_drm` command-mode 2-LM panels (`E3_S6E3HAF_AMB679FN01`, `1440x3120x120xcmdHS`, `qcom,lm-split = <720 720>`,
+  `has_src_split=1`), two hardware constraints gate `120 Hz` (`8.32 ms` TE): (1) SM8650's max MDP `core_clk` is
+  `514 MHz`, so a single SSPP fetching `1440x3120` at 1 px/clk takes `8.64 ms` (`320 us` past TE #2, hitting
+  `wr_ptr_line_count [3015 / 3120]` and forcing every active frame to `16.64 ms` / `60 Hz`); (2) DSI
+  `qcom,mdss-mdp-transfer-time-us` is `7,533 us` out of `8,333 us` (only `800 us` margin before the next TE). Matching
+  Samsung/QTI HWC (`libsdmcore.so` `SrcSplitConfig` + `libsdedrm.so`), `probe_atomic_modeset` inspects CRTC/plane
+  `capabilities` blobs (`DRM_IOCTL_MODE_GETPROPBLOB`) and, when `has_src_split=1` and width is even `>= 1024`, pairs
+  two independent physical SSPP planes (skipping SmartDMA virtual slaves with `primary_smart_plane_id=` and duplicate
+  `xin_id`s, validated via `ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET`) covering `0..w/2` and `w/2..w` (`720+720`,
+  normalizing `zpos`, `alpha`, `blend_op = opaque`, `multirect_mode = none`, `rotation = rotate-0`) so `wr_ptr_irq ->
+  ctl_done_irq` drops to `~6.65 ms` (`1.67 ms` ahead of TE #2). Combined with `frame_trigger_mode = default` (`0`)
+  during modeset and pipelined
   `DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK` (`0x600`) updating both planes' `FB_ID` + Qualcomm CRTC
   `output_fence` (`CRTC_PROP_OUTPUT_FENCE`, signaling at `ctl_done_irq` / `PP_DONE` once SDE SSPP has completely
   finished reading the buffer into DDIC GRAM — tear-free buffer release without `RETIRE_FENCE`'s premature `wr_ptr_irq`
@@ -1939,7 +1941,7 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   copies the rows from the guest's pages straight into the buffer and answers. For large BGRX rectangles (`h >= 256` and
   `w * h >= 262,144` pixels, such as full `1440x3120` frames with mismatched strides), `blob_rows_bgrx` fans out across
   a persistent zero-allocation 4-strip copy pool (`xh-drm-copy` plus three worker threads `xh-drm-cp1..3`, all
-  non-realtime `SCHED_OTHER` with the UI `uclamp.min = 1024` hint), falling back to single-threaded copies for small
+  non-realtime `SCHED_OTHER` with the UI `uclamp.min = 384` hint, matching One UI Hyper `UCLAMP_MIN_BOOST` 350-400), falling back to single-threaded copies for small
   dirty rects. A half-float scanout and the 2D device
   are copied on the lane, also straight into the buffer (`display::scanout_write`). Synchronous DRM writes
   (`scanout_write` and `display::flush`) serialize on `drm_write` and bump a monotonic queue generation in `DrmQueue`,
@@ -2733,7 +2735,14 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    objects in `kgsl_renderer_destroy` (and skips redundant per-object unbinds once the slice unbind succeeds), releases
    the vCPU uclamp boost refcount (`kgsl_vcpu_animating(-1)`) when `oneios_lowest` clears `constraint_on`, clears the
    cached `oneios_low_queue` slot on `DRM_MSM_SUBMITQUEUE_CLOSE` before KGSL reuses the drawctxt id, and drops parked
-   guest dma-buf fds immediately on early `get_blob` failures;
+   guest dma-buf fds immediately on early `get_blob` failures; patch `0014` drops `vCPU uclamp.min` immediately on
+   idle / step-down; patch `0015` (host-tested, not yet phone-booted) adds 3-tier `drm2kgsl_renderer_set_tier(0/1/2)`
+   with One UI-matched `uclamp.min` (`0 / 384 / 640`, overrideable via `DRM2KGSL_VCPU_UCLAMP_MIN`) and per-context
+   `KGSL_PROP_L3_PWR_CONSTRAINT` (`0x22`, `KGSL_CONSTRAINT_L3_PWRLEVEL` level `1` on Mid & Top,
+   `KGSL_CONSTRAINT_L3_NONE` on Governor), paired with `gpu3d_kgsl`'s hardware-agnostic ~63% `min_pwrlevel`
+   interactive floor (e.g. S24 Ultra index `7` = `629 MHz`, saved at open and restored on Governor / display-off /
+   `quiesce()`), `input.rs` touch-down pre-boost + KGSL `touch_wake` + 500 ms touch hysteresis, and a zero-polling
+   `xh-gpu-mid` idle watchdog;
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.

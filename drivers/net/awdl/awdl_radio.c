@@ -99,3 +99,34 @@ int switch_awdl_radio_clock_update(struct switch_awdl_radio_clock *clock, uint64
     clock->renewal_attempted = 0;
     return changed;
 }
+
+void oneios_awdl_tsf_map_reset(struct oneios_awdl_tsf_map *map)
+{
+    if (map)
+        memset(map, 0, sizeof *map);
+}
+
+uint64_t oneios_awdl_tsf_map_sample(struct oneios_awdl_tsf_map *map, struct awdl_tsf_clock *clock, uint64_t raw_tsf,
+                                    uint64_t host_ns)
+{
+    if (!clock)
+        return host_ns / 1000ULL;
+    if (!clock->valid)
+        awdl_tsf_clock_anchor(clock, host_ns / 1000ULL, host_ns);
+    const uint64_t predicted = awdl_tsf_clock_now(clock, host_ns);
+    if (!map || !raw_tsf)
+        return predicted;
+    if (!map->mapped) {
+        map->offset = predicted - raw_tsf;
+        map->mapped = 1;
+        return predicted;
+    }
+    const uint64_t mapped = raw_tsf + map->offset;
+    const uint64_t diff = mapped >= predicted ? mapped - predicted : predicted - mapped;
+    if (diff > ONEIOS_AWDL_TSF_MAP_JUMP_US) {
+        map->offset = predicted - raw_tsf;
+        return predicted;
+    }
+    awdl_tsf_clock_anchor(clock, mapped, host_ns);
+    return mapped;
+}

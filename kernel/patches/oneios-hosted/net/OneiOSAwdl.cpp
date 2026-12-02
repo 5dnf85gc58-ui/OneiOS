@@ -95,6 +95,7 @@ uint16_t gActiveFreq;
 struct awdl_core *gCore;
 a80211_awdl gFacade;
 awdl_tsf_clock gClock;
+oneios_awdl_tsf_map gTsfMap;
 
 thread_call_t gTimer, gDeferred, gCreate, gDownCreate;
 ifnet_t gIf;
@@ -558,6 +559,7 @@ void opStop(void *)
     gStartPending = false;
     gHostError = 0;
     gActiveFreq = 0;
+    oneios_awdl_tsf_map_reset(&gTsfMap);
     gPeerWork = true;
     if (gDeferred)
         thread_call_enter(gDeferred);
@@ -1286,17 +1288,21 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
     uint8_t newMac[6] = {};
     bool updateLladdr = false;
     ifnet_t ifp = nullptr;
+    IOService *svc = nullptr;
     mbuf_t oldInput = nullptr;
 
     IOLockLock(gLock);
     gStartPending = false;
     gHostError = st->error;
+    const bool wasRunning = gHostRunning;
     gHostRunning = st->running != 0 && st->error == 0;
     __atomic_store_n(&gAwdlActive, gHostRunning ? 1 : 0, __ATOMIC_RELEASE);
+    if (!gHostRunning || !wasRunning)
+        oneios_awdl_tsf_map_reset(&gTsfMap);
     if (st->freq_mhz)
         gActiveFreq = st->freq_mhz;
-    if (st->tsf_us)
-        awdl_tsf_clock_anchor(&gClock, st->tsf_us, hostNs());
+    if (gHostRunning && st->tsf_us)
+        (void)oneios_awdl_tsf_map_sample(&gTsfMap, &gClock, st->tsf_us, hostNs());
 
     if (gHostRunning) {
         static const uint8_t zero[6] = {};
@@ -1312,6 +1318,10 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
             if (gIf && !ifnet_reference(gIf)) {
                 ifp = gIf;
                 updateLladdr = true;
+            }
+            if (gService) {
+                svc = gService;
+                svc->retain();
             }
         }
         if (gCore) {
@@ -1336,8 +1346,22 @@ extern "C" void oneios_awdl_host_state(const struct ow_awdl_state *st)
     if (oldInput)
         mbuf_freem_list(oldInput);
     if (updateLladdr && ifp) {
-        (void)ifnet_set_lladdr(ifp, newMac, 6);
+        const errno_t llErr = ifnet_set_lladdr(ifp, newMac, 6);
+        const int ll6Err = llErr ? llErr : oneios_awdl_refresh_linklocal(ifp);
+        if (ll6Err)
+            IOLog("ONEIOS AWDL: link-local refresh for %02x:%02x:%02x:%02x:%02x:%02x failed (%d)\n",
+                  newMac[0], newMac[1], newMac[2], newMac[3], newMac[4], newMac[5], ll6Err);
+        else
+            IOLog("ONEIOS AWDL: updated %s lladdr and IPv6 link-local to %02x:%02x:%02x:%02x:%02x:%02x\n",
+                  gName, newMac[0], newMac[1], newMac[2], newMac[3], newMac[4], newMac[5]);
         ifnet_release(ifp);
+    }
+    if (svc) {
+        if (OSData *macProp = OSData::withBytes(newMac, 6)) {
+            svc->setProperty("IOMACAddress", macProp);
+            macProp->release();
+        }
+        svc->release();
     }
     drain();
 }
@@ -1348,11 +1372,9 @@ extern "C" void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done)
         return;
     IOLockLock(gLock);
     if (gCore && gHostRunning && awdl_core_running(gCore)) {
-        const uint64_t ns = hostNs();
-        if (done->tsf_us)
-            awdl_tsf_clock_anchor(&gClock, done->tsf_us, ns);
+        // Never anchor gClock from done->tsf_us: xnuhost populates it from the last RX frame's radiotap TSFT, which
+        // can be seconds stale and lives in WCN7851's hardware TSF epoch rather than guest mach_absolute_time().
         const uint64_t now = nowTsf();
-        const uint64_t tsf = done->tsf_us ? done->tsf_us : now;
         enum switch_awdl_tx_outcome outcome = SWITCH_AWDL_TX_FAILED;
         switch (done->outcome) {
         case OW_AWDL_TX_ACKED:
@@ -1371,7 +1393,7 @@ extern "C" void oneios_awdl_host_tx_done(const struct ow_awdl_tx_done *done)
             outcome = SWITCH_AWDL_TX_FAILED;
             break;
         }
-        switch_awdl_core_tx_done(gCore, done->token, outcome, tsf, now);
+        switch_awdl_core_tx_done(gCore, done->token, outcome, now, now);
         switch_awdl_core_tx_ready(gCore, now);
         rearm();
     }
@@ -1386,10 +1408,11 @@ extern "C" void oneios_awdl_host_rx(const struct ow_awdl_rx *rx, const uint8_t *
     IOLockLock(gLock);
     if (gCore && gHostRunning && awdl_core_running(gCore)) {
         const uint64_t ns = hostNs();
-        if ((rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us)
-            awdl_tsf_clock_anchor(&gClock, rx->tsf_us, ns);
+        const uint64_t rxTsf = ((rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us)
+                                   ? oneios_awdl_tsf_map_sample(&gTsfMap, &gClock, rx->tsf_us, ns)
+                                   : nowTsf();
         const struct awdl_rx_meta meta = {
-            (rx->flags & OW_AWDL_RX_HAS_TSF) && rx->tsf_us ? rx->tsf_us : nowTsf(),
+            rxTsf,
             rx->freq_mhz ? rx->freq_mhz : gActiveFreq,
             (rx->flags & OW_AWDL_RX_HAS_RSSI) ? rx->rssi_dbm : static_cast<int8_t>(-60),
         };

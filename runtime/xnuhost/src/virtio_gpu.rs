@@ -457,12 +457,13 @@ impl FlushNote {
     }
 }
 
-/// Non-realtime UI utilisation clamp (`uclamp.min = 1024`, keeping `SCHED_OTHER` and existing nice/cgroup/namespace).
-/// Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
+/// Non-realtime UI utilisation clamp (`uclamp.min = 384`, matching Samsung One UI Hyper `UCLAMP_MIN_BOOST` 350-400 so
+/// copy threads land on fast mid/big cores without pinning them to 3.4 GHz / 95 C; keeping `SCHED_OTHER` and existing
+/// nice/cgroup/namespace). Best-effort: silently ignored on hosts without uclamp (`ENOSYS`/`EINVAL`/`EPERM`).
 fn apply_ui_uclamp() {
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
     const FLAGS: u64 = 0x08 | 0x10 | 0x20;
-    const UI_UCLAMP_MIN: u32 = 1024;
+    const UI_UCLAMP_MIN: u32 = 384;
     while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0
         && xh_core::sys::errno() == libc::EINTR
     {}

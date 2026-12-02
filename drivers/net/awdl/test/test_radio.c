@@ -735,6 +735,75 @@ static void switch_test_skip_micro_window(void)
     free(core);
 }
 
+static void oneios_test_tsf_map(void)
+{
+    // Reproduces Batch 10b S24 Ultra failure: guest mach_absolute_time is ~103,131 s when awdl_core starts, then the
+    // first Wonder RX frame arrives with WCN7851 hardware TSFT in a much smaller epoch (e.g. 134 ms).
+    struct awdl_tsf_clock clock;
+    struct oneios_awdl_tsf_map map;
+    memset(&clock, 0, sizeof clock);
+    oneios_awdl_tsf_map_reset(&map);
+
+    const uint64_t guest0_ns = 103131000000000ULL;
+    const uint64_t guest0_us = guest0_ns / 1000ULL;
+    awdl_tsf_clock_anchor(&clock, guest0_us, guest0_ns);
+
+    // 134 ms later, first RX arrives with hardware TSF = 134,000 us (28 hours smaller than guest0_us).
+    const uint64_t t1_ns = guest0_ns + 134000000ULL;
+    const uint64_t s1 = oneios_awdl_tsf_map_sample(&map, &clock, 134000ULL, t1_ns);
+    RCHECK(s1 == guest0_us + 134000ULL);
+    RCHECK(awdl_tsf_clock_now(&clock, t1_ns) == s1);
+
+    // 65,536 us later (with +12 us hardware clock lead), correlated sample preserves exact radio delta.
+    const uint64_t t2_ns = t1_ns + 65536000ULL;
+    const uint64_t s2 = oneios_awdl_tsf_map_sample(&map, &clock, 134000ULL + 65548ULL, t2_ns);
+    RCHECK(s2 == s1 + 65548ULL);
+    RCHECK(awdl_tsf_clock_now(&clock, t2_ns) == s2);
+
+    // Mid-session firmware TSF reset back to 5,000 us re-bases smoothly without jumping backwards.
+    const uint64_t t3_ns = t2_ns + 100000000ULL;
+    const uint64_t s3 = oneios_awdl_tsf_map_sample(&map, &clock, 5000ULL, t3_ns);
+    RCHECK(s3 >= s2 + 99000ULL && s3 <= s2 + 101000ULL);
+
+    // Radio TSF larger than guest clock (unsigned wraparound) also maps cleanly.
+    oneios_awdl_tsf_map_reset(&map);
+    memset(&clock, 0, sizeof clock);
+    const uint64_t t4_ns = 5000000000ULL;
+    const uint64_t s4 = oneios_awdl_tsf_map_sample(&map, &clock, 900000000000ULL, t4_ns);
+    RCHECK(s4 == 5000000ULL);
+    const uint64_t s5 = oneios_awdl_tsf_map_sample(&map, &clock, 900000065536ULL, t4_ns + 65536000ULL);
+    RCHECK(s5 == 5065536ULL);
+
+    // End-to-end check with awdl_core: peer MIF with small hardware TSF is learned and timers stay active.
+    memset(&switch_radio_test, 0, sizeof switch_radio_test);
+    struct awdl_core *core = switch_radio_core();
+    struct awdl_core *peer = switch_radio_core();
+    const uint8_t peer_addr[6] = {0x22, 0xc3, 0x02, 0xa3, 0x3b, 0xf1};
+    awdl_core_set_addr(peer, peer_addr);
+    switch_radio_test.core = core;
+    memset(&clock, 0, sizeof clock);
+    oneios_awdl_tsf_map_reset(&map);
+    awdl_tsf_clock_anchor(&clock, guest0_us, guest0_ns);
+    awdl_core_start(core, guest0_us);
+    awdl_core_start(peer, 134000ULL);
+
+    uint8_t mif[AWDL_MAX_FRAME];
+    const size_t n = awdl_core_build_af(peer, AWDL_SUBTYPE_MIF, 134000ULL, mif, sizeof mif);
+    RCHECK(n > 0);
+    const uint64_t rx_tsf = oneios_awdl_tsf_map_sample(&map, &clock, 134000ULL, t1_ns);
+    const struct awdl_rx_meta meta = {rx_tsf, 5220, -45};
+    (void)awdl_core_rx(core, mif, n, &meta);
+    const struct awdl_peer *found = awdl_core_peer(core, 0);
+    RCHECK(found && found->reachable);
+    const uint64_t next = awdl_core_timer(core, awdl_tsf_clock_now(&clock, t1_ns));
+    RCHECK(next != UINT64_MAX && next >= rx_tsf && next - rx_tsf < 5000000ULL);
+
+    awdl_core_stop(peer);
+    awdl_core_stop(core);
+    free(peer);
+    free(core);
+}
+
 void test_radio_main(void)
 {
     const int before = test_failures;
@@ -756,6 +825,7 @@ void test_radio_main(void)
     switch_test_recovery();
     switch_test_requeue();
     switch_test_late_window();
-    printf("radio: backpressure, clock renewal, TX requeue, late windows, recovery: %s\n",
+    oneios_test_tsf_map();
+    printf("radio: backpressure, clock renewal, TX requeue, late windows, recovery, TSF map: %s\n",
            test_failures == before ? "ok" : "FAILED");
 }

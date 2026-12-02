@@ -26,6 +26,7 @@ use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use xh_core::thread::lock;
 
 const CMD_QUEUE_MAX: usize = 128;
@@ -84,6 +85,11 @@ struct Active {
     tx_errors: u64,
     rx_frames: u64,
     rx_dropped: u64,
+    retunes: u64,
+    retune_errors: u64,
+    last_stats_at: Instant,
+    last_stats_tx: u64,
+    last_stats_rx: u64,
 }
 
 /// Pure, synchronous Wonder 1.5 AWDL session over [`WonderOps`]. Teardown is guaranteed on [`disable`] and [`Drop`].
@@ -404,6 +410,11 @@ impl<O: WonderOps> AwdlSession<O> {
                 tx_errors: 0,
                 rx_frames: 0,
                 rx_dropped: 0,
+                retunes: 0,
+                retune_errors: 0,
+                last_stats_at: Instant::now(),
+                last_stats_tx: 0,
+                last_stats_rx: 0,
             })
         })();
 
@@ -431,11 +442,47 @@ impl<O: WonderOps> AwdlSession<O> {
             return Ok(());
         }
         let ifindex = a.ifindex;
-        self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default())?;
-        if let Some(a) = self.active.as_mut() {
-            a.freq_mhz = freq_mhz;
+        match self.ops.vendor(ifindex, 1, &set_frequency(64, u32::from(freq_mhz)).unwrap_or_default()) {
+            Ok(_) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.freq_mhz = freq_mhz;
+                    a.retunes += 1;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(a) = self.active.as_mut() {
+                    a.retune_errors += 1;
+                }
+                Err(e)
+            }
         }
-        Ok(())
+    }
+
+    fn maybe_log_stats(&mut self) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        if a.last_stats_at.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        let dtx = a.tx_frames.saturating_sub(a.last_stats_tx);
+        let drx = a.rx_frames.saturating_sub(a.last_stats_rx);
+        a.last_stats_at = Instant::now();
+        a.last_stats_tx = a.tx_frames;
+        a.last_stats_rx = a.rx_frames;
+        br_info!(
+            "awdl: 60 s: freq {} MHz, tx {} (total {}, err {}), rx {} (total {}, drop {}), retunes {} (err {})",
+            a.freq_mhz,
+            dtx,
+            a.tx_frames,
+            a.tx_errors,
+            drx,
+            a.rx_frames,
+            a.rx_dropped,
+            a.retunes,
+            a.retune_errors
+        );
     }
 
     fn log_tune_error(&mut self, what: &str, freq_mhz: u16, err: i32) {
@@ -567,12 +614,14 @@ impl<O: WonderOps> AwdlSession<O> {
             }
             let _ = self.ops.del_iface(a.ifindex);
             br_info!(
-                "awdl: Wonder {} closed (tx {} err {}, rx {} drop {})",
+                "awdl: Wonder {} closed (tx {} err {}, rx {} drop {}, retunes {} err {})",
                 self.name,
                 a.tx_frames,
                 a.tx_errors,
                 a.rx_frames,
-                a.rx_dropped
+                a.rx_dropped,
+                a.retunes,
+                a.retune_errors
             );
         }
         OwAwdlState::default()
@@ -798,6 +847,9 @@ fn worker_loop<O, F>(
                     }
                 }
             }
+        }
+        if let Some(s) = session.as_mut() {
+            s.maybe_log_stats();
         }
     }
     if let Some(s) = session.as_mut() {

@@ -968,3 +968,118 @@ fn quiesce_drops_top_level_immediately() {
     assert_eq!(p.easy, 0);
     assert_eq!(p.fast_at_top, 0);
 }
+
+/// Hardware-agnostic interactive mid-tier clock picker: selects ~63% of top clock from KGSL's descending
+/// `gpu_available_frequencies` (exact match to S24 Ultra `debug.sf.gpu_freq_index = 7` -> 629 MHz, and scales cleanly
+/// to other Adreno frequency tables).
+#[test]
+fn mid_level_picker_matches_s24u_and_other_gpus() {
+    let s24u_text = "1000000000 950000000 903000000 834000000 770000000 720000000 680000000 629000000 \
+                     578000000 500000000 422000000 366000000 310000000 231000000 155000000 80000000\n";
+    let freqs = parse_frequencies(s24u_text);
+    assert_eq!(freqs.len(), 16);
+    let mid = pick_mid_level(&freqs).expect("S24U table must pick an interactive mid-tier level");
+    assert_eq!(mid.pwrlevel_idx, 7, "63% of 1000 MHz must pick S24U index 7 (629 MHz)");
+    assert_eq!(mid.freq_hz, 629_000_000);
+    assert_eq!(mid.top_hz, 1_000_000_000);
+    assert_eq!(mid.bottom_hz, 80_000_000);
+    assert_eq!(mid.mid_x16, 25); // 1000*16/629 = 25.4 -> 25 (x1.56)
+
+    // S25 Ultra-like 1200 MHz table -> picks ~756 MHz (770 MHz index 4).
+    let s25u = [
+        1_200_000_000u64,
+        1_100_000_000,
+        1_000_000_000,
+        900_000_000,
+        770_000_000,
+        680_000_000,
+        550_000_000,
+        400_000_000,
+        260_000_000,
+        160_000_000,
+    ];
+    let mid25 = pick_mid_level(&s25u).expect("S25U table must pick an interactive mid-tier level");
+    assert_eq!(mid25.pwrlevel_idx, 4);
+    assert_eq!(mid25.freq_hz, 770_000_000);
+
+    // Too-short or ascending tables are rejected safely.
+    assert!(pick_mid_level(&[]).is_none());
+    assert!(pick_mid_level(&[1_000_000_000, 80_000_000]).is_none());
+    assert!(pick_mid_level(&[80_000_000, 500_000_000, 1_000_000_000]).is_none());
+}
+
+/// 3-tier `Governor <-> Mid <-> Top` ladder with touch-down pre-boost & 500 ms hysteresis:
+/// 1. Touch-down immediately pre-boosts `Governor -> Mid` (no cold-start lag on opening frames).
+/// 2. Normal 120 Hz swipe frames (4.4 ms at 629 MHz < 6.67 ms fit) stay stably at `Mid` with zero oscillation and zero
+///    `1000 MHz` spikes.
+/// 3. A heavy burst (> 8.33 ms at Mid) escalates `Mid -> Top`, then steps smoothly ONE tier `Top -> Mid` (never
+///    crashing straight to Governor mid-swipe!).
+/// 4. Idle expiry past `TOUCH_HOLD_NS` (500 ms) drops `Mid -> Governor` cleanly so `min_pwrlevel` and `uclamp` restore.
+#[test]
+fn three_tier_touch_preboost_no_oscillation_and_smooth_step_down() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 16 * 1000 / 80; // 200 (S24U 80-1000 MHz)
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // 1. Touch-down from idle Governor immediately promotes to Mid and suppresses background_min.
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.touch_activity(t), Action::Mid);
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.told, Level::Mid);
+    assert!(!p.background_min(t + 10 * MS), "background_min must stay off during touch hold");
+
+    // 2. Opening & sustained 120 Hz swipe frames (4.4 ms at 629 MHz) stay cleanly at Mid: 0 Top frames, 0 bounces!
+    for i in 0..60u64 {
+        t += 8333 * US;
+        if i % 10 == 0 {
+            assert_eq!(p.touch_activity(t), Action::None, "refreshing touch hold while at Mid emits no redundant action");
+        }
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::None, "frame {i}: staying at Mid needs no repeated sysfs/ioctl");
+        assert_eq!(f.level, Level::Mid);
+        assert_eq!(f.budget_us, 8333);
+        p.frame_done(&f, 4400);
+        assert!(p.take_step_down_action().is_none());
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.frames_mid, 60);
+    assert_eq!(p.frames_top, 0, "4.4 ms Mid frames must never overshoot to 1000 MHz Top");
+    assert_eq!(p.ups, 1, "only the initial touch-down Governor -> Mid transition");
+    assert_eq!(p.downs, 0, "zero mid-swipe drops to Governor");
+
+    // 3. Heavy scene (8.8 ms > 8.33 ms budget at Mid) escalates immediately Mid -> Top.
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 8800);
+    assert_eq!(p.level, Level::Top);
+
+    // 4. At Top, fast 2.8 ms frames (at_mid ~4.4 ms <= 6.67 ms fit) step smoothly down ONE tier Top -> Mid!
+    let mut stepped_to_mid = false;
+    for _ in 0..32 {
+        t += 8333 * US;
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Top {
+            assert_eq!(a, Action::Top);
+            p.frame_done(&f, 2800);
+            if let Some(down) = p.take_step_down_action() {
+                assert_eq!(down, Action::Mid, "Top must step down one tier to Mid, not Governor");
+                stepped_to_mid = true;
+                break;
+            }
+        }
+    }
+    assert!(stepped_to_mid, "sustained fast Top frames must step down smoothly to Mid");
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.told, Level::Mid);
+
+    // 5. While idle before TOUCH_HOLD_NS (500 ms), watchdog does NOT expire; once past 500 ms, it drops Mid -> Governor.
+    let dl = p.next_idle_deadline_ns().expect("Mid must schedule an idle expiry deadline");
+    assert!(p.expire_idle(dl - 1).is_none());
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p.level, Level::Governor);
+    assert_eq!(p.told, Level::Governor);
+    assert!(p.next_idle_deadline_ns().is_none(), "Governor must sleep watchdog indefinitely");
+}

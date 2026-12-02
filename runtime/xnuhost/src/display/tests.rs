@@ -1031,13 +1031,13 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
         vec![201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]
     );
 
-    // With Qualcomm `frame_trigger_mode = posted_start (2)` on connector 68:
-    props.conn_frame_trigger = Some((74, 0, 2));
+    // With Qualcomm `frame_trigger_mode = default (0)` normalized on connector 68 (e.g. from stale posted_start 2):
+    props.conn_frame_trigger = Some((74, 2, 0));
     let arr_ft = build_modeset_arrays(68, 201, &props, 555, 77, 1440, 3120);
     assert_eq!(arr_ft.objs, vec![68, 201, 93]);
     assert_eq!(arr_ft.count_props, vec![2, 2, 10]);
     assert_eq!(arr_ft.props[..4], [20, 74, 22, 23]);
-    assert_eq!(arr_ft.values[..4], [201, 2, 1, 555]);
+    assert_eq!(arr_ft.values[..4], [201, 0, 1, 555]);
 
     // Qualcomm connector `RETIRE_FENCE` single-plane flip arrays (pipelined max_inflight = 2):
     assert_eq!(props.target.max_inflight(), 2);
