@@ -804,6 +804,163 @@ static void oneios_test_tsf_map(void)
     free(core);
 }
 
+static uint16_t test_ipv6_l4_csum(const uint8_t ip6[40], uint8_t proto, const uint8_t *l4, size_t l4_len)
+{
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 16; i += 2) {
+        sum += (uint32_t)ip6[8 + i] << 8 | ip6[8 + i + 1];
+        sum += (uint32_t)ip6[24 + i] << 8 | ip6[24 + i + 1];
+    }
+    sum += (uint32_t)(l4_len >> 16) + (uint32_t)(l4_len & 0xffffu);
+    sum += proto;
+    for (size_t i = 0; i + 1 < l4_len; i += 2)
+        sum += (uint32_t)l4[i] << 8 | l4[i + 1];
+    if (l4_len & 1u)
+        sum += (uint32_t)l4[l4_len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    uint16_t res = (uint16_t)(~sum & 0xffffu);
+    if (proto == 17 && res == 0)
+        res = 0xffffu;
+    return res;
+}
+
+static void oneios_test_nat_linklocal(void)
+{
+    // Exact Batch 11 S24 Ultra MACs: wifip2pd chose 2a:18:10:78:c3:dc while Wonder allocated ea:75:90:ff:42:90.
+    const uint8_t guest_mac[6] = {0x2a, 0x18, 0x10, 0x78, 0xc3, 0xdc};
+    const uint8_t air_mac[6] = {0xea, 0x75, 0x90, 0xff, 0x42, 0x90};
+    const uint8_t peer_mac[6] = {0x22, 0xc3, 0x02, 0xa3, 0x3b, 0xf1};
+    const uint8_t expect_guest_ll6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x28, 0x18, 0x10, 0xff, 0xfe, 0x78, 0xc3, 0xdc};
+    const uint8_t expect_air_ll6[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0xe8, 0x75, 0x90, 0xff, 0xfe, 0xff, 0x42, 0x90};
+    uint8_t guest_ll6[16], air_ll6[16], peer_ll6[16];
+    oneios_awdl_eui64_linklocal(guest_mac, guest_ll6);
+    oneios_awdl_eui64_linklocal(air_mac, air_ll6);
+    oneios_awdl_eui64_linklocal(peer_mac, peer_ll6);
+    RCHECK(memcmp(guest_ll6, expect_guest_ll6, 16) == 0);
+    RCHECK(memcmp(air_ll6, expect_air_ll6, 16) == 0);
+
+    // 1. Unicast TCP TX (guest -> peer) and RX (peer -> air -> guest), verifying exact RFC 1071 TCP checksum.
+    uint8_t tcp_pkt[14 + 40 + 24];
+    memset(tcp_pkt, 0, sizeof tcp_pkt);
+    memcpy(tcp_pkt, peer_mac, 6);
+    memcpy(tcp_pkt + 6, guest_mac, 6);
+    tcp_pkt[12] = 0x86;
+    tcp_pkt[13] = 0xdd;
+    tcp_pkt[14] = 0x60;
+    tcp_pkt[14 + 5] = 24;
+    tcp_pkt[14 + 6] = 6; // TCP
+    tcp_pkt[14 + 7] = 64;
+    memcpy(tcp_pkt + 14 + 8, guest_ll6, 16);
+    memcpy(tcp_pkt + 14 + 24, peer_ll6, 16);
+    uint8_t *tcp = tcp_pkt + 14 + 40;
+    tcp[0] = 0xd6;
+    tcp[1] = 0x90; // sport 54928
+    tcp[2] = 0xc0;
+    tcp[3] = 0x01; // dport 49153
+    tcp[12] = 0x50;
+    tcp[13] = 0x12; // SYN+ACK
+    tcp[20] = 0xde;
+    tcp[21] = 0xad;
+    tcp[22] = 0xbe;
+    tcp[23] = 0xef;
+    const uint16_t orig_tcp_csum = test_ipv6_l4_csum(tcp_pkt + 14, 6, tcp, 24);
+    tcp[16] = (uint8_t)(orig_tcp_csum >> 8);
+    tcp[17] = (uint8_t)(orig_tcp_csum & 0xffu);
+
+    // Same-MAC is a fast no-op.
+    RCHECK(oneios_awdl_nat_tx(tcp_pkt, sizeof tcp_pkt, guest_mac, guest_mac) == 0);
+    RCHECK(oneios_awdl_nat_tx(tcp_pkt, sizeof tcp_pkt, guest_mac, air_mac) == 1);
+    RCHECK(memcmp(tcp_pkt + 6, air_mac, 6) == 0);
+    RCHECK(memcmp(tcp_pkt + 14 + 8, air_ll6, 16) == 0);
+    const uint16_t tx_tcp_got = (uint16_t)((uint16_t)tcp[16] << 8 | tcp[17]);
+    tcp[16] = tcp[17] = 0;
+    RCHECK(tx_tcp_got == test_ipv6_l4_csum(tcp_pkt + 14, 6, tcp, 24));
+
+    // RX direction (Mac sending TCP SYN to air_mac / air_ll6 -> translated to guest_mac / guest_ll6).
+    memcpy(tcp_pkt, air_mac, 6);
+    memcpy(tcp_pkt + 6, peer_mac, 6);
+    memcpy(tcp_pkt + 14 + 8, peer_ll6, 16);
+    memcpy(tcp_pkt + 14 + 24, air_ll6, 16);
+    tcp[16] = tcp[17] = 0;
+    const uint16_t air_rx_csum = test_ipv6_l4_csum(tcp_pkt + 14, 6, tcp, 24);
+    tcp[16] = (uint8_t)(air_rx_csum >> 8);
+    tcp[17] = (uint8_t)(air_rx_csum & 0xffu);
+    RCHECK(oneios_awdl_nat_rx(tcp_pkt, sizeof tcp_pkt, guest_mac, air_mac) == 1);
+    RCHECK(memcmp(tcp_pkt, guest_mac, 6) == 0);
+    RCHECK(memcmp(tcp_pkt + 14 + 24, guest_ll6, 16) == 0);
+    const uint16_t rx_tcp_got = (uint16_t)((uint16_t)tcp[16] << 8 | tcp[17]);
+    tcp[16] = tcp[17] = 0;
+    RCHECK(rx_tcp_got == test_ipv6_l4_csum(tcp_pkt + 14, 6, tcp, 24));
+
+    // 2. Multicast mDNS (UDP 5353) with AAAA RDATA at both even (offset 12) and odd (offset 33) byte positions.
+    const uint8_t mdns_mac[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+    const uint8_t mdns_ip6[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb};
+    const size_t udp_len = 56;
+    uint8_t mdns_pkt[14 + 40 + 56];
+    memset(mdns_pkt, 0, sizeof mdns_pkt);
+    memcpy(mdns_pkt, mdns_mac, 6);
+    memcpy(mdns_pkt + 6, guest_mac, 6);
+    mdns_pkt[12] = 0x86;
+    mdns_pkt[13] = 0xdd;
+    mdns_pkt[14] = 0x60;
+    mdns_pkt[14 + 5] = (uint8_t)udp_len;
+    mdns_pkt[14 + 6] = 17; // UDP
+    mdns_pkt[14 + 7] = 255;
+    memcpy(mdns_pkt + 14 + 8, guest_ll6, 16);
+    memcpy(mdns_pkt + 14 + 24, mdns_ip6, 16);
+    uint8_t *udp = mdns_pkt + 14 + 40;
+    udp[0] = 0x14;
+    udp[1] = 0xe9; // 5353
+    udp[2] = 0x14;
+    udp[3] = 0xe9; // 5353
+    udp[5] = (uint8_t)udp_len;
+    udp[8] = 0xaa;
+    udp[9] = 0xbb;
+    memcpy(udp + 12, guest_ll6, 16); // even offset
+    udp[32] = 0x77;
+    memcpy(udp + 33, guest_ll6, 16); // odd offset
+    const uint16_t orig_mdns_csum = test_ipv6_l4_csum(mdns_pkt + 14, 17, udp, udp_len);
+    udp[6] = (uint8_t)(orig_mdns_csum >> 8);
+    udp[7] = (uint8_t)(orig_mdns_csum & 0xffu);
+
+    RCHECK(oneios_awdl_nat_tx(mdns_pkt, sizeof mdns_pkt, guest_mac, air_mac) == 1);
+    RCHECK(memcmp(mdns_pkt + 6, air_mac, 6) == 0);
+    RCHECK(memcmp(mdns_pkt + 14 + 8, air_ll6, 16) == 0);
+    RCHECK(memcmp(udp + 12, air_ll6, 16) == 0);
+    RCHECK(memcmp(udp + 33, air_ll6, 16) == 0);
+    const uint16_t tx_mdns_got = (uint16_t)((uint16_t)udp[6] << 8 | udp[7]);
+    udp[6] = udp[7] = 0;
+    RCHECK(tx_mdns_got == test_ipv6_l4_csum(mdns_pkt + 14, 17, udp, udp_len));
+
+    // 3. ICMPv6 with Hop-by-Hop extension header (e.g. MLDv2), verifying extension-header walk and checksum.
+    uint8_t mld_pkt[14 + 40 + 8 + 16];
+    memset(mld_pkt, 0, sizeof mld_pkt);
+    memcpy(mld_pkt, mdns_mac, 6);
+    memcpy(mld_pkt + 6, guest_mac, 6);
+    mld_pkt[12] = 0x86;
+    mld_pkt[13] = 0xdd;
+    mld_pkt[14] = 0x60;
+    mld_pkt[14 + 5] = 8 + 16;
+    mld_pkt[14 + 6] = 0; // Hop-by-Hop
+    mld_pkt[14 + 7] = 1;
+    memcpy(mld_pkt + 14 + 8, guest_ll6, 16);
+    memcpy(mld_pkt + 14 + 24, mdns_ip6, 16);
+    mld_pkt[14 + 40] = 58; // next = ICMPv6
+    mld_pkt[14 + 41] = 0;  // len = (0+1)*8 = 8
+    uint8_t *icmp = mld_pkt + 14 + 48;
+    icmp[0] = 143; // MLDv2 report
+    icmp[7] = 1;
+    const uint16_t orig_icmp_csum = test_ipv6_l4_csum(mld_pkt + 14, 58, icmp, 16);
+    icmp[2] = (uint8_t)(orig_icmp_csum >> 8);
+    icmp[3] = (uint8_t)(orig_icmp_csum & 0xffu);
+    RCHECK(oneios_awdl_nat_tx(mld_pkt, sizeof mld_pkt, guest_mac, air_mac) == 1);
+    RCHECK(memcmp(mld_pkt + 14 + 8, air_ll6, 16) == 0);
+    const uint16_t tx_icmp_got = (uint16_t)((uint16_t)icmp[2] << 8 | icmp[3]);
+    icmp[2] = icmp[3] = 0;
+    RCHECK(tx_icmp_got == test_ipv6_l4_csum(mld_pkt + 14, 58, icmp, 16));
+}
+
 void test_radio_main(void)
 {
     const int before = test_failures;
@@ -826,6 +983,7 @@ void test_radio_main(void)
     switch_test_requeue();
     switch_test_late_window();
     oneios_test_tsf_map();
-    printf("radio: backpressure, clock renewal, TX requeue, late windows, recovery, TSF map: %s\n",
+    oneios_test_nat_linklocal();
+    printf("radio: backpressure, clock renewal, TX requeue, late windows, recovery, TSF map, link-local NAT: %s\n",
            test_failures == before ? "ok" : "FAILED");
 }

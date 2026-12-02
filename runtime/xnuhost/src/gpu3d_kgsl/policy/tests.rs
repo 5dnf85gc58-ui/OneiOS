@@ -1083,3 +1083,93 @@ fn three_tier_touch_preboost_no_oscillation_and_smooth_step_down() {
     assert_eq!(p.told, Level::Governor);
     assert!(p.next_idle_deadline_ns().is_none(), "Governor must sleep watchdog indefinitely");
 }
+
+/// Regression test for Batch 11 `mid_x16` deadlock (`at mid 0` across 1,543 `2.1 ms` frames):
+/// A heavy outlier frame at `Mid` (`26 ms`) following a very fast `Top` frame (`700 us`) previously clamped `mid_x16`
+/// to KGSL's full bottom-clock `ratio_x16` (`200 = 12.5x`), permanently pinning `2.5 ms` frames at `Top (1000 MHz)`.
+/// `mid_x16` must stay bounded around hardware `mid_hw_x16` (`25 = 1.56x`, max `40 = 2.5x`), smoothly stepping
+/// `Top -> Mid` on steady `2.5 ms` 120 Hz frames, immediately escalating `Mid -> Top` on a heavy frame, and restoring
+/// `Governor` on idle.
+#[test]
+fn mid_ratio_outlier_cannot_deadlock_top_and_steps_to_mid_on_steady_2500us_frames() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 16 * 1000 / 80; // 200 (S24U 80-1000 MHz)
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // Seed a very small `top_us` (~700 us) at Top, then step down to Mid and hit a 26 ms outlier spike at Mid.
+    assert_eq!(p.touch_activity(t), Action::Mid);
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 9500); // hard miss -> Top
+    assert_eq!(p.level, Level::Top);
+
+    for _ in 0..20 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Top {
+            p.frame_done(&f, 700);
+            if p.take_step_down_action() == Some(Action::Mid) {
+                break;
+            }
+        }
+    }
+    assert_eq!(p.level, Level::Mid);
+    assert!(p.top_us <= 1000, "top_us should be small (~700 us), got {}", p.top_us);
+
+    // Hit multiple 26 ms outlier frames at Mid (would previously drive `mid_x16` straight to 200 = 12.5x!).
+    for _ in 0..3 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        if f.level == Level::Mid {
+            p.frame_done(&f, 26_000);
+        }
+    }
+    assert_eq!(p.level, Level::Top, "26 ms Mid outlier must escalate immediately Mid -> Top");
+    assert!(p.mid_x16 <= 40, "mid_x16 must stay bounded near hardware mid_hw_x16 (<= 40 = 2.5x), got {}", p.mid_x16);
+
+    // Now run a steady 2.5 ms 120 Hz workload (with an occasional 5.0 ms blip): must transition Top -> Mid cleanly!
+    let mut entered_mid = false;
+    for i in 0..120u64 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        let gpu_us = if f.level == Level::Top {
+            if i == 10 {
+                5000
+            } else {
+                2500
+            }
+        } else {
+            3900
+        };
+        p.frame_done(&f, gpu_us);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            entered_mid = true;
+            break;
+        }
+    }
+    assert!(entered_mid, "steady 2.5 ms 120 Hz workload must transition Top -> Mid (mid_x16={})", p.mid_x16);
+    assert_eq!(p.level, Level::Mid);
+
+    // A heavy frame (> 8.33 ms budget) at Mid jumps immediately Mid -> Top.
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.level, Level::Mid);
+    p.frame_done(&f, 9200);
+    assert_eq!(p.level, Level::Top, "heavy frame at Mid must immediately escalate Mid -> Top");
+
+    // Step back to Mid, then verify idle expiry cleanly restores Level::Governor.
+    for _ in 0..100 {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 2200);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            break;
+        }
+    }
+    assert_eq!(p.level, Level::Mid);
+    let dl = p.next_idle_deadline_ns().expect("Mid must have idle deadline");
+    assert_eq!(p.expire_idle(dl), Some(Action::Governor));
+    assert_eq!(p.level, Level::Governor);
+}

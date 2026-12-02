@@ -461,6 +461,12 @@ pub const SLOW_INTERVAL_US: u32 = 35_000;
 const POST_MISS_DECAY_DELAY: u32 = 256;
 /// After [`POST_MISS_DECAY_DELAY`] fast frames at TOP following a miss, decay `gov_x16` by 1 every N fast frames.
 const POST_MISS_DECAY_STEP: u32 = 8;
+/// Consecutive fast frames at TOP (fitting at hardware `mid_hw_x16`) before an elevated `mid_x16` decays back toward
+/// `mid_hw_x16`: much shorter than [`POST_MISS_DECAY_DELAY`] because Mid is ~63% of Top (1.56x), not bottom clock
+/// (12.5x).
+const MID_DECAY_DELAY: u32 = 16;
+/// After [`MID_DECAY_DELAY`] fast frames at TOP, decay `mid_x16` by 1 every N fast frames toward `mid_hw_x16`.
+const MID_DECAY_STEP: u32 = 2;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -497,10 +503,22 @@ impl Policy {
         if !self.down_at_bottom && mid_hw_x16 > 16 {
             self.has_mid = true;
             self.mid_hw_x16 = mid_hw_x16;
+            self.mid_x16 = mid_hw_x16;
         } else {
             self.has_mid = false;
             self.mid_hw_x16 = 0;
+            self.mid_x16 = 0;
         }
+    }
+
+    /// Physical upper bound for the learned `Mid -> Top` slowdown ratio (`mid_x16`): bounded tightly around hardware
+    /// `mid_hw_x16` (`~1.6x * mid_hw_x16`, capped at `48/16 = 3.0x`, `40/16 = 2.5x` on S24 Ultra) rather than KGSL's
+    /// full bottom-clock `ratio_x16` (`200/16 = 12.5x`), so a heavy Mid frame can never poison `mid_x16` and pin the
+    /// GPU permanently at `Level::Top`.
+    fn mid_max_x16(&self) -> u32 {
+        let hw = self.mid_hw_x16.max(16);
+        let ceiling = ((hw * 8) / 5).max(hw + 8).min(48);
+        ceiling.min(self.ratio_x16.max(16))
     }
 
     fn fit(&self, budget_us: u32) -> u32 {
@@ -508,13 +526,10 @@ impl Policy {
     }
 
     /// A frame of `top_us` at the top, at the interactive mid-tier clock: measured `mid_x16`, else hardware
-    /// `mid_hw_x16`, bounded by KGSL's top/lowest ratio.
+    /// `mid_hw_x16`, bounded by [`Self::mid_max_x16`].
     pub fn at_mid(&self, top_us: u32) -> u32 {
-        let r = if self.mid_x16 != 0 {
-            self.mid_x16
-        } else {
-            self.mid_hw_x16.max(16).min(self.ratio_x16.max(16))
-        };
+        let max_r = self.mid_max_x16();
+        let r = if self.mid_x16 != 0 { self.mid_x16.clamp(16, max_r) } else { self.mid_hw_x16.max(16).min(max_r) };
         (top_us as u64 * r as u64 / 16) as u32
     }
 
@@ -741,14 +756,16 @@ impl Policy {
                 let fast_for_hw = (gpu_us as u64 * hw_ratio as u64 / 16) as u32 <= fit;
                 if fast_for_hw {
                     self.fast_at_top = self.fast_at_top.saturating_add(1);
-                } else {
+                } else if gpu_us > f.budget_us {
                     self.fast_at_top = 0;
+                } else {
+                    self.fast_at_top = self.fast_at_top.saturating_sub(4);
                 }
                 if self.mid_x16 > hw_ratio
                     && fast_for_hw
                     && (self.misses == 0
-                        || (self.fast_at_top >= POST_MISS_DECAY_DELAY
-                            && (self.fast_at_top - POST_MISS_DECAY_DELAY) % POST_MISS_DECAY_STEP == 0))
+                        || (self.fast_at_top >= MID_DECAY_DELAY
+                            && (self.fast_at_top - MID_DECAY_DELAY) % MID_DECAY_STEP == 0))
                 {
                     self.mid_x16 = (self.mid_x16 - 1).max(hw_ratio);
                 }
@@ -801,8 +818,9 @@ impl Policy {
         if f.level == Level::Mid {
             self.mid_us = avg(self.mid_us, gpu_us);
             if !f.cold && self.top_us != 0 {
-                let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;
-                self.mid_x16 = if self.mid_x16 != 0 { ((self.mid_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+                let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.mid_max_x16() as u64) as u32;
+                self.mid_x16 =
+                    if self.mid_x16 != 0 { ((self.mid_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
             }
             if self.mode != Mode::Deadline {
                 return;

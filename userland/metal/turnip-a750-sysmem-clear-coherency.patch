@@ -1,0 +1,104 @@
+# OneiOS: Fix Adreno 750 `has_generic_clear` SYSMEM CCU & BLIT-cache coherency hazards
+#
+# On Adreno 750 (`has_generic_clear = true`), `BLIT_EVENT_CLEAR` writes through the BLIT cache
+# and bypasses CCU in SYSMEM mode, exposing four coherency bugs on `metal2vulkan-rt` dynamic
+# rendering passes:
+#
+# 1. `tu7_emit_subpass_clear` (`tu_cmd_buffer.cc`): did not flush+invalidate CCU before
+#    `BLIT_EVENT_CLEAR` in SYSMEM mode (unlike `tu_clear_attachments_generic`), so a prior
+#    SYSMEM pass's dirty CCU lines could overwrite the cleared pixels later.
+# 2. `tu6_sysmem_render_end` (`tu_cmd_buffer.cc`): did not emit `FD_CCU_CLEAN_BLIT_CACHE`
+#    (unlike `tu6_gmem_render_end`), and `TU_CMD_FLAG_BLIT_CACHE_CLEAN` is excluded from
+#    `TU_CMD_FLAG_ALL_CLEAN`, allowing subsequent `vkCmdCopyImageToBuffer` display scanout or
+#    follow-up passes to race with `BLIT_EVENT_CLEAR`.
+# 3. `tu_clear_attachments_generic` (`tu_clear_blit.cc`): did not record
+#    `TU_ACCESS_BLIT_WRITE_GMEM` or clear `cmd->state.blit_cache_cleaned` after
+#    `tu_emit_resolve_group<A7XX>` (and `tu7_generic_clear_attachment` left `blit_cache_cleaned`
+#    set if an earlier flush in the pass had already set it).
+# 4. `tu_emit_blit` (`tu_clear_blit.cc`): marked `&cmd->state.cache` instead of
+#    `&cmd->state.renderpass_cache` inside render passes, and left `blit_cache_cleaned` set.
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index ef0f376..ad14530 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4971,6 +4971,10 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
+    }
+ 
+    tu_emit_resolve_group<A7XX>(cmd, cs, &resolve_group);
++
++   tu_flush_for_access(&cmd->state.renderpass_cache,
++                       TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
++   cmd->state.blit_cache_cleaned = false;
+ }
+ 
+ template <chip CHIP>
+@@ -5195,6 +5199,7 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
+ 
+    tu_flush_for_access(&cmd->state.renderpass_cache,
+                        TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
++   cmd->state.blit_cache_cleaned = false;
+ 
+    trace_end_generic_clear(&cmd->rp_trace, cs);
+ }
+@@ -5393,8 +5398,9 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+       event_blit_run<CHIP>(cmd, cs, attachment, fdl_view, i, separate_stencil, true);
+    }
+ 
+-   tu_flush_for_access(&cmd->state.cache, TU_ACCESS_BLIT_WRITE_GMEM,
++   tu_flush_for_access(&cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM,
+                        TU_ACCESS_NONE);
++   cmd->state.blit_cache_cleaned = false;
+ }
+ 
+ static bool
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index e43130a..ca1d491 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3425,6 +3425,14 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       tu_cs_emit(cs, 0); /* value */
+    }
+ 
++   /* Generic clear (BLIT_EVENT_CLEAR) writes through the BLIT cache even in
++    * SYSMEM mode, and TU_CMD_FLAG_BLIT_CACHE_CLEAN is not in ALL_CLEAN. Clean
++    * the BLIT cache at SYSMEM renderpass end (matching tu6_gmem_render_end) so
++    * subsequent copies/scanout and passes never race with BLIT_EVENT_CLEAR.
++    */
++   if (cmd->device->physical_device->info->props.has_generic_clear)
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++
+    cmd->device->autotune->end_renderpass(cmd, cs, rp_ctx);
+ 
+    tu_cs_sanity_check(cs);
+@@ -6860,6 +6868,31 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
+    if (cmd->state.fdm_enabled)
+       tu_cs_set_writeable(cs, true);
+ 
++   uint32_t clear_aspects = 0;
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
++      struct tu_render_pass_attachment *att =
++         &cmd->state.pass->attachments[i];
++      if (att->clear_mask && att->first_subpass_idx == subpass_idx)
++         clear_aspects |= att->clear_mask;
++   }
++
++   if (clear_aspects) {
++      /* Generic clear bypasses CCU in SYSMEM mode, so flush (clean+invalidate)
++       * CCU before BLIT_EVENT_CLEAR (matching tu_clear_attachments_generic).
++       */
++      tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_SYSMEM);
++      if (clear_aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
++         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
++         tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = CCU_FLUSH_COLOR).value);
++      }
++      if (clear_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
++         tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
++         tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = CCU_FLUSH_DEPTH).value);
++      }
++      tu_cs_emit_wfi(cs);
++      tu_cond_exec_end(cs);
++   }
++
+    tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                           CP_COND_REG_EXEC_0_GMEM |
+                           CP_COND_REG_EXEC_0_SYSMEM);

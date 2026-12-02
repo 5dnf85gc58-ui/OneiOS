@@ -81,15 +81,21 @@ struct Active {
     guest_awdl_mac: [u8; 6],
     last_tsf_us: u64,
     tune_err_logged: u32,
-    tx_frames: u64,
+    tx_action: u64,
+    tx_data: u64,
     tx_errors: u64,
-    rx_frames: u64,
+    rx_action: u64,
+    rx_data: u64,
+    rx_unicast_data: u64,
     rx_dropped: u64,
     retunes: u64,
     retune_errors: u64,
     last_stats_at: Instant,
-    last_stats_tx: u64,
-    last_stats_rx: u64,
+    last_stats_tx_action: u64,
+    last_stats_tx_data: u64,
+    last_stats_rx_action: u64,
+    last_stats_rx_data: u64,
+    last_stats_rx_unicast_data: u64,
 }
 
 /// Pure, synchronous Wonder 1.5 AWDL session over [`WonderOps`]. Teardown is guaranteed on [`disable`] and [`Drop`].
@@ -406,15 +412,21 @@ impl<O: WonderOps> AwdlSession<O> {
                 guest_awdl_mac: if valid_unicast_mac(guest_awdl_mac) { guest_awdl_mac } else { [0; 6] },
                 last_tsf_us: 0,
                 tune_err_logged: 0,
-                tx_frames: 0,
+                tx_action: 0,
+                tx_data: 0,
                 tx_errors: 0,
-                rx_frames: 0,
+                rx_action: 0,
+                rx_data: 0,
+                rx_unicast_data: 0,
                 rx_dropped: 0,
                 retunes: 0,
                 retune_errors: 0,
                 last_stats_at: Instant::now(),
-                last_stats_tx: 0,
-                last_stats_rx: 0,
+                last_stats_tx_action: 0,
+                last_stats_tx_data: 0,
+                last_stats_rx_action: 0,
+                last_stats_rx_data: 0,
+                last_stats_rx_unicast_data: 0,
             })
         })();
 
@@ -466,19 +478,31 @@ impl<O: WonderOps> AwdlSession<O> {
         if a.last_stats_at.elapsed() < Duration::from_secs(60) {
             return;
         }
-        let dtx = a.tx_frames.saturating_sub(a.last_stats_tx);
-        let drx = a.rx_frames.saturating_sub(a.last_stats_rx);
+        let dtx_act = a.tx_action.saturating_sub(a.last_stats_tx_action);
+        let dtx_data = a.tx_data.saturating_sub(a.last_stats_tx_data);
+        let drx_act = a.rx_action.saturating_sub(a.last_stats_rx_action);
+        let drx_data = a.rx_data.saturating_sub(a.last_stats_rx_data);
+        let drx_ucast = a.rx_unicast_data.saturating_sub(a.last_stats_rx_unicast_data);
         a.last_stats_at = Instant::now();
-        a.last_stats_tx = a.tx_frames;
-        a.last_stats_rx = a.rx_frames;
+        a.last_stats_tx_action = a.tx_action;
+        a.last_stats_tx_data = a.tx_data;
+        a.last_stats_rx_action = a.rx_action;
+        a.last_stats_rx_data = a.rx_data;
+        a.last_stats_rx_unicast_data = a.rx_unicast_data;
         br_info!(
-            "awdl: 60 s: freq {} MHz, tx {} (total {}, err {}), rx {} (total {}, drop {}), retunes {} (err {})",
+            "awdl: 60 s: freq {} MHz, tx act {} data {} (total {}/{}, err {}), rx act {} data {} unicast {} (total {}/{}/{}, drop {}), retunes {} (err {})",
             a.freq_mhz,
-            dtx,
-            a.tx_frames,
+            dtx_act,
+            dtx_data,
+            a.tx_action,
+            a.tx_data,
             a.tx_errors,
-            drx,
-            a.rx_frames,
+            drx_act,
+            drx_data,
+            drx_ucast,
+            a.rx_action,
+            a.rx_data,
+            a.rx_unicast_data,
             a.rx_dropped,
             a.retunes,
             a.retune_errors
@@ -517,11 +541,16 @@ impl<O: WonderOps> AwdlSession<O> {
             }
         }
         let handle = a.handle;
+        let is_data = ((mpdu[0] >> 2) & 3) == 2;
         let rt = radiotap_tx(mpdu);
         match self.ops.send_frame(handle, &rt) {
             Ok(()) => {
                 if let Some(a) = self.active.as_mut() {
-                    a.tx_frames += 1;
+                    if is_data {
+                        a.tx_data += 1;
+                    } else {
+                        a.tx_action += 1;
+                    }
                 }
                 Ok(())
             }
@@ -588,7 +617,14 @@ impl<O: WonderOps> AwdlSession<O> {
             pad: 0,
         };
         let hdr_bytes = hdr.to_bytes();
-        a.rx_frames += 1;
+        if rx.frame.kind == AwdlKind::Data {
+            a.rx_data += 1;
+            if rx.mpdu.len() >= 10 && (rx.mpdu[4] & 1) == 0 {
+                a.rx_unicast_data += 1;
+            }
+        } else {
+            a.rx_action += 1;
+        }
         proto::frame(&self.guest_mac, &OW_ADDRESS, OW_AWDL_RX, &[&hdr_bytes, rx.mpdu])
     }
 
@@ -614,11 +650,14 @@ impl<O: WonderOps> AwdlSession<O> {
             }
             let _ = self.ops.del_iface(a.ifindex);
             br_info!(
-                "awdl: Wonder {} closed (tx {} err {}, rx {} drop {}, retunes {} err {})",
+                "awdl: Wonder {} closed (tx act {} data {} err {}, rx act {} data {} unicast {} drop {}, retunes {} err {})",
                 self.name,
-                a.tx_frames,
+                a.tx_action,
+                a.tx_data,
                 a.tx_errors,
-                a.rx_frames,
+                a.rx_action,
+                a.rx_data,
+                a.rx_unicast_data,
                 a.rx_dropped,
                 a.retunes,
                 a.retune_errors
@@ -1300,5 +1339,42 @@ mod tests {
         assert_eq!(st2.error, 0);
         assert_eq!(st2.freq_mhz, 2437);
         assert_eq!(s2.ops().freq_history, vec![5745, 2437]);
+    }
+
+    #[test]
+    fn stats_split_action_data_and_unicast_rx() {
+        let guest_eth_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let guest_awdl_mac = [0x02, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let peer_mac = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+        let mut s = AwdlSession::new(MockWonder::with_wonder(), "wlan0", guest_eth_mac);
+        let st = s.enable(&OwAwdlEnable { enable: 1, freq_mhz: 5745, mac: guest_awdl_mac, pad: 0 });
+        assert_eq!(st.running, 1);
+
+        // TX 1 action + 1 data.
+        let mut action = [0u8; 48];
+        action[0] = 0xd0;
+        action[4..10].copy_from_slice(&[0xff; 6]);
+        action[10..16].copy_from_slice(&guest_awdl_mac);
+        action[16..22].copy_from_slice(&AWDL_BSSID);
+        assert!(s.tx(&OwAwdlTx { freq_mhz: 5745, flags: 1, stay_us: 0 }, &action).is_ok());
+        let data = make_unicast_awdl_data(peer_mac, guest_awdl_mac, 1, 64);
+        assert!(s.tx(&OwAwdlTx { freq_mhz: 5745, flags: 0, stay_us: 0 }, &data).is_ok());
+
+        // RX 1 action + 1 multicast data + 1 unicast data.
+        let mut buf = [0u8; 256];
+        s.ops_mut().rx_queue.push_back(make_radiotap_awdl(1000, 5745, -50, false, peer_mac, false));
+        let mut mcast_rx = make_radiotap_awdl(2000, 5745, -50, false, peer_mac, true);
+        mcast_rx[24 + 4..24 + 10].copy_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0xfb]);
+        s.ops_mut().rx_queue.push_back(mcast_rx);
+        let mut ucast_rx = make_radiotap_awdl(3000, 5745, -50, false, peer_mac, true);
+        ucast_rx[24 + 4..24 + 10].copy_from_slice(&st.mac);
+        s.ops_mut().rx_queue.push_back(ucast_rx);
+
+        for _ in 0..3 {
+            assert!(s.recv_once(0, &mut buf).unwrap().is_some());
+        }
+        let a = s.active.as_ref().unwrap();
+        assert_eq!((a.tx_action, a.tx_data), (1, 1));
+        assert_eq!((a.rx_action, a.rx_data, a.rx_unicast_data), (1, 2, 1));
     }
 }

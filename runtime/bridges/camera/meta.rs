@@ -30,6 +30,9 @@ pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
 
 /// REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
 pub const CAPABILITY_LOGICAL_MULTI_CAMERA: u8 = 11;
+/// ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5 (all streams HAL-managed).
+/// Value 1 (SESSION_CONFIGURABLE, AIDL v2+) defers to per-stream `HalStream.enableHalBufferManager`.
+pub const BUFFER_MANAGEMENT_HIDL_3_5: u8 = 0;
 /// HAL_PIXEL_FORMAT_YCbCr_420_888 (AIMAGE_FORMAT_YUV_420_888)
 pub const FORMAT_YUV_420_888: i32 = 0x23;
 
@@ -217,10 +220,12 @@ impl CamInfo {
                 self.logical = true;
             }
         }
-        // The HAL asks for its buffers itself (requestStreamBuffers) when this says HIDL_DEVICE_3_5 (0).
-        if meta.entry(CAM_TAG_BUFFER_MANAGEMENT).and_then(|e| e.of(CAM_META_BYTE, 1)).is_some() {
-            self.hal_buffers = true;
-        }
+        // The HAL asks for its buffers itself (requestStreamBuffers) for all streams only when this says
+        // HIDL_DEVICE_3_5 (0). For SESSION_CONFIGURABLE (1, AIDL v2+), HalStream.enableHalBufferManager decides.
+        self.hal_buffers = meta
+            .entry(CAM_TAG_BUFFER_MANAGEMENT)
+            .and_then(|e| e.of(CAM_META_BYTE, 1))
+            .is_some_and(|e| e.data[0] == BUFFER_MANAGEMENT_HIDL_3_5);
         self.sizes.clear();
         if let Some(e) = meta.entry(CAM_TAG_STREAM_CONFIGURATIONS).and_then(|e| e.of(CAM_META_INT32, 0)) {
             let n = e.count as usize;
@@ -456,6 +461,23 @@ pub(crate) mod tests {
         assert!(wire.max_fps == 60 && wire.focal_um == 6300 && wire.orientation == 90);
         assert_eq!(CamInfo::default().pick_fps(30), None);
         assert_eq!(CamInfo::default().pick_size(640, 480), None);
+    }
+
+    #[test]
+    fn buffer_management_versions() {
+        let hidl35 = Builder::new().bytes(CAM_TAG_BUFFER_MANAGEMENT, &[BUFFER_MANAGEMENT_HIDL_3_5]).finish();
+        let mut info = CamInfo::default();
+        info.read(&hidl35[..]);
+        assert!(info.hal_buffers, "HIDL_DEVICE_3_5 (0) enables HAL buffer management for all streams");
+
+        // AIDL v2 SESSION_CONFIGURABLE (1) defers to HalStream.enableHalBufferManager from configureStreams().
+        let session_cfg = Builder::new().bytes(CAM_TAG_BUFFER_MANAGEMENT, &[1]).finish();
+        info.read(&session_cfg[..]);
+        assert!(!info.hal_buffers, "SESSION_CONFIGURABLE (1) must not force hal_buffers without HalStream flag");
+
+        let absent = Builder::new().bytes(CAM_TAG_LENS_FACING, &[1]).finish();
+        info.read(&absent[..]);
+        assert!(!info.hal_buffers);
     }
 
     #[test]

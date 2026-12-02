@@ -3681,6 +3681,37 @@ Proof lines (`phone pull-log`, iOS's log, with the Camera app open): no `Compile
 stream (format N)`, `stream: posted StreamStarted`, `stream Back Camera: the first frame: ...`, `Back Camera
 PrimaryScaler: the first picture given ...`; xnuhost's `virtio: 60 s` with `camera#0 q0 +N` while the app is open.
 
+### Black screen + 226%/154% CPU recovery spin on S24 Ultra takeover (2026-12-03; built and host-tested, not yet booted)
+
+In `out/session-logs/2026-12-02/s24u-batch6-120hz/ioslog/ioslog.txt` and `out/session-logs/2026-12-03/s24u-batch11-all/xnuhost-camera.log`
+(`session-mode=takeover`, iOS 27.2.1 `24B156`), `oneios-camera` connected directly to Samsung's vendor AIDL provider
+(`android.hardware.camera.provider.ICameraProvider/internal/0`, `hal: 5 cameras` -> `the helper has 3 cameras`), and
+`Camera.app` built a 3-connection graph, but the viewfinder stayed black while `cameracaptured` spun at ~226% CPU,
+`Camera` at ~154% CPU, and `logd` at ~56% CPU, and `oneios-camera` never received `OC_CMD_START`.
+
+- **Root cause #1 (iOS capture plug-in, proven by batch6 ioslog):** `BWFigVideoCaptureStream` init (`BWFigVideoCaptureStream.m:647`)
+  calls `FigMotionGetGravityFactor` (`FigMotionProcessingUtilities.c:301`) -> `GetFocalLengthParametersFromArrayUsingModuleInfo`
+  (`FigMotionProcessingUtilities.c:1893`), which asserts `lensIDcf && actuatorIDcf && integratorIDcf` (`err=-12783`) on
+  the stream's `ModuleInfo` dictionary. `userland/camera/OneiOSCaptureDevice.c` returned only `sensorID` in `ModuleInfo`,
+  aborting `FigCaptureSourceActivate` (`err=-12783`) before `stream_start()` and driving `CAMCaptureEngine` into an
+  infinite ~30 ms session-recovery retry loop.
+  **Fix:** `OneiOSCaptureDevice.c` now populates `ModuleLensID`, `ModuleActuatorID`, `ModuleIntegratorID`, `ModuleFocusID`,
+  and `ModuleIRFilterID` (`0`) in `ModuleInfo` (allowing `FigMotionGetGravityFactor` to fall back to the default
+  `FocalLengthCharacterization` entry) and lists `ModelID`, `LocalizedName`, and `Manufacturer` in `SupportedPropertiesDictionary`.
+- **Root cause #2 (host HAL backend, audited for first `OC_CMD_START` on S24 Ultra AIDL v2):**
+  1. `runtime/bridges/camera/meta.rs` treated any presence of `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION` (`0x150002`)
+     as camera-wide HAL buffer management, even for `SESSION_CONFIGURABLE` (`1`, AIDL v2+), where `HalStream.enableHalBufferManager`
+     decides per stream. **Fix:** only `HIDL_DEVICE_3_5` (`0`) sets `CamInfo::hal_buffers = true`.
+  2. `runtime/bridges/camera/backend_hal/ffi.rs` passed `HalStream.overrideFormat` directly to `AHardwareBuffer_allocate`
+     (failing if `0` or a vendor override format) and silently dropped frames on `AHardwareBuffer_lockPlanes` or plane
+     stride mismatches. **Fix:** `resolve_alloc_format()` defaults `<= 0` to `YCbCr_420_888`, `AHardwareBuffer_allocate`
+     falls back to `YCbCr_420_888` / `CAMERA_OUTPUT | CPU_READ_OFTEN` with diagnostic error logging, and `buffer_done`
+     logs `AHardwareBuffer_lockPlanes`/plane failures once per stream.
+
+Proof lines on next phone boot (`session-mode=takeover`):
+- iOS log: no `lensIDcf && actuatorIDcf && integratorIDcf` / `err=-12783` recovery loop; `ONEIOS CAMERA: ios: ... stream ...: the graph starts the stream`, `stream: posted StreamStarted`, `the first frame:`, `PrimaryScaler: the first picture given`.
+- `xnuhost.log`: `oneios-camera: hal: camera 0 (wide) ...` (or front `1`), `camera: on: WxH at N fps`, and `cameracaptured`/`Camera` CPU drops from 226%/154% spin to steady streaming.
+
 ### Missing, unknown
 
 - **The first session with the sensor IDs, the resolved formats and the two Metal fixes** (the phone check:

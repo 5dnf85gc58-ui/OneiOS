@@ -641,6 +641,18 @@ struct CopyPool {
 
 static COPY_POOL: OnceLock<CopyPool> = OnceLock::new();
 
+/// Drains this CPU core's ARM64 write-combining buffer to the outer-shareable domain so non-coherent DMA consumers
+/// (Qualcomm SDE DPU scanout) see every pixel written into `pgprot_writecombine` KMS dumb buffers before
+/// `DRM_IOCTL_MODE_ATOMIC` flips the framebuffer.
+#[inline]
+fn wc_store_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Pure memory barrier with no stack or flag side effects.
+    unsafe {
+        std::arch::asm!("dsb oshst", options(nostack, preserves_flags));
+    }
+}
+
 fn copy_worker_main(shared: Arc<PoolShared>, idx: usize) {
     apply_ui_uclamp();
     let mut seen_gen = 0u64;
@@ -688,6 +700,8 @@ fn copy_worker_main(shared: Arc<PoolShared>, idx: usize) {
             4,
             strip_dst,
         );
+        // Drain this worker core's write-combining buffer before FinishGuard signals completion to `xh-drm-copy`.
+        wc_store_barrier();
     }
 }
 
@@ -805,6 +819,8 @@ fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Fr
 
     // Strip 0 runs directly on `xh-drm-copy` in parallel with `xh-drm-cp1..3`.
     let my_ok = copy_raw_strip(scan, entries, rect, y0_0, y1_0, dst.width, dst.stride, 4, strip0_dst);
+    // Drain strip 0's write-combining stores on this core before returning to KMS atomic commit.
+    wc_store_barrier();
 
     let workers_ok = {
         let mut st = lock(&pool.shared.mu);
@@ -897,6 +913,13 @@ struct Lanes {
     served: u64,
     reset_requested: bool,
     fast_waiting: u32,
+    /// Active fast-lane wait for a slow-lane resource (`fast_wait_res == 0` falls back to `fast_wait_before`).
+    /// `slow_worker` hands `fast_waiting += 1` back atomically under `lanes` the moment the target resource is
+    /// created (or `slow_done >= fast_wait_before`), preventing `slow_worker` from popping the next unrelated slow
+    /// `create_blob` and grabbing `core` ahead of `worker()`.
+    fast_wait_active: bool,
+    fast_wait_res: u32,
+    fast_wait_before: u64,
     slow: VecDeque<SlowJob>,
     slow_queued: u64,
     slow_done: u64,
@@ -1201,11 +1224,9 @@ impl Gpu {
             let Some(strip_dst) = px.get_mut(start_byte..) else {
                 return RESP_ERR_INVALID_PARAMETER;
             };
-            return if copy_raw_strip(scan, entries, rect, 0, hgt, d.width, d.stride, dbpp, strip_dst) {
-                RESP_OK_NODATA
-            } else {
-                RESP_ERR_INVALID_PARAMETER
-            };
+            let ok = copy_raw_strip(scan, entries, rect, 0, hgt, d.width, d.stride, dbpp, strip_dst);
+            wc_store_barrier();
+            return if ok { RESP_OK_NODATA } else { RESP_ERR_INVALID_PARAMETER };
         }
         let (mut seg, mut seg_start) = (0usize, 0u64); // the blob offset at which entries[seg] begins
         for y in 0..hgt {
@@ -1254,6 +1275,7 @@ impl Gpu {
                 left -= n;
             }
         }
+        wc_store_barrier();
         RESP_OK_NODATA
     }
 
@@ -1739,6 +1761,7 @@ impl Gpu {
                         let from = (ry * r.width as usize + rect.x as usize) * bpp;
                         px[to..to + n].copy_from_slice(&r.pixels[from..from + n]);
                     }
+                    wc_store_barrier();
                     let backing = std::mem::take(&mut c.res[i].backing);
                     self.frame_shown(c, &backing, false); // first: session/ready before the helper is told of the frame
                     c.res[i].backing = backing;
@@ -1971,6 +1994,51 @@ fn peek_body_u32(iov: &[Viov]) -> Option<u32> {
     (virtio::read_chain(iov, 0, &mut buf) == HDR + 4).then(|| le::u32(&buf, HDR))
 }
 
+/// Extracts the referenced resource ID from a control-queue command chain when it failed with
+/// `RESP_ERR_INVALID_RESOURCE_ID`, so the fast lane can wake as soon as that specific resource is registered instead
+/// of draining every unrelated slow-lane `create_blob` queued behind it. Returns `None` for create commands or
+/// unrecognized/truncated chains (which fall back to the `slow_done >= before` bound).
+fn missing_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 28];
+    let n = virtio::read_chain(iov, 0, &mut buf);
+    if n < HDR {
+        return None;
+    }
+    let h = Hdr::decode(&buf[..HDR]);
+    let body = &buf[HDR..n];
+    let u32_at = |off: usize| (body.len() >= off + 4).then(|| le::u32(body, off));
+    let id = match h.kind {
+        CMD_CTX_ATTACH_RESOURCE
+        | CMD_CTX_DETACH_RESOURCE
+        | CMD_RESOURCE_MAP_BLOB
+        | CMD_RESOURCE_UNMAP_BLOB
+        | CMD_RESOURCE_UNREF
+        | CMD_RESOURCE_ATTACH_BACKING
+        | CMD_RESOURCE_DETACH_BACKING => u32_at(0)?,
+        CMD_RESOURCE_FLUSH => u32_at(16)?,
+        CMD_SET_SCANOUT | CMD_SET_SCANOUT_BLOB => u32_at(20)?,
+        CMD_TRANSFER_TO_HOST_2D => u32_at(24)?,
+        _ => return None,
+    };
+    (id != 0).then_some(id)
+}
+
+/// Extracts the created resource ID from `CMD_RESOURCE_CREATE_BLOB` or `CMD_RESOURCE_CREATE_2D` so `slow_worker` can
+/// hand the `core` baton straight back to a waiting fast-lane command as soon as its target resource is registered.
+fn created_resource_id(iov: &[Viov]) -> Option<u32> {
+    let mut buf = [0u8; HDR + 4];
+    if virtio::read_chain(iov, 0, &mut buf) < HDR + 4 {
+        return None;
+    }
+    let kind = le::u32(&buf, 0);
+    if kind == CMD_RESOURCE_CREATE_BLOB || kind == CMD_RESOURCE_CREATE_2D {
+        let id = le::u32(&buf, HDR);
+        (id != 0).then_some(id)
+    } else {
+        None
+    }
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
     loop {
@@ -1993,6 +2061,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
             let _d = dev.lock();
             job.gen == g.gen.load(Ordering::Acquire) // a chain from before a reset is the old queue's: dropped
         };
+        let mut created_res = None;
         if current {
             {
                 let mut l = lock(&g.lanes);
@@ -2007,9 +2076,17 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
                 return;
             }
             g.work(job.head, &job.iov, job.gen, false);
+            created_res = created_resource_id(&job.iov);
         }
         let mut l = lock(&g.lanes);
         l.slow_done += 1;
+        if l.fast_wait_active
+            && ((l.fast_wait_res != 0 && created_res == Some(l.fast_wait_res)) || l.slow_done >= l.fast_wait_before)
+        {
+            l.fast_wait_active = false;
+            l.fast_wait_res = 0;
+            l.fast_waiting += 1;
+        }
         g.slow_cv.notify_all();
         g.idle.notify_all();
     }
@@ -2060,25 +2137,47 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                 continue;
             }
             if g.work(head, chain, gen, true).is_none() {
-                g.fast_want(false); // the slow lane's turn, up to this command's place
+                let wanted_res = missing_resource_id(chain);
+                let mut handed_back = false;
                 {
-                    let mut l = lock(&g.lanes);
-                    // The slow lane's commands that came before this one: only this thread queues slow jobs (above), so
-                    // the count read now is the one at this command's place. Read here, not before every fast command
+                    // Strict `core -> lanes` lock order: atomically check if `wanted_res` is already registered before
+                    // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
                     // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
-                    let before = l.slow_queued;
-                    while l.slow_done < before {
-                        if g.stopping.load(Ordering::Acquire) {
-                            break;
+                    let c = lock(&g.core);
+                    let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
+                    let mut l = lock(&g.lanes);
+                    if already || l.slow_done >= l.slow_queued {
+                        handed_back = true;
+                    } else {
+                        l.fast_wait_active = true;
+                        l.fast_wait_res = wanted_res.unwrap_or(0);
+                        l.fast_wait_before = l.slow_queued;
+                        l.fast_waiting -= 1;
+                        if l.fast_waiting == 0 {
+                            g.slow_cv.notify_all();
                         }
-                        l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                        drop(c); // drop `core` before waiting on `slow_cv`
+                        while l.fast_wait_active {
+                            if g.stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            l = g.slow_cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if l.fast_wait_active {
+                            l.fast_wait_active = false;
+                            l.fast_wait_res = 0;
+                        } else {
+                            // `slow_worker` already restored `l.fast_waiting += 1` before dropping `lanes`.
+                            handed_back = true;
+                        }
                     }
                 }
-                if g.stopping.load(Ordering::Acquire) {
+                if !handed_back {
                     g.fast_want(true);
+                }
+                if g.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                g.fast_want(true);
                 g.work(head, chain, gen, false);
             }
         }

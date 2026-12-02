@@ -104,6 +104,7 @@ static CFStringRef port_back, port_front;
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 static CFStringRef md_port;             /* kFigCaptureStreamMetadata_PortType */
 static CFStringRef md_sensor_id;        /* kFigCapturePropertyValue_SensorID ("sensorID"): ModuleInfo's key */
+static CFStringRef md_module_keys[5];   /* ModuleLensID, ModuleActuatorID, ModuleIntegratorID, ModuleFocusID, ModuleIRFilterID */
 static CFStringRef wb_keys[3];          /* kFigCaptureStreamWhiteBalanceGainKey_Red, _Green, _Blue (CMCaptureCore) */
 
 static CFStringRef
@@ -129,6 +130,11 @@ find_functions(void)
 	md_attachment = symbol_string("kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_port = symbol_string("kFigCaptureStreamMetadata_PortType");
 	md_sensor_id = symbol_string("kFigCapturePropertyValue_SensorID");
+	md_module_keys[0] = symbol_string("kFigCapturePropertyValue_ModuleLensID");
+	md_module_keys[1] = symbol_string("kFigCapturePropertyValue_ModuleActuatorID");
+	md_module_keys[2] = symbol_string("kFigCapturePropertyValue_ModuleIntegratorID");
+	md_module_keys[3] = symbol_string("kFigCapturePropertyValue_ModuleFocusID");
+	md_module_keys[4] = symbol_string("kFigCapturePropertyValue_ModuleIRFilterID");
 	wb_keys[0] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Red");
 	wb_keys[1] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Green");
 	wb_keys[2] = symbol_string("kFigCaptureStreamWhiteBalanceGainKey_Blue");
@@ -245,7 +251,9 @@ struct prop {
 static const struct prop stream_props[] = {
 	/* ModuleInfo must be listed: BWFigCaptureStream asks it with requireSupported, and answers -12787 itself for a name
 	 * that is not here (phone 2026-11-23: "failed to copy ModuleInfo (err=-12787)") */
-	{ "PortType", "String", "ReadOnly" }, { "ModuleInfo", "Collection", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
+	{ "PortType", "String", "ReadOnly" }, { "ModuleInfo", "Collection", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" },
+	{ "ModelID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" }, { "LocalizedName", "String", "ReadOnly" },
+	{ "Manufacturer", "String", "ReadOnly" },
 	/* asked with requireSupported too, when CMCapture makes the source (its DefaultWhiteBalanceGains): phone 2026-11-23, "failed to
 	 * copy WhiteBalanceGain (err=-12787)" for both streams */
 	{ "WhiteBalanceGain", "Collection", "ReadOnly" },
@@ -1012,13 +1020,28 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	if (key_is(key, "PortType")) {
 		value = CFRetain(s->port);
 	} else if (key_is(key, "ModuleInfo")) {
-		/* CMCapture reads the sensor ID out of it (+[FigCaptureCameraParameters sensorIDStringFromModuleInfo:]: "0x%04x" of
-		 * kFigCapturePropertyValue_SensorID) and finds the camera's tables by port type and that string; without it every
-		 * named format failed ("Unexpected sensor ID ((null)) found for PortTypeBack", phone 2026-11-23). */
+		/* CMCapture reads sensorID (+[FigCaptureCameraParameters sensorIDStringFromModuleInfo:]: "0x%04x" of
+		 * kFigCapturePropertyValue_SensorID) to locate tuning tables, and FigMotionProcessingUtilities.c:1893
+		 * (GetFocalLengthParametersFromArrayUsingModuleInfo, called from BWFigVideoCaptureStream init ->
+		 * FigMotionGetGravityFactor) asserts lensIDcf && actuatorIDcf && integratorIDcf (else err=-12783, aborting
+		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfies the assert
+		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry. */
+		static const char *const module_names[5] = {
+			"ModuleLensID", "ModuleActuatorID", "ModuleIntegratorID", "ModuleFocusID", "ModuleIRFilterID"
+		};
 		CFMutableDictionaryRef m = new_dict();
 		CFNumberRef id = number_i(s->sensor_id);
+		CFNumberRef zero = number_i(0);
 
 		CFDictionarySetValue(m, md_sensor_id != NULL ? md_sensor_id : CFSTR("sensorID"), id);
+		for (int i = 0; i < 5; i++) {
+			CFStringRef k = md_module_keys[i] != NULL ? CFRetain(md_module_keys[i]) :
+			    CFStringCreateWithCString(NULL, module_names[i], kCFStringEncodingUTF8);
+
+			CFDictionarySetValue(m, k, zero);
+			CFRelease(k);
+		}
+		CFRelease(zero);
 		CFRelease(id);
 		value = m;
 	} else if (key_is(key, "WhiteBalanceGain")) {

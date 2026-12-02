@@ -1156,9 +1156,15 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   the other releases still go at once. The test kernel checks it on two vCPUs: thread B released on vCPU 1 while thread A
   (or an order) on vCPU 0 carries 128 maps and the unmap, 200 rounds; both threads' loads fault every time. Without the
   `unmaps_out` wait (the first draft, `a97687f`) 40-60 of 200 rounds saw the old page.
-- **Spins (`spin-host`, `spin-task`, microseconds, default 0).** Each side may spin before it sleeps. With each thread
-  on its own core this halves nothing that pinning does not already remove, and on a shared core it costs the spin
-  every time (below), so both are off.
+- **Spins (`spin-host`, `spin-task`, microseconds, default unset -> bounded adaptive multi-core spin; explicit `0` disables).**
+  On a 1-core pinned vCPU (`cpu-pin=1` without `core_ctl`), the vCPU and iOS thread share one core so spinning wastes the
+  spin every time and stays `0 us`. When a vCPU runs on a multi-core cluster mask (`mask.count_ones() > 1`, e.g. S24
+  Ultra's 6 P-cores under Qualcomm `core_ctl`) and `spin-host`/`spin-task` are unset, each side spins up to `16 us`
+  (`ADAPTIVE_SPIN_US`) only while the previous turn was a hot fault/syscall burst (`<= 100 us`, `ADAPTIVE_SPIN_HOT_US`),
+  staying `0 us` on idle or long compute turns (2026-12-03, host-tested only). In the same change, `task.rs` + `cpu.rs`
+  coalesce redundant `sched_setaffinity` calls when moving between vCPUs sharing the same affinity mask, quantize
+  `uclamp.min` to 64-unit buckets, skip initial `sched_setattr` for fresh default (`0..1024`) threads, and apply 2 ms
+  downward hysteresis on active vCPU `own_uclamp` (`idle()` still clears to `0` immediately).
 - **The kick (direct since 2026-11-23, fix-fps-scheduler-migration).** A vCPU that waits in `thread_run` for the iOS
   thread it released sleeps in the hand-off's futex on that thread's core (`cpu-pin`). When another thread raised its
   interrupt line (an IPI, a device), `cpu::line` (the C's `xh_cpu_line`) signalled the vCPU's thread (`SIG_KICK`): that thread had to be woken
@@ -2742,7 +2748,12 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
    `KGSL_CONSTRAINT_L3_NONE` on Governor), paired with `gpu3d_kgsl`'s hardware-agnostic ~63% `min_pwrlevel`
    interactive floor (e.g. S24 Ultra index `7` = `629 MHz`, saved at open and restored on Governor / display-off /
    `quiesce()`), `input.rs` touch-down pre-boost + KGSL `touch_wake` + 500 ms touch hysteresis, and a zero-polling
-   `xh-gpu-mid` idle watchdog;
+   `xh-gpu-mid` idle watchdog; Track B (2026-12-03, host-tested, not yet phone-booted): `virtio_gpu.rs` adds ARM64
+   `dsb oshst` write-combining store barriers on all KMS dumb-buffer copy workers (`xh-drm-copy` + `xh-drm-cp1..3` +
+   single-threaded paths) before `DRM_IOCTL_MODE_ATOMIC`, wakes fast-lane `backboardd` as soon as its specific missing
+   `res_id` is registered (instead of draining every unrelated slow-lane `create_blob` in flight), and `policy.rs`
+   bounds `mid_x16` around hardware `mid_hw_x16` (`<= 2.5x` on S24 Ultra, with fast `MID_DECAY_DELAY = 16` recovery) so
+   Mid-tier outliers cannot pin steady `2.5 ms` frames at `Top (1000 MHz)`;
    guest side UniXNU-droidvm's `DroidVMVirtioGpu3D.cpp` and the Metal plugin. (In since: `src/virtio_gpu.rs` serves 2D and 3D, the renderer is `src/gpu3d_kgsl.rs` on drm2kgsl, [gpu.md](gpu.md).)
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.

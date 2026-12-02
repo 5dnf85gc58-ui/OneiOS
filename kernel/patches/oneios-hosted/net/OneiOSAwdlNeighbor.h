@@ -17,11 +17,6 @@ extern "C" {
 int oneios_awdl_neighbor_update(ifnet_t ifp, const uint8_t address[6], int present, int8_t rssi,
                                 uint32_t *route_flags);
 
-// Replace awdl0's IPv6 link-local address after an unsolicited link-layer address change (e.g. adopting Wonder's
-// PASSTHRU vdev MAC) so XNU accepts peer TCP/IPv6 connections to the new EUI-64 fe80:: address and mDNSResponder /
-// wifip2pd receive RTM_DELADDR + RTM_NEWADDR / KEV_INET6_NEW_LL_ADDR.
-int oneios_awdl_refresh_linklocal(ifnet_t ifp);
-
 #ifdef __cplusplus
 }
 #endif

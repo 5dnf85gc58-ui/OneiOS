@@ -72,6 +72,23 @@ not run on the phone. Whether the Camera app then opens the back or the front ca
 (`Attempted to change to mode Portrait with an unsupported device (BackWide). Auto device for both positions
 unsupported`), is not known.
 
+**2026-12-03 (`s24u-batch6-120hz/ioslog/ioslog.txt`, `s24u-batch11-all/xnuhost-camera.log`, iOS 27.2.1 `24B156`,
+`session-mode=takeover`): Camera.app built a 3-connection graph, aborted with `err=-12783` before `stream_start()`,
+and spun at 226% (`cameracaptured`) + 154% (`Camera`) + 56% (`logd`) CPU showing a black viewfinder.**
+- **Cause [F, batch6 ioslog + 24A446/24B156 CMCapture]:** `BWFigVideoCaptureStream` init (line 647) calls
+  `FigMotionGetGravityFactor` (`FigMotionProcessingUtilities.c:301`) -> `GetFocalLengthParametersFromArrayUsingModuleInfo`
+  (`FigMotionProcessingUtilities.c:1893`), which looks up `ModuleLensID`, `ModuleActuatorID`, and `ModuleIntegratorID`
+  in the stream's `ModuleInfo` dictionary and asserts `lensIDcf && actuatorIDcf && integratorIDcf` (`err=-12783`).
+  `OneiOSCaptureDevice.c` only populated `sensorID`, so every graph build failed during `FigCaptureSourceActivate`
+  before `stream_start()` (and `OC_CMD_START` to `oneios-camera`) was ever reached, and `CAMCaptureEngine` retried
+  session recovery every ~30 ms in an infinite loop.
+- **Fix (built and host-tested on Linux, not yet phone-booted):** `OneiOSCaptureDevice.c` now populates `ModuleLensID`,
+  `ModuleActuatorID`, `ModuleIntegratorID`, `ModuleFocusID`, and `ModuleIRFilterID` (`0`, resolved from `CMCaptureCore`
+  `kFigCapturePropertyValue_Module*` with string fallbacks) in `ModuleInfo`, allowing
+  `GetFocalLengthParametersFromArrayUsingModuleInfo` to succeed and `FigMotionGetGravityFactor` to fall back cleanly to
+  the default `FocalLengthCharacterization` entry; also lists `ModelID`, `LocalizedName`, and `Manufacturer` (already
+  answered by `stream_copy_property`) in `SupportedPropertiesDictionary`.
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:

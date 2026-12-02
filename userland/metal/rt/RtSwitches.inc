@@ -16,7 +16,7 @@
 //   boot-args-add=oneios-bb-reserve-ms=N  opt-in backboardd METAL2VULKAN_FREE_RESERVE_MS (>0; unset by default).
 //   boot-args-add=oneios-bb-idle-ms=N     opt-in backboardd METAL2VULKAN_IDLE_MS (clamped 50..=60000; default 5000).
 //   boot-args-add=oneios-bb-bo-cache-mb=N opt-in backboardd TU_DARWIN_BO_CACHE_MB (clamped 4..=128; small budget
-//                                         clamp(N/6, 2..=16); default 96/16 when unset).
+//                                         clamp(N/6, 2..=16); default 48/12 when unset).
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -126,11 +126,11 @@ __attribute__((constructor)) static void rtSwitches() {
         const bool wantSysmem = haveArgs && bootWord(args, "oneios-sysmem=1");
         setenv("TU_DEBUG", wantSysmem ? "sysmem,nocb" : "nocb", 0);
     }
-    // Keep backboardd's long/surplus GPU allocations warm for 5 s (rt 0026 METAL2VULKAN_IDLE_MS=5000) and size its
-    // Turnip freed-BO cache to 96 + 16 MiB so multi-pass Liquid Glass targets (32-40 MiB) do not churn through
-    // vkFreeMemory -> host udmabuf/KGSL map every 250 ms during gestures; turnip-idle-bo-cache.patch still trims
-    // after 30 s idle. Clients keep 16 + 8 MiB BO cache (NativeAdrenoMetalPlugin.mm) and match METAL2VULKAN_IDLE_MS
-    // to their reserve age. overwrite=0 so explicit overrides still win.
+    // Keep backboardd's long/surplus GPU allocations warm for 5 s (rt 0026 METAL2VULKAN_IDLE_MS=5000) and cap its
+    // Turnip freed-BO cache at 48 + 12 MiB (enough for active Liquid Glass targets without holding ~112 MiB of idle
+    // host udmabufs); turnip-idle-bo-cache.patch still trims after 30 s idle. Clients keep 16 + 8 MiB BO cache
+    // (NativeAdrenoMetalPlugin.mm) and match METAL2VULKAN_IDLE_MS to their reserve age. overwrite=0 so explicit
+    // overrides still win.
     if (renderServer) {
         unsigned long v = 0;
         if (haveArgs && bootUInt(args, "oneios-bb-block-mib=", &v)) {
@@ -168,8 +168,8 @@ __attribute__((constructor)) static void rtSwitches() {
             setenv("TU_DARWIN_BO_CACHE_MB", buf, 0);
             setenv("TU_DARWIN_BO_CACHE_SMALL_MB", smallBuf, 0);
         } else {
-            setenv("TU_DARWIN_BO_CACHE_MB", "96", 0);
-            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "16", 0);
+            setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
+            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
         }
     } else if (name && !strcmp(name, "SpringBoard")) {
         // SpringBoard stays resident and draws on every gesture, notification, and transition: 8 MiB units and a
@@ -196,11 +196,18 @@ __attribute__((constructor)) static void rtSwitches() {
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
+    } else if (name && (!strcmp(name, "MobileSafari") || strstr(name, "WebKit.GPU"))) {
+        // Safari and WebKit.GPU render bursty web layers/tiles and can accumulate large GPU pools under navigation:
+        // 4 MiB blocks with a 2 s reserve and surplus idle age keep scroll animations warm while releasing stale
+        // tab/tile allocations promptly so host udmabuf RSS stays bounded.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "2000", 0);
     } else {
         // Default client/daemon pooled GPU memory (rt 0019 + 0026): 4 MiB blocks, 1 s reserve age, and the
         // default 250 ms surplus idle age (METAL2VULKAN_IDLE_MS unset) so memory-capped background daemons
         // (cameracaptured, extensions) release idle GPU allocations promptly and stay below per-process jetsam
-        // limits; backboardd keeps 16 MiB and 5 s idle + 96/16 MiB BO cache. overwrite=0, and
+        // limits; backboardd keeps 16 MiB and 5 s idle + 48/12 MiB BO cache. overwrite=0, and
         // /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
         // too) still wins when the file is there.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);

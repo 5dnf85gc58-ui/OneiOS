@@ -65,6 +65,10 @@ fn place_mask(p: &Placement, vcpu: usize) -> u64 {
     p.plan.pin_mask(&p.base, vcpu)
 }
 
+fn current_place_mask(vcpu: usize) -> u64 {
+    PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
@@ -99,7 +103,7 @@ fn vcpu_uclamp(vcpu: usize) -> u32 {
 /// Before 2026-11-23 the device set the vCPU thread's clamp itself, and drm2kgsl's boost overwrote it (and back).
 fn cpufreq_apply(vcpu: usize, util: u32) {
     if let Some(v) = cpu::current().filter(|v| v.index() == vcpu) {
-        cpu::own_uclamp(v, util);
+        cpu::own_uclamp_active(v, util, cpu::counter());
     }
 }
 
@@ -262,6 +266,7 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
+    cpu::set_place_mask(Some(current_place_mask));
     cpu::set_uclamp(Some(vcpu_uclamp));
     let host = p.host.as_ref().expect("the host's topology");
     logi!(
@@ -303,6 +308,7 @@ fn pin_by_index(config: &Config) {
     let placement = Placement { base: plan.clone(), plan, host: None, pin: false, core_ctl_mask: 0, cpufreq: None };
     let _ = PLACEMENT.set(placement);
     cpu::set_place(Some(place));
+    cpu::set_place_mask(Some(current_place_mask));
     logi!("cpu: cpu-pin=2: vCPU i and the iOS thread it runs on host CPU i");
 }
 

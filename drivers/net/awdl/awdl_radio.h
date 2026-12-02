@@ -49,6 +49,15 @@ void oneios_awdl_tsf_map_reset(struct oneios_awdl_tsf_map *map);
 uint64_t oneios_awdl_tsf_map_sample(struct oneios_awdl_tsf_map *map, struct awdl_tsf_clock *clock, uint64_t raw_tsf,
                                     uint64_t host_ns);
 
+/* Derive RFC 4291 EUI-64 IPv6 link-local address (fe80::...) from a 6-byte Ethernet MAC. */
+void oneios_awdl_eui64_linklocal(const uint8_t mac[6], uint8_t out[16]);
+/* Stateless AWDL link-local MAC + IPv6 translator between wifip2pd's awdl0 MAC (guest_mac) and Wonder's hardware
+ * PASSTHRU vdev MAC (air_mac). Rewrites Ethernet src/dst, IPv6 link-local src/dst, L4 checksums (TCP/UDP/ICMPv6 via
+ * RFC 1624), and mDNS (UDP 5353) AAAA payloads so awdl0 stays on wifip2pd's expected address while over-the-air AWDL
+ * frames match Wonder's hardware-ACK MAC. Returns non-zero if any byte was rewritten. */
+int oneios_awdl_nat_tx(uint8_t *eth, size_t len, const uint8_t guest_mac[6], const uint8_t air_mac[6]);
+int oneios_awdl_nat_rx(uint8_t *eth, size_t len, const uint8_t guest_mac[6], const uint8_t air_mac[6]);
+
 enum switch_awdl_tx_outcome {
     SWITCH_AWDL_TX_ACKED,
     SWITCH_AWDL_TX_UNACKED,

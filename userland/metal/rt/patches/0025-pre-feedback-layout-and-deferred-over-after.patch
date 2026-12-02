@@ -50,7 +50,7 @@ index 7b9640d2b..193a98230 100644
      /// attachment the pass loads or does not care for, and for the stencil attachment.
      pub(crate) fn clear_color(&self) -> Option<vk::ClearColorValue> {
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 44f903f3a..6648cb8dd 100644
+index b575d39c3..b90a135e2 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -807,6 +807,11 @@ pub struct RenderCommandEncoder {
@@ -193,7 +193,7 @@ index 44f903f3a..6648cb8dd 100644
                          found.cross_pixel_reads,
                          self.core.dynamic_rendering_local_read,
                          self.wrote,
-@@ -3666,7 +3710,7 @@ impl RenderCommandEncoder {
+@@ -3676,7 +3720,7 @@ impl RenderCommandEncoder {
              let feedback_splits = matches!(
                  feedback_barrier_plan(
                      found.reads,
@@ -202,7 +202,7 @@ index 44f903f3a..6648cb8dd 100644
                      found.cross_pixel_reads,
                      self.core.dynamic_rendering_local_read,
                      self.wrote,
-@@ -3875,6 +3919,7 @@ impl RenderCommandEncoder {
+@@ -3895,6 +3939,7 @@ impl RenderCommandEncoder {
          // barriers of its own.
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.wrote = false;
@@ -210,7 +210,7 @@ index 44f903f3a..6648cb8dd 100644
          self.feedback_enabled = None;
          recorded
      }
-@@ -3899,6 +3944,7 @@ impl RenderCommandEncoder {
+@@ -3919,6 +3964,7 @@ impl RenderCommandEncoder {
              .chain(
                  moved
                      .iter()
@@ -218,7 +218,7 @@ index 44f903f3a..6648cb8dd 100644
                      .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
              )
              .collect();
-@@ -3917,6 +3963,20 @@ impl RenderCommandEncoder {
+@@ -3937,6 +3983,20 @@ impl RenderCommandEncoder {
              device.cmd_end_rendering(self.command);
          }
          self.copy_results(&mut building);
@@ -239,7 +239,7 @@ index 44f903f3a..6648cb8dd 100644
          if self.pass.resolving {
              for _ in self.pass.resolves() {
                  building.count(Metric::Resolves);
-@@ -4352,6 +4412,40 @@ pub(crate) fn feedback_aspect_mask(reads_attachment: bool) -> vk::ImageAspectFla
+@@ -4372,6 +4432,39 @@ pub(crate) fn feedback_aspect_mask(reads_attachment: bool) -> vk::ImageAspectFla
      }
  }
  
@@ -270,9 +270,8 @@ index 44f903f3a..6648cb8dd 100644
 +        return false;
 +    }
 +    match home {
-+        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-+        | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => true,
-+        vk::ImageLayout::GENERAL => single_subresource,
++        vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL => single_subresource,
 +        _ => false,
 +    }
 +}
@@ -303,7 +302,7 @@ index a77caf19d..d0c7fa97b 100644
              barriers: after.barriers - before.barriers,
              loop_reads: after.attachment_loop_reads - before.attachment_loop_reads,
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
-index b505f16e5..22a186da3 100644
+index b505f16e5..cdb8340d3 100644
 --- a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 @@ -7,7 +7,8 @@
@@ -342,9 +341,9 @@ index b505f16e5..22a186da3 100644
 +                                && looped
 +                                && unique
 +                                && match home {
-+                                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-+                                    | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => true,
-+                                    vk::ImageLayout::GENERAL => single,
++                                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => true,
++                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
++                                    | vk::ImageLayout::GENERAL => single,
 +                                    _ => false,
 +                                };
 +                            assert_eq!(

@@ -46,6 +46,23 @@ pub const FORMAT_YCBCR_420_888: i32 = 0x23;
 pub const DATASPACE_JFIF: i32 = 0x08c2_0000;
 pub const MAX_BUFFERS: usize = 12;
 const USAGE_CPU_READ_OFTEN: i64 = 3;
+/// Android BufferUsage::CAMERA_OUTPUT / GRALLOC_USAGE_HW_CAMERA_WRITE (1 << 17).
+pub const USAGE_CAMERA_OUTPUT: u64 = 1 << 17;
+
+/// Resolves the AHardwareBuffer format from HalStream.overrideFormat (0 = no override -> YCbCr_420_888).
+pub fn resolve_alloc_format(hal_format: i32) -> u32 {
+    if hal_format > 0 {
+        hal_format as u32
+    } else {
+        FORMAT_YCBCR_420_888 as u32
+    }
+}
+
+/// Whether the active stream uses HAL buffer management (requestStreamBuffers): either the stream's
+/// HalStream.enableHalBufferManager (AIDL v2+) or camera-wide HIDL_DEVICE_3_5.
+pub fn resolve_hal_buffers(hal_stream_enabled: bool, camera_hidl_3_5: bool) -> bool {
+    hal_stream_enabled || camera_hidl_3_5
+}
 
 /// The parcel operations the layouts use (libbinder_ndk's AParcel_* of backend_hal.c). Reads give None on a failed
 /// read; writes are not checked (as the C's).
@@ -888,6 +905,12 @@ pub(crate) mod tests {
             HalStream { format: 0x23, producer: 0x100, consumer: 3, max_buffers: 6, hal_buffers: false }
         );
         assert!(hal_stream(true).hal_buffers);
+        assert_eq!(resolve_alloc_format(0), FORMAT_YCBCR_420_888 as u32);
+        assert_eq!(resolve_alloc_format(-1), FORMAT_YCBCR_420_888 as u32);
+        assert_eq!(resolve_alloc_format(0x23), 0x23);
+        assert!(!resolve_hal_buffers(false, false));
+        assert!(resolve_hal_buffers(true, false));
+        assert!(resolve_hal_buffers(false, true));
         assert_eq!(camera_id("device@1.1/internal/0"), "0");
         assert_eq!(camera_id("7"), "7");
     }

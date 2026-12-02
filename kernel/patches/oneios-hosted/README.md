@@ -1709,8 +1709,11 @@ What was found (dyld-27062 of 24A446, `/usr/lib/dyld` copied out of `os.img`; th
 
 What the patch changes (`bsd/kern/kern_sysctl.c`, all under `XNU_HOSTED`):
 
-- `hosted_dyld_flags_init` (`STARTUP(LOCKDOWN)`: after `vm_commpage_init`, before `bsd_init` starts launchd) writes the
-  commpage's dyld flags with bit 0x200000 and prints `oneios-dyld-flags: commpage dyld flags 0x200000 (...)`.
+- `hosted_dyld_flags_init` (`STARTUP(LOCKDOWN)`: after `vm_commpage_init`, before `bsd_init` starts launchd) ORs
+  `0x200000` into the global `dyld_flags` variable (not only the commpage write — `offline-owner-systemos-mount.patch`
+  later does `dyld_flags |= 8; commpage_update_dyld_flags(dyld_flags)` right before launchd starts, which previously
+  overwrote `0x200000` with `0x8` so launchd mapped `__DATA_CONST` read-only and every process still unnested the shared
+  region), updates the commpage, and prints `oneios-dyld-flags: commpage dyld flags 0x200000 (...)`.
 - `sysctl_dyld_flags` prints `oneios-dyld-flags: launchd set kern.dyld_flags 0x...` at launchd's write (once per launchd
   start) and adds the bit again if that write lacks it (`, 0x200000 added again`).
 - `oneios-dyld-rw-data-const=0`: not done; the commpage line says so (the old way, for a comparison).

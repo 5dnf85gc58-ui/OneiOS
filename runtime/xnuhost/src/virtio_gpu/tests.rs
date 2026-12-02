@@ -413,6 +413,9 @@ static BLOB_IN: AtomicU64 = AtomicU64::new(0);
 struct Fake {
     st: Mutex<FakeGpu>,
     retire: Mutex<Option<gpu3d::Retire>>,
+    /// Per-instance blob hold bitmask (for `blob_id == 0x5205 | 0x5206`), isolated across parallel tests.
+    hold: AtomicI32,
+    in_blob: AtomicU64,
 }
 
 impl Fake {
@@ -505,6 +508,13 @@ impl Gpu3d for Arc<Fake> {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         BLOB_IN.store(0, Ordering::Release);
+        while (blob_id == 0x5205 || blob_id == 0x5206)
+            && self.hold.load(Ordering::Acquire) & (1 << (blob_id - 0x5205)) != 0
+        {
+            self.in_blob.store(blob_id, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.in_blob.store(0, Ordering::Release);
         let mut s = self.st();
         s.blobs += 1;
         (s.blob_ctx, s.blob_mem, s.blob_flags, s.blob_id, s.blob_size) = (ctx, mem, flags, blob_id, size);
@@ -1856,4 +1866,134 @@ fn shutdown_stops_workers_and_tears_down_gpu() {
     g.d.kick(0);
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(fake.st().contexts, 0, "stopped workers must not process commands after shutdown");
+}
+
+/// Fast-lane `backboardd` waiting on a slow-lane resource must wake as soon as THAT specific `res_id` is registered,
+/// without stalling behind unrelated slow-lane `create_blob` jobs queued after it (and must still fall back cleanly
+/// to `slow_done >= before` if the `res_id` never appears).
+#[test]
+fn fast_lane_wakes_on_target_resource_without_waiting_for_unrelated_slow_blobs() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 45, 8, 4, Some(Box::new(fake.clone())), board.clone()).unwrap();
+    let d = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0x59, 2, 16, ram.pa(0x10000)).unwrap();
+    let mut g = Guest { ram, d, board, dev: dev.clone() };
+
+    // Create slow app context (ctx 1, "test") and fast render-server context (ctx 2, "xnu:backboardd").
+    for (ctx, name) in [(1u32, b"test".as_slice()), (2u32, b"xnu:backboardd".as_slice())] {
+        g.clear();
+        for (i, v) in [(0, CMD_CTX_CREATE), (4, ctx), (6, name.len() as u32), (7, 6)] {
+            g.cmd(i, v);
+        }
+        g.cmd_bytes(8, name);
+        assert_eq!(g.g(24, 0, 24), 1);
+        assert_eq!(g.resp(0), RESP_OK_NODATA);
+    }
+
+    // Hold BOTH slow blobs (0x5205 for res 50, 0x5206 for res 51) before kicking the ring.
+    fake.hold.store(0b11, Ordering::Release);
+    fake.in_blob.store(0, Ordering::Release);
+
+    // Build three commands in disjoint request/response slots and kick them together:
+    //   slot 0: slow ctx 1 CREATE_BLOB res=50 (blob_id=0x5205)
+    //   slot 1: slow ctx 1 CREATE_BLOB res=51 (blob_id=0x5206)
+    //   slot 2: fast ctx 2 CTX_ATTACH_RESOURCE res=50 (depends ONLY on res=50, NOT res=51!)
+    let mut put_blob = |slot: usize, res: u32, blob_id: u32| {
+        let req = 0x30000 + slot * 0x400;
+        let resp = 0x31000 + slot * 0x100;
+        g.ram.fill(req, 0, 64);
+        g.ram.fill(resp, 0xee, 32);
+        for (i, v) in [
+            (0, CMD_RESOURCE_CREATE_BLOB),
+            (4, 1),
+            (6, res),
+            (7, gpu3d::BLOB_HOST3D),
+            (8, 1),
+            (10, blob_id),
+            (12, 4096),
+        ] {
+            g.ram.set_u32(req + i * 4, v);
+        }
+        g.d.send_at(0, (slot * 2) as u16, &[(g.pa(req), 14 * 4, false), (g.pa(resp), 24, true)], false);
+    };
+    put_blob(0, 50, 0x5205);
+    put_blob(1, 51, 0x5206);
+
+    let attach_req = 0x30000 + 2 * 0x400;
+    let attach_resp = 0x31000 + 2 * 0x100;
+    g.ram.fill(attach_req, 0, 64);
+    g.ram.fill(attach_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 50)] {
+        g.ram.set_u32(attach_req + i * 4, v);
+    }
+    g.d.send_at(0, 4, &[(g.pa(attach_req), 8 * 4, false), (g.pa(attach_resp), 24, true)], false);
+    g.d.kick(0);
+
+    // Wait until slow worker is blocked inside blob 0x5205 (proving fast worker already dropped `fast_want` to wait).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while fake.in_blob.load(Ordering::Acquire) != 0x5205 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(fake.in_blob.load(Ordering::Acquire), 0x5205);
+
+    // Release ONLY blob 0x5205 (res 50); keep blob 0x5206 (res 51) held!
+    fake.hold.store(0b10, Ordering::Release);
+
+    // Fast-lane attach(res=50) (descriptor head 4) MUST be pushed to the used ring with RESP_OK_NODATA while
+    // unrelated slow blob 0x5206 (res 51, descriptor head 2) is STILL blocked!
+    let mut reaped_heads = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !reaped_heads.contains(&4) && std::time::Instant::now() < deadline {
+        if let Some((h, _)) = g.d.reap(0) {
+            reaped_heads.push(h);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(
+        reaped_heads.contains(&4),
+        "fast-lane attach(res=50) must be returned on used ring while res=51 is still blocked; got {reaped_heads:?}"
+    );
+    assert_eq!(
+        g.ram.u32(attach_resp),
+        RESP_OK_NODATA,
+        "fast-lane attach(res=50) must succeed once res=50 exists without waiting for res=51"
+    );
+    assert!(
+        !reaped_heads.contains(&2),
+        "unrelated slow blob res=51 must still be blocked when fast-lane attach(res=50) finishes"
+    );
+
+    // Release res 51 and let the slow lane drain cleanly.
+    fake.hold.store(0, Ordering::Release);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(0x31000 + 0x100), RESP_OK_NODATA);
+    while let Some((h, _)) = g.d.reap(0) {
+        reaped_heads.push(h);
+    }
+    assert_eq!(reaped_heads.len(), 3, "all 3 commands must complete: {reaped_heads:?}");
+
+    // Fallback bound: attach for a nonexistent res_id (999) while a slow blob is pending must not hang.
+    g.clear();
+    for (i, v) in [(0, CMD_RESOURCE_CREATE_BLOB), (4, 1), (6, 52), (7, gpu3d::BLOB_HOST3D), (8, 1), (12, 4096)] {
+        g.cmd(i, v);
+    }
+    g.d.send_at(0, 0, &[(g.pa(0x30000), 14 * 4, false), (g.pa(0x31000), 24, true)], false);
+    let bad_req = 0x30400;
+    let bad_resp = 0x31100;
+    g.ram.fill(bad_req, 0, 64);
+    g.ram.fill(bad_resp, 0xee, 32);
+    for (i, v) in [(0, CMD_CTX_ATTACH_RESOURCE), (4, 2), (6, 999)] {
+        g.ram.set_u32(bad_req + i * 4, v);
+    }
+    g.d.send_at(0, 2, &[(g.pa(bad_req), 8 * 4, false), (g.pa(bad_resp), 24, true)], false);
+    g.d.kick(0);
+    idle(&g.dev);
+    assert_eq!(g.ram.u32(bad_resp), RESP_ERR_INVALID_RESOURCE_ID);
+    assert_eq!(g.returned(), 2);
+    shutdown(&dev);
 }

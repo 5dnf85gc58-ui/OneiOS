@@ -328,6 +328,8 @@ struct Stream {
     inflight: usize,
     /// binder callback threads currently copying out of a locked AHardwareBuffer (outside STREAM lock)
     copying: usize,
+    /// one-shot flag so AHardwareBuffer_lockPlanes / plane stride failures are logged once per stream
+    lock_err_logged: bool,
     buffers: Vec<Buffer>,
     /// the preview template with our frame rate, sent with frame 0
     settings: Vec<u8>,
@@ -351,6 +353,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     max_inflight: 0,
     inflight: 0,
     copying: 0,
+    lock_err_logged: false,
     buffers: Vec::new(),
     settings: Vec::new(),
     next_frame: 0,
@@ -409,10 +412,11 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
         // SAFETY: an all-zero planes record to fill.
         let mut planes: HardwareBufferPlanes = unsafe { std::mem::zeroed() };
         // SAFETY: our buffer, locked for reading and unlocked below.
-        if unsafe {
+        let lock_rc = unsafe {
             AHardwareBuffer_lockPlanes(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut planes)
-        } == 0
-        {
+        };
+        let mut lock_err: Option<String> = None;
+        if lock_rc == 0 {
             let p = planes.planes;
             let y_stride = p[0].row_stride as usize;
             let uv_stride = p[1].row_stride as usize;
@@ -431,11 +435,24 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
                 if let Some(sink) = &sink {
                     sink.frame(&picture, time);
                 }
+            } else {
+                lock_err = Some(format!(
+                    "unexpected planes: count={}, y_stride={}, uv_stride={}, uv_step={} for {}x{}",
+                    planes.count, y_stride, uv_stride, uv_step, width, height
+                ));
             }
             // SAFETY: as above.
             unsafe { AHardwareBuffer_unlock(buffer, null_mut()) };
+        } else {
+            lock_err = Some(format!("AHardwareBuffer_lockPlanes returned {lock_rc}"));
         }
         let mut st = stream();
+        if let Some(err) = lock_err {
+            if !st.lock_err_logged {
+                st.lock_err_logged = true;
+                cam_log!("hal: frame drop: {err}");
+            }
+        }
         st.copying -= 1;
         if index < st.buffers.len() && st.buffers[index].buffer == buffer {
             st.buffers[index].state.held = false;
@@ -734,7 +751,7 @@ impl HalBackend {
         };
         drop(reply);
         let mut st = stream();
-        st.hal_buffers = hal.hal_buffers || camera.hal_buffers;
+        st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
         st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
         let count = st.max_inflight + 1;
         if verbose() != 0 {
@@ -746,20 +763,54 @@ impl HalBackend {
                 i32::from(st.hal_buffers)
             );
         }
-        let desc = HardwareBufferDesc {
+        let mut desc = HardwareBufferDesc {
             width: width as u32,
             height: height as u32,
             layers: 1,
-            format: hal.format as u32,
+            format: resolve_alloc_format(hal.format),
             usage: hal.producer as u64 | hal.consumer as u64 | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
             stride: 0,
             rfu0: 0,
             rfu1: 0,
         };
-        for _ in 0..count {
+        for i in 0..count {
             let mut buffer = null_mut();
             // SAFETY: a buffer description; the buffer is released at the teardown.
-            if unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) } != 0 || buffer.is_null() {
+            let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+            // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
+            // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
+            if (rc != 0 || buffer.is_null()) && i == 0 && desc.format != FORMAT_YCBCR_420_888 as u32 {
+                cam_log!(
+                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with YCbCr_420_888",
+                    desc.format,
+                    desc.usage
+                );
+                desc.format = FORMAT_YCBCR_420_888 as u32;
+                buffer = null_mut();
+                // SAFETY: as above.
+                rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+            }
+            if (rc != 0 || buffer.is_null()) && i == 0 {
+                let fallback_usage = USAGE_CAMERA_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+                if desc.usage != fallback_usage {
+                    cam_log!(
+                        "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) returned {rc}; retrying with usage={:#x}",
+                        desc.format,
+                        desc.usage,
+                        fallback_usage
+                    );
+                    desc.usage = fallback_usage;
+                    buffer = null_mut();
+                    // SAFETY: as above.
+                    rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
+                }
+            }
+            if rc != 0 || buffer.is_null() {
+                cam_log!(
+                    "hal: AHardwareBuffer_allocate({width}x{height} fmt={:#x} usage={:#x}) failed: {rc}",
+                    desc.format,
+                    desc.usage
+                );
                 return Err("AHardwareBuffer_allocate");
             }
             st.buffers.push(Buffer { buffer, state: BufferState::default() });
@@ -847,6 +898,7 @@ impl Backend for HalBackend {
         {
             let mut st = stream();
             (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
+            st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
         }

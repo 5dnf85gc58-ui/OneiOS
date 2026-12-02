@@ -15,7 +15,6 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <netinet6/in6_var.h>
-#include <netinet6/in6_ifattach.h>
 #include <netinet6/nd6.h>
 #include <netinet6/scope6_var.h>
 #include "OneiOSAwdlNeighbor.h"
@@ -104,36 +103,4 @@ int oneios_awdl_neighbor_update(ifnet_t ifp, const uint8_t address[6], int prese
         nd6_free(route);
     rtfree(route);
     return oneios_neighbor_gone(ifp, &peer, route_flags);
-}
-
-int oneios_awdl_refresh_linklocal(ifnet_t ifp)
-{
-    if (!ifp)
-        return EINVAL;
-    struct in6_addr expected = {};
-    expected.s6_addr16[0] = htons(0xfe80);
-    const int have_expected = in6_iid_from_hw(ifp, &expected) == 0 && in6_setscope(&expected, ifp, NULL) == 0;
-
-    int had = 0;
-    int matched = 0;
-    for (unsigned i = 0; i < 8; ++i) {
-        struct in6_ifaddr *ia = in6ifa_ifpforlinklocal(ifp, 0);
-        if (!ia)
-            break;
-        had = 1;
-        struct in6_addr current = {};
-        IFA_LOCK_SPIN(&ia->ia_ifa);
-        current = ia->ia_addr.sin6_addr;
-        IFA_UNLOCK(&ia->ia_ifa);
-        if (have_expected && !memcmp(&current, &expected, sizeof expected)) {
-            matched = 1;
-            ifa_remref(&ia->ia_ifa);
-            break;
-        }
-        in6_purgeaddr(&ia->ia_ifa);
-        ifa_remref(&ia->ia_ifa);
-    }
-    if (!had || matched)
-        return 0;
-    return in6_ifattach_aliasreq(ifp, NULL, NULL);
 }

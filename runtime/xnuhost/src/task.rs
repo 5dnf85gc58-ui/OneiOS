@@ -12,9 +12,16 @@
 
 use xnuhost_abi::{XsFilterInsn, XS_FILTER_MAX};
 
-/// The hand-off's spin defaults (spin-host, spin-task), in microseconds: docs/booter.md 2.6a has the measurement.
+/// The hand-off's explicit spin defaults (spin-host, spin-task), in microseconds: docs/booter.md 2.6a has the
+/// measurement. When unset in config (`None`), bounded adaptive spin ([`ADAPTIVE_SPIN_US`]) activates only on
+/// multi-core affinity masks (`mask.count_ones() > 1`, e.g. S24 Ultra P-cores under Qualcomm `core_ctl`) during hot
+/// trap bursts ([`ADAPTIVE_SPIN_HOT_US`]), staying 0 us on single-core pinned masks and idle/long-compute turns.
 pub const SPIN_HOST_US: u32 = 0;
 pub const SPIN_TASK_US: u32 = 0;
+/// Bounded adaptive hand-off spin budget (us) for hot multi-core bursts.
+pub const ADAPTIVE_SPIN_US: u32 = 16;
+/// Previous turn duration threshold (us) below which adaptive hand-off spin engages.
+pub const ADAPTIVE_SPIN_HOT_US: u32 = 100;
 
 // ---- the seccomp filter (portable: unit-tested on the build host) ------------------------------------------------
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -279,6 +286,45 @@ pub const fn needs_place(placed: u8, placed_epoch: u32, vcpu: usize, epoch: u32)
     placed as usize != vcpu + 1 || placed_epoch != epoch
 }
 
+/// Whether a Linux thread carrying cached affinity `cached_mask` (`0` = never applied) actually needs a
+/// `sched_setaffinity` syscall to match `want_mask` (`0` = mask unknown, always call hook). Skips redundant syscalls
+/// when an iOS thread moves between vCPUs sharing one cluster mask (e.g. S24 Ultra P-cores `0xfc` under `core_ctl`).
+#[inline]
+pub const fn needs_affinity_syscall(cached_mask: u64, want_mask: u64) -> bool {
+    want_mask == 0 || cached_mask != want_mask
+}
+
+/// Decides whether an iOS thread carrying packed `cached` (`0` = freshly cloned Linux default `min=0, max=1024`) needs
+/// a `sched_setattr` syscall for `(lo, hi)`, returning `(need_syscall, packed_want)`.
+#[inline]
+pub const fn needs_thread_uclamp_syscall(cached: u32, lo: u32, hi: u32) -> (bool, u32) {
+    let want = (lo | (hi << 11)) + 1;
+    if cached == want || (cached == 0 && lo == 0 && hi == 1024) {
+        (false, want)
+    } else {
+        (true, want)
+    }
+}
+
+/// Computes the hand-off spin budget (in counter ticks) for one release:
+/// - Explicit `spin-host`/`spin-task` config (`Some(t)`) always wins verbatim.
+/// - Otherwise (`None`), returns `adaptive_ticks` only when `multi_core` is true (vCPU and iOS thread can run
+///   concurrently on sibling cores) and the previous turn was hot (`1..=hot_ticks`), else `0`.
+#[inline]
+pub const fn effective_spin_ticks(
+    configured: Option<u64>,
+    multi_core: bool,
+    last_turn_ticks: u64,
+    hot_ticks: u64,
+    adaptive_ticks: u64,
+) -> u64 {
+    match configured {
+        Some(t) => t,
+        None if multi_core && last_turn_ticks != 0 && last_turn_ticks <= hot_ticks => adaptive_ticks,
+        None => 0,
+    }
+}
+
 /// Refreshes a `to_host` snapshot after retiring an acknowledged deferred-map batch (`XS_HOST_OPS_ACK`): if the stub
 /// trapped while the host retired the batch, re-reading `to_host` returns `XS_HOST_TRAPPED` immediately so the caller
 /// never sends a redundant kick or enters `FUTEX_WAIT` only to get `EAGAIN` (YMGPwcca/OneiOS 5b764230).
@@ -332,10 +378,12 @@ mod machine {
         nunmaps: u32,
     }
 
-    /// What `lock` guards: the vCPU + 1 its service thread was last put with (the place hook), and that epoch.
+    /// What `lock` guards: the vCPU + 1 its service thread was last put with (the place hook), that epoch, and the
+    /// last applied host CPU affinity mask (`0` = never set).
     struct Placed {
         vcpu: u8,
         epoch: u32,
+        mask: u64,
     }
 
     struct Task {
@@ -386,7 +434,7 @@ mod machine {
                 pid: AtomicI32::new(0),
                 exit_status: AtomicU32::new(0),
                 service_slot: AtomicU32::new(0),
-                lock: Mutex::new(Placed { vcpu: 0, epoch: 0 }),
+                lock: Mutex::new(Placed { vcpu: 0, epoch: 0, mask: 0 }),
                 qlock: Mutex::new(Queue { pending: [ZERO_OP; PENDING_MAX], nunmaps: 0 }),
                 npending: AtomicU32::new(0),
                 running: AtomicU32::new(0),
@@ -417,9 +465,10 @@ mod machine {
         used: AtomicBool,
         task: AtomicU32,
         area: AtomicU32,
-        /// vCPU + 1 it was last put with, and that epoch
+        /// vCPU + 1 it was last put with, that epoch, and the last applied host CPU affinity mask (0 = never set)
         placed: AtomicU8,
         epoch: AtomicU32,
+        affinity: AtomicU64,
         /// the uclamp it carries, (min | max << 11) + 1 (0: never set; the uclamp hook)
         uclamp: AtomicU32,
         /// counter: its last release
@@ -434,6 +483,7 @@ mod machine {
                 area: AtomicU32::new(0),
                 placed: AtomicU8::new(0),
                 epoch: AtomicU32::new(0),
+                affinity: AtomicU64::new(0),
                 uclamp: AtomicU32::new(0),
                 released_at: AtomicU64::new(0),
             }
@@ -467,9 +517,16 @@ mod machine {
     static SECCOMP: AtomicBool = AtomicBool::new(false);
     /// map-defer (default on)
     static MAP_DEFER: AtomicBool = AtomicBool::new(true);
-    /// counter ticks: spin-host, spin-task
+    /// counter ticks: explicit spin-host, spin-task (when configured) and bounded adaptive multi-core spin limits
+    static SPIN_HOST_CONFIGURED: AtomicBool = AtomicBool::new(false);
+    static SPIN_TASK_CONFIGURED: AtomicBool = AtomicBool::new(false);
     static SPIN_HOST: AtomicU64 = AtomicU64::new(0);
     static SPIN_TASK: AtomicU64 = AtomicU64::new(0);
+    static ADAPTIVE_SPIN_TICKS: AtomicU64 = AtomicU64::new(0);
+    static ADAPTIVE_HOT_TICKS: AtomicU64 = AtomicU64::new(0);
+    const SPIN_SLOTS: usize = 16;
+    static LAST_USER_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
+    static LAST_KERNEL_TICKS: [AtomicU64; SPIN_SLOTS] = [const { AtomicU64::new(0) }; SPIN_SLOTS];
     /// counter ticks: a kick not answered in this long is sent again (200 ms)
     static KICK_AGAIN: AtomicU64 = AtomicU64::new(0);
     static KICK_FAILED_SAID: AtomicBool = AtomicBool::new(false);
@@ -897,11 +954,16 @@ mod machine {
         cfg.timebase_den = tb_den;
         cfg.non_pac_emu = u32::from(crate::arm64_emu::is_active());
         cfg._pad_emu = 0;
-        // The hand-off (xnuhost-abi's stub.rs): how long each side spins before it sleeps. Measured with the bench of
-        // xnuhost/check-arm64.sh (docs/booter.md 2.6a): the defaults are what that measurement chose.
+        // The hand-off (xnuhost-abi's stub.rs): how long each side spins before it sleeps. Explicit `spin-host` /
+        // `spin-task` win verbatim; when unset, bounded adaptive spin (`ADAPTIVE_SPIN_US`) engages only on multi-core
+        // affinity masks during hot trap bursts (`<= ADAPTIVE_SPIN_HOT_US`).
         let hz = cpu::counter_hz();
+        ADAPTIVE_SPIN_TICKS.store(u64::from(ADAPTIVE_SPIN_US) * hz / 1_000_000, Relaxed);
+        ADAPTIVE_HOT_TICKS.store(u64::from(ADAPTIVE_SPIN_HOT_US) * hz / 1_000_000, Relaxed);
+        SPIN_HOST_CONFIGURED.store(c.spin_host.is_some(), Relaxed);
         SPIN_HOST.store(u64::from(c.spin_host.unwrap_or(SPIN_HOST_US)) * hz / 1_000_000, Relaxed);
         KICK_AGAIN.store(hz / 5, Relaxed);
+        SPIN_TASK_CONFIGURED.store(c.spin_task.is_some(), Relaxed);
         SPIN_TASK.store(u64::from(c.spin_task.unwrap_or(SPIN_TASK_US)) * hz / 1_000_000, Relaxed);
         MAP_DEFER.store(c.map_defer, Relaxed);
         // Is the filter usable here? (qemu-user and some kernels have no seccomp.) Asked in a child so that xnuhost
@@ -975,16 +1037,26 @@ mod machine {
         }
         AVAILABLE.store(true, Release);
         SECCOMP.store(seccomp, Release);
+        let host_spin_desc = if let Some(us) = c.spin_host {
+            format!("{us} us")
+        } else {
+            format!("adaptive <={ADAPTIVE_SPIN_US} us (multi-core hot)")
+        };
+        let task_spin_desc = if let Some(us) = c.spin_task {
+            format!("{us} us")
+        } else {
+            format!("adaptive <={ADAPTIVE_SPIN_US} us (multi-core hot)")
+        };
         logi!(
-            "tasks: factory pid {}, stub region 0x{:x}, stub {} bytes, filter {} instructions{}; hand-off spins {} us (vCPU) \
-             and {} us (iOS thread), maps {}",
+            "tasks: factory pid {}, stub region 0x{:x}, stub {} bytes, filter {} instructions{}; hand-off spins {} (vCPU) \
+             and {} (iOS thread), maps {}",
             factory,
             base,
             text,
             cfg.filter_length,
             if cfg.non_pac_emu != 0 { ", non-pac-emu stub fast-path on" } else { "" },
-            SPIN_HOST.load(Relaxed) * 1_000_000 / hz,
-            SPIN_TASK.load(Relaxed) * 1_000_000 / hz,
+            host_spin_desc,
+            task_spin_desc,
             if c.map_defer { "carried by the next release (map-defer=1)" } else { "ordered one by one (map-defer=0)" }
         );
         if c.task_trim {
@@ -1377,7 +1449,13 @@ mod machine {
         let epoch = PLACE_EPOCH.load(Acquire);
         if let (Some(place), Some(v)) = (cpu::place_hook(), cpu::current()) {
             if needs_place(placed.vcpu, placed.epoch, v.index(), epoch) {
-                place(t.pid(), v.index());
+                let want_mask = cpu::place_mask_for(v.index());
+                if needs_affinity_syscall(placed.mask, want_mask) {
+                    place(t.pid(), v.index());
+                    if want_mask != 0 {
+                        placed.mask = want_mask;
+                    }
+                }
                 placed.vcpu = (v.index() + 1) as u8;
                 placed.epoch = epoch;
             }
@@ -1467,7 +1545,7 @@ mod machine {
         t.pid.store(0, Relaxed);
         t.exit_status.store(0, Relaxed);
         t.service_slot.store(slot, Relaxed);
-        *t.lock() = Placed { vcpu: 0, epoch: 0 };
+        *t.lock() = Placed { vcpu: 0, epoch: 0, mask: 0 };
         t.qlock().nunmaps = 0;
         t.npending.store(0, Relaxed);
         t.running.store(0, Relaxed);
@@ -1752,6 +1830,7 @@ mod machine {
         th.area.store(area as u32, Relaxed);
         th.placed.store(0, Relaxed);
         th.epoch.store(0, Relaxed);
+        th.affinity.store(0, Relaxed);
         th.uclamp.store(0, Relaxed);
         th.released_at.store(0, Relaxed);
         th.used.store(true, Release);
@@ -1994,19 +2073,25 @@ mod machine {
         let tp = trap_page(handle as u32);
         let p = &v.perf;
         let mut entered = cpu::counter();
+        let index = v.index();
+        let spin_slot = index % SPIN_SLOTS;
         // The kernel's work since the last trap this vCPU handed it (its idle time taken out).
         let ret_at = p.ret_at.get();
         if ret_at != 0 {
             let gap = entered - ret_at;
             let idle = p.get(Count::TicksIdle) - p.ret_idle.get();
+            let kticks = gap.saturating_sub(idle);
+            LAST_KERNEL_TICKS[spin_slot].store(kticks, Relaxed);
             let k = match p.ret_kind.get() as u32 {
                 XH_TRAP_SYSCALL => Step::KSyscall,
                 XH_TRAP_FAULT => Step::KFault,
                 XH_TRAP_INTERRUPT => Step::KIrq,
                 _ => Step::KOther,
             };
-            p.step(k, perf::ticks_ns(gap.saturating_sub(idle)));
+            p.step(k, perf::ticks_ns(kticks));
             p.ret_at.set(0);
+        } else {
+            LAST_KERNEL_TICKS[spin_slot].store(0, Relaxed);
         }
         *trap = XhTrap::default();
         if t.dead() {
@@ -2021,39 +2106,45 @@ mod machine {
             run_done(v, trap.kind);
             return 0;
         }
-        let index = v.index();
         // iOS code runs on the task's Linux thread, not on the vCPU's: it follows the vCPU's host CPUs.
         let epoch = PLACE_EPOCH.load(Acquire);
+        let want_mask = cpu::place_mask_for(index);
         if let Some(place) = cpu::place_hook() {
             if needs_place(th.placed.load(Relaxed), th.epoch.load(Relaxed), index, epoch) {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
-                    place(tid as i32, index);
                     let was = th.placed.load(Relaxed) as usize;
-                    if was != 0 && was <= cpu::ncpu() && cpu::vcpu(was - 1).kind.load(Relaxed) != v.kind.load(Relaxed) {
-                        p.count(Count::PlacesAcross, 1);
+                    if needs_affinity_syscall(th.affinity.load(Relaxed), want_mask) {
+                        place(tid as i32, index);
+                        if want_mask != 0 {
+                            th.affinity.store(want_mask, Relaxed);
+                        }
+                        if was != 0
+                            && was <= cpu::ncpu()
+                            && cpu::vcpu(was - 1).kind.load(Relaxed) != v.kind.load(Relaxed)
+                        {
+                            p.count(Count::PlacesAcross, 1);
+                        }
+                        p.count(Count::Places, 1);
                     }
                     th.placed.store((index + 1) as u8, Relaxed);
                     th.epoch.store(epoch, Relaxed);
-                    p.count(Count::Places, 1);
                 }
             }
         }
-        // Its clamp (cpu::release_floor): the host's governor picks a core's clock from what runs there, and what runs
-        // there while the vCPU waits is this thread. One sched_setattr when the value changes, none otherwise. The
-        // kernel's hint for this thread (hostcall.h perf_hint, kernel 0075): a background thread gets no floor and no
-        // ceiling of ours; a UI or realtime thread at least the floor it names; drm2kgsl's animation clamp only the
-        // frame's threads. The ceiling of 1024 clears a stale one either way. The vCPU's own thread takes the same
-        // floor (cpu::own_uclamp): the kernel's work after this thread's trap is done for it, and until 2026-11-23 the
-        // vCPU threads carried whatever the guest or drm2kgsl had set last, idle or not.
+        // Its clamp (cpu::release_floor): quantized to 64-unit uclamp buckets and cached per thread so fine-grained
+        // cpufreq jitter and freshly cloned default threads (already 0..1024) never issue redundant sched_setattr
+        // syscalls; the vCPU's own thread uses 2 ms downward hysteresis during active execution while idle() still
+        // drops to 0 immediately.
         let hint = v.cpu.perf_hint.load(Relaxed);
         let class = cpu::hint_class(hint);
         if let Some(uclamp) = cpu::uclamp_hook() {
-            let lo = cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed));
+            let lo = cpu::quantize_uclamp(cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed)));
             let hi = 1024u32;
-            cpu::own_uclamp(v, lo);
-            let want = (lo | hi << 11) + 1;
-            if th.uclamp.load(Relaxed) != want {
+            cpu::own_uclamp_active(v, lo, entered);
+            let cached = th.uclamp.load(Relaxed);
+            let (need_sys, want) = needs_thread_uclamp_syscall(cached, lo, hi);
+            if need_sys {
                 let tid = word!(tp, tid).load(Acquire);
                 if tid != 0 {
                     // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN | UTIL_CLAMP_MAX
@@ -2062,8 +2153,15 @@ mod machine {
                     }
                     p.count(Count::UclampSets, 1);
                 }
+            } else if cached != want {
+                th.uclamp.store(want, Relaxed);
             }
         }
+        let multi_core = want_mask.count_ones() > 1;
+        let adaptive_spin = ADAPTIVE_SPIN_TICKS.load(Relaxed);
+        let hot_ticks = ADAPTIVE_HOT_TICKS.load(Relaxed);
+        let spin_task_cfg = SPIN_TASK_CONFIGURED.load(Relaxed).then(|| SPIN_TASK.load(Relaxed));
+        let spin_host_cfg = SPIN_HOST_CONFIGURED.load(Relaxed).then(|| SPIN_HOST.load(Relaxed));
         loop {
             // The task's deferred maps and unmaps go with this release: the thread carries them out before it runs. The
             // task's lock is held until it says they are done, so no unmap or protect of the task can pass them; with
@@ -2088,7 +2186,14 @@ mod machine {
             // SAFETY: the thread is stopped in its handler (to_host was set): the state is ours to write until to_task.
             unsafe { ptr::write(addr_of_mut!((*tp).state), *state) };
             word!(tp, command).store(XS_RUN, Relaxed);
-            word64!(tp, spin_ticks).store(SPIN_TASK.load(Relaxed), Relaxed);
+            let spin_task = effective_spin_ticks(
+                spin_task_cfg,
+                multi_core,
+                LAST_KERNEL_TICKS[spin_slot].load(Relaxed),
+                hot_ticks,
+                adaptive_spin,
+            );
+            word64!(tp, spin_ticks).store(spin_task, Relaxed);
             word!(tp, to_host).store(XS_HOST_PENDING, Release);
             // From here a raise of this vCPU's line may kick the thread itself (kick): before the release, so that a raise
             // that comes first is a kick that stays pending in the stub and stops the thread before its first instruction.
@@ -2116,7 +2221,13 @@ mod machine {
             let (mut kicked, mut sleeping) = (false, false);
             let (mut kicked_at, mut kicked_last) = (0, 0);
             let kick_again = KICK_AGAIN.load(Relaxed);
-            let spin_host = SPIN_HOST.load(Relaxed);
+            let spin_host = effective_spin_ticks(
+                spin_host_cfg,
+                multi_core,
+                LAST_USER_TICKS[spin_slot].load(Relaxed),
+                hot_ticks,
+                adaptive_spin,
+            );
             let step = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
             let to_host = word!(tp, to_host);
             loop {
@@ -2228,8 +2339,10 @@ mod machine {
                 }
             }
             t.running.fetch_sub(1, SeqCst);
-            p.count(Count::TicksUser, seen - released);
-            p.count(CLASS_TICKS[class], seen - released);
+            let user_ticks = seen - released;
+            LAST_USER_TICKS[spin_slot].store(user_ticks, Relaxed);
+            p.count(Count::TicksUser, user_ticks);
+            p.count(CLASS_TICKS[class], user_ticks);
             // SAFETY: the thread trapped (to_host seen with acquire): its state and trap are written and stay until the
             // next release.
             unsafe {
@@ -2571,5 +2684,51 @@ mod tests {
         assert!(needs_place(4, 17, 3, 17 + 256));
         assert!(needs_place(4, 17, 3, 17 + 512));
         assert!(needs_place(4, 0, 3, u32::MAX));
+    }
+
+    #[test]
+    fn sched_syscall_coalescing_and_adaptive_handoff_spin() {
+        // Affinity coalescing: moving between P-vCPUs sharing cluster mask 0xfc skips sched_setaffinity.
+        assert!(needs_affinity_syscall(0, 0xfc)); // first placement
+        assert!(!needs_affinity_syscall(0xfc, 0xfc)); // same cluster mask -> skip!
+        assert!(needs_affinity_syscall(0xfc, 0x03)); // P -> E cluster -> syscall needed
+        assert!(needs_affinity_syscall(0x01, 0x02)); // single-core pin change -> syscall needed
+        assert!(needs_affinity_syscall(0xfc, 0)); // unknown mask -> always call hook
+
+        // Thread uclamp coalescing: freshly cloned default thread (0) already carries (0, 1024) in Linux.
+        let (need, packed0) = needs_thread_uclamp_syscall(0, 0, 1024);
+        assert!(!need, "fresh thread wanting default (0, 1024) needs no sched_setattr");
+        assert_ne!(packed0, 0);
+        assert_eq!(needs_thread_uclamp_syscall(packed0, 0, 1024), (false, packed0));
+        let (need, packed512) = needs_thread_uclamp_syscall(packed0, 512, 1024);
+        assert!(need, "raising floor 0 -> 512 must invoke sched_setattr");
+        assert_eq!(needs_thread_uclamp_syscall(packed512, 512, 1024), (false, packed512));
+        assert_eq!(needs_thread_uclamp_syscall(packed512, 0, 1024), (true, packed0));
+
+        // uclamp 64-unit bucketing + 2 ms downward hysteresis on active vCPUs.
+        assert_eq!(crate::cpu::quantize_uclamp(0), 0);
+        assert_eq!(crate::cpu::quantize_uclamp(1), 64);
+        assert_eq!(crate::cpu::quantize_uclamp(312), 320);
+        assert_eq!(crate::cpu::quantize_uclamp(320), 320);
+        assert_eq!(crate::cpu::quantize_uclamp(384), 384);
+        assert_eq!(crate::cpu::quantize_uclamp(640), 640);
+        assert_eq!(crate::cpu::quantize_uclamp(768), 768);
+        assert_eq!(crate::cpu::quantize_uclamp(1024), 1024);
+        assert_eq!(crate::cpu::quantize_uclamp(2000), 1024);
+        assert!(!crate::cpu::should_apply_own_uclamp(512, 512, 0, 48_000));
+        assert!(crate::cpu::should_apply_own_uclamp(0, 512, 0, 48_000)); // upward immediate
+        assert!(!crate::cpu::should_apply_own_uclamp(512, 0, 24_000, 48_000)); // downward held < 2 ms
+        assert!(crate::cpu::should_apply_own_uclamp(512, 0, 48_000, 48_000)); // downward allowed >= 2 ms
+
+        // Adaptive hand-off spin: 0 on single-core pinned masks and idle/long turns; active only on multi-core hot
+        // bursts; explicit config overrides always win.
+        let (hot, spin) = (2400, 384); // 100 us, 16 us at 24 MHz
+        assert_eq!(effective_spin_ticks(Some(0), true, 120, hot, spin), 0);
+        assert_eq!(effective_spin_ticks(Some(500), false, 99999, hot, spin), 500);
+        assert_eq!(effective_spin_ticks(None, false, 120, hot, spin), 0); // 1-core pinned: never spin
+        assert_eq!(effective_spin_ticks(None, true, 0, hot, spin), 0); // unknown/cold turn: never spin
+        assert_eq!(effective_spin_ticks(None, true, hot + 1, hot, spin), 0); // long/idle turn: never spin
+        assert_eq!(effective_spin_ticks(None, true, 120, hot, spin), spin); // hot multi-core burst: spin 16 us
+        assert_eq!(effective_spin_ticks(None, true, hot, hot, spin), spin);
     }
 }
