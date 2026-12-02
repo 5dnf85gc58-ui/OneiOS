@@ -14,8 +14,9 @@
 //   boot-args-add=oneios-bb-block-mib=N   opt-in backboardd METAL2VULKAN_BLOCK_MIB (clamped 1..=64; unset by default;
 //                                         /private/var/ngpu/debug/block-mib still wins).
 //   boot-args-add=oneios-bb-reserve-ms=N  opt-in backboardd METAL2VULKAN_FREE_RESERVE_MS (>0; unset by default).
-//   boot-args-add=oneios-bb-bo-cache-mb=N opt-in backboardd TU_DARWIN_BO_CACHE_MB (clamped 4..=96; small budget
-//                                         clamp(N/4, 2..=12); default 48/12 when unset).
+//   boot-args-add=oneios-bb-idle-ms=N     opt-in backboardd METAL2VULKAN_IDLE_MS (clamped 50..=60000; default 5000).
+//   boot-args-add=oneios-bb-bo-cache-mb=N opt-in backboardd TU_DARWIN_BO_CACHE_MB (clamped 4..=128; small budget
+//                                         clamp(N/6, 2..=16); default 96/16 when unset).
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -125,9 +126,11 @@ __attribute__((constructor)) static void rtSwitches() {
         const bool wantSysmem = haveArgs && bootWord(args, "oneios-sysmem=1");
         setenv("TU_DEBUG", wantSysmem ? "sysmem,nocb" : "nocb", 0);
     }
-    // Bound backboardd's freed-BO cache (48 + 12 MiB instead of Turnip's 96 + 16 MiB default; clients already use
-    // 16 + 8 MiB via NativeAdrenoMetalPlugin.mm) so host KGSL imported_mem (udmabuf) stays bounded during post-boot
-    // bursts while keeping hot frame BOs cached. overwrite=0 so explicit overrides still win.
+    // Keep backboardd's long/surplus GPU allocations warm for 5 s (rt 0026 METAL2VULKAN_IDLE_MS=5000) and size its
+    // Turnip freed-BO cache to 96 + 16 MiB so multi-pass Liquid Glass targets (32-40 MiB) do not churn through
+    // vkFreeMemory -> host udmabuf/KGSL map every 250 ms during gestures; turnip-idle-bo-cache.patch still trims
+    // after 30 s idle. Clients keep 16 + 8 MiB BO cache (NativeAdrenoMetalPlugin.mm) and match METAL2VULKAN_IDLE_MS
+    // to their reserve age. overwrite=0 so explicit overrides still win.
     if (renderServer) {
         unsigned long v = 0;
         if (haveArgs && bootUInt(args, "oneios-bb-block-mib=", &v)) {
@@ -144,47 +147,59 @@ __attribute__((constructor)) static void rtSwitches() {
             snprintf(buf, sizeof buf, "%lu", v);
             setenv("METAL2VULKAN_FREE_RESERVE_MS", buf, 0);
         }
+        if (haveArgs && bootUInt(args, "oneios-bb-idle-ms=", &v) && v > 0) {
+            if (v < 50) v = 50;
+            if (v > 60000) v = 60000;
+            char buf[24];
+            snprintf(buf, sizeof buf, "%lu", v);
+            setenv("METAL2VULKAN_IDLE_MS", buf, 0);
+        } else {
+            setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
+        }
         if (haveArgs && bootUInt(args, "oneios-bb-bo-cache-mb=", &v)) {
             if (v < 4) v = 4;
-            if (v > 96) v = 96;
-            unsigned long small = v / 4;
+            if (v > 128) v = 128;
+            unsigned long small = v / 6;
             if (small < 2) small = 2;
-            if (small > 12) small = 12;
+            if (small > 16) small = 16;
             char buf[24], smallBuf[24];
             snprintf(buf, sizeof buf, "%lu", v);
             snprintf(smallBuf, sizeof smallBuf, "%lu", small);
             setenv("TU_DARWIN_BO_CACHE_MB", buf, 0);
             setenv("TU_DARWIN_BO_CACHE_SMALL_MB", smallBuf, 0);
         } else {
-            setenv("TU_DARWIN_BO_CACHE_MB", "48", 0);
-            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "12", 0);
+            setenv("TU_DARWIN_BO_CACHE_MB", "96", 0);
+            setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "16", 0);
         }
     } else if (name && !strcmp(name, "SpringBoard")) {
         // SpringBoard stays resident and draws on every gesture, notification, and transition: 8 MiB units and a
-        // 15 s idle reserve keep interactive pauses from freeing and re-allocating Private/Shared/Staging udmabufs
-        // every 2 s, while still releasing idle blocks on a still screen.
+        // 15 s idle reserve + surplus idle age keep interactive pauses from freeing and re-allocating
+        // Private/Shared/Staging udmabufs every 250 ms or 2 s, while still releasing idle blocks on a still screen.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "8", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "15000", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "15000", 0);
     } else {
-        // A client's pooled GPU memory (rt 0019, client memory footprint): 4 MiB blocks instead of 16, and a freed block
-        // given back after 5 s idle instead of kept warm. Small resident daemons/extensions (iconservicesagent) stay
-        // well below jetsam limits while interactive foreground apps avoid 2-second reserve churn during short reading
-        // pauses; backboardd keeps 16 MiB and the warm reserve so its frames never wait on an allocation. overwrite=0,
+        // A client's pooled GPU memory (rt 0019 + 0026): 4 MiB blocks instead of 16, and both reserves and surplus
+        // long allocations given back after 5 s idle instead of 250 ms churn. Small resident daemons/extensions
+        // (iconservicesagent) stay well below jetsam limits while interactive foreground apps and WidgetRenderer
+        // avoid 250 ms blob churn during animations; backboardd keeps 16 MiB and the warm reserve. overwrite=0,
         // and /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
         // too) still wins when the file is there.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
     }
     const char *tu = getenv("TU_DEBUG");
     const char *dc = getenv("METAL2VULKAN_DONT_CARE_STORES");
     const char *qp = getenv("METAL2VULKAN_QUEUE_PRIORITY");
     const char *block = getenv("METAL2VULKAN_BLOCK_MIB");
     const char *reserve = getenv("METAL2VULKAN_FREE_RESERVE_MS");
+    const char *idle = getenv("METAL2VULKAN_IDLE_MS");
     os_log(OS_LOG_DEFAULT,
            "OneiOS rt switches: TU_DEBUG=%{public}s dont_care=%{public}s queue_priority=%{public}s block_mib=%{public}s "
-           "free_reserve_ms=%{public}s ca_disable=%u(%{public}s) iosurface_compression=%{public}s bootargs=%d",
+           "free_reserve_ms=%{public}s idle_ms=%{public}s ca_disable=%u(%{public}s) iosurface_compression=%{public}s bootargs=%d",
            tu ? tu : "(unset)", dc ? dc : "0", qp ? qp : "(default)", block ? block : "(default)",
-           reserve ? reserve : "(default)", disabled, compression,
+           reserve ? reserve : "(default)", idle ? idle : "(default)", disabled, compression,
            prefIsFalse(CFSTR("CAEnableIOSurfaceCompression")) ? "off" : "on?", haveArgs ? 1 : 0);
 }
 

@@ -91,6 +91,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
                 // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.
                 a.push(Value::String("patches/mesa/turnip-darwin-lazy-mappable-and-ro.patch".into()));
+                // userland/metal/turnip-descriptor-set-align.patch (Mesa cd38201d): 64-byte bindless descriptor-set alignment + alloc_high=false on reset.
+                a.push(Value::String("patches/mesa/turnip-descriptor-set-align.patch".into()));
             }
             _ => bail!("{}: no list \"patches\"", pins.display()),
         },
