@@ -3813,6 +3813,47 @@ Proof lines on Batch 13 phone boot (`session-mode=takeover`):
 - Host / `camctl`: `camctl --backend hal list` shows `flash(1..5)` on camera 0 (`wide`); `camctl --backend hal torch 50`
   logs `hal: camera 0 torch 500/1000 (strength ...)` and turns off cleanly on exit.
 
+### The last graph-build gap: the FrontVirtualWide node's `Depth` output (2026-12-03/04; built + host-tested, not yet phone-booted)
+
+Despite Batch 13, the overnight boot of 2026-12-04 (logs pulled to `out/session-logs/2026-12-03-live-camera/`,
+runtime 0.1.57, iOS 27.2.1 `24B156`) still shows **no camera ever starting**: 108 graph builds
+(`captureSession_StartRunning`), every one `Idle -> Starting Running -> Idle`, zero sessions reaching Running.
+
+- **Evidence trail (ioslog.txt):** after the fixed `metadataOutputCapabilities[semanticMaskType]` /
+  `ltmThumbnailConfiguration` asserts (`:5351`/`:8677`), the multi-stream node requests the front virtual's outputs and
+  our plug-in refuses two of them:
+
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: set VideoOutputHandlers = {...}
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: an output not here: Depth
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: an output not here: StillImageIntermediateTap
+      ONEIOS CAMERA: ios: cameracaptured[61]: stream: set VideoOutputConfigurations = { Metadata = { LTMThumbnailConfiguration = ...
+
+  then `BWMultiStreamCameraSourceNode` fails `Fig assert: "err == 0 "` at bail
+  (**`BWMultiStreamCameraSourceNode.m:1777`** on 24B156, `:1781` on 24A446) with `err=-12780`, cascading through
+  `FigCaptureCameraSourcePipeline.m:4635/6049/582` into `captureSession_commitInflightConfiguration: error (-12780)`
+  and `resetSessionRunningStateOnFatalError: Error (-12780) is fatal`. All 108 fatal builds are
+  `FigCaptureSourceDeactivate: <... FrontVirtualWide Camera ...>`, `csp_configureMultiStreamCameraNode: FrontSuperWide`
+  — the back camera is never even tried, because the session's recovery restarts the same configuration forever.
+- **Root cause:** every `FrontVirtualWide` graph (the only source Camera.app configures) wires a **Depth** output
+  (`VideoOutputHandlers` set with a `PixelBufferHandler`, then `VideoOutputConfigurations`). Our plug-in advertised six
+  outputs in `SupportedOutputs` but no `Depth`, dropped handler dictionaries of any non-rendered output, and read back
+  configurations/enabled maps that had never heard of `Depth` — the negotiation fails and CMCapture tears the graph
+  down as fatal, which the Camera app then retries, forever.
+- **Fix (`userland/camera/OneiOSCaptureDevice.c`):** `Depth` is published in `SupportedOutputs`
+  (FES-sized, `'420f'`); the set path now keeps the graphs' `PixelBufferHandler` blocks of the passive outputs
+  (`Depth`, `StillImageIntermediateTap`, `Metadata`) in `extra_handlers` instead of dropping them; and at stream create
+  the `VideoOutputConfigurations`/`VideoOutputsEnabled` read-back seeds the passive outputs as known, disabled entries
+  with default configurations sized from the stream's largest format. The passive outputs carry no frames of ours
+  (mirroring `Metadata`), which is what negotiation requires; a wrong synthesized depth map would be worse than none.
+- **What a passing phone boot shows:** iOS log has no `BWMultiStreamCameraSourceNode.m:1777/1781` / no
+  `resetSessionRunningStateOnFatalError: Error (-12780)`; `transitionToSessionStatus` shows
+  `Idle -> Starting Running -> Running` at least once after Camera opens; `xnuhost.log` gains the usual
+  `ONEIOS CAMERA: ios: ... stream ...: the graph starts the stream` and `the first frame:` lines. Plugin CDHash of the
+  build: `e3bc9399a80f4c8b415acc45966e88149c2d767e` (`out/userland/camera-fix/`, staged with
+  `oneios-tool phone addon out/userland/camera-fix/H9ISP.gpuaddon`).
+- **Host tests:** `userland/camera/tests/host.sh` (reader 28 checks, formats/scalers/pool 126 checks, 0 failed; the Mac
+  device test skipped on Linux); `userland/camera/build.sh` compiles the plug-in with `-Werror` (iOS 27 SDK, arm64e).
+
 ### Missing, unknown
 
 - **The first session with the sensor IDs, the resolved formats and the two Metal fixes** (the phone check:

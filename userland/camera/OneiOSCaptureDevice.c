@@ -704,6 +704,12 @@ format(CFStringRef name, CFDictionaryRef entry, struct ocf_format *k)
 	 * an absent entry returns 0 and throws NSInternalInconsistencyException "Unknown pixel format ()" (Batch 12 crash). */
 	put(outputs, "IntermediateTap", output_info(native_w, native_h));
 	put(outputs, "StillImageIntermediateTap", output_info(w, h));
+	/* Depth must be listed too: the FrontVirtualWide multi-stream node (the only source every Camera.app session
+	 * configures, 108 of 108 graph builds on the overnight 2026-12-04 boot) wires a Depth output through
+	 * VideoOutputHandlers -> VideoOutputConfigurations, and with no "Depth" in SupportedOutputs the node bails
+	 * BWMultiStreamCameraSourceNode.m:1777 err=-12780 ("Error (-12780) is fatal"), resetting the session and
+	 * spinning Camera.app's recovery loop forever (Idle -> Starting Running -> Idle, 108 times, never Running). */
+	put(outputs, "Depth", output_info(native_w, native_h));
 	put(outputs, "Metadata", metadata_output_info());
 	put(f, "SupportedOutputs", outputs);
 	return f;
@@ -990,6 +996,7 @@ struct stream {
 	CFDictionaryRef supported, colour_info;
 	CFMutableDictionaryRef extra_configs;   /* VideoOutputConfigurations for non-video outputs (e.g. Metadata) */
 	CFMutableDictionaryRef extra_enabled;   /* VideoOutputsEnabled for non-video outputs */
+	CFMutableDictionaryRef extra_handlers;  /* PixelBufferHandlers of the non-video outputs (Depth, StillImageIntermediateTap, Metadata) */
 	int sensor_id;                  /* ModuleInfo sensorID (CameraSetup.plist DefaultSensorIDs) */
 	int format_index;
 	double min_fps, max_fps, zoom;
@@ -1016,6 +1023,17 @@ static struct stream *
 stream_of(CMBaseObjRef o)
 {
 	return derived_storage(o);
+}
+
+/* The supported-but-passive outputs: advertised in SupportedOutputs and configured/enabled/handled by the graph,
+ * but no frames of ours are delivered on them (nothing reads their pools). Depth is what the FrontVirtualWide node's
+ * graph build needs to see configured; a depth map synthesized from one stream's picture would be wrong for the fused
+ * output, so the handler is kept and called when (if) real disparity arrives — today it never does, mirroring how
+ * Metadata outputs behave. */
+static bool
+passive_output(CFTypeRef name)
+{
+	return key_is(name, "Metadata") || key_is(name, "Depth") || key_is(name, "StillImageIntermediateTap");
 }
 
 static int
@@ -1466,8 +1484,9 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 			struct output *out;
 
 			if (k < 0) {
-				if (configs && s->extra_configs != NULL && values[i] != NULL) {
-					if (key_is(keys[i], "Metadata") && CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+				if (configs && s->extra_configs != NULL && values[i] != NULL &&
+				    CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					if (key_is(keys[i], "Metadata")) {
 						CFTypeRef prev = CFDictionaryGetValue(s->extra_configs, CFSTR("Metadata"));
 						CFMutableDictionaryRef dst = prev != NULL && CFGetTypeID(prev) == CFDictionaryGetTypeID() ?
 						    CFDictionaryCreateMutableCopy(NULL, 0, prev) : default_metadata_config();
@@ -1480,7 +1499,21 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 					}
 				} else if (enabled && s->extra_enabled != NULL && values[i] != NULL) {
 					CFDictionarySetValue(s->extra_enabled, keys[i], values[i]);
-				} else if (!key_is(keys[i], "Metadata")) {
+				} else if (!configs && !enabled && s->extra_handlers != NULL &&
+				    CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					/* The graph hands the Depth/StillImageIntermediateTap/Metadata taps over as
+					 * {"PixelBufferHandler": block}: keep them. Dropping the graph's registrations desyncs
+					 * the output negotiation and the FrontVirtualWide graph build died -12780
+					 * (BWMultiStreamCameraSourceNode.m:1777, overnight 2026-12-04, 108/108 attempts). */
+					CFTypeRef h = CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler"));
+
+					if (h != NULL) {
+						CFDictionarySetValue(s->extra_handlers, keys[i], h);
+					} else {
+						CFDictionaryRemoveValue(s->extra_handlers, keys[i]);
+					}
+				}
+				if (!passive_output(keys[i])) {
 					say_once("stream: an output not here:", keys[i], NULL);
 				}
 				continue;
@@ -1931,6 +1964,9 @@ stream_finalize(CMBaseObjRef o)
 	if (s->extra_enabled) {
 		CFRelease(s->extra_enabled);
 	}
+	if (s->extra_handlers) {
+		CFRelease(s->extra_handlers);
+	}
 	if (s->formats) {
 		CFRelease(s->formats);
 	}
@@ -1980,11 +2016,29 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	s->extra_configs = new_dict();
 	put(s->extra_configs, "Metadata", default_metadata_config());
 	s->extra_enabled = new_dict();
+	s->extra_handlers = new_dict();
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
 	}
 	s->out[0].enabled = true;       /* PrimaryScaler defaults enabled unless VideoOutputsEnabled turns it off */
 	s->formats = formats_for(camera);
+	/* Depth/StillImageIntermediateTap read back as known, currently-disabled outputs (with default
+	 * configurations sized from the stream's largest format) even before the graph configures them:
+	 * BWMultiStreamCameraSourceNode walks every SupportedOutputs entry while it builds the FrontVirtualWide
+	 * graph, and a read that misses an advertised output tears the graph down (phone overnight 2026-12-04). */
+	const void *v0 = s->formats != NULL && CFArrayGetCount(s->formats) > 0 ? CFArrayGetValueAtIndex(s->formats, 0) : NULL;
+	CFDictionaryRef f0 = v0 != NULL && CFGetTypeID(v0) == CFDictionaryGetTypeID() ? (CFDictionaryRef)v0 : NULL;
+	int dw = int_at(f0, "SensorWidth");
+	int dh = int_at(f0, "SensorHeight");
+
+	if (dw <= 0 || dh <= 0 || dw > 8192 || dh > 8192) {
+		dw = 1024;
+		dh = 768;
+	}
+	put(s->extra_configs, "Depth", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_configs, "StillImageIntermediateTap", make_metadata_feature_cfg(dw, dh, PF_420F));
+	put(s->extra_enabled, "Depth", kCFBooleanFalse);
+	put(s->extra_enabled, "StillImageIntermediateTap", kCFBooleanFalse);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
 	return o;
 }
