@@ -907,3 +907,41 @@ Inputs: `out/logs/treble-mia3-0320` (not in git): the Mi A3's Treble standalone 
   iOS's log has lsd's `Noting rebuild statistics` (or `oneios-ls-state:` shows a `.csstore`), and do not return or
   stop it before. Why each bundle costs about 6 s of a core (3 s inspect, 3 s after `Generating identifiers for
   vendor`) is not known; a stack sample of lsd during the seeding (`oneios-tool log stacks --proc lsd`) would say.
+
+## 12. Sandbox grants for the paravirtualized services — the MACF audit (2026-12-04)
+
+Our kernel hosts services whose user clients guest processes open (`IOServiceOpen` + a class name). Since the
+grant-decides hosted patch (0033, `kernel/patches/oneios-hosted/0033-gpu-grant-decides.patch`), the sandbox's
+verdict on such an open is replaced for the processes the service names in `NativeSandboxGrantProcess`: a
+comma-separated list of process names, each compared in full (16 characters, `proc_selfname`; a 17th-character
+name is matched by its first 16 — how `com.apple.WebKit*` matches) against the caller's. A process the list names
+skips `mac_iokit_check_open` on both the service and its user client; everyone else keeps the sandbox's verdict,
+where Apple's profiles still decide as on a real iPhone. A publisher that names no grant relies on the profiles
+of every caller naming the class — on a guest these are the iPhone's profiles, not this hardware's, so any
+legitimate caller they miss is refused (`IOUC <class> failed MACF in process pid N, <name>`) and falls back,
+silently, to a slower path.
+
+The audit (fix-120fps-latency, 2026-12-04) walked every publisher and the newest boot
+(`out/session-logs/2026-12-04-owner-new/xnuhost.log`):
+
+| Service (user client) | Publisher | Grant today | Needs / evidence | Impact if refused | Fix |
+|---|---|---|---|---|---|
+| `IOPMrootDomain` (`RootDomainUserClient`) | Apple's `iokit/Kernel/IOPMrootDomain.cpp` (class set in init, no grant) | **none → set by 0120** | `IORegisterForSystemPower` for every daemon and app; the boot refused the browser: `IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari`, twice `pid 823, com.apple.Safari` | the browser misses all power/thermal notices; log noise | 0120: grant `backboardd,SpringBoard,MobileSafari,com.apple.Safari` |
+| `AppleVideoToolboxParavirtualizationDriver` | `external/UniXNU-droidvm/package/DroidVMVTParavirt.cpp` (`staged/codec_paravirt.rs` edit 8) | `com.apple.WebKit*,videocodecd` (3178358a) | WebKit's GPU process decodes video; `IOUC AppleVideoToolboxParavirtualizationUserClient failed MACF in process pid 810, com.apple.WebKit` — Safari decoded in software (`WebKit.GPU` 102% CPU, heat) | software H.264/HEVC on every web video | fixed on this branch, awaits boot |
+| `AGXAccelerator` (Metal/GL, `AGXDeviceUserClient`) | `package/DroidVMGpu.cpp` (grant from boot argument, default `backboardd`) | yes (0033) | backboardd and the render server; iconservicesagent was refused before 0033 (no icons) | no icons / no Metal | done |
+| IO80211 interface (`wifid`,`wifip2pd`) | `net/OneiOSWifi.cpp` 1107 | `wifid,wifip2pd` | granted; the `0xe00002c2` (`kIOReturnBadArgument`) answers of the same boot (`ONEIOS WIFI: wifid[48] asks the interface for a user client of type 0x0`) are a plumbing gap of the type-0 open, not MACF — the net agents' file | retry noise; owned elsewhere | wifi agent's lane |
+| AWDL event service | `net/OneiOSAwdl.cpp` 1065 | yes | occupancy counted each 60 s | — | done |
+| speaker/microphone (`DroidVMAudioUserClient`) | `package/DroidVMAudio.cpp` 233 | none | coreaudiod's HAL enters: `speaker running, mic idle, 3 clients (hog 115)`; no refusal ever logged | none seen; a future profile change would silence audio | watch; grant only on evidence |
+| motion (`AppleSPUHIDDeviceUserClient`) | `package/DroidVMMotionHid.inc` 158 | none | `SPU channel opens 0` every 60 s — CoreMotion feeds through the HID reports instead; no refusals | none seen | watch |
+| `FairPlayIOKit` (`com_apple_driver_FairPlayIOKitUserClient`) | `fairplay/OneiOSFairPlay.cpp` 926 | none | starts in software; no guest UC open yet (the recurring `bluetoothd … IOClassNameOverride … 0xe00002f0` lines are property probes, not opens) | FPS-protected playback would refuse on first use | add `mediasmd`,`mediaremoted` grant with the first refusal's line as evidence |
+| display framebuffer (`IOMobileFramebufferLegacy`, GOP presenter) | `NativeLegacyDisplay.cpp` / `NativeGOPPresenter.cpp` + `display/OneiOSDisplay.cpp` | none needed | backboardd renders through Apple's adopted chain; `oneios-display-report: clients 0` counts only this archive's swap-validating clients | — | none |
+| touch/pen/buttons (`IOHIDEventServiceUserClient`) | `hid/OneiOSHidInput.cpp` (adopted `IOHIDFamily`) | none needed | `oneios-hid: buttons/touch/pen: 1 user client(s) … (pid 63, backboardd)` | — | none |
+| camera, haptics (`Actuator`), key store (`AppleKeyStoreUserClient`) | the bridges, `keystore/OneiOSKeyStore.cpp` | none needed | `ONEIOS CAMERA: user client opened by cameracaptured`; `ONEIOS HAPTIC: … opened by audiomxd`; keybagd's selectors answered (selector 107's `0xe00002c7` is a feature gap, not a refusal) | — | none |
+
+Rule for every future publisher: set `NativeSandboxGrantProcess` beside `IOUserClientClass` in the same edit that
+publishes the user client, name at most the processes a refusal line proves (or the profiles demonstrably miss),
+and keep every name within the 16 characters `native_sandbox_grant` compares. Host-checked per patch
+(`kernel/tests/host.sh`, 0120); the codec's is `tools/oneios-tool` `staged/codec_paravirt.rs` `grant_edit_shape`.
+Phone-proof so far: 0120 and the codec edit are built but **not yet phone-booted**; the next boot must show no
+`failed MACF` line for `RootDomainUserClient` or the video toolbox, and the codec's
+`IOUC … failed MACF` absence with `videocodecd` decoding.

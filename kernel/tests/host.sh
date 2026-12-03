@@ -411,4 +411,39 @@ elif [ -n "${cc1:-}" ]; then
 else
   echo "skipped: clang-wrapper PAC flags (no clang with an arm64e-apple-ios target here)"
 fi
+# 0120 (the MACF audit): the root domain's sandbox grant. The grant 0033 consumes (NativeSandboxGrantProcess) is
+# set beside the user client class line (inside IOPMrootDomain::init, before that function's registerService())
+# and every entry is a process name native_sandbox_grant can match: printable, comma-free and within the 16
+# characters proc_selfname yields (0033 compares each entry by its full length against the caller's name; a
+# longer entry can never match, and a name the registry does not carry silences exactly the open it meant to
+# allow). Found: the 2026-12-04 boot's RootDomainUserClient refusals of the browser (README.md, "0120").
+p0120=kernel/patches/oneios-hosted/0120-root-domain-grant.patch
+grep -qF '+	setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,MobileSafari,com.apple.Safari");' "$p0120" ||
+  fail "0120: the root domain must publish the grant with the audited processes"
+awk '
+    /^index |^--- |^\+\+\+ |^diff --git/ { next }
+    /\+\tsetProperty\("NativeSandboxGrantProcess"/ {
+      add = NR
+      if (match($0, /"[^"]*"\);/)) {
+        list = substr($0, RSTART + 1, RLENGTH - 4)
+        n = split(list, names, ",")
+        if (n < 2) { print FILENAME ": the grant must name the refusers, one name only is not the audit"; bad = 1 }
+        for (i = 1; i <= n; i++)
+          if (names[i] !~ /^[A-Za-z0-9._-]+$/ || length(names[i]) > 16) {
+            print FILENAME ": grant entry \"" names[i] "\" is not a 16-character-bound process name"; bad = 1
+          }
+      }
+    }
+    /^\+#if XNU_HOSTED/ { gate = NR }
+    /^[ \t]*.*[[:space:]]ucClassName = OSSymbol::withCStringNoCopy\("RootDomainUserClient"\)/ { uc = NR }
+    END {
+      if (!add) { print FILENAME ": no grant setProperty in the added lines"; exit 1 }
+      if (!gate || gate > add) { print FILENAME ": the grant is set outside #if XNU_HOSTED"; bad = 1 }
+      if (!uc || uc > add) { print FILENAME ": the grant is not beside the user client class"; bad = 1 }
+      exit bad
+    }
+' "$p0120" || fail "0120: the grant's placement or its names are wrong"
+grep -qF '0120-root-domain-grant.patch' kernel/patches/oneios-hosted/series ||
+  fail "0120 must stand in the series"
+ok "0120: the root domain's grant is gated beside the user client class and holds 16-character names"
 echo "all $pass tests passed"

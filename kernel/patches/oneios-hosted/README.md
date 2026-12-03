@@ -2903,3 +2903,29 @@ answers, both sides of the range refuse, the coarse stride over all of 32 bits a
 refusal audit of the sbcrash boot stands; the general guarded-hook check covers the new hook. Incremental build
 into the display work's tree: `HOSTED_OUT=s24u-frames120-24a kernel/build-hosted.sh` (joins `sheng-vsync-grid`
 and `display-ack=send` in the same `kernel.kc`).
+
+## 0120-root-domain-grant.patch (fix-120fps-latency, 2026-12-04, the MACF audit of the user-client publishers)
+
+Every service a guest process opens through a user client must either sit where the sandbox's verdict admits the
+caller or publish `NativeSandboxGrantProcess` (0033's grant: a comma list of process names, each held to 16
+characters and compared exactly against `proc_selfname`; a listed open skips `mac_iokit_check_open` both on the
+service and on the user client). `docs/userland.md`, "Sandbox grants for the paravirtualized services", holds the
+audit table. The gap the audit's boot proved: the root domain (`IOPMrootDomain.cpp` sets `RootDomainUserClient`
+beside no grant), whose power-notification open Safari's processes lost —
+
+    IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari
+    IOUC RootDomainUserClient failed MACF in process pid 823, com.apple.Safari   (twice)
+
+(out/session-logs/2026-12-04-owner-new/xnuhost.log 5934.833, 5941.550/555). `IORegisterForSystemPower` refused
+means the browser misses every power and thermal notice the system broadcasts. 0120 sets the grant on the root
+domain beside its user client class: `backboardd,SpringBoard,MobileSafari,com.apple.Safari` (names ≤ 16
+characters; the render server and home screen are admitted by their profiles anyway — with the grant their opens
+skip the sandbox hop — and the browser family is the one the profiles refused). Every other process and every
+other service's open keeps the sandbox's verdict; the property is set before `registerService()`, so every later
+open sees it (remove the property's line to revert).
+
+Tests: `kernel/tests/host.sh` asserts the patch's grant line, its `#if XNU_HOSTED` gate, that the grant stands
+beside the user client class inside the init (the function's `registerService()` follows), and the 16-character
+bound on each granted name; the patch applies to the pristine xnu
+feed at its pin (checked on the build host, xnu-12377.121.6 / ac9718f). The next phone boot must show no
+`IOUC RootDomainUserClient failed MACF` lines. Not yet phone-booted.

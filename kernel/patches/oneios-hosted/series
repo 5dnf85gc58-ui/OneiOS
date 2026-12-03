@@ -677,3 +677,12 @@
 # reach the hook (the audit and the whole-0x4147 sweep: kernel/tests/host.sh, gpu/tests/test_open_answer.c).
 # README.md, "0119"; the line's shape in docs/gpu.md, "The Metal discovery".
 0119-gpu-open-answer-as.patch
+# root domain: the IOPMrootDomain service now publishes the sandbox grant (NativeSandboxGrantProcess) beside its
+# user client class, so the granted processes' IORegisterForSystemPower opens are decided by the grant (0033) and
+# not refused by profiles that name no RootDomainUserClient: the 2026-12-04 boot's browser opens were refused
+# ("IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari", twice "pid 823, com.apple.Safari"),
+# losing Safari's power and thermal notices. The grant names backboardd, SpringBoard, MobileSafari and
+# com.apple.Safari (each within the 16-character name native_sandbox_grant matches); every other process keeps the
+# sandbox's verdict. docs/userland.md, "Sandbox grants for the paravirtualized services"; host-checked by
+# kernel/tests/host.sh (0120's grant line, XNU_HOSTED gate and 16-character names).
+0120-root-domain-grant.patch
