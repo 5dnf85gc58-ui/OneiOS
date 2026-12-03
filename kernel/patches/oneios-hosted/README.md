@@ -2824,12 +2824,17 @@ of the software `AppleKeyStore` (`keystore/`, 0022): an `IOService` of class **`
 client whose `externalMethod` answers selectors 0-5 as the open/init handshake, answers the **device-identity
 provisioning** surface in software (selector 6 device identity — a self-signed, per-device certificate whose
 root is derived from the Data store's identity; selector 7 keyseed — a per-device, per-label 32-byte key;
-selector 8 verify identity — check a blob's self-signature), and logs every other selector once per selector and
-process (`oneios-fairplay: selector N from NAME: 0x...`), returning `0xe00002c7` "not answered by this service".
-A start self-test (RFC 4231 HMAC vector, derivations repeat and differ, blob sign/verify and tamper rejection)
-starts nothing if it fails; the identity is published in the registry (`OneiOSFairPlayDeviceId` etc.).
+selector 8 verify identity — check a blob's self-signature; selector 9 device type — the OneiOS device-type
+answer, mirroring the FairPlay core provider's `getDeviceType`; selector 10 scoped identity sign — the device
+id self-signed with a caller scope label, an optional request payload and an explicit mode byte, mirroring the
+Android client's `sign(DataBufferView, IBag, BundleInfoWrapper, byte)`), and logs every other selector once per
+selector and process (`oneios-fairplay: selector N from NAME: 0x...`), returning `0xe00002c7` "not answered by
+this service".
+A start self-test (RFC 4231 HMAC vector, derivations repeat and differ, blob sign/verify and tamper rejection —
+including the scoped-identity blob) starts nothing if it fails; the identity is published in the registry
+(`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
 
-- **Selector numbers are provisional**: the real kext is obfuscated, so 6-8 are OneiOS's own until a staged
+- **Selector numbers are provisional**: the real kext is obfuscated, so 6-10 are OneiOS's own until a staged
   boot's `oneios-fairplay: selector N from fairplayd` lines map the real ABI; the tool mirrors the table
   (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two agree.
 - **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is

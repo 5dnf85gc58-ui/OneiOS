@@ -196,10 +196,22 @@ software `AppleKeyStore` (keystore/, 0022):
     `OneiOSFairPlayDeviceId`/`OneiOSFairPlaySelfSigned`);
   - selector **7** keyseed: a 32-byte per-device, per-label key (the keyseed handling);
   - selector **8** verify identity: check a presented blob's self-signature;
+  - selector **9** device type: the OneiOS device-type answer (a OneiOS code + the device-model string the
+    booter publishes), mirroring the FairPlay core provider's `getDeviceType` — OneiOS's own enum, never
+    an Apple type code (`OneiOSFairPlayDeviceType(Model)` in the registry);
+  - selector **10** scoped identity sign: the device id self-signed with a caller scope label, an optional
+    request payload and an explicit mode byte (0 basic / 1 full), mirroring Apple Music Android's
+    `sign(DataBufferView, IBag, BundleInfoWrapper, byte)` — the result (`OFS1` blob) is also verified by
+    selector 8. Where that shape comes from: Apple's own Android client produces its FairPlay device
+    identity in software with **no Secure Enclave and no platform keychain** — a self-contained local
+    FPDI library self-signs device-local material with a bag-configured session, and the result rides
+    Apple requests as `X-Apple-FPDISignature` (kernel/patches/oneios-hosted/fairplay/README.md "What
+    Apple Music does on Android", from the 7.1.0-beta bundle);
   - every other selector `0xe00002c7` "not answered by this service", logged once per selector and
     process (`oneios-fairplay: selector N from NAME: 0x...`) so the channel completes instead of
     hanging and the boot log maps what remains. A start self-test (RFC 4231 HMAC vector, derivation
-    determinism, blob sign/verify and tamper rejection) starts nothing if it fails.
+    determinism, blob sign/verify, tamper rejection — identity blob and scoped blob) starts nothing if
+    it fails.
 - `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
   `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
   comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
@@ -228,7 +240,7 @@ software `AppleKeyStore` (keystore/, 0022):
   `oneios-fairplay: selector N from NAME: 0x...` lines as the **selector map** (the software
   surface's names when it is one of ours, else "not answered"). What a staged boot must show for the
   bridge: `oneios-fairplay: FairPlayIOKit started in software: ...`, then the selector lines (which of
-  the software surface's selectors 6-8 fairplayd reaches and what else it asks), and the report free
+  the software surface's selectors 6-10 fairplayd reaches and what else it asks), and the report free
   of fairplayd's `error = 3` and the lockdownd/accountsd hang.
 - Everything above is host-tested (2026-12-03: `cargo test`, `kernel/tests/host.sh` incl. the 0118
   invariants for the selectors, self-test and mirrored table, `tools/oneios-tool/tests/corefp/run.sh`,

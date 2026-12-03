@@ -11,9 +11,11 @@
 //! fairplayd's IOKit channel hangs lockdownd and the apps behind it (droidvm's evidence; docs/userland.md 4a).
 //! This archive registers the class and answers/logs every IOConnectCallMethod selector: the open/init
 //! handshake (0-5), the device-identity provisioning surface (selector 6 device identity, 7 keyseed, 8 verify
-//! identity; per-device root from the Data store's identity, HMAC self-signed certificate), and a logged
-//! refusal for everything else. Default off (oneios-fairplay=1; no booted A/B comparison yet): an S24 Ultra
-//! default is not flipped. Not a security boundary; no DRM key operations. The selector map is mirrored in
+//! identity — per-device root from the Data store's identity, HMAC self-signed certificate; 9 device type —
+//! the OneiOS device-type answer; 10 scoped identity sign — device id + scope label + request, mirroring the
+//! Android client's sign(DataBufferView, IBag, BundleInfoWrapper, byte)), and a logged refusal for everything
+//! else. Default off (oneios-fairplay=1; no booted A/B comparison yet): an S24 Ultra default is not flipped.
+//! Not a security boundary; no DRM key operations. The selector map is mirrored in
 //! tools/oneios-tool/crates/oneios-corefp/src/selectors.rs (kernel/tests/host.sh checks the two agree).
 //!
 //! The classes subclass IOService and IOUserClient of the kernel itself, so unlike the software AES no binding to

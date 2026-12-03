@@ -132,13 +132,20 @@ fn fairplay_selector_map_is_documented() {
     assert_eq!(selectors::DEVICE_IDENTITY, 6);
     assert_eq!(selectors::KEY_SEED, 7);
     assert_eq!(selectors::VERIFY_IDENTITY, 8);
-    assert_eq!(selectors::IMPLEMENTED, &[(6, "device identity"), (7, "keyseed"), (8, "verify identity")]);
+    assert_eq!(selectors::DEVICE_TYPE, 9);
+    assert_eq!(selectors::SCOPED_SIGN, 10);
+    assert_eq!(selectors::IMPLEMENTED, &[
+        (6, "device identity"), (7, "keyseed"), (8, "verify identity"),
+        (9, "device type"), (10, "scoped identity sign"),
+    ]);
     assert_eq!(selectors::name(0), Some("open/init handshake"));
     assert_eq!(selectors::name(5), Some("open/init handshake"));
     assert_eq!(selectors::name(6), Some("device identity"));
     assert_eq!(selectors::name(7), Some("keyseed"));
     assert_eq!(selectors::name(8), Some("verify identity"));
-    assert_eq!(selectors::name(9), None);
+    assert_eq!(selectors::name(9), Some("device type"));
+    assert_eq!(selectors::name(10), Some("scoped identity sign"));
+    assert_eq!(selectors::name(11), None);
     let mut sorted = selectors::IMPLEMENTED.to_vec();
     sorted.sort_by_key(|(s, _)| *s);
     assert_eq!(selectors::IMPLEMENTED, &sorted[..]); /* in selector order */
@@ -150,21 +157,27 @@ fn boot_scan_logs_the_fairplay_selector_map() {
      * surface them with the software surface's names and without guessing the unimplemented ones. */
     let log = "\
 13:45:00 launchd: Successfully spawned fairplayd.H2\n\
-13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 6 device identity, 7 keyseed, 8 verify identity (provisional numbers until the first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a security boundary.\n\
+13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 6 device identity, 7 keyseed, 8 verify identity, 9 device type, 10 scoped identity sign (provisional numbers until the first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a security boundary.\n\
 13:45:02 oneios-fairplay: selector 0 (open/init handshake) from fairplayd: 0x0\n\
 13:45:03 oneios-fairplay: selector 6 (device identity) from fairplayd: 0x0\n\
-13:45:04 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)\n\
-13:45:05 oneios-fairplay: selector 7 (keyseed) from securityd: 0xe00002c7\n";
+13:45:04 oneios-fairplay: selector 9 (device type) from fairplayd: 0x0\n\
+13:45:05 oneios-fairplay: selector 10 (scoped identity sign) from fairplayd: 0x0\n\
+13:45:06 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)\n\
+13:45:07 oneios-fairplay: selector 7 (keyseed) from securityd: 0xe00002c7\n";
     let rep = boot::scan(log);
     let count = |label: &str| rep.hits.iter().find(|(l, _, _, _)| *l == label).map(|(_, c, _, _)| *c).unwrap_or(0);
     assert_eq!(count("FairPlayIOKit bridge active"), 1);
-    assert_eq!(rep.selectors.len(), 4);
+    assert_eq!(rep.selectors.len(), 6);
     let s = |number: u32| rep.selectors.iter().find(|s| s.number == number).unwrap();
     assert_eq!(s(0).known, Some("open/init handshake"));
     assert_eq!(s(0).process, "fairplayd");
     assert_eq!(s(6).known, Some("device identity"));
     assert_eq!(s(6).process, "fairplayd");
     assert_eq!(s(6).result, "0x0");
+    assert_eq!(s(9).known, Some("device type"));
+    assert_eq!(s(9).result, "0x0");
+    assert_eq!(s(10).known, Some("scoped identity sign"));
+    assert_eq!(s(10).result, "0x0");
     assert_eq!(s(17).known, None); /* not one of ours: refused and unannotated */
     assert_eq!(s(17).result, "0xe00002c7");
     assert_eq!(s(7).known, Some("keyseed"));

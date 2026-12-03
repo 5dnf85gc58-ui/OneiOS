@@ -22,8 +22,27 @@
 //                         (the "keyseed handling": a stable per-device key a client can use as an opaque key);
 //   - selector 8          verify identity: check a presented blob's self-signature; answers false for anything
 //                         this service did not sign;
+//   - selector 9          device type: the OneiOS device-type answer (a documented OneiOS constant plus the
+//                         device model the booter publishes), mirroring the shape of the FairPlay core
+//                         provider's getDeviceType — OneiOS's own enum, never an Apple type code;
+//   - selector 10         scoped identity sign: self-sign the device id bound to a caller-supplied scope label
+//                         (the software stand-in for Apple's plist-like bag) and an optional request payload,
+//                         with an explicit mode byte (0 basic / 1 full), mirroring the FairPlay device-identity
+//                         provider's sign(DataBufferView, IBag, BundleInfoWrapper, byte) surface. The result is
+//                         a second blob shape ('OFS1') that selector 8 also verifies.
 //   - every other selector 0xe00002c7 "not answered by this service", logged once per selector and process, so
 //                         the boot log names what fairplayd asks that this service does not answer.
+//
+// Why the 9 and 10 shape. Apple's own Android client produces its FairPlay device identity in software too (see
+// fairplay/README.md "What Apple Music does on Android", from the 7.1.0-beta bundle's libAMSKit.so,
+// libFPDIFor3P.so and libstoreapi.so): a self-contained local library (libFPDIFor3P.so — no crypto imports,
+// internal crypto, no Secure Enclave, no platform keychain: AMSKit logs "Primary keychain usage is not
+// supported") self-signs device-local material (the Android hardware-info struct, fed through a platform-ID
+// callback) with a bag-configured session (fpdi-config/order, hash-algo, session-duration, signed-actions) and
+// a basic/full mode byte, and the result rides Apple requests as the X-Apple-FPDISignature header. A
+// self-asserted, software-scoped device identity is therefore exactly the shape Apple's own client uses
+// without a Secure Enclave. What neither it nor this bridge can do is prove genuine Apple hardware or sign
+// with an Apple-issued key: here that stays refused (0xe00002c7) and logged.
 //
 // Per-device identity. The "device root" is SHA-256 of a label and the Data store's own identity (its APFS
 // volume UUID and seed hash, read from the `oneios,role = "data"` registry entry the booter provides). It is
@@ -82,6 +101,8 @@ constexpr uint32_t kMaxSelector = 32;                             // above it: l
 constexpr uint32_t kSelDeviceIdentity = 6;   // device identity: the per-device identity blob
 constexpr uint32_t kSelKeySeed        = 7;   // keyseed: a per-device, per-label 32-byte key
 constexpr uint32_t kSelVerifyIdentity = 8;   // verify identity: check a blob's self-signature
+constexpr uint32_t kSelDeviceType     = 9;   // device type: the OneiOS device-type answer (mirror getDeviceType)
+constexpr uint32_t kSelScopedSign     = 10;  // scoped identity sign: self-sign device id + a scope/bag label (+ mode)
 
 // The identity blob this service returns and verifies (4 magic, 4 version, 32 device id, 32 public half,
 // 32 self-signature = 104 bytes, fixed).
@@ -89,6 +110,24 @@ constexpr uint32_t kIdentityMagic   = (uint32_t)'O' | ((uint32_t)'F' << 8) | ((u
 constexpr uint32_t kIdentityVersion = 1;
 constexpr uint32_t kIdentitySize    = 4 + 4 + 32 + 32 + 32;
 constexpr uint32_t kMaxLabel        = 64;    // the longest keyseed label taken
+
+// The device-type answer (selector 9, mirroring the FairPlay core provider's getDeviceType): a 4-byte OneiOS
+// type code plus the 32-byte device-model string as the guest's booter publishes it. The code is OneiOS's own
+// enum (1 = "OneiOS hosted software FairPlay device"), never an Apple type code — see the README.
+constexpr uint32_t kOneiOSDeviceType   = 1;
+constexpr uint32_t kDeviceTypeSize     = 4 + 32;   // u32 code + NUL-terminated model string, fixed
+constexpr uint32_t kDeviceTypeModelLen = 32;
+
+// The scoped-identity blob (selector 10, mirroring sign(DataBufferView, IBag, BundleInfoWrapper, byte)): the
+// device id self-signed together with a caller-scoped label ("the bag") and an optional request payload, with
+// an explicit mode byte (0 = basic, 1 = full). 140 bytes, fixed. Selector 8 verifies it too.
+constexpr uint32_t kScopedMagic      = (uint32_t)'O' | ((uint32_t)'F' << 8) | ((uint32_t)'S' << 16) | ((uint32_t)'1' << 24);
+constexpr uint32_t kScopedVersion    = 1;
+constexpr uint32_t kScopedSize       = 4 + 4 + 4 + 32 + 32 + 32 + 32;
+constexpr uint32_t kScopedMaxMode    = 1;      // 0 basic, 1 full; anything else is refused
+constexpr uint32_t kScopedMaxScope   = 64;     // the longest scope label taken
+constexpr uint32_t kScopedMaxRequest = 256;    // the request payload bound into requestHash (cap, documented)
+constexpr uint32_t kScopedMaxInput   = 1 + 1 + kScopedMaxScope + kScopedMaxRequest; // mode + len + scope + request
 
 // The root when the Data store's identity is not in the registry at start. Not a secret: see the top.
 const uint8_t kConstantRoot[32] = {'O','n','e','i','O','S',' ','F','a','i','r','P','l','a','y',':',' ',
@@ -120,6 +159,22 @@ struct IdentityBlob {
 };
 #pragma pack(pop)
 static_assert(sizeof(IdentityBlob) == kIdentitySize, "identity blob layout");
+
+// The scoped-identity blob of selector 10: the same device id, self-signed together with the hash of a
+// caller's scope label ("the bag") and an optional request payload, and an explicit mode byte. The HMAC covers
+// every field before sig, so a verify rejects any tampered field or a blob this service did not sign.
+#pragma pack(push, 1)
+struct ScopedBlob {
+    uint32_t magic;          // 'OFS1'
+    uint32_t version;
+    uint32_t mode;           // 0 = basic, 1 = full
+    uint8_t  deviceID[32];
+    uint8_t  scopeHash[32];  // SHA-256("scope" || label)
+    uint8_t  requestHash[32]; // SHA-256(request bytes), all-zero when the caller sent none
+    uint8_t  sig[32];        // HMAC-SHA-256(identityKey, every field above)
+};
+#pragma pack(pop)
+static_assert(sizeof(ScopedBlob) == kScopedSize, "scoped blob layout");
 }  // namespace
 
 extern "C" {
@@ -127,6 +182,7 @@ extern "C" {
 volatile uint32_t oneios_fairplay_stage;
 volatile uint32_t oneios_fairplay_opens, oneios_fairplay_calls, oneios_fairplay_refused_opens;
 volatile uint32_t oneios_fairplay_identity, oneios_fairplay_keys, oneios_fairplay_verifies;
+volatile uint32_t oneios_fairplay_types, oneios_fairplay_scoped;
 void oneios_fairplay_start(void);
 IOService *native_fairplay_allocate(void);
 // OneiOSFairPlay.cpp's hooks (the classes' counterpart of NativeKeyStoreEvents.cpp's).
@@ -219,6 +275,34 @@ bool storeRoot(uint8_t root[32])
     return ok;
 }
 
+// The device model string the OneiOS guest's booter published on the root node (the "model" of the
+// IOPlatformExpertDevice — the same property libMobileGestalt reads), for the selector 9 device-type answer.
+// "the OneiOS device" = whatever the booter names this boot; when the node is not there yet (defensive) the
+// constant fallback is reported and the start line says so.
+bool deviceModel(char out[kDeviceTypeModelLen])
+{
+    out[0] = 0;
+    OSDictionary *match = IOService::serviceMatching("IOPlatformExpertDevice");
+    bool ok = false;
+    if (match) {
+        OSPtr<OSIterator> it = IOService::getMatchingServices(match);
+        if (it) {
+            if (IOService *pe = OSDynamicCast(IOService, it->getNextObject())) {
+                if (OSString *model = OSDynamicCast(OSString, pe->getProperty("model"))) {
+                    const char *m = model->getCStringNoCopy();
+                    size_t n = model->getLength();
+                    if (n >= kDeviceTypeModelLen) n = kDeviceTypeModelLen - 1;
+                    memcpy(out, m, n);
+                    out[n] = 0;
+                    ok = n > 0;
+                }
+            }
+        }
+        OSSafeReleaseNULL(match);
+    }
+    return ok;
+}
+
 // Compute the per-device identity once at start: the root, the identity key, the public handle and public half.
 bool makeIdentity()
 {
@@ -264,6 +348,41 @@ bool verifyBlob(const IdentityBlob *in)
     return ok;
 }
 
+// Sign a scoped identity: the same device id self-signed with the hash of a caller-supplied scope label (the
+// software stand-in for Apple's bag) and an optional request payload, with an explicit mode byte. A scope label
+// is optional (empty is allowed: the blob still binds the mode and request). The HMAC covers every field before
+// sig — like the identity blob, this is genuine RFC 2104 HMAC against nothing but this service's key.
+void signScopedBlob(ScopedBlob *b, uint32_t mode, const uint8_t *label, size_t labelLen,
+                    const uint8_t *req, size_t reqLen, const DeviceIdentity &d)
+{
+    b->magic = kScopedMagic;
+    b->version = kScopedVersion;
+    b->mode = mode;
+    memcpy(b->deviceID, d.deviceID, 32);
+    {   // scopeHash = SHA-256("scope" || label); different labels always differ.
+        SHA256_CTX c; SHA256_Init(&c);
+        static const char p[] = "scope";
+        SHA256_Update(&c, p, sizeof p - 1);
+        SHA256_Update(&c, label, labelLen);
+        SHA256_Final(b->scopeHash, &c);
+    }
+    if (req && reqLen) sha256(req, reqLen, b->requestHash);
+    else memset(b->requestHash, 0, sizeof b->requestHash);
+    hmacSha256(d.identityKey, 32, (const uint8_t *)b, 4 + 4 + 4 + 32 + 32 + 32, b->sig);
+}
+
+bool verifyScopedBlob(const ScopedBlob *b)
+{
+    if (b->magic != kScopedMagic || b->version != kScopedVersion) return false;
+    if (b->mode > kScopedMaxMode) return false;
+    if (memcmp(b->deviceID, gDevice.deviceID, 32)) return false;
+    uint8_t expect[32];
+    hmacSha256(gDevice.identityKey, 32, (const uint8_t *)b, 4 + 4 + 4 + 32 + 32 + 32, expect);
+    const bool ok = memcmp(expect, b->sig, 32) == 0;
+    memset(expect, 0, sizeof expect);
+    return ok;
+}
+
 const char *fairplaySelectorName(uint32_t selector)
 {
     if (selector <= 5) return "open/init handshake";
@@ -271,6 +390,8 @@ const char *fairplaySelectorName(uint32_t selector)
         case kSelDeviceIdentity:      return "device identity";
         case kSelKeySeed:             return "keyseed";
         case kSelVerifyIdentity:      return "verify identity";
+        case kSelDeviceType:          return "device type";
+        case kSelScopedSign:          return "scoped identity sign";
         default:                      return "";
     }
 }
@@ -311,6 +432,29 @@ bool selfTest()
     IdentityBlob wrong;
     signBlobWith(&wrong, other);
     if (verifyBlob(&wrong)) return false;
+
+    // The scoped-identity blob (selector 10) signs and verifies; a tampered field, a wrong key and a bad scope
+    // are rejected; different scopes bind different scope hashes; an empty scope and request still verifies.
+    static const char bagScope[] = "com.apple.android.music/sign";   // a bag-label shape, not Apple's bag
+    static const char bagReq[] = "request-bytes";
+    ScopedBlob sb, sbt, sbw, sbOpen, sba, sbb;
+    signScopedBlob(&sb, 0, (const uint8_t *)bagScope, sizeof bagScope - 1,
+                   (const uint8_t *)bagReq, sizeof bagReq - 1, gDevice);
+    if (!verifyScopedBlob(&sb)) return false;
+    sbt = sb;
+    sbt.scopeHash[0] ^= 1;
+    if (verifyScopedBlob(&sbt)) return false;
+    sbt = sb;
+    sbt.mode = 2;                                   // a mode this service does not define
+    if (verifyScopedBlob(&sbt)) return false;
+    signScopedBlob(&sbw, 0, (const uint8_t *)bagScope, sizeof bagScope - 1,
+                   (const uint8_t *)bagReq, sizeof bagReq - 1, other);
+    if (verifyScopedBlob(&sbw)) return false;
+    signScopedBlob(&sbOpen, 1, nullptr, 0, nullptr, 0, gDevice);
+    if (!verifyScopedBlob(&sbOpen)) return false;
+    signScopedBlob(&sba, 0, (const uint8_t *)"a", 1, nullptr, 0, gDevice);
+    signScopedBlob(&sbb, 0, (const uint8_t *)"b", 1, nullptr, 0, gDevice);
+    if (!memcmp(sba.scopeHash, sbb.scopeHash, 32)) return false;   // different scopes must bind different hashes
     return true;
 }
 
@@ -380,14 +524,69 @@ IOReturn fairplayKeySeed(IOExternalMethodArguments *args)
 IOReturn fairplayVerifyIdentity(IOExternalMethodArguments *args)
 {
     if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
-    uint8_t in[kIdentitySize];
+    uint8_t in[kScopedSize];                     // large enough for the identity blob (104) and the scoped blob (140)
     size_t len = 0;
     IOReturn rc = readInput(args, in, sizeof in, &len);
     if (rc == kIOReturnSuccess) {
-        if (len != kIdentitySize || !verifyBlob((const IdentityBlob *)in)) rc = kFairPlayUnsupported;
+        bool ok = false;
+        if (len == kIdentitySize) ok = verifyBlob((const IdentityBlob *)in);
+        else if (len == kScopedSize) ok = verifyScopedBlob((const ScopedBlob *)in);
+        if (!ok) rc = kFairPlayUnsupported;
         else __atomic_add_fetch(&oneios_fairplay_verifies, 1, __ATOMIC_RELAXED);
     }
     memset(in, 0, sizeof in);
+    return rc;
+}
+
+// Selector 9, device type: the OneiOS device-type answer, mirroring the shape of the FairPlay core provider's
+// getDeviceType — but OneiOS's own enum (never an Apple type code) plus the device model the booter named.
+IOReturn fairplayDeviceType(IOExternalMethodArguments *args)
+{
+    if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
+    uint8_t out[kDeviceTypeSize];
+    memset(out, 0, sizeof out);
+    *(uint32_t *)out = kOneiOSDeviceType;
+    char model[kDeviceTypeModelLen];
+    memset(model, 0, sizeof model);
+    if (!deviceModel(model)) memcpy(model, "oneios-xnuhost", sizeof "oneios-xnuhost");  // fallback, includes the NUL
+    memcpy(out + 4, model, kDeviceTypeModelLen);
+    const IOReturn rc = writeOutput(args, out, kDeviceTypeSize);
+    if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_types, 1, __ATOMIC_RELAXED);
+    memset(out, 0, sizeof out);
+    return rc;
+}
+
+// Selector 10, scoped identity sign: mirror the FairPlay device-identity provider's
+// sign(DataBufferView, IBag, BundleInfoWrapper, byte) — a request payload, a bag (here a caller-scoped label),
+// bundle info (not taken: the guest's bundle identity is not known to the kernel, so it is not pretended) and
+// the mode byte (0 basic / 1 full, like the client's "Handling FPDI basic/full sign request"). The result is a
+// 'OFS1' blob (device id + scope hash + request hash + mode + HMAC self-signature) that selector 8 verifies.
+IOReturn fairplayScopedSign(IOExternalMethodArguments *args)
+{
+    if (oneios_fairplay_stage != 3) return kFairPlayUnsupported;
+    uint8_t in[kScopedMaxInput];
+    size_t len = 0;
+    IOReturn rc = readInput(args, in, sizeof in, &len);
+    if (rc != kIOReturnSuccess) { memset(in, 0, sizeof in); return rc; }
+    if (len < 1) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }   // the mode byte is required
+    const uint32_t mode = in[0];
+    if (mode > kScopedMaxMode) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }  // only 0 basic, 1 full
+    size_t pos = 1;
+    uint8_t label[kScopedMaxScope];
+    size_t labelLen = 0;
+    if (pos < len) {
+        labelLen = in[pos++];
+        if (labelLen > kScopedMaxScope || labelLen > len - pos) { memset(in, 0, sizeof in); return kFairPlayUnsupported; }
+        if (labelLen) memcpy(label, in + pos, labelLen);
+        pos += labelLen;
+    }
+    ScopedBlob blob;
+    signScopedBlob(&blob, mode, label, labelLen, in + pos, len - pos, gDevice);
+    rc = writeOutput(args, (const uint8_t *)&blob, sizeof blob);
+    if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_scoped, 1, __ATOMIC_RELAXED);
+    memset(&blob, 0, sizeof blob);
+    memset(in, 0, sizeof in);
+    memset(label, 0, sizeof label);
     return rc;
 }
 }  // namespace
@@ -441,6 +640,8 @@ public:
                 case kSelDeviceIdentity:      rc = fairplayDeviceIdentity(args);  break;
                 case kSelKeySeed:             rc = fairplayKeySeed(args);          break;
                 case kSelVerifyIdentity:      rc = fairplayVerifyIdentity(args);   break;
+                case kSelDeviceType:          rc = fairplayDeviceType(args);       break;
+                case kSelScopedSign:          rc = fairplayScopedSign(args);       break;
                 default:                      rc = kFairPlayUnsupported;            break;
             }
         }
@@ -557,9 +758,14 @@ void oneios_fairplay_start(void)
     service->setProperty("OneiOSFairPlayDeviceId", idHex);
     service->setProperty("OneiOSFairPlaySelfSigned", true);
     service->setProperty("OneiOSFairPlayRootStoreKeyed", gDevice.storeKeyed);
+    char model[kDeviceTypeModelLen];
+    const bool modelKeyed = deviceModel(model);
+    service->setProperty("OneiOSFairPlayDeviceTypeModel", modelKeyed ? model : "oneios-xnuhost");
+    service->setProperty("OneiOSFairPlayDeviceType", kOneiOSDeviceType);
     service->release();
     IOLog("oneios-fairplay: FairPlayIOKit started in software (device root %s): selector 6 device identity, "
-          "7 keyseed, 8 verify identity (provisional numbers until the first staged boot maps fairplayd's real "
-          "ABI); every other selector is a logged refusal. Not a security boundary.\n",
+          "7 keyseed, 8 verify identity, 9 device type, 10 scoped identity sign (provisional numbers until the "
+          "first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a "
+          "security boundary.\n",
           gDevice.storeKeyed ? "derived from the Data store's identity" : "constant fallback (the Data store's node was not in the registry)");
 }
