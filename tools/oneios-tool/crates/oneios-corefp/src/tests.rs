@@ -127,57 +127,74 @@ fn boot_scan_carries_first_lines_for_context() {
 #[test]
 fn fairplay_selector_map_is_documented() {
     /* the software bridge's surface, mirrored from OneiOSFairPlay.cpp (series 0118); host.sh checks the kernel
-     * and this table agree. The numbers are provisional until a staged boot maps fairplayd's real ABI. */
+     * and this table agree. The SHAPES are the recovered wire ABI (ABI-fairplayd.md: 21 the 552-byte in-place
+     * workhorse, 22/23 NULL-input/byref-out queries, 26 the 16-byte control op); the semantic ASSIGNMENT of
+     * our operations onto the recovered numbers is ours [U] until a staged boot maps fairplayd's real
+     * per-operation numbers. Keyseed and verify identity keep their provisional numbers (shapes fitting no
+     * recovered frame); 6, 9 and 10 are retired into the logged refusal (the bridge has never booted). */
     assert_eq!(selectors::HANDSHAKE_MAX, 5);
-    assert_eq!(selectors::DEVICE_IDENTITY, 6);
     assert_eq!(selectors::KEY_SEED, 7);
     assert_eq!(selectors::VERIFY_IDENTITY, 8);
-    assert_eq!(selectors::DEVICE_TYPE, 9);
-    assert_eq!(selectors::SCOPED_SIGN, 10);
+    assert_eq!(selectors::SCOPED_SIGN, 21);
+    assert_eq!(selectors::DEVICE_IDENTITY, 22);
+    assert_eq!(selectors::HW_INFO, 23);
+    assert_eq!(selectors::DEVICE_TYPE, 26);
     assert_eq!(selectors::IMPLEMENTED, &[
-        (6, "device identity"), (7, "keyseed"), (8, "verify identity"),
-        (9, "device type"), (10, "scoped identity sign"),
+        (7, "keyseed"), (8, "verify identity"),
+        (21, "scoped identity sign"), (22, "device identity"),
+        (23, "hardware info"), (26, "device type"),
     ]);
     assert_eq!(selectors::name(0), Some("open/init handshake"));
     assert_eq!(selectors::name(5), Some("open/init handshake"));
-    assert_eq!(selectors::name(6), Some("device identity"));
+    assert_eq!(selectors::name(6), None);      /* retired provisional number */
     assert_eq!(selectors::name(7), Some("keyseed"));
     assert_eq!(selectors::name(8), Some("verify identity"));
-    assert_eq!(selectors::name(9), Some("device type"));
-    assert_eq!(selectors::name(10), Some("scoped identity sign"));
-    assert_eq!(selectors::name(11), None);
+    assert_eq!(selectors::name(9), None);      /* retired provisional number */
+    assert_eq!(selectors::name(10), None);     /* retired provisional number */
+    assert_eq!(selectors::name(21), Some("scoped identity sign"));
+    assert_eq!(selectors::name(22), Some("device identity"));
+    assert_eq!(selectors::name(23), Some("hardware info"));
+    assert_eq!(selectors::name(26), Some("device type"));
+    assert_eq!(selectors::name(24), None);
     let mut sorted = selectors::IMPLEMENTED.to_vec();
     sorted.sort_by_key(|(s, _)| *s);
     assert_eq!(selectors::IMPLEMENTED, &sorted[..]); /* in selector order */
+    /* the reopen-loop doctrine: the logged refusal is never the reopen trigger */
+    assert_ne!(selectors::name(11).map(|_| ()), Some(()));
 }
 
 #[test]
 fn boot_scan_logs_the_fairplay_selector_map() {
     /* a staged boot's oneios-fairplay lines are the evidence of what fairplayd asks the bridge; the report must
-     * surface them with the software surface's names and without guessing the unimplemented ones. */
+     * surface them with the software surface's names and without guessing the unimplemented ones. The numbers
+     * here are the remapped wire surface (21/22/23/26 recovered shapes; 7/8 kept). */
     let log = "\
 13:45:00 launchd: Successfully spawned fairplayd.H2\n\
-13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 6 device identity, 7 keyseed, 8 verify identity, 9 device type, 10 scoped identity sign (provisional numbers until the first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a security boundary.\n\
+13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 21 scoped identity sign (552-byte in-place frame), 22 device identity, 23 hardware info (24-byte kind-tagged, kinds 1..20 ours), 26 device type (16-byte frame) — recovered wire shapes, semantic assignment ours [U]; 7 keyseed, 8 verify identity (OneiOS numbers kept, uncontradicted); every other selector is a logged refusal. Not a security boundary.\n\
 13:45:02 oneios-fairplay: selector 0 (open/init handshake) from fairplayd: 0x0\n\
-13:45:03 oneios-fairplay: selector 6 (device identity) from fairplayd: 0x0\n\
-13:45:04 oneios-fairplay: selector 9 (device type) from fairplayd: 0x0\n\
-13:45:05 oneios-fairplay: selector 10 (scoped identity sign) from fairplayd: 0x0\n\
-13:45:06 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)\n\
-13:45:07 oneios-fairplay: selector 7 (keyseed) from securityd: 0xe00002c7\n";
+13:45:03 oneios-fairplay: selector 22 (device identity) from fairplayd: 0x0\n\
+13:45:04 oneios-fairplay: selector 26 (device type) from fairplayd: 0x0\n\
+13:45:05 oneios-fairplay: selector 21 (scoped identity sign) from fairplayd: 0x0\n\
+13:45:06 oneios-fairplay: selector 23 (hardware info) from fairplayd: 0x0\n\
+13:45:07 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)\n\
+13:45:08 oneios-fairplay: selector 7 (keyseed) from securityd: 0xe00002c7\n\
+13:45:09 oneios-fairplay: user client opened as AvpFairPlayUserClient from fairplaydeviceidentityd (registered spellings: com_apple_driver_FairPlayIOKitUserClient, AvpFairPlayUserClient, com_apple_driver_TestIOKitUserClient — all share the selector table)\n";
     let rep = boot::scan(log);
     let count = |label: &str| rep.hits.iter().find(|(l, _, _, _)| *l == label).map(|(_, c, _, _)| *c).unwrap_or(0);
     assert_eq!(count("FairPlayIOKit bridge active"), 1);
-    assert_eq!(rep.selectors.len(), 6);
+    assert_eq!(rep.selectors.len(), 7);
     let s = |number: u32| rep.selectors.iter().find(|s| s.number == number).unwrap();
     assert_eq!(s(0).known, Some("open/init handshake"));
     assert_eq!(s(0).process, "fairplayd");
-    assert_eq!(s(6).known, Some("device identity"));
-    assert_eq!(s(6).process, "fairplayd");
-    assert_eq!(s(6).result, "0x0");
-    assert_eq!(s(9).known, Some("device type"));
-    assert_eq!(s(9).result, "0x0");
-    assert_eq!(s(10).known, Some("scoped identity sign"));
-    assert_eq!(s(10).result, "0x0");
+    assert_eq!(s(22).known, Some("device identity"));
+    assert_eq!(s(22).process, "fairplayd");
+    assert_eq!(s(22).result, "0x0");
+    assert_eq!(s(26).known, Some("device type"));
+    assert_eq!(s(26).result, "0x0");
+    assert_eq!(s(21).known, Some("scoped identity sign"));
+    assert_eq!(s(21).result, "0x0");
+    assert_eq!(s(23).known, Some("hardware info"));
+    assert_eq!(s(23).result, "0x0");
     assert_eq!(s(17).known, None); /* not one of ours: refused and unannotated */
     assert_eq!(s(17).result, "0xe00002c7");
     assert_eq!(s(7).known, Some("keyseed"));
