@@ -688,6 +688,23 @@ An edited file keeps its keys' order and is written as Python's `json.dump(..., 
 non-ASCII as `\uXXXX`, a newline at the end), so a file the scripts edited before reads the same. Tests: 4 unit
 tests (paths, selectors, the written bytes against `json.dumps`' for the same edits).
 
+## devices: the supported OneiOS host phones (2026-12-03)
+
+`oneios-tool devices` (crate `crates/oneios-phone`, `devices.rs`) prints the OneiOS host table — the phones xnuhost
+knows, from `runtime/bridges/hw/host_device.rs` (the source of truth; `crates/oneios-phone/src/host.rs` mirrors it and
+`table_matches_the_bridges` keeps them in sync) — so the OneOS app's device-support check can read the host-device list
+instead of a hardcoded app list. `runtime/package.sh` writes it as a runtime package's `lib/devices.json` (step 1e),
+beside `lib/switches.json`; a phone added to the host table is in the manifest with no other change.
+
+```
+oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: [...]}), else a human table
+```
+
+`devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
+"takeover"}]}`, one object per host row. The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
+"the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
+`offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
 `oneios-tool switches` and `oneios-tool conf` (crate `crates/oneios-conf`) are what the OneOS app's Switches screen

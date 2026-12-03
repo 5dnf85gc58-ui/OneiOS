@@ -88,6 +88,10 @@ enum Tool {
     /// xnuhost's switch catalog (docs/switches.md) for the OneOS app's Switches screen; --json, --runtime DIR
     /// (README "switches")
     Switches(oneios_conf::SwitchesCli),
+    /// The supported OneiOS host phones (runtime/bridges/hw/host_device.rs, the source of truth) as lib/devices.json,
+    /// for the OneOS app's device-support check and the switch's host-row warning; --json, --runtime DIR (README
+    /// "devices")
+    Devices(oneios_phone::DevicesCli),
     /// An image's xnuhost.conf: show, check, set, unset, write, restore (README "conf")
     Conf {
         #[command(subcommand)]
@@ -193,6 +197,7 @@ fn main() {
             Tool::Json { command } => oneios_json::main(command),
             Tool::Ios { command } => oneios_ios::main(command),
             Tool::Switches(cli) => oneios_conf::switches_main(cli),
+            Tool::Devices(cli) => oneios_phone::devices_main(cli),
             Tool::Conf { command } => oneios_conf::main(command),
             Tool::A64 { command } => oneios_a64::main(command),
             Tool::Corefp { command } => oneios_corefp::main(command),
