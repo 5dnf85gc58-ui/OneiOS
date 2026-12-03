@@ -137,7 +137,7 @@ The file holds every label with its reason; `roottweak daemons` prints it. Summa
 | idle | 11 | Run without their hardware and must rest: CommCenter (no baseband node), bluetoothd (virtual transport), cameracaptured, locationd, keybagd (key-store stand-in), biometrickitd, thermalmonitord, wifid, audiomxd | reasons per label in the file |
 | replace | 5 | Disabled; the host does the job: watchdogd (no watchdog device; the switch has its dead-man timer), the four OTA jobs (updates are a new image set) | UniXNU `docs/guide/skip-setup.md`; droidvm |
 | group base (off by default since 2026-11-23) | 109 | Siri and intelligence, Find My, Wallet/NFC/SE, Watch, Home, Maps background, iCloud and iMessage sync, ads, accessory firmware (its 16 analytics and telemetry jobs went to the group telemetry): they run; `--group base` disables them again | vphone-cli `base27`: -29 % memory, -26 % idle CPU, -60 % idle writes, "no feature lost" (not so here: the wallpaper gallery, `kvsd`, Mail's and the widgets' services were missing on the phone, 2026-11-23) |
-| groups extra and signin (off by default since 2026-11-23), disable: hardware | 4 + 2, 1 | momentsd, coreduetd, modelcatalogd, mstreamd and the sign-in prompts run; aned (no Neural Engine) stays disabled. fairplayd.H2 runs since 2026-11-23 (the owner: App Store apps need it); droidvm saw its services hang lockdownd and the apps behind it on the iPad without the FairPlayIOKit kext, which this kernel does not carry either: watch its first boot | vphone-android; droidvm `DroidVMBootArgs27.c`; iOSPlus10 |
+| groups extra and signin (off by default since 2026-11-23), disable: hardware | 4 + 2, 1 | momentsd, coreduetd, modelcatalogd, mstreamd and the sign-in prompts run; aned (no Neural Engine) stays disabled. fairplayd.H2 runs since 2026-11-23 (the owner: App Store apps need it; it left the hardware group's list in the same change and runs by its own job default - daemons.toml's hardware-group note) and exit(0)-loops without reaching the FairPlayIOKit bridge (2026-12-04, section 4a) | vphone-android; droidvm `DroidVMBootArgs27.c`; iOSPlus10 |
 | disable: loops | 3 | aonsensed and prngseedd (respawn loops, 2026-11-22: section 11); axassetsd: it lists the speech synthesis audio units (SiriAUSP, MacinTalkAUSP, MauiAUSP, KonaSynthesizer), which were started four at a time and killed by SIGKILL 3-4 s later, still in dyld, every 8-10 s; their corpses filled the kernel's limit. Cost: Accessibility's downloadable assets. A Data store from an older seed gets it from the kernel (hosted 0053) | this phone, 2026-11-12 (`kernel/patches/oneios-hosted/README.md`, 0053) |
 | disable: telemetry (on by default since 2026-11-23) | 18 | osanalyticshelper (out of keep) and its second job osanalyticshelper.agent (its "agent-init", started by a Trial notification after the network comes up: with only the first disabled it still ran at 15-49% of a CPU, 2026-11-23 20:23; hosted 0094) and the analytics, telemetry and diagnostics uploaders of vphone's base list (analyticsagent, audio, ecosystem, geo, input and wifi analytics, wirelessinsightsd, cloud, hang, USB and SQLite telemetry, diagnosticextensionsd, diagnosticspushd, symptomsd-diag, rtcreportingd, perfpowermetricd). In the session of 2026-11-23 18:24 osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (70895 page faults in 10.4 s of its 13.7 s), every guest CPU busy. ReportCrash stays: a crash still gets its `.ips` (OSALog with a writing block does not use the helper); nothing is submitted. A Data store from an older seed gets it from the kernel (hosted 0093, 0053's list; 0092's enable list no longer has them). Both osanalyticshelper jobs, diagnosticextensionsd and symptomsd-diag are `DisableAllowed = false` (row DisableAllowed above): on the sealed root launchd ran them although disabled until hosted 0098 (osanalyticshelper at 31-85 % in the session of 2026-11-24 01:17, with 0093 and 0094 in) | this phone, 2026-11-23 (`kernel/patches/oneios-hosted/README.md`, 0093) |
 | off by default | store 2, fewest 8, bringup-26 9 | Each costs a feature or is unverified on 27; `--group NAME` | vphone; iOSPlus10 iOS 26 |
@@ -161,16 +161,30 @@ What the App Store/FairPlay chain needs on this device, what is already there, a
 kit of 2026-12-03 does and does not change. Acceptance proxy (docs/plan.md): "one App Store app
 installed from an IPA runs".
 
-**Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; daemon
-policy group extra, above) [F, section 4 and the handoff of 2026-11-23]. The kernel's enabling list
-keeps it on for a Data store from an older seed (hosted 0092). The session of 2026-11-23 18:24
+**Already there.** `fairplayd.H2` runs since 2026-11-23 (the owner: "App Store apps need it"; it left daemon
+policy group hardware's list in the same change, 95889eee, and today has no group entry: its LaunchDaemon job
+carries no `Disabled` key, so absent from disabled.plist it runs by its own state — daemons.toml, the
+hardware-group note) [F, section 4]. It does NOT stay up: the pulled iOS log of 2026-12-04 shows launchd
+spawning it 132 times, each `exited due to exit(0)` 0.2-1 s (one 10.8 s) after its containermanagerd lookup
+(class 12, `container_system_path_for_identifier: success`), and it never opens the bridge — no
+`oneios-fairplay: selector N from NAME` line in that boot. The KeepAlive respawn loop is the droidvm
+no-kext shape with the bridge already running; chasing fairplayd.H2's exit guard is the next fairplay step
+[kind note: the December session xnuhost.log files carry no guest syslog, which is how a check of them
+(2026-12-04) wrongly concluded it never spawns — the pulled `phone pull-log` log is the evidence]. The
+kernel's enabling list keeps the group's older jobs on for a Data store from an older seed (hosted 0092) —
+on this store it is currently a no-op with a harmless outcome: launchd rewrites disabled.plist keeping only
+entries that differ from the job's own state, so the 120 enable-list keys are gone (`oneios-jobs: 0 of 120
+labels enabled in disabled.plist, 120 not disabled there (0092)`, 2026-12-04) and the list's jobs whose
+cache entry has no `Disabled` key run anyway; none of the list's labels has `Disabled = true` in the 24A446
+cache (checked 2026-12-04). The session of 2026-11-23 18:24
 (`out/session-logs/2026-11-23-mac-s1824/`, before any bridge) shows it alive but restarting: 22 distinct
 fairplayd.H2 PIDs in ~7 guest minutes, each re-unnesting the same `0x1e8a00000->0x1eaa00000` DYLD shared
-region, at 17-18 % CPU in the busiest 10 s window — the shape of a daemon that finds no `FairPlayIOKit`
-service and is relaunched, not a happy channel (the unnest is a host-map artifact, not the FairPlay
-channel) [F for the lines; the restart reading is [U]]. The bridge has never booted: there is no
-`oneios-fairplay:` line anywhere in `out/` (checked 2026-12-03), so the selector map below is provisional
-until the first staged boot (kernel/patches/oneios-hosted/fairplay/README.md "The first staged boot").
+region, at 17-18 % CPU in the busiest 10 s window — the same loop. **The bridge has now booted once on the
+phone** (2026-12-04, the main1722 session's staged kernel): `oneios-fairplay: FairPlayIOKit started in
+software (device root constant fallback (the Data store's node was not in the registry))` — the fallback
+root, so per-phone identity keyed to the store is NOT in effect on this boot [F]. fairplayd drove none of
+its selectors yet, so the selector map stays provisional (kernel/patches/oneios-hosted/fairplay/README.md
+"The first staged boot").
 
 **The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
 carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
@@ -243,6 +257,25 @@ below):
   need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
   this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
   is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
+
+**Chain state on the store of 2026-12-04 (the owner's live Data store, image 27.2.1 24B156).** What runs
+(pulled iOS log, that day's boot): appstored, itunesstored, amsaccountsd, accountsd, fairplaydeviceidentityd,
+the App Store app itself; the bridge starts. What still breaks the store browse, each with its log line:
+
+1. **fairplayd.H2's exit(0) loop** (above) — its device-identity provider is never resident; the next step
+   is fairplayd-binary-level (the exit guard after the class-12 container lookup), not a policy or bridge
+   change: the bridge is up and unanswered.
+2. **The store has no OneiOS userland stage**: `OneiOS launch policy: no /private/var/oneios/bin/oneios-init
+   in this seed: no service manager` — the owner's daily store predates the stage; `image sapd-patch` /
+   `--patch-fairplay` write a NEW seed's `/private/var/oneios` tree, so a rebuilt store (or a restored
+   backup that adopts it) is required before **sapd** (`out/sapd` is built) or the corefp var tree can exist
+   on the guest.
+3. **No storefront**: the iTunesStore account is `username = local, storefront = (null)` and AMS refuses the
+   chain — `AMSBagActiveAccountProvider ... The local account doesn't have a storefront` (itunescloudd),
+   `AMSErrorDomain Code=7 "Account Not Found"` (fitcored/Fitness), `AMSErrorDomain Code=2` GUID-parameter
+   failures on every AMS request encode. Even with sapd signing, a local account carries no storefront; the
+   bag chain may answer once sapd is in, or the account must be seeded — unresolved by evidence here.
+4. storekitd and sapd never appear in the log (sapd: item 2; storekitd: job state not examined).
 
 **How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
 

@@ -25,10 +25,15 @@ material this phone (no SEP) and this bridge do not have and do not fake.
 
 ## Why
 
-fairplayd has run since 2026-11-23 ("App Store apps need it"; daemon policy group extra) but its IOKit channel
-had nothing to connect to: `IOServiceGetMatchingService` for the FairPlay class found no service. This archive
-stands the service back up so the channel **completes instead of hanging**, and answers the identity
-provisioning a staged boot can be made to exercise with defined statuses and per-selector log accounting.
+fairplayd has run since 2026-11-23 ("App Store apps need it"; it left the hardware group's list in the same
+change and runs by its own job default — daemons.toml's hardware-group note), and the bridge has now booted
+once (2026-12-04, `oneios-fairplay: FairPlayIOKit started in software (device root constant fallback ...)`)
+—but fairplayd.H2 still drives no selector: it `exit(0)`s 0.2-1 s after its container lookup and KeepAlive
+respawns it, 132 exits in that boot's pulled iOS log, with no `oneios-fairplay: selector` line. Whether a
+client of this bridge would find the service is thus still untested; the next step is the exit guard in the
+fairplayd.H2 binary. This archive stands the service back up so the channel **completes instead of hanging**,
+and answers the identity provisioning a staged boot can be made to exercise with defined statuses and
+per-selector log accounting.
 
 ## What the boot logs already showed (before this bridge)
 
@@ -46,8 +51,10 @@ The session of 2026-11-23 18:24 (`out/session-logs/2026-11-23-mac-s1824/`, the R
 - The unnest is a **host-map artifact of the DYLD shared region**, not the FairPlay channel; the CPU is what a
   daemon that starts, finds no `FairPlayIOKit` service (the kext is FORCE_OUT), fails and is relaunched would
   spend — the same shape as droidvm's `lockdownd`/`accountsd` hang without the kext [U].
-- **The bridge has never been on a phone:** there is no `oneios-fairplay:` line anywhere in `out/` (checked
-  2026-12-03), so the real selector ABI fairplayd uses is still unmapped — see "The first staged boot".
+- **The bridge's first boot was 2026-12-04** (the main1722 session's staged kernel): `oneios-fairplay:
+  FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the
+  registry))`, and no client drove a selector in it — fairplayd.H2 kept its exit(0) loop (see "Why"), so the
+  real selector ABI fairplayd uses is still unmapped — see "The first staged boot".
 
 ## What it is
 
