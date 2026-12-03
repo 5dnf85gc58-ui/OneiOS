@@ -4199,6 +4199,37 @@ Bringup's sessions of 2026-11-12, read only from outside (runtime 0.1.7-dev with
 | CPU in use (800 = all cores) | 30-240 | 360-530 | 300-500 |
 | xnuhost / the whole session | - | 235-410 / 300-480 | 240-420 / 300-500 |
 
+### The sustained burn and the threshold ride (2026-12-03, out/session-logs/2026-12-02*-s24u-batch*, 2026-12-03*, the owner's phone, runtime 0.1.57)
+
+Six saved sessions read with `oneios-tool log thermal LOG` (the report of 2026-12-03, one command from a saved log;
+the same numbers by hand are in it). Ordinary app use (Safari, the camera, widgets, Mail — not a stress test):
+
+- The host sits at **~700-745 % of 800 CPU, sys ~340 %** for tens of minutes; xnuhost itself ~290-390 %.
+- The SoC junctions (the hottest of the `cpu-*` zones) plateau at **94-96 C** the whole time, while the kernel's own
+  first passive trip is at 108 C on this phone: the silicon is below its throttle, and the bridge's default SoC rule
+  (HEAVY from 95 C, `ONEIOS_THERMAL_SOC_TRIPS` unset on the S24 Ultra — the SM8750 phones have it from their table
+  rows) tells iOS HEAVY almost whenever a heavy app is open: 50 `heavy (was nominal` events across those logs. iOS
+  then spends less on its own scheduler for as long, work stretches, and the total energy of the same work grows.
+- The case (`lrp`) climbs steadily 37 -> 50 C and then rides the SLEEPING edge: **15 `sleeping (was trapping` and
+  12 `trapping (was sleeping` events**, periods of 60-90 s, each one a cap toggle (`thermal_step`, every vCPU
+  re-placed) — the flapping `dwell_cap` (`thermal-cap-dwell-ms`, opt-in) exists for.
+- The two biggest guest-side residencies: `backboardd` at **~90 % of one vCPU on average over 901 `oneios-cpu`
+  windows** and `cameracaptured` at 68 % over 205 (the camera agent's side); `kernel_task` spikes to 307-794 % are
+  bounded. Spawn storms pay the hosted slow path per fault (`oneios-top: ... vm_fault 17139 (1052033 us)` in one 10 s
+  window): the memory/mmap agents' side.
+- Swap: with the RAM locked, swap stays at a trickle (mostly < 300 KiB/s in, one 6.4 MB/s burst), versus the 2.4 MB/s
+  of the 2026-11-14 sessions that made the first thermal fix.
+
+**Candidate policy changes, each opt-in until a phone A/B (no S24 Ultra default flips unbooted, CLAUDE.md):**
+
+| Switch | Sets | The A/B measures (`oneios-tool log thermal`) |
+|---|---|---|
+| `ONEIOS_THERMAL_SOC_TRIPS=1` (+ `ONEIOS_THERMAL_SOC_SAMPLES=2..3`) | the SoC rule raised to the kernel's own trips (HEAVY at first-passive+10 C = 118 C here) | `heavy` windows shrink toward real throttle; level changes per session fewer; case slope under the same workload |
+| `thermal-cap-dwell-ms=120000..180000` | the host step rides out the case's 47-50 C hysteresis band | `bounce:` count to 0-1, cap step toggles (table `host cap steps`) roughly by the dwell factor; case max and `heavy` span watched for regressions |
+
+A default flip for the S24 Ultra's table row (`host_device.rs`) or a change of the default dwell happens only after
+such an A/B records better-or-equal `thermal:` lines (level/case/steadiness) at equal `oneios-cpu` throughput.
+
 Where a still lock screen's CPU goes (`thermalctl top`, session 4, 10 s after the first frame): xnuhost 281%, all of it
 the eight vCPU threads (`xnu-cpu0` 55% ... `xnu-cpu7` 6%), the iOS processes 80% (two at 26% and 23%). The vCPU
 threads run the guest kernel, so the kernel, not iOS's user space, keeps the phone hot. Session 3's stop line: cpu2
@@ -4940,7 +4971,8 @@ each one below: `runtime/bridges/hw/test_hw_backend.rs`, `host.rs`, `scripts/por
 
 Which keys an entry may hold: xnuhost settings that `config.rs` merges as device defaults (`gpu`, `panel-fallback`, `corner-radius`, `artwork-subtype`, `boot-args-add`, `thermal-cap`, `hz`, `width`, `height` and `scale` (one frame), `return-graceful-ms`, `astc`, `hw-backend*`; an
 entry with another key makes xnuhost refuse to start, and the test `config::tests::host_device` forces every entry and checks each default
-lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`, `ONEIOS_THERMAL_SOC_SAMPLES`; xnuhost sets them while it has one thread,
+lands), and environment variables a bridge reads (`ONEIOS_BRIGHT_MAX`, `ONEIOS_THERMAL_SOC_TRIPS`,
+`ONEIOS_THERMAL_SOC_SAMPLES`, `ONEIOS_THERMAL_CAP_DWELL_MS`; xnuhost sets them while it has one thread,
 without overwriting a variable the session set). `gpu`'s default moved with this: unset until the config's finish (C: `xh_config_finish`), so an
 image set's `gpu=` is now taken (it was read and dropped before; no image this tree writes has one).
 
