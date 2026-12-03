@@ -102,6 +102,20 @@ intent is in `userland/metal/rt/README.md` Batch 12 Track A #5. **To do:** re-la
 must `git apply --check` against `mesa-droidvm cecc0e9`) and phone-boot an A/B comparison; until then the S24 Ultra
 uses the 40-patch set of Batch 9.
 
+## Re-land the metal2vulkan-rt surplus-idle cap (the owner, 2026-12-03)
+
+`180aad25` added a surplus-idle cap (`METAL2VULKAN_IDLE_MAX_MIB`, bootword `oneios-bb-idle-max-mib`) to
+`RtSwitches.inc` and called `rt::Footprint::parse_full(...)` from `userland/metal/rt/bridge/src/abi/device.rs`, but
+**no metal2vulkan-rt patch implements `parse_full`** (the runtime has only `parse`, `parse_with_idle` and `get`), so
+the bridge could not build — the feature never existed at the pin. Reverted 2026-12-03 (bridge back to
+`parse_with_idle`, the dead `METAL2VULKAN_IDLE_MAX_MIB` env defaults taken out of `RtSwitches.inc`); the commit was
+host-tested only and never built. **To do:** add the runtime `parse_full` (or wire idle-max into `parse_with_idle`) as
+an rt patch, re-add the `RtSwitches.inc` defaults, then phone-boot an A/B comparison. The rest of `180aad25`
+(`decode_ndk.rs` B-frame `OUTPUT_ORDER = DECODE_ORDER`, the rt `shader.rs` 60 s compile deadline, and the `RtSwitches.inc`
+BO cache / idle-age defaults) is kept.
+
+## iOS as the main system of a session (the owner, 2026-11-22)
+
 One UI's Android userspace should not run beside iOS, within the limits: no security protection is touched, the
 Linux kernel stays as it is, only what root on the stock system allows. The inventory, the direct kernel interfaces,
 the gains and the stages are in [plan-ios-first-session.md](plan-ios-first-session.md).
