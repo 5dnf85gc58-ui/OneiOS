@@ -1403,6 +1403,19 @@ Stages of the mount: 1 source found, 2 mounting, 3 mounted, 4 the sealed `AGXMet
 plug-in's `Info.plist` visible too. `oneios-gpu-open` is one line per open of an `AGX*` service, at most 400 per boot. The
 plug-in's progress markers arrive the same way, as open types `0x4147xxxx` answered unsupported by design: `0x6800` entered,
 `0x6801` Turnip found, `0x6802` device made, `0x6803` handed to Metal's discovery, `0x68f1` no Turnip, `0x68f2` no device.
+One Apple open is answered in spite of the refusal (0119, 2026-12-03, the backboardd crash-loop hotfix): the escaped
+device open `0x41476e20..0x41476e23` of the shader-graph compiler — the only refusal a client died on (backboardd's
+`DG::GenerateFunctionDigraph` path took a translation fault on the nil connection, the same instant, every life, until
+runningboardd brought SpringBoard into the loop; `out/session-logs/2026-12-03-sbcrash`). The kernel re-enters the same
+service with the device surface that works (`0x4149`, `AGXDeviceUserClient`) and says so honestly, once per type:
+
+```
+oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answered as 0x4149 (this bridge's software AGX device surface, AGXDeviceUserClient)
+```
+
+Boot argument `oneios-gpu-open-answer=0` restores the plain refusal. Every other `0x4147xxxx` value keeps its
+by-design unsupported answer (the plug-in reads its own markers back); the audit lives in
+`kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c` (kernel/tests/host.sh).
 
 **Is CoreAnimation drawing on the GPU?** (`gpu/OneiOSAdreno.cpp`, `report`). `oneios-iouc` cannot say: it prints the first
 call of each class and selector only, stops at 600 lines, and every Turnip op goes through one selector with the op in the

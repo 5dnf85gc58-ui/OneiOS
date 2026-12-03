@@ -359,6 +359,26 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: gpu choice (no ${CC:-cc})"
 fi
+# 0119's answer table (crash-loop hotfix, 2026-12-03): the escaped device open 0x41476e20..23 of backboardd's
+# shader-graph compiler is answered with the device surface (0x4149), and the audited refusal set (the plug-in's
+# progress markers, the text rows, IOGPU's type 1, the served 0x4148/0x4149) keeps its answers. The table lives in
+# the patch; the test extracts its marked fragment and compiles it against gpu/tests/test_open_answer.c.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  awk '/oneios_gpu_open_answer_types_begin/{on=1;next} /oneios_gpu_open_answer_types_end/{on=0}
+       on{sub(/^\+/,"");print}' \
+    kernel/patches/oneios-hosted/0119-gpu-open-answer-as.patch > "$t/oneios_gpu_open_answer.h"
+  [ -s "$t/oneios_gpu_open_answer.h" ] || fail "0119: the answer table fragment is empty (markers moved?)"
+  answer=(-std=c11 -O1 -g -Wall -Wextra $werror -include stdint.h -include "$t/oneios_gpu_open_answer.h"
+    kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c -o "$t/test_open_answer")
+  "${CC:-cc}" -fsanitize=address,undefined "${answer[@]}" 2> /dev/null || "${CC:-cc}" "${answer[@]}" || fail "0119 answer table: build"
+  "$t/test_open_answer" || fail "0119 answer table"
+  rm -rf "$t"
+  ok "0119: the escaped device open answered as the device surface, the audited refusals stand"
+else
+  echo "skipped: 0119 answer table (no ${CC:-cc})"
+fi
 # The arm64e kernel's compiler line (kernel/linux/clang-wrapper): the PAC ABI (signed calls, returns, the intrinsics)
 # and function-pointer type discrimination reach cc1 whatever the host clang implies for the triple by itself.
 # A clang that refuses the kernel's own driver flags (CI's Ubuntu clang: an older release) builds no kernel either, and

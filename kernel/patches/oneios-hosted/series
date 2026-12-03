@@ -659,3 +659,17 @@
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
 # mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
 0118-fairplayiokit.patch
+# 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash). Apple's
+# shader-graph compiler in backboardd (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,
+# DG::AddTensorLabel; unslid PC, x0=nil, x1=0x200000003, x2=0x5080001513, the base 0x41476e20 in the faulting
+# thread's registers) opens AGXAccelerator with the escaped device type 0x41476e2x; NativeAdreno's bridge refuses
+# it (oneios-gpu-open ... -> 0xe00002c7), and backboardd takes the translation fault (esr=0x9200000f, far page
+# managed=-1) in the SAME instant, every life, until runningboardd kills SpringBoard and the widgets too: the loop
+# (deaths at 61659.267 pid 63 and 61701.643 pid 246 in that log, re-spawns 246 then 318). The kernel answers the
+# AUDITED range 0x41476e20..0x41476e23 by re-entering the same service with the device surface that works today
+# (open type 0x4149, AGXDeviceUserClient): once per type logged (oneios-gpu-open-answer:), boot-argument
+# oneios-gpu-open-answer=0 restores the plain refusal. Every other refusal keeps its answer — the plug-in's progress
+# markers by design (NativeAdrenoMetalPlugin.mm reads them), IOGPU's type 1 to 0111, the served 0x4148/0x4149 never
+# reach the hook (the audit and the whole-0x4147 sweep: kernel/tests/host.sh, gpu/tests/test_open_answer.c).
+# README.md, "0119"; the line's shape in docs/gpu.md, "The Metal discovery".
+0119-gpu-open-answer-as.patch
