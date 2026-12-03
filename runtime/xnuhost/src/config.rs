@@ -2555,6 +2555,51 @@ pub fn boot_args_hide_vmm_add(args: &mut String, size: usize, name: &str) -> Res
     Ok(true)
 }
 
+/// xh_boot_args_hide_vmm_take: removes every `name` entry from the boot arguments' owner-hide-vmm= lists (all such
+/// words; the kernel's PE_parse_boot_arg_str reads the first). Returns how many entries were taken out; a list that
+/// empties loses its word (and one separating space), so `owner-hide-vmm=audiomxd wdt=-1` becomes `wdt=-1`.
+/// Used for audiomxd, which must never be hidden: it publishes com.apple.audio.hapticd (Core Haptics' server) and
+/// skips its HapticServerManager start when kern.hv_vmm_present reads 0, so every Core Haptics client times out and
+/// no vibration reaches the actuator (Batch 12, SM-S928B 2026-12-03; docs/hardware.md 5).
+pub fn boot_args_hide_vmm_take(args: &mut String, name: &str) -> usize {
+    const KEY: &str = "owner-hide-vmm=";
+    // Collect (replacement, span) per owner-hide-vmm word first, then apply back to front, so earlier spans hold.
+    let mut edits: Vec<(String, std::ops::Range<usize>, usize)> = Vec::new(); // text, byte span in `args`, entries taken
+    for (at, _) in args.match_indices(KEY) {
+        if at != 0 && args.as_bytes()[at - 1] != b' ' {
+            continue;
+        }
+        let start = at + KEY.len();
+        let end = args[start..].find(' ').map(|o| start + o).unwrap_or(args.len());
+        let list = &args[start..end];
+        let mut taken = 0usize;
+        let kept: Vec<&str> = list
+            .split(',')
+            .filter(|entry| {
+                let hit = *entry == name;
+                taken += usize::from(hit);
+                !hit
+            })
+            .collect();
+        let (replacement, eaten) = if kept.is_empty() {
+            // the word disappears wholly (and one separating space behind it, when there is one)
+            (String::new(), end + usize::from(end < args.len() && args.as_bytes()[end] == b' '))
+        } else {
+            (format!("{KEY}{}", kept.join(",")), end)
+        };
+        edits.push((replacement, at..eaten, taken));
+    }
+    let mut removed = 0usize;
+    for (text, span, taken) in edits.iter().rev() {
+        if *taken == 0 {
+            continue;
+        }
+        args.replace_range(span.clone(), text);
+        removed += taken;
+    }
+    removed
+}
+
 /// xh_boot_args_bt_transport: the transport the boot arguments' bt-transport-override gives 24A446's bluetoothd, read
 /// the way bluetoothd reads it (/usr/sbin/bluetoothd at 0x100309098): every space-separated word that contains
 /// "bt-transport-override" sets the transport to strtol of what follows its '=', when under 13; the last such word

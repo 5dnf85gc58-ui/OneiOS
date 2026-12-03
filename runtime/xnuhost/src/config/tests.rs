@@ -1012,6 +1012,28 @@ fn boot_argument_helpers() {
     assert!(boot_args_hides_vmm_from(&safe, "airplayd"));
     assert!(!boot_args_hides_vmm_from(&safe, "audiomxd"));
     assert!(boot_args_hides_vmm_from("owner-hide-vmm=wifip2pd,audiomxd,airplayd", "audiomxd"));
+    // boot_args_hide_vmm_take: audiomxd leaves every list; entries of other names and neighbouring words stay.
+    let mut t = String::from("-v owner-hide-vmm=wifip2pd,cameracaptured,audiomxd,airplayd wdt=-1");
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "-v owner-hide-vmm=wifip2pd,cameracaptured,airplayd wdt=-1");
+    let mut t = String::from("owner-hide-vmm=audiomxd,mediaremoted,audiomxd oneios-pen=1"); // both entries, one word
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 2);
+    assert_eq!(t, "owner-hide-vmm=mediaremoted oneios-pen=1");
+    let mut t = String::from("owner-hide-vmm=audiomxd wdt=-1"); // the list empties: the word goes, one space with it
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "wdt=-1");
+    let mut t = String::from("owner-hide-vmm=audiomxd"); // the whole tail
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "");
+    let mut t = String::from("-v owner-hide-vmm=audiomxd,wdt=-1 owner-hide-vmm=airplayd"); // both words read... the kernel's first
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "wdt=-1"), 1);
+    assert_eq!(t, "-v owner-hide-vmm=audiomxd owner-hide-vmm=airplayd");
+    let mut t = String::from("-v wdt=-1"); // absent: nothing changes
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 0);
+    assert_eq!(t, "-v wdt=-1");
+    let mut t = String::from("xowner-hide-vmm=audiomxd owner-hide-vmm=bluetoothd,audiomxd"); // only a word-standing list
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "xowner-hide-vmm=audiomxd owner-hide-vmm=bluetoothd");
     // camera-vm=: hide by default, show; nothing else
     let mut c = Config::new();
     assert_eq!(c.camera_vm, CameraVm::Hide);
