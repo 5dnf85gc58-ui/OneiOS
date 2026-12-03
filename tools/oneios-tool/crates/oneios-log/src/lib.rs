@@ -144,7 +144,9 @@ struct Standalone {
 
 /// Run `oneios-tool log ARGS...`; `args` are the arguments after the tool's name. Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
-    match <Standalone as clap::Parser>::try_parse_from(std::iter::once("log".to_string()).chain(args.iter().cloned())) {
+    match <Standalone as clap::Parser>::try_parse_from(
+        std::iter::once("log".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(parsed) => main(parsed.command),
         Err(e) => {
             let _ = e.print();
@@ -198,7 +200,11 @@ struct Args {
 /// `--since` and `--last` as a window.
 fn window(since: Option<&str>, last: Option<f64>) -> Result<summary::Window> {
     let mut w = match since {
-        Some(text) => summary::Window::parse_since(text).ok_or_else(|| anyhow!("--since takes seconds (4900) or seconds after the boot's start (+120): {text:?}"))?,
+        Some(text) => summary::Window::parse_since(text).ok_or_else(|| {
+            anyhow!(
+                "--since takes seconds (4900) or seconds after the boot's start (+120): {text:?}"
+            )
+        })?,
         None => summary::Window::default(),
     };
     if let Some(s) = last {
@@ -212,7 +218,8 @@ fn window(since: Option<&str>, last: Option<f64>) -> Result<summary::Window> {
 
 fn options(o: Opts, loc: &mut Locate) -> Result<Args> {
     let hex = |text: &str| {
-        u64::from_str_radix(text.trim_start_matches("0x").trim_start_matches("0X"), 16).map_err(|_| anyhow!("not a hex number: {text:?}"))
+        u64::from_str_radix(text.trim_start_matches("0x").trim_start_matches("0X"), 16)
+            .map_err(|_| anyhow!("not a hex number: {text:?}"))
     };
     if o.dsc.is_some() {
         loc.dsc = o.dsc;
@@ -238,22 +245,40 @@ fn options(o: Opts, loc: &mut Locate) -> Result<Args> {
         words: o.words,
         all: o.all,
         window: window(o.since.as_deref(), o.last)?,
-        format: if o.csv { Format::Csv } else if o.json { Format::Json } else { Format::Text },
+        format: if o.csv {
+            Format::Csv
+        } else if o.json {
+            Format::Json
+        } else {
+            Format::Text
+        },
     })
 }
 
 /// The command's whole output for a command line (the tests call this).
 pub fn run_inner(args: &[String], loc: Locate, err: &mut dyn Write) -> Result<String> {
-    let parsed = <Standalone as clap::Parser>::try_parse_from(std::iter::once("log".to_string()).chain(args.iter().cloned()))
-        .map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
+    let parsed = <Standalone as clap::Parser>::try_parse_from(
+        std::iter::once("log".to_string()).chain(args.iter().cloned()),
+    )
+    .map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
     run_command(parsed.command, loc, err)
 }
 
 /// The kernel panics of a log, named in the kernel collection and its unprelinked kernel (`oneios-ksym`). `None`:
 /// the log has none.
-fn kernel_panics(path: &Path, loc: &oneios_ksym::Locate, err: &mut dyn Write) -> Result<Option<String>> {
+fn kernel_panics(
+    path: &Path,
+    loc: &oneios_ksym::Locate,
+    err: &mut dyn Write,
+) -> Result<Option<String>> {
     let bytes = std::fs::read(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    Ok(oneios_ksym::panics_report(&String::from_utf8_lossy(&bytes), &path.display().to_string(), loc, None, err))
+    Ok(oneios_ksym::panics_report(
+        &String::from_utf8_lossy(&bytes),
+        &path.display().to_string(),
+        loc,
+        None,
+        err,
+    ))
 }
 
 /// The command's whole output.
@@ -294,7 +319,12 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
                     }
                 }
             };
-            let o = stacks::Options { proc_name: a.proc_name, thread: a.thread, slide: a.slide, summary_only: a.summary };
+            let o = stacks::Options {
+                proc_name: a.proc_name,
+                thread: a.thread,
+                slide: a.slide,
+                summary_only: a.summary,
+            };
             let mut text = stacks::report(&log, index.as_ref(), &o);
             if !a.no_sym {
                 if let Some(panics) = kernel_panics(&a.paths[0], &a.kernel, err)? {
@@ -306,7 +336,10 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
         }
         "panic" => match kernel_panics(&a.paths[0], &a.kernel, err)? {
             Some(panics) => Ok(panics),
-            None => Ok(format!("{}: no kernel panic (no `panic(cpu N caller 0x...)` line)\n", a.paths[0].display())),
+            None => Ok(format!(
+                "{}: no kernel panic (no `panic(cpu N caller 0x...)` line)\n",
+                a.paths[0].display()
+            )),
         },
         "timeline" => Ok(timeline::report(&load(&a.paths[0])?)),
         "summary" => Ok(summary::report(&load(&a.paths[0])?, a.window, a.all)),
