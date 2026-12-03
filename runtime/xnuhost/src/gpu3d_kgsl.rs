@@ -138,9 +138,7 @@ pub fn touch_activity(gesture_start: bool) {
     if !OPENED.load(Ordering::Acquire) {
         return;
     }
-    if OFF_LEVEL.load(Ordering::Relaxed)
-        && (!onebridges::brightness::display_on() || crate::display::is_headless())
-    {
+    if OFF_LEVEL.load(Ordering::Relaxed) && (!onebridges::brightness::display_on() || crate::display::is_headless()) {
         return;
     }
     let now_ns = xh_core::time::monotonic_ns();

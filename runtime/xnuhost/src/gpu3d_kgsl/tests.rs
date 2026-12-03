@@ -1110,11 +1110,7 @@ fn tiered_uclamp_and_l3_constraint() {
         assert!(submit_direct(&render, q, 2, 1).is_ok());
         {
             let s = stand();
-            assert!(
-                s.constraints.is_empty(),
-                "Mid tier must NOT set KGSL PWR_MAX (1000 MHz): {:?}",
-                s.constraints
-            );
+            assert!(s.constraints.is_empty(), "Mid tier must NOT set KGSL PWR_MAX (1000 MHz): {:?}", s.constraints);
             assert!(
                 s.l3_constraints.iter().any(|c| c.context == q && c.kind == 3 && c.level == 1),
                 "Mid tier must enable KGSL_PROP_L3_PWR_CONSTRAINT (kind=3, level=1): {:?}",

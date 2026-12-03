@@ -1748,13 +1748,7 @@ fn parallel_striped_blob_rows_bgrx_matches_reference() {
         let ref_dst =
             unsafe { Frame::new(NonNull::new(ref_buf.as_mut_ptr()).unwrap(), ref_buf.len(), w, h, dst_stride, BGRX8) };
         assert_eq!(
-            Gpu::rows_into(
-                &scan,
-                &entries,
-                &Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] },
-                &ref_dst,
-                BGRX8,
-            ),
+            Gpu::rows_into(&scan, &entries, &Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }, &ref_dst, BGRX8,),
             RESP_OK_NODATA
         );
 
@@ -1800,10 +1794,7 @@ fn parallel_striped_blob_rows_bgrx_matches_reference() {
         assert_eq!(Gpu::rows_into(&scan, &entries, &Rect { x: 0, y: 0, w, h }, &ref_dst, BGRX8), RESP_OK_NODATA);
         assert_eq!(par_buf, ref_buf, "matching-stride parallel copy must match single-threaded reference");
         // Final row's 128 trailing padding bytes must stay untouched.
-        assert!(
-            par_buf[exact_bytes..].iter().all(|&b| b == 0xee),
-            "last row trailing padding must stay untouched"
-        );
+        assert!(par_buf[exact_bytes..].iter().all(|&b| b == 0xee), "last row trailing padding must stay untouched");
 
         // Drop the last segment so strip 3 runs past the end of the blob -> must return false cleanly.
         let short_entries = &entries[..entries.len() - 1];

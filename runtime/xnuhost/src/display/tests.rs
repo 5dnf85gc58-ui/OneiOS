@@ -1026,10 +1026,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     assert_eq!(arr.count_props, vec![1, 2, 10]);
     assert_eq!(arr.count_props.iter().sum::<u32>() as usize, arr.props.len());
     assert_eq!(arr.props, vec![20, 22, 23, 17, 20, 9, 10, 11, 12, 13, 14, 15, 16]);
-    assert_eq!(
-        arr.values,
-        vec![201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]
-    );
+    assert_eq!(arr.values, vec![201, 1, 555, 77, 201, 0, 0, 1440u64 << 16, 3120u64 << 16, 0, 0, 1440, 3120]);
 
     // With Qualcomm `frame_trigger_mode = default (0)` normalized on connector 68 (e.g. from stale posted_start 2):
     props.conn_frame_trigger = Some((74, 2, 0));
@@ -1207,10 +1204,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
     // Qualcomm CRTC `output_fence` (preferred release fence, signals at `ctl_done_irq`) beats `RETIRE_FENCE`
     // (`wr_ptr_irq`), which beats standard `OUT_FENCE_PTR`, which beats `PAGE_FLIP_EVENT`.
     let conn_retire = vec![(53u32, u64::MAX, "RETIRE_FENCE".to_owned())];
-    let crtc_all = vec![
-        (19u32, 0u64, "OUT_FENCE_PTR".to_owned()),
-        (203u32, u64::MAX, "output_fence".to_owned()),
-    ];
+    let crtc_all = vec![(19u32, 0u64, "OUT_FENCE_PTR".to_owned()), (203u32, u64::MAX, "output_fence".to_owned())];
     assert_eq!(
         kms::pick_atomic_fence(68, &conn_retire, 201, &crtc_all, 22),
         AtomicFenceKind::CrtcSdeOutputFence { crtc: 201, prop: 203 }

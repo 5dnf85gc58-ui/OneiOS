@@ -464,9 +464,7 @@ fn apply_ui_uclamp() {
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
     const FLAGS: u64 = 0x08 | 0x10 | 0x20;
     const UI_UCLAMP_MIN: u32 = 384;
-    while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0
-        && xh_core::sys::errno() == libc::EINTR
-    {}
+    while crate::task::sched_setattr_uclamp(0, FLAGS, UI_UCLAMP_MIN, 0) != 0 && xh_core::sys::errno() == libc::EINTR {}
 }
 
 /// Number of horizontal strips for large DRM scanout copies (`xh-drm-copy` + 3 persistent workers `xh-drm-cp1..3`).
@@ -761,10 +759,7 @@ fn blob_rows_bgrx_parallel(scan: &Scan, entries: &[Entry], rect: &Rect, dst: &Fr
         let end_byte = if y1 < rect.h {
             (rect.y as usize).checked_add(y1 as usize)?.checked_mul(stride)?
         } else {
-            (rect.y as usize)
-                .checked_add(y1 as usize - 1)?
-                .checked_mul(stride)?
-                .checked_add(row_end_off)?
+            (rect.y as usize).checked_add(y1 as usize - 1)?.checked_mul(stride)?.checked_add(row_end_off)?
         };
         assert!(start_byte >= prev_end && end_byte >= start_byte, "DRM copy strips must be strictly disjoint");
         prev_end = end_byte;
