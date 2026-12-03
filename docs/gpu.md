@@ -978,6 +978,49 @@ reads `droidvm_virtgpu_submitted()` at the offer), the fix zizhan made in 49dee6
 itself (2.5 item 2; the write-only buffers take its cache maintenance away, not the copy); the plan of a zero-copy
 panel pool is in `docs/s24-fps-heat-camera.md` "The zero-copy panel pool".
 
+### Frame pacing to 120 Hz (opt-in switches, perf-s24u-120fps 2026-12-03, not booted)
+
+The limiter the 2026-12-03 S24 Ultra logs name (out/session-logs/2026-12-03, batches 11/12; runtime 0.1.57 already
+had the batch-13 input/KGSL work): in interactive segments the compositor's frame interval sits at **two** 8.33 ms
+beats (p50 16.8 ms) although every stage of one frame alone fits a beat - the GPU's submission->retired
+3.1/3.7/8.8 ms (p50/p95/max), the helper's answer 1.3-3.7 ms, the render server's CPU 0.5-8 ms in the good segments;
+the best segment (a scroll) still reached only 94.8 fps (p95 25.2 ms, max 109.6). Inside the frame loop, the guest's
+scanout flush is answered only after the display helper confirmed the frame in its layer - the copy's 1.3-3.7 ms is
+paid in every beat - and the guest's vsync tick (the work-loop timer standing in for the panel's vblank) restarted
+its cadence from the late time after every late fire, moving the phase CoreAnimation smooths deadlines over.
+
+Two switches, one boot (both opt-in; the S24 Ultra defaults stay until an A/B boot proves them, the owner's rule of
+2026-11-29):
+
+- `display-ack=send` (xnuhost conf; default `done` = the old behaviour): the guest's direct-path flush is answered as
+  soon as the frame reaches the helper, while at most `DIRECT_SLOTS - 1` frames are out unconfirmed - the compositor
+  draws its next frame while the helper copies this one; a helper that falls behind or cannot copy takes the done
+  behaviour back (runtime/xnuhost/src/display.rs, `docs/switches.md` "display-ack"). With `sheng-vsync` above 60 Hz
+  it also puts `sheng-vsync-grid=1` on the boot args.
+- `sheng-vsync-grid=1` (guest boot-arg, `staged/display.rs` VSYNC in the display archive): the vsync tick's next
+  beat rejoins the tick's absolute 1/hz grid after a late fire (whole missed beats skipped, no notification burst)
+  and is scheduled before the client notifications go out, so the intervals stay a constant 1/hz apart
+  (kernel/patches/oneios-hosted/display/README.md, "The tick's grid").
+
+What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the target), the helper's answer stage
+(the 10 s `display:` line), `touch -> next flush`, and the guest's `oneios-display-report=10` counters (vsync
+`late=` per 10 s). Parameters the firmware numbers tune (`docs/s24u-firmware-mining.md`):
+
+- The present-answer bound (`DIRECT_SLOTS - 1` unconfirmed, and `DIRECT_TIMEOUT_MS` = 100 ms): the panel's own
+  budget is `mdp-transfer-time-us` 7533 µs at wqhd120hs, and stock's motion-smoothness tolerance for a vsync'd
+  present is `vsyncMove=3 ms, early=1 ms, late=6 ms` (`smomo_setting.xml`) - the send-answer's added present slack
+  (at most one frame) sits inside that window; if the A/B shows a torn or stale band, tighten the bound (fewer
+  unconfirmed) before giving the switch up.
+- The tick's catch-up (how many missed beats are jumped, here unbounded one-way grid snapping): the panel's
+  `qsync-mode-min-refresh-rate` 105 at wqhd120hs says the DDIC fades the LTPO range below 105 only under QSync;
+  while iOS is told a fixed 120 (`sheng-vsync-fixed=1`) the grid has no coarser step to reconcile - a firmware-tuned
+  middle rate (96 hs) exists if a future A/B prefers an idle step-down with the grid kept.
+- Rate headroom by heat: stock's `thermallevel_to_fps.xml` maps thermal levels 1-2 to 144, 3-4 to 120, 5-7 to 90,
+  8-10 to 60 - a mapping for the thermal agent's caps and a ceiling for any future auto-refresh policy (this
+  switch keeps 120 fixed and leaves heat to the thermal bridge).
+
+
+
 ## 3. Tests on the PC
 
 `cd runtime && cargo test -p xnuhost -p drm2kgsl-sys` (also part of `runtime/host-tests.sh` and `runtime/build.sh
