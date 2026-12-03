@@ -343,10 +343,7 @@ impl Chain {
 
     /// Whether `drm_events_main` has a `ready` buffer and an available commit slot right now.
     fn can_submit(&self) -> bool {
-        self.ready.is_some()
-            && self.submitting.is_none()
-            && !self.pending_busy
-            && self.inflight_len < self.max_inflight
+        self.ready.is_some() && self.submitting.is_none() && !self.pending_busy && self.inflight_len < self.max_inflight
     }
 
     /// Pops the waiting `ready` buffer and reserves it as `submitting` so `drm_events_main` can drop `Mutex<Drm>`
@@ -1712,8 +1709,7 @@ mod kms {
             let lc = push_plane_modeset_props(&mut props, &mut values, &p.left, crtc, fb, (0, half, h), Some(lz));
             count_props.push(lc);
             objs.push(right.plane);
-            let rc =
-                push_plane_modeset_props(&mut props, &mut values, right, crtc, fb, (half, w - half, h), Some(rz));
+            let rc = push_plane_modeset_props(&mut props, &mut values, right, crtc, fb, (half, w - half, h), Some(rz));
             count_props.push(rc);
         } else {
             objs.push(p.left.plane);
@@ -1846,7 +1842,9 @@ mod kms {
                 Some((type_rank, unused, p.plane_id))
             })
             .collect();
-        ranked.sort_by_key(|&(type_rank, unused, plane_id)| (std::cmp::Reverse(type_rank), std::cmp::Reverse(unused), plane_id));
+        ranked.sort_by_key(|&(type_rank, unused, plane_id)| {
+            (std::cmp::Reverse(type_rank), std::cmp::Reverse(unused), plane_id)
+        });
         ranked.into_iter().map(|(_, _, id)| id).collect()
     }
 
@@ -2067,8 +2065,8 @@ mod kms {
         let alpha = find_prop_opt(props, "alpha").and_then(|(id, _)| find_prop_range_max(raw, id).map(|m| (id, m)));
         let blend_op =
             find_prop_opt(props, "blend_op").and_then(|(id, _)| find_prop_enum(raw, id, "opaque").map(|v| (id, v)));
-        let multirect_mode = find_prop_opt(props, "multirect_mode")
-            .and_then(|(id, _)| find_prop_enum(raw, id, "none").map(|v| (id, v)));
+        let multirect_mode =
+            find_prop_opt(props, "multirect_mode").and_then(|(id, _)| find_prop_enum(raw, id, "none").map(|v| (id, v)));
         let rotation =
             find_prop_opt(props, "rotation").and_then(|(id, _)| find_prop_enum(raw, id, "rotate-0").map(|v| (id, v)));
         Ok(PlaneProps {
@@ -2212,7 +2210,8 @@ mod kms {
                         let Ok(partner) = resolve_plane_props(raw, partner_id, partner_raw) else { continue };
                         // Order lower plane_id on Left and higher on Right for Qualcomm `src_split` pipe order; also
                         // try `(primary Left, partner Right)` with distinct zpos `(0, 1)` if same-stage is rejected.
-                        let (lo, hi) = if primary.plane < partner.plane { (primary, partner) } else { (partner, primary) };
+                        let (lo, hi) =
+                            if primary.plane < partner.plane { (primary, partner) } else { (partner, primary) };
                         let tries = [(lo, hi, (0u64, 0u64)), (primary, partner, (0u64, 1u64)), (lo, hi, (0u64, 1u64))];
                         for (left_p, right_p, zpos) in tries {
                             let mut cand = base;
@@ -2222,7 +2221,8 @@ mod kms {
                             cand.target.plane = left_p.plane;
                             cand.target.fb_prop = left_p.fb_id;
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
-                            let mut arrays = build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h);
+                            let mut arrays =
+                                build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h);
                             if test_modeset_arrays(raw, &mut arrays) {
                                 base = cand;
                                 break 'search;
@@ -2291,13 +2291,9 @@ mod kms {
     /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
     pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
         let (count, mut objs, mut counts, mut props, mut vals) = match target.split_plane {
-            Some((r_plane, r_fb_prop)) => (
-                2u32,
-                [target.plane, r_plane],
-                [1u32, 1u32],
-                [target.fb_prop, r_fb_prop],
-                [fb as u64, fb as u64],
-            ),
+            Some((r_plane, r_fb_prop)) => {
+                (2u32, [target.plane, r_plane], [1u32, 1u32], [target.fb_prop, r_fb_prop], [fb as u64, fb as u64])
+            }
             None => (1u32, [target.plane, 0], [1u32, 0], [target.fb_prop, 0], [fb as u64, 0]),
         };
         let mut test = Atomic {
@@ -3526,11 +3522,7 @@ fn drm_take_commit(drm: &mut Drm) -> Option<PendingCommit> {
         connector: drm.connector,
         mode: drm.mode,
         atomic: drm.atomic,
-        flip_seq: if matches!(drm.present, Present::Atomic | Present::Flip) {
-            drm.chain.next_flip_seq()
-        } else {
-            0
-        },
+        flip_seq: if matches!(drm.present, Present::Atomic | Present::Flip) { drm.chain.next_flip_seq() } else { 0 },
     })
 }
 
@@ -3552,8 +3544,7 @@ fn drm_events_main() {
             }
             let now = now_us();
             let uses_fences = drm.present == Present::Atomic && drm.atomic.is_some_and(|t| t.uses_fence());
-            let uses_drm_events =
-                drm.present == Present::Flip || (drm.present == Present::Atomic && !uses_fences);
+            let uses_drm_events = drm.present == Present::Flip || (drm.present == Present::Atomic && !uses_fences);
             // Clone `Arc<OwnedFd>` refs before dropping `Mutex<Drm>` so the polled sync_file fds remain open even if
             // another thread (`drm_take_overdue` or `close`) retires them concurrently.
             let mut fences: [Option<(u64, Arc<OwnedFd>)>; MAX_INFLIGHT] = Default::default();
