@@ -705,6 +705,22 @@ oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: 
 "the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
 `offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
 
+**The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
+so the OneOS app can fetch it from
+`https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` before any runtime is staged (its resolution
+order: this fetch, the app's last-good cached copy, the staged runtime's `lib/devices.json`, the built-in app list).
+It is generated, never edited by hand: `devices.rs`'s
+`the_committed_devices_json_matches_the_table` (`cargo test -p oneios-phone`) fails with the refresh command when the
+host table moved and the commit was not refreshed —
+
+```
+cargo run --release --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json
+```
+
+— and the refreshed file is committed in the same commit as the host-table change. `runtime/package.sh` still writes
+`lib/devices.json` from the tree's own tool (step 1e), so a runtime package always carries its own tree's table; the
+committed copy is for the app's fetch alone.
+
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
 `oneios-tool switches` and `oneios-tool conf` (crate `crates/oneios-conf`) are what the OneOS app's Switches screen

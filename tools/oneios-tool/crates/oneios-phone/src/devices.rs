@@ -4,6 +4,9 @@
 //!
 //! `oneios-tool devices --json` prints the manifest; `runtime/package.sh` writes it as `lib/devices.json` in every
 //! runtime package, beside `lib/switches.json`. A phone added to the host table is in the manifest with no other change.
+//! The same manifest is committed at the repo root as `devices.json` (the OneOS app fetches it from
+//! raw.githubusercontent.com before any runtime is staged); `the_committed_devices_json_matches_the_table` below keeps
+//! that committed copy byte for byte with this tree's host table.
 
 use std::path::PathBuf;
 
@@ -51,6 +54,30 @@ fn device_json(e: &HostDevice) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The manifest committed at the repo root as `devices.json` (the OneOS app fetches it from
+    /// raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json when no runtime is staged yet) is exactly what
+    /// this tree's host table prints: byte for byte, as `oneios-tool devices --json` writes it. A host-row change
+    /// without a refreshed commit fails here, with the one command that refreshes it.
+    #[test]
+    fn the_committed_devices_json_matches_the_table() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../devices.json");
+        let committed = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "cannot read the repo's devices.json ({}): {e}; regenerate it with \
+                 `cargo run --release --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json` and commit it",
+                path.display()
+            )
+        });
+        let value = json!({"devices": crate::host::TABLE.iter().map(device_json).collect::<Vec<_>>()});
+        // `devices --json` prints the value with Display and a trailing newline; the committed file is its output.
+        let want = format!("{value}\n");
+        assert!(
+            committed == want,
+            "the repo's devices.json is stale (the host table in runtime/bridges/hw/host_device.rs moved): regenerate it with \
+             `cargo run --release --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json` and commit it"
+        );
+    }
 
     #[test]
     fn the_manifest_lists_every_host_row() {
