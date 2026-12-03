@@ -26,6 +26,7 @@ usage: oneios-tool log stacks LOG [--proc NAME] [--thread 0xT] [--slide HEX] [--
        oneios-tool log cpu LOG [--json | --csv]
        oneios-tool log display LOG [--json | --csv]
        oneios-tool log perf LOG [--json | --csv]
+       oneios-tool log thermal LOG [--json | --csv]
        oneios-tool log pen LOG [--json | --csv]
 
 LOG is an xnuhost session log (xnuhost.log). A line cut by another writer is split into its records; a cut
@@ -47,6 +48,10 @@ record gives the fields it still has.
             boot's last S seconds. The stages are always the whole boot's
   diff      the kinds of lines one log has and the other does not, with counts and first lines
   gpu, cpu, display, perf   tables over time from the periodic report lines (--json, --csv for machines)
+  thermal   the thermal bridge's tables: the level changes (level, was, by rule, the readings), the host's cap steps
+            (step, level, the vCPUs' mask), the load line (host CPU/sys/user/irq, swap, xnuhost, battery and case,
+            charging current), the clocks line per policy, and a summary of the levels' spans with the bounce count
+            (A -> B -> A under 150 s: a level riding its threshold, a cap toggle each at the case's SLEEPING edge)
   pen       the S Pen's path stage by stage (host device, guest device, transport, HID service, backboardd, events),
             the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)";
 
@@ -72,6 +77,8 @@ pub enum Command {
     Display(Opts),
     /// The performance report lines as tables over time
     Perf(Opts),
+    /// The thermal bridge's level changes, cap steps and load lines as tables over time
+    Thermal(Opts),
     /// The S Pen's path stage by stage, its times in range and the guest's counts
     Pen(Opts),
 }
@@ -261,12 +268,16 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
         Command::Cpu(o) => ("cpu", o),
         Command::Display(o) => ("display", o),
         Command::Perf(o) => ("perf", o),
+        Command::Thermal(o) => ("thermal", o),
         Command::Pen(o) => ("pen", o),
     };
     let a = options(opts, &mut loc)?;
     let wanted = if command == "diff" { 2 } else { 1 };
     if a.paths.len() != wanted {
-        bail!("{command} takes {wanted} log file(s), {} given\n{USAGE}", a.paths.len());
+        bail!(
+            "{command} takes {wanted} log file(s), {} given\n{USAGE}",
+            a.paths.len()
+        );
     }
     let load = |path: &Path| parse::load(path);
     match command {
@@ -303,13 +314,14 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
             let (first, second) = rayon::join(|| load(&a.paths[0]), || load(&a.paths[1]));
             Ok(diff::report(&first?, &second?, a.words, a.all))
         }
-        "gpu" | "cpu" | "display" | "perf" | "pen" => {
+        "gpu" | "cpu" | "display" | "perf" | "thermal" | "pen" => {
             let log = load(&a.paths[0])?;
             let (tables, notes) = match command {
                 "gpu" => reports::gpu(&log),
                 "cpu" => reports::cpu(&log),
                 "display" => reports::display(&log),
                 "pen" => reports::pen(&log),
+                "thermal" => reports::thermal(&log),
                 _ => reports::perf(&log),
             };
             Ok(table::render(&tables, &notes, a.format))

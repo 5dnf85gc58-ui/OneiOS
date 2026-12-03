@@ -4,7 +4,7 @@
 //! rest, and a format that gained a field at the end still reads. A line of a known kind whose first field is
 //! not there counts as unparsed; the counts are in the notes.
 
-use crate::parse::{Log, Rec, Scan, Src};
+use crate::parse::{hex_token, Log, Rec, Scan, Src};
 use crate::table::{Cell, Table};
 use std::collections::BTreeMap;
 
@@ -636,4 +636,270 @@ pub fn pen(log: &Log) -> (Vec<Table>, Vec<String>) {
     }
     lines.push("iOS's side is in its own log, not here: oneios-tool ioslog show DATA.img --proc backboardd --grep 'pencil digitizer' (`*** acquired pencil digitizer`)".to_string());
     (vec![stages, stops, ranges, counts], lines)
+}
+
+// ---- thermal ------------------------------------------------------------------------------------
+
+/// `heavy (was nominal; by SoC): case ..., SoC ... (<zone>), battery ...` — the text after `thermal: ` on a host
+/// line: one level change. `(level, was, by)`.
+fn level_change(text: &str) -> Option<(&str, &str, &str)> {
+    let level_end = text.find(" (was ")?;
+    let level = &text[..level_end];
+    if level.contains(' ') {
+        return None; // "30 s: host CPU ..." and the other `thermal:` lines are not level changes
+    }
+    let rest = &text[level_end + 6..];
+    let was = rest.split([';', ')']).next()?;
+    let by = rest.find("; by ").map_or("", |i| {
+        let seg = &rest[i + 5..];
+        let end = seg.find(')').unwrap_or(seg.len());
+        seg[..end].trim()
+    });
+    Some((level, was, by))
+}
+
+/// The number after the next `label` (as `Scan::num`, but anywhere in the line, for the tail of a level change).
+fn deci(text: &str, label: &str) -> Option<f64> {
+    Scan::new(text).num(label)
+}
+
+/// The zone at the line's end: "(cpu-1-0-1)" of "..., SoC 95.0 C (cpu-1-0-1), battery ...", or the last "(...)"; ""
+/// when the line is cut before it.
+fn zone_of(text: &str) -> String {
+    let (mut open, mut close) = (None, None);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => open = Some(i),
+            ')' => close = Some(i),
+            _ => {}
+        }
+    }
+    match (open, close) {
+        (Some(i), Some(j)) if j > i => text[i + 1..j]
+            .split(',')
+            .last()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `N s: host CPU ...`: one load line's fields.
+fn load_row(text: &str, r: &Rec) -> Option<Vec<Cell>> {
+    let mut s = Scan::new(text);
+    let secs = s.num("");
+    if !s.skip(": host CPU ") {
+        return None;
+    }
+    let host = s.num("");
+    let mut row = head(r);
+    row.push(Cell::int(secs));
+    row.push(Cell::float(host, 0));
+    for label in ["% of ", "(sys ", "%, user ", "%, irq "] {
+        row.push(Cell::float(s.num(label), 0));
+    }
+    row.push(Cell::float(s.num("), swap in "), 0));
+    row.push(Cell::float(s.num(" out "), 0));
+    row.push(Cell::float(s.num("KiB/s, xnuhost "), 0));
+    row.push(Cell::float(s.num("%; battery "), 1));
+    // the battery's state word ("Full", "Charging", ...) and its mA, then the case and the SoC
+    let rest = s.rest();
+    let (state, ma) = rest
+        .strip_prefix(" C, ")
+        .map_or((String::new(), None), |tail| {
+            let end = tail.find(' ').unwrap_or(tail.len());
+            let ma = tail[end + 1..]
+                .strip_prefix("+")
+                .unwrap_or(&tail[end + 1..]);
+            let ma = ma.split(' ').next().and_then(|t| t.parse::<f64>().ok());
+            (tail[..end].to_owned(), ma)
+        });
+    let case = Scan::new(rest).num("case ");
+    let soc = Scan::new(rest).num(", SoC ");
+    row.push(Cell::text(state));
+    row.push(Cell::float(ma, 0));
+    row.push(Cell::float(case, 1));
+    row.push(Cell::float(soc, 1));
+    row.push(Cell::text(if soc.is_some() {
+        zone_of(rest)
+    } else {
+        String::new()
+    }));
+    Some(row)
+}
+
+/// One `thermal` report: the level changes, the host's cap steps, the load lines, the clocks line, and a summary of
+/// the levels' spans with the bounce count (level A -> B -> A with B under 150 s), the shape the S24 Ultra's
+/// case-vs-SoC thresholds take when the phone runs hot (`oneios-tool log thermal LOG`).
+pub fn thermal(log: &Log) -> (Vec<Table>, Vec<String>) {
+    let mut notes = Notes::default();
+    let mut levels = Table::new(
+        "thermal level changes (xnuhost thermal: <level> (was <was>; by ...))",
+        &[
+            "time",
+            "line",
+            "level",
+            "was",
+            "by",
+            "case_C",
+            "soc_C",
+            "soc_zone",
+            "battery_C",
+        ],
+    );
+    let mut caps = Table::new(
+        "host cap steps (thermal: step N (<level>): P vCPUs on host CPUs <mask>)",
+        &["time", "line", "step", "level", "mask"],
+    );
+    let mut load = Table::new(
+        "host load (thermal: N s: host CPU ...)",
+        &[
+            "time",
+            "line",
+            "s",
+            "host_%",
+            "of",
+            "sys_%",
+            "user_%",
+            "irq_%",
+            "swap_in",
+            "swap_out",
+            "xnuhost_%",
+            "batt_C",
+            "batt_state",
+            "mA",
+            "case_C",
+            "soc_C",
+            "soc_zone",
+        ],
+    );
+    let mut clocks = Table::new(
+        "host clocks (thermal: N s clocks: policyN (cpus) busy ..%, mean .. of .. MHz, at the top ..%, under half ..%)",
+        &["time", "line", "s", "policy", "cpus", "busy_%", "mean_MHz", "top_MHz", "at_top_%", "under_half_%"],
+    );
+    for r in &log.recs {
+        let Some(text) = host(r, "thermal: ") else {
+            continue;
+        };
+        if let Some((level, was, by)) = level_change(text) {
+            notes.seen("thermal level", r);
+            levels.push(vec![
+                Cell::float(r.time, 3),
+                Cell::Int(r.line as i64),
+                Cell::text(level),
+                Cell::text(was),
+                Cell::text(by),
+                Cell::float(deci(text, "case "), 1),
+                Cell::float(deci(text, "SoC "), 1),
+                Cell::text(zone_of(&text["thermal: ".len() + level.len()..])),
+                Cell::float(deci(text, "battery "), 1),
+            ]);
+        } else if let Some(rest) = text.strip_prefix("step ") {
+            notes.seen("thermal step", r);
+            let step = Scan::new(rest).num("");
+            let level = rest
+                .split_once('(')
+                .and_then(|(_, a)| a.split_once(')'))
+                .map_or("", |(l, _)| l)
+                .to_owned();
+            let mask = rest
+                .split("host CPUs ")
+                .nth(1)
+                .and_then(|seg| seg.split_whitespace().next())
+                .and_then(hex_token)
+                .map_or("-".to_owned(), |m| format!("{m:#x}"));
+            caps.push(vec![
+                Cell::float(r.time, 3),
+                Cell::Int(r.line as i64),
+                Cell::int(step),
+                Cell::text(level),
+                Cell::text(mask),
+            ]);
+        } else if let Some(row) = load_row(text, r) {
+            notes.seen("thermal load", r);
+            load.push(row);
+        } else if text.contains(" s clocks: ") {
+            notes.seen("thermal clocks", r);
+            let mut s = Scan::new(text);
+            let secs = s.num("");
+            for part in text.split("policy").skip(1) {
+                let mut p = Scan::new(part);
+                let policy = p.num("");
+                let cpus = p
+                    .rest()
+                    .split_once(')')
+                    .map_or("", |(b, _)| b.trim().trim_start_matches('('))
+                    .to_owned();
+                clocks.push(vec![
+                    Cell::float(r.time, 3),
+                    Cell::Int(r.line as i64),
+                    Cell::int(secs),
+                    Cell::int(policy),
+                    Cell::text(cpus),
+                    Cell::float(p.num("busy "), 0),
+                    Cell::float(p.num("mean "), 0),
+                    Cell::float(p.num(" of "), 0),
+                    Cell::float(p.num("at the top "), 0),
+                    Cell::float(p.num("under half "), 0),
+                ]);
+            }
+        }
+    }
+    // The spans between two level changes; the last level runs to the log's last timestamped line.
+    let mut spans: BTreeMap<String, (usize, f64, f64)> = BTreeMap::new(); // level -> (changes, total s, max s)
+    let changes: Vec<(f64, String)> = levels
+        .rows
+        .iter()
+        .filter_map(|r| match (&r[0], &r[2]) {
+            (Cell::Float(t, _), Cell::Text(l)) => Some((*t, l.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut last = None::<(f64, String)>;
+    let close = |last: &mut Option<(f64, String)>,
+                 t: f64,
+                 spans: &mut BTreeMap<String, (usize, f64, f64)>| {
+        if let Some((t0, l0)) = last.take() {
+            let e = spans.entry(l0).or_insert((0, 0.0, 0.0));
+            e.0 += 1;
+            e.1 += t - t0;
+            e.2 = e.2.max(t - t0);
+        }
+    };
+    for (t, lvl) in &changes {
+        close(&mut last, *t, &mut spans);
+        last = Some((*t, lvl.clone()));
+    }
+    if let Some(r) = log.recs.last().and_then(|r| r.time.map(|t| (r, t))) {
+        close(&mut last, r.1, &mut spans);
+    }
+    let total: f64 = spans.values().map(|(_, t, _)| t).sum();
+    let mut summary = Table::new(
+        "level spans (between changes; the last to the log's end)",
+        &["level", "changes", "total_s", "max_s", "share_%"],
+    );
+    for (lvl, (n, tot, mx)) in &spans {
+        summary.push(vec![
+            Cell::text(lvl.clone()),
+            Cell::Int(*n as i64),
+            Cell::float(Some(*tot), 0),
+            Cell::float(Some(*mx), 0),
+            Cell::float((total > 0.0).then(|| tot * 100.0 / total), 1),
+        ]);
+    }
+    // Bounces: A -> B -> A with B under 150 s, the threshold-ride shape.
+    let mut bounces = 0usize;
+    for w in changes.windows(3) {
+        let ((_, a), (t1, b), (t2, c)) = (&w[0], &w[1], &w[2]);
+        if a == c && a != b && t2 - t1 < 150.0 {
+            bounces += 1;
+        }
+    }
+    let mut note_lines = notes.lines();
+    note_lines.push(format!(
+        "bounce: {bounces} A->B->A return(s) inside 150 s (a level riding its threshold; a cap toggle each when it \
+         is the case rule at SLEEPING)"
+    ));
+    (vec![levels, caps, load, clocks, summary], note_lines)
 }
