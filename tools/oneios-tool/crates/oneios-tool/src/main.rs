@@ -8,6 +8,30 @@
 
 use clap::{Parser, Subcommand};
 
+mod build_guest;
+mod build_kernel;
+mod build_runtime;
+
+#[derive(Subcommand)]
+enum BuildCommand {
+    /// Compile hosted XNU and prelink the matching kernel collection
+    Kernel(build_kernel::Args),
+    /// Build the Android runtime and display helpers
+    Runtime,
+    /// Build the guest Metal and camera plugins or pack a boot addon
+    Guest,
+    /// Assemble and verify an iOS image set
+    Image,
+}
+
+fn build_root() -> Result<std::path::PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+    cwd.ancestors()
+        .find(|dir| dir.join("kernel/build-hosted.sh").is_file() && dir.join("tools/oneios-tool/Cargo.toml").is_file())
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| "run this build command from a OneiOS source checkout".to_owned())
+}
+
 #[derive(Parser)]
 #[command(name = "oneios-tool", about = "OneiOS's host tools (tools/oneios-tool/README.md)", args_override_self = true)]
 struct Top {
@@ -17,6 +41,11 @@ struct Top {
 
 #[derive(Subcommand)]
 enum Tool {
+    /// Build the kernel, runtime, guest plugins, or image
+    Build {
+        #[command(subcommand)]
+        command: BuildCommand,
+    },
     /// Name user addresses of a boot log in the image's dyld shared cache (scripts/debug/dsc.py); `sym kernel`
     /// names the kernel addresses of a panic in kernel.kc and xnu.macho (`oneios-tool sym kernel --help`)
     Sym(oneios_sym::Cli),
@@ -149,6 +178,17 @@ fn main() {
         eprintln!("oneios-tool: {text}");
         std::process::exit(2);
     }
+    if args.get(1).map(String::as_str) == Some("build") {
+        match args.get(2).map(String::as_str) {
+            Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
+            Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
+            Some("guest") => std::process::exit(match build_root() {
+                Ok(root) => build_guest::run(&root, &args[3..]),
+                Err(error) => { eprintln!("build guest: {error}"); 2 }
+            }),
+            _ => {}
+        }
+    }
     // `sym kernel` has its own command line (oneios-ksym): `sym`'s words may start with a hyphen (an address may be
     // negative, as in dsc.py), so clap would hand every option after `kernel` over as a word.
     if args.get(1).map(String::as_str) == Some("sym") && args.get(2).map(String::as_str) == Some("kernel") {
@@ -180,6 +220,11 @@ fn main() {
     }
     let status = match Top::try_parse_from(&args) {
         Ok(top) => match top.tool {
+            Tool::Build { command: BuildCommand::Kernel(args) } => match build_root() {
+                Ok(root) => build_kernel::main(args, &root),
+                Err(error) => { eprintln!("build kernel: {error}"); 2 }
+            },
+            Tool::Build { .. } => unreachable!("build commands were dispatched before parsing"),
             Tool::Sym(cli) => oneios_sym::main(cli),
             Tool::Log { command } => oneios_log::main(command),
             Tool::Prelink { command } => oneios_prelink::main(command),

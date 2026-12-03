@@ -316,12 +316,12 @@ by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; haki
 `inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
 daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
 
-- `scripts/image/build.sh --patch-sapd` and `oneios-tool image sapd-patch` / `scripts/image/sapd-stage.sh`
-  stage it (opt-in, local materials only, default image unchanged): a `oneios-init` service
+- `oneios-tool build image ... --patch-sapd out/sapd` and `scripts/image/build.sh --patch-sapd`
+  stage it from local materials: a `oneios-init` service
   (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;
   the binary, the four Apple files (under `sapd-home`, read-only) and the dylibs land in the seed tree /
-  overlay; the inject library is added to the store daemons through the launchd cache (`--os-root`) via
-  `EnvironmentVariables: DYLD_INSERT_LIBRARIES` (opt-in, not a default).
+  overlay. These builds leave the launchd cache intact. The separate `image sapd-patch --os-root DIR`
+  command can update the daemon environment in a writable OS tree.
 - **Boundary (docs/sapd.md): sapd signs; it does not decrypt or bypass.** The signature has no Secure
   Enclave and no Apple-issued per-device key; Apple's servers decide what it may buy. Content/install/
   streaming stay server-gated. This is the design, not a secret.

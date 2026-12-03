@@ -9,6 +9,39 @@ inside the command (`scripts/bg.sh x env VAR=1 cmd`).
 Nothing of Apple's is ever committed or released: the IPSW parts, the image set and `kernel.kc` stay in `inputs/`
 and `out/`.
 
+### Build from one CLI
+
+Build the host tool once, then run the build commands from a OneiOS checkout:
+
+```sh
+cargo build --release --manifest-path tools/oneios-tool/Cargo.toml
+T=tools/oneios-tool/target/release/oneios-tool
+$T build kernel --profile 24B156
+$T build runtime out/stage-24B156
+$T build guest all --build 24B156
+$T build image --help
+```
+
+The kernel command prints the path to pass as `--kernel-kc`. The guest command produces the Metal and camera
+bundles and a combined boot addon. Metal uses metal2vulkan-rt by default. `--no-metal-rt` explicitly selects
+the legacy backend, which lacks some ABI exports required by the current frontend. Build commands skip test
+suites by default and still validate their artifacts. Run the runtime host suite with `$T build runtime --test`.
+
+For a 24B156 image using local IPSW inputs:
+
+```sh
+$T build image profiles/ios-27.2.1-iPhone18,2.toml \
+  --indir inputs/24B156 --no-fetch --out out/image/24B156-cli --repo . \
+  --kernel-kc out/kernel/24B156-cli/kernel.kc \
+  --metal-plugin out/guest-24B156/NativeAdrenoMetal.bundle \
+  --camera-plugin out/guest-24B156/camera/H9ISP.mediacapture \
+  --patch-fairplay inputs/corefp --patch-sapd out/sapd
+```
+
+Omit either patch flag to leave out that kit. The FairPlay bridge must be compiled into the supplied kernel
+and enabled with `oneios-fairplay=1` in the phone config. The sapd flag enables the service in the new Data
+seed. It leaves the stock OS launchd cache intact and does not migrate an existing Data store.
+
 ## 0. Prerequisites
 
 | Tool | For | Notes |
@@ -1445,6 +1478,9 @@ does not disturb `oneios-tool`). Host build ↔ the prebuilt `libunicorn.so.2`; 
 Unicorn for `aarch64-apple-ios`. `scripts/sapd/host-test.sh` runs the host tests (unit + the real sign
 against Apple). On this build host the iOS cross-link and the inject dylib still need the SDK/ld64/ldid
 (docs/sapd.md "The build").
+
+When `scripts/image/build.sh --patch-sapd` is used, the sapd service and payload are staged in the Data seed
+and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
 

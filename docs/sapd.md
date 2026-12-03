@@ -102,10 +102,11 @@ mapping is:
   Mescal classes and does nothing in the others; when sapd does not answer each hook falls back to the
   phone's own (broken) path, so the default-off build is safe.
 
-The stage command is `oneios-tool image sapd-patch` (tools/oneios-tool/crates/oneios-sapd), wrapped by
-`scripts/image/sapd-stage.sh`, and `scripts/image/build.sh --patch-sapd` drives it at the right point of
-a make-image run — mirroring `--patch-fairplay`. **Off by default; the default image is byte-for-byte
-unchanged; no S24 Ultra default is flipped.**
+Use `oneios-tool build image ... --patch-sapd out/sapd` (also `oneios-tool image build`) to install the
+service in a new seed. The legacy `scripts/image/build.sh --patch-sapd` uses the same seed and overlay
+layout. Both leave the stock OS launchd cache intact. `oneios-tool image sapd-patch --os-root DIR` is a
+separate operation for a writable OS tree. A phone already running a Data store from an older seed
+does not pick up this service from an image update alone. The kit is opt-in.
 
 The inject library is **hakios's own code** (`components/apple-id/src/inject_mescal.m`,
 `inject_store.c`; MIT for hakios's own work — docs/references.md), fetched from a pinned hakios commit and

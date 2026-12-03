@@ -1,5 +1,12 @@
 # oneios-tool: OneiOS's host tools in Rust
 
+`oneios-tool build --help` lists the kernel, runtime, guest, and image builders. The guest builder uses
+metal2vulkan-rt by default. `--no-metal-rt` explicitly selects the legacy backend. Build commands skip test suites
+by default and still validate the artifacts they produce. `build image` and `image build` accept
+`--patch-fairplay DIR` and `--patch-sapd DIR` to include local materials in the new Data seed and overlay.
+The sapd option enables the boot service without editing the OS launchd cache.
+See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
+
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
 

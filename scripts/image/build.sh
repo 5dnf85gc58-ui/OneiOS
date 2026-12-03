@@ -25,6 +25,8 @@
 #                          local materials only: inputs/corefp or out/corefp, or COREFP_SRC=...; see
 #                          docs/userland.md "App Store and FairPlay"). Off by default: the default
 #                          build is unchanged
+#          --patch-sapd    include the sapd service and local payload from out/sapd in the Data seed
+#                          and overlay. Leave the stock OS launchd cache unchanged.
 #          --os-root DIR, --systemos-root DIR, --app-root DIR
 #                          the volumes' files are already readable here (mounted by other means, or a
 #                          fixture): do not mount the images. With --os-root, apfs-fuse/hdiutil is not needed
@@ -336,15 +338,15 @@ if [ "$patch_fairplay" = 1 ] || [ -n "$COREFP_SRC" ]; then
 fi
 
 # the optional storefront-signing kit (`--patch-sapd`, scripts/image/sapd-stage.sh, docs/sapd.md): the Rust
-# apd service (tools/sapd, built by scripts/sapd/build.sh into out/sapd) + hakios's Mescal inject library,
+# sapd service (tools/sapd, built by scripts/sapd/build.sh into out/sapd) + hakios's Mescal library,
 # staged into the seed tree under /private/var/oneios and the overlay, so oneios-init starts sapd at boot and
 # the App Store / Weather chain can sign its requests. Local materials only (out/sapd, git-ignored); the
-# default build is unchanged. The launchd-cache env injection needs the mounted OS volume root (--os-root).
+# default build is unchanged. The stock OS is mounted read-only, so there is no OS launchd-cache write.
 if [ "$patch_sapd" = 1 ]; then
   [ -d "$ROOT/out/sapd" ] || die "--patch-sapd: no $ROOT/out/sapd — build it first with scripts/sapd/build.sh (docs/sapd.md)"
-  sapd_args=(--set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data")
-  [ -n "$os_root" ] && sapd_args+=(--os-root "$os_root")
-  "$ROOT/scripts/image/sapd-stage.sh" "${sapd_args[@]}" || die "the sapd stage failed (exit $?)"
+  "$ROOT/scripts/image/sapd-stage.sh" --set "$NEW" --overlay "$WORK/overlay" --seed-tree "$WORK/data" --no-launchd \
+    || die "the sapd stage failed (exit $?)"
+  echo "sapd: service staged in the Data seed; stock OS launchd cache unchanged"
 fi
 
 tool seed-pack "$WORK/data" "$WORK/data.meta.json" "$WORK/data.seed.tar" --epoch "$P_EPOCH" --owners "$WORK/owners.tsv" > "$WORK/seed.json"

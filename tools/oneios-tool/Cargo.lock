@@ -1306,9 +1306,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oneios-common",
+ "oneios-corefp",
  "oneios-image",
  "oneios-ios",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-testkit",
  "oneios-tweaks",
  "rayon",

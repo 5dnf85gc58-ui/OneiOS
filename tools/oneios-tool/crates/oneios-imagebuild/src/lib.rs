@@ -518,6 +518,42 @@ impl Drop for Undo {
 /// Build the set (the module's header has the steps). `space` is asked once, before the build writes anything,
 /// with the bytes it will write.
 pub fn build(args: &Args, space: Space) -> R<Built> {
+    build_with_kits(args, space, &ImageKits::default())
+}
+
+#[derive(Default)]
+struct ImageKits {
+    corefp: Option<String>,
+    sapd: Option<String>,
+}
+
+impl ImageKits {
+    fn stage(&self, set: &Path, tree: &Path, overlay: &Path) -> R<()> {
+        let paths = [
+            "--set".to_owned(), set.to_string_lossy().into_owned(),
+            "--seed-tree".to_owned(), tree.to_string_lossy().into_owned(),
+            "--overlay".to_owned(), overlay.to_string_lossy().into_owned(),
+        ];
+        if let Some(source) = &self.corefp {
+            let mut args = paths.to_vec();
+            args.extend(["--libs".to_owned(), source.clone()]);
+            if oneios_corefp::patch::main(&args) != 0 {
+                return Err(failed("FairPlay materials could not be staged"));
+            }
+        }
+        if let Some(source) = &self.sapd {
+            let mut args = paths.to_vec();
+            args.extend(["--sapd-dir".to_owned(), source.clone(), "--no-launchd".to_owned()]);
+            if oneios_sapd::main(&args) != 0 {
+                return Err(failed("sapd service could not be staged"));
+            }
+            println!("sapd: service staged in the Data seed; stock OS launchd cache unchanged");
+        }
+        Ok(())
+    }
+}
+
+fn build_with_kits(args: &Args, space: Space, kits: &ImageKits) -> R<Built> {
     let started = std::time::Instant::now();
     // ---- 1. check
     job::step("check");
@@ -777,6 +813,7 @@ pub fn build(args: &Args, space: Space) -> R<Built> {
     }
 
     // ---- 7. seed
+    kits.stage(&set, &tree, &overlay)?;
     between()?;
     job::step("seed");
     let epoch: i128 = p.var("P_EPOCH").parse().map_err(|_| failed(format!("{}: [data] epoch is not a whole number", p.path)))?;
@@ -1056,6 +1093,8 @@ oneios-tool image build: the whole image set in one process (scripts/image/build
   --sums-list FILE     write the set's `SHA256  PATH` list (root's image.sha256)
   --ids-list FILE      write the set's `DEV:INODE:SIZE:MTIME PATH` list (root's image.ids)
   --keep-work          leave DIR/build
+  --patch-fairplay DIR local CoreFP materials to include in the seed and overlay
+  --patch-sapd DIR     local sapd service to include in the seed and overlay (no launchd injection)
   the root tweaks (oneios-tweaks; image-hook's inputs, all optional; --repo DIR gives image-hook's defaults there):
   --helpers DIR, --metal-plugin BUNDLE, --camera-plugin DIR, --scale 2|3, --tweaks-config DIR (default: the
                        userland/config built into the tool), --tweak-arg ARG (repeatable: more `apply` options)
@@ -1065,7 +1104,7 @@ oneios-tool image build: the whole image set in one process (scripts/image/build
 
 /// `oneios-tool image build ARGS...`: the exit status (0 done, 1 failed, 2 refused, 3 usage).
 pub fn main(args: &[String]) -> i32 {
-    let parsed = match parse(args) {
+    let (parsed, kits) = match parse(args) {
         Ok(Some(a)) => a,
         Ok(None) => {
             print!("{USAGE}");
@@ -1084,7 +1123,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         Ok(())
     };
-    match build(&parsed, &space) {
+    match build_with_kits(&parsed, &space, &kits) {
         Ok(built) => {
             println!(
                 "ok: {} files, format {}, iOS {} ({}), {} bytes; manifest.json {}, kernel.kc {}, data.seed {}",
@@ -1127,7 +1166,8 @@ fn free_bytes(path: &Path) -> Option<(PathBuf, u64)> {
     Some((at.to_path_buf(), st.f_bavail as u64 * st.f_frsize as u64))
 }
 
-fn parse(args: &[String]) -> Result<Option<Args>, String> {
+fn parse(args: &[String]) -> Result<Option<(Args, ImageKits)>, String> {
+    let mut kits = ImageKits::default();
     let mut profile = None;
     let (mut indir, mut out, mut work, mut source, mut kc, mut xnu, mut kb, mut repo, mut cache) = (None, None, None, None, None, None, None, None, None);
     let (mut pprofile, mut reviewed, mut pairs, mut stubs, mut xnuprelink, mut sums, mut ids) = (None, None, None, None, None, None, None);
@@ -1161,6 +1201,8 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--sums-list" => sums = Some(value(a)?),
             "--ids-list" => ids = Some(value(a)?),
             "--keep-work" => keep_work = true,
+            "--patch-fairplay" => kits.corefp = Some(value(a)?),
+            "--patch-sapd" => kits.sapd = Some(value(a)?),
             "--helpers" => t_helpers = Some(value(a)?),
             "--metal-plugin" => t_metal = Some(value(a)?),
             "--camera-plugin" => t_camera = Some(value(a)?),
@@ -1218,7 +1260,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
         }
     }
     tweak.args.extend(t_args);
-    Ok(Some(Args { profile, indir, out, work, fetch, source, connections, resume, tweaks, tweak, kernel, sums_list: sums, ids_list: ids, keep_work }))
+    Ok(Some((Args { profile, indir, out, work, fetch, source, connections, resume, tweaks, tweak, kernel, sums_list: sums, ids_list: ids, keep_work }, kits)))
 }
 
 #[cfg(test)]
