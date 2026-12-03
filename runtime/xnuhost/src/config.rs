@@ -833,6 +833,12 @@ pub struct Config {
     /// thermal-cap= (on by default): at the cell's critical temperature, narrow the vCPUs to fewer host cores.
     /// Set to 0 to keep every core while still reporting the thermal level to iOS (NoNameBuilder/OneiOS 23cb7469).
     pub thermal_cap: bool,
+    /// thermal-cap-dwell-ms= (0, off): once the thermal step stands, a lower one applies only after this long (a
+    /// raise applies at once; `ONEIOS_THERMAL_CAP_DWELL_MS`). The S24 Ultra rides its 48-50 C SLEEPING threshold
+    /// under a load that does not end: the step in at 50.0 C, out under 48.0 C, in again within 30-60 s
+    /// (2026-12-03: 15 in and 12 out across four sessions), each toggle re-placing every vCPU. A dwell of a few
+    /// times the poll keeps the step until the case has settled; opt-in until a phone boot compares the rides.
+    pub thermal_cap_dwell_ms: u32,
     pub selftest: bool,
     /// runtime/bridges devices (network, sound, haptics, Bluetooth, CPU placement); by mode unless given
     pub bridges: bool,
@@ -1124,6 +1130,7 @@ impl Config {
             non_pac_emu: NonPacEmu::Auto,
             a64_table: String::new(),
             thermal_cap: true,
+            thermal_cap_dwell_ms: 0,
             selftest: false,
             bridges: true,
             clusters: String::new(),
@@ -1375,6 +1382,7 @@ impl Config {
             "non-pac-emu" => self.non_pac_emu = named(NonPacEmu::parse(value))?,
             "a64-table" => self.a64_table = text(value, 512)?,
             "thermal-cap" => self.thermal_cap = flag(value)?,
+            "thermal-cap-dwell-ms" => self.thermal_cap_dwell_ms = number(value, 0, 600_000)?,
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
             // hw-backend, hw-backend-<bridge>, hw-backend-fallback (onebridges::hw)
@@ -1720,6 +1728,7 @@ impl Config {
         if !self.given("thermal-cap") && !image.given("thermal-cap") && device.given("thermal-cap") {
             self.thermal_cap = device.thermal_cap;
         }
+        take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "cpu-pin", cpu_pin);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
