@@ -90,6 +90,18 @@ stops changing every day.
 
 ## iOS as the main system of a session (the owner, 2026-11-22)
 
+## Re-land the Turnip A750 SYSMEM patches (the owner, 2026-12-03)
+
+`userland/metal/turnip-a750-sysmem-clear-coherency.patch` and `turnip-a750-sysmem-prim-mode.patch` were reverted
+from the Mesa patch set on 2026-12-03 (before the v0.1.56 release): both were added in `0cc96d48` and rewritten in
+`180aad25`, and both rewrites were corrupt patches (`git apply`: hunk line counts; `clear-coherency` at line 90,
+`prim-mode` at line 82). The `0cc96d48` `clear-coherency` never applied to the pinned `cecc0e9` at all (hunk offset
+-135); the `0cc96d48` `prim-mode` applied but its comment records it regressed Adreno 750 3.5x on the phone (the
+`180aad25` rewrite was meant to fix that to `FLUSH_PER_OVERLAP`, which is what makes it worth re-landing). The
+intent is in `userland/metal/rt/README.md` Batch 12 Track A #5. **To do:** re-land them as working patches (both
+must `git apply --check` against `mesa-droidvm cecc0e9`) and phone-boot an A/B comparison; until then the S24 Ultra
+uses the 40-patch set of Batch 9.
+
 One UI's Android userspace should not run beside iOS, within the limits: no security protection is touched, the
 Linux kernel stays as it is, only what root on the stock system allows. The inventory, the direct kernel interfaces,
 the gains and the stages are in [plan-ios-first-session.md](plan-ios-first-session.md).
