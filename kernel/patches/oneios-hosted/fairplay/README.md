@@ -274,6 +274,37 @@ Any selector the real fairplayd uses that is not 0-10 appears as `selector N (un
 0xe00002c7 (not answered by this service)`; a DRM-seeded op appears the same way *by design* (no decryption,
 no playback licenses, no purchase bypass — the one-line reason is above and in "Honest limits").
 
+## What fairplayd.H2's own binary told us (2026-12-03, static)
+
+Before any boot, the shipped `fairplayd.H2` arm64e binary was read statically
+(`kernel/patches/oneios-hosted/fairplay/ABI-fairplayd.md` has the full evidence
+table and how it was verified):
+
+- It opens the user client through **`IOConnectCallStructMethod` only** (no
+  scalar/async variants) at **209 call sites**, and `IOServiceOpen`s **five**
+  times with **type 0** where the argument is a spilled immediate (two of five).
+- The entitlements grant exactly two user-client classes —
+  `com.apple.driver.FairPlayIOKitUserClient` (as
+  `com_apple_driver_FairPlayIOKitUserClient`) and `AvpFairPlayUserClient` —
+  and `IOServiceMatching` is called 12 times with runtime-decrypted class
+  strings (stack-resident), so at least these two must be matchable/openable.
+- Four wire selectors are spilled as immediates and verified at their sites:
+  **21** (552-byte in-place payload, 6 sites — the workhorse), **22/23**
+  (NULL-input status queries, small outputs), **26** (16-byte control op, 2
+  sites). The other ~199 selectors are computed at runtime by the obfuscator
+  (init-seed → `mul 0x5af17641` → table lookups) and are **not** statically
+  readable; none of the observable numbers overlaps the provisional 0–10.
+- Besides IOKit it fronts a MIG Mach-RPC subsystem (mach_msg, 0x460-byte
+  receives, `NDR_record`), XPC services, bootstrap check-in/lookup, the
+  `com.apple.fairplayd.resync-fpkeybag` distributed notification, a CFMachPort
+  receiver, MobileGestalt, and per-caller entitlement checks via
+  `SecTask*WithAuditToken`.
+
+The provisional numbers 6–10 stand until the first staged boot logs the real
+map (`oneios-fairplay: selector N from …`); the new facts constrain the remap
+(reusable in/out buffers, out-length-by-reference, open type 0, the two UC
+names) but do not rename any selector on their own.
+
 ## The first staged boot finalizes the selector map
 
 Until a boot logs an `oneios-fairplay: selector N from …` line, the numbers 6-10 (and the whole ABI) are
