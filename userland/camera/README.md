@@ -89,6 +89,42 @@ and spun at 226% (`cameracaptured`) + 154% (`Camera`) + 56% (`logd`) CPU showing
   the default `FocalLengthCharacterization` entry; also lists `ModelID`, `LocalizedName`, and `Manufacturer` (already
   answered by `stream_copy_property`) in `SupportedPropertiesDictionary`.
 
+**2026-12-04 (`out/session-logs/2026-12-04-owner-new/xnuhost.log` runtime 0.1.59-main1722,
+`/tmp/oneios-debug-live/ioslog/ioslog.txt`, iOS 27.2.1 `24B156`): the Depth fix is on the phone (the staged sidecar's
+plug-in is byte-identical to a fresh `build.sh` product, sha256 `d6d7fd95...`; `oneios-camera-addon: ... 5 of the Metal
+plug-in` at every boot) and its `-12780` gap is closed - no more `an output not here: Depth`, both streams are made
+(Back 25 formats, Front Ultra Wide 35), the format resolves (`format 34`), and the graph reaches
+`csp_configureMultiStreamCameraNode`. The session still never reaches Running: the viewfinder stays black.**
+- **Cause [disassembly of the 24B156 shared cache (`out/ios272-cache-24B156-full/`, `ipsw dyld`), plus the live log]:**
+  the graph now dies one step later, in camera characterization for the intrinsic matrix:
+  `-[BWMultiStreamCameraSourceNode _retrieveCameraCharacterizationDataForCameraIntrinsicMatrixDelivery]`
+  (`0x1b0474f00` in CMCapture) asks `FigMotionGetCameraCharacterizationData` (`0x1b046dac4`,
+  FigMotionProcessingUtilities.c:1756) for the source's characterization. That walks the `FocalLengthCharacterization`
+  arrays against the stream's `ModuleInfo` IDs. Our ModuleInfo carried the real `sensorID` (0x0903/0x0914) but fake
+  `ModuleActuatorID`/`ModuleIntegratorID` = 0, so the module lookup matched nothing and the lens-coefficients walker
+  hit `Fig assert: "value && ( CFNumberGetTypeID() == CFGetTypeID( value ) )"` at FigMotionProcessingUtilities.c:1860
+  (err=-12783; 11 pairs per session in the ioslog). The retriever then asserted `err == 0` at
+  BWMultiStreamCameraSourceNode.m:1777 (err=-12780), `captureSession_buildGraphWithConfiguration` tore the graph down,
+  and CAMCaptureEngine restarted it - forever; `stream_start`/`OC_CMD_START` were never reached, so the kernel side
+  never streamed and the picture was black.
+- **Fix (`OneiOSCaptureDevice.c`, host-tested, NOT yet phone-booted):** `ModuleInfo` now answers the stream's real
+  sensor ID for `ModuleLensID`/`ModuleActuatorID`/`ModuleIntegratorID` (`ModuleFocusID`/`ModuleIRFilterID` stay 0;
+  equal above the first hex digit, the way CMCapture's `IDsEqualAboveFirstHexDigit` compares), and the device answers
+  a new `FocalLengthCharacterization` property (`Collection`, listed in `SupportedPropertiesDictionary`): one entry
+  whose every scalar is a CFNumber - `ModuleIDSchemeVersion` 1, the module IDs, `GravityFactor` 1.0,
+  `LensCoefficients` [{`LensID`, `LensCoefficient` [focal length, 0]}] - so the walker always finds a compliant entry
+  even where CMCapture consults its own tables. `tests/host.sh` 28 reader + 126 formats/pool checks pass; the Mac
+  device test compiles it only on a Mac.
+- **Deploy:** the phone addon replaces the whole sidecar - build the COMBINED one (the `--metal` rule above), e.g.
+  `oneios-tool ios addon out/userland/camera/H9ISP.gpuaddon.combined --metal
+  out/release-local/0.1.57/guest-24B156/NativeAdrenoMetal.bundle --camera out/userland/camera`
+  (built 2026-12-04: 6 files, 9772376 bytes, sha256 `70b8b1c9...`), then `oneios-tool phone addon
+  out/userland/camera/H9ISP.gpuaddon.combined` and `phone switch`. At the next boot expect, in order: the io log
+  WITHOUT the :1860/:1756/:1777 assert trio, `Idle -> Starting Running` followed by NO
+  `Tearing down graph to recover`, `ONEIOS CAMERA: ios: ... stream: posted StreamStarted` (if
+  `oneios-camera-notify` is on), kernel `reading frames through AppleH9CamIn`, nonzero cameracaptured surfaces in
+  `oneios-gpu-pixels`, and finally a viewfinder with content.
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:

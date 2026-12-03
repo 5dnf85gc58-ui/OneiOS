@@ -287,6 +287,11 @@ static const struct prop stream_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
 	{ "SupportedISPProcessionSessionTypes", "Collection", "ReadOnly" },
+	/* BWMultiStreamCameraSourceNode's intrinsic-matrix delivery asks the characterization through the source
+	 * attributes CMCapture derives from the device (kFigCaptureSourceAttributeKey_FocalLengthCharacterization, read
+	 * in CMCapture's csu_createSourceInfoDictionaries...); answering it keeps FigMotionGetCameraCharacterizationData
+	 * (FigMotionProcessingUtilities.c:1756) out of its -12783 bail (see device_copy_property). */
+	{ "FocalLengthCharacterization", "Collection", "ReadOnly" },
 };
 
 static CFDictionaryRef
@@ -1256,8 +1261,18 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		 * kFigCapturePropertyValue_SensorID) to locate tuning tables, and FigMotionProcessingUtilities.c:1893
 		 * (GetFocalLengthParametersFromArrayUsingModuleInfo, called from BWFigVideoCaptureStream init ->
 		 * FigMotionGetGravityFactor) asserts lensIDcf && actuatorIDcf && integratorIDcf (else err=-12783, aborting
-		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfies the assert
-		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry. */
+		 * graph build and spinning Camera.app in session recovery). Passing 0 for the module IDs satisfied the assert
+		 * and lets FigMotionGetGravityFactor fall back to the default FocalLengthCharacterization entry.
+		 *
+		 * Phone 2026-12-03/04 (out/session-logs/2026-12-04-owner-new): with all-zeros the characterization lookup
+		 * walked CMCapture's FocalLengthCharacterization array for LensID 0, found no lens-module entry for it, and
+		 * the coefficients walker asserted "value && ( CFNumberGetTypeID() == CFGetTypeID( value ) )" at
+		 * FigMotionProcessingUtilities.c:1860 (err=-12783 twice per graph build, once at :1756 in
+		 * FigMotionGetCameraCharacterizationData) -> BWMultiStreamCameraSourceNode.m:1777 err=-12780 -> the session
+		 * tore the graph down and recovered, forever; the Camera app stayed black. The IDs are the stream's real
+		 * sensor ID now (CameraSetup.plist DefaultSensorIDs: PortTypeBack 0x0903, PortTypeFrontSuperWide 0x0914),
+		 * equal above the first hex digit as CMCapture's IDsEqualAboveFirstHexDigit compares them, so V54's own
+		 * characterization entries match; the same values are answered in FocalLengthCharacterization (below). */
 		static const char *const module_names[5] = {
 			"ModuleLensID", "ModuleActuatorID", "ModuleIntegratorID", "ModuleFocusID", "ModuleIRFilterID"
 		};
@@ -1266,7 +1281,14 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		CFNumberRef zero = number_i(0);
 
 		CFDictionarySetValue(m, md_sensor_id != NULL ? md_sensor_id : CFSTR("sensorID"), id);
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 3; i++) {
+			CFStringRef k = md_module_keys[i] != NULL ? CFRetain(md_module_keys[i]) :
+			    CFStringCreateWithCString(NULL, module_names[i], kCFStringEncodingUTF8);
+
+			CFDictionarySetValue(m, k, id);
+			CFRelease(k);
+		}
+		for (int i = 3; i < 5; i++) {
 			CFStringRef k = md_module_keys[i] != NULL ? CFRetain(md_module_keys[i]) :
 			    CFStringCreateWithCString(NULL, module_names[i], kCFStringEncodingUTF8);
 
@@ -2062,6 +2084,53 @@ device_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(d->supported);
+	} else if (key_is(key, "FocalLengthCharacterization")) {
+		/* One entry per lens module, the shape FigMotionProcessingUtilities walks (read in the 24B156 shared cache):
+		 * every scalar a CFNumber - ModuleIDSchemeVersion, the module IDs (ours equal the stream's sensor ID, see
+		 * stream_copy_property's ModuleInfo), GravityFactor, and LensCoefficients [{LensID, LensCoefficient[2]}].
+		 * With it FigMotionGetCameraCharacterizationData (FigMotionProcessingUtilities.c:1756) finds a compliant
+		 * entry for the requested LensID instead of asserting "value && ( CFNumberGetTypeID() == CFGetTypeID(
+		 * value ) )" (:1860, err=-12783), which made BWMultiStreamCameraSourceNode.m:1777 fail -12780 and spin
+		 * Camera.app's session recovery on a black viewfinder (phone 2026-12-03/04, 11 assert pairs per session).
+		 * The coefficients are the gravitational default's shape, not calibration: Camera.app's field of view is
+		 * driven by the stream's FocalLength and the formats, as before. */
+		struct stream *s = d->streams != NULL && CFArrayGetCount(d->streams) > 0 ?
+		    stream_of((CMBaseObjRef)(uintptr_t)CFArrayGetValueAtIndex(d->streams, 0)) : NULL;
+		CFMutableDictionaryRef coeffs, entry;
+		CFMutableArrayRef coeff_list, all;
+		CFArrayRef lc;
+		CFNumberRef id, grav, num[2];
+
+		id = number_i(s != NULL ? s->sensor_id : 0);
+		grav = number_f(1.0);
+		num[0] = number_f(s != NULL ? s->camera->focal_length : 3.0);
+		num[1] = number_f(0.0);
+		coeffs = new_dict();
+		CFDictionarySetValue(coeffs, CFSTR("LensID"), id);
+		lc = CFArrayCreate(NULL, (const void **)num, 2, &kCFTypeArrayCallBacks);
+		CFDictionarySetValue(coeffs, CFSTR("LensCoefficient"), lc);
+		CFRelease(lc);
+		coeff_list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		CFArrayAppendValue(coeff_list, coeffs);
+		entry = new_dict();
+		CFNumberRef ver = number_i(1);
+		CFDictionarySetValue(entry, CFSTR("ModuleIDSchemeVersion"), ver);
+		CFRelease(ver);
+		CFDictionarySetValue(entry, CFSTR("ModuleLensID"), id);
+		CFDictionarySetValue(entry, CFSTR("ModuleActuatorID"), id);
+		CFDictionarySetValue(entry, CFSTR("ModuleIntegratorID"), id);
+		CFDictionarySetValue(entry, CFSTR("GravityFactor"), grav);
+		CFDictionarySetValue(entry, CFSTR("LensCoefficients"), coeff_list);
+		all = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+		CFArrayAppendValue(all, entry);
+		CFRelease(coeffs);
+		CFRelease(coeff_list);
+		CFRelease(entry);
+		CFRelease(grav);
+		CFRelease(num[0]);
+		CFRelease(num[1]);
+		CFRelease(id);
+		value = all;
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups") || key_is(key, "SupportedISPProcessionSessionTypes")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "ClientIsActive")) {
