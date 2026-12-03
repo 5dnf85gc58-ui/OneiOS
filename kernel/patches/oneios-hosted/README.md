@@ -2822,21 +2822,30 @@ service of that name fairplayd's IOKit channel had nothing to connect to, and dr
 `kernel/build-hosted.sh` adds it to the link like keystore) stands the service back up in software — the pattern
 of the software `AppleKeyStore` (`keystore/`, 0022): an `IOService` of class **`FairPlayIOKit`** with a user
 client whose `externalMethod` answers selectors 0-5 as the open/init handshake, answers the **device-identity
-provisioning** surface in software (selector 6 device identity — a self-signed, per-device certificate whose
-root is derived from the Data store's identity; selector 7 keyseed — a per-device, per-label 32-byte key;
-selector 8 verify identity — check a blob's self-signature; selector 9 device type — the OneiOS device-type
-answer, mirroring the FairPlay core provider's `getDeviceType`; selector 10 scoped identity sign — the device
-id self-signed with a caller scope label, an optional request payload and an explicit mode byte, mirroring the
-Android client's `sign(DataBufferView, IBag, BundleInfoWrapper, byte)`), and logs every other selector once per
-selector and process (`oneios-fairplay: selector N from NAME: 0x...`), returning `0xe00002c7` "not answered by
-this service".
+provisioning** surface in software under the RECOVERED wire shapes of the shipped fairplayd.H2 binary
+(`kernel/patches/oneios-hosted/fairplay/ABI-fairplayd.md`: `IOConnectCallStructMethod` only, 209 call sites;
+21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out queries, 26 the 16-byte control op) — selector
+21 scoped identity sign (the `OFS1` blob: a self-signed, per-device certificate whose root is derived from the
+Data store's identity, bound to a caller scope label and optional request, mode byte 0 basic / 1 full); selector
+22 device identity (the `OFP1` certificate); selector 23 hardware info (the **new** operation the
+AppleMediaServices evidence demands: a 24-byte kind-tagged record, kind in 1..20, `OHW1`, OneiOS's own kind
+allocation); selector 26 device type (the OneiOS code first-word, model prefix in the 16-byte frame); selectors
+7 keyseed and 8 verify identity keep their OneiOS numbers (shapes fitting no recovered frame) — and logs every
+other selector once per selector and process (`oneios-fairplay: selector N from NAME: 0x...`), returning
+`0xe00002c7` "not answered by this service" (**never** `0xE00002BD`/`kIOReturnUnsupported` on any path: a
+lockdownd-style wrapper treats it as reopen). The three entitled user-client spellings
+(`com_apple_driver_FairPlayIOKitUserClient` served by default, `AvpFairPlayUserClient`,
+`com_apple_driver_TestIOKitUserClient`) register as classes sharing the table, per identityd's entitlement list
+(`ABI-identityd-lockdownd.md` §1.1-1.2), and each spelling's open is logged once.
 A start self-test (RFC 4231 HMAC vector, derivations repeat and differ, blob sign/verify and tamper rejection —
-including the scoped-identity blob) starts nothing if it fails; the identity is published in the registry
-(`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
+identity, scoped and all twenty hardware-info kinds) starts nothing if it fails; the identity is published in
+the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
 
-- **Selector numbers are provisional**: the real kext is obfuscated, so 6-10 are OneiOS's own until a staged
-  boot's `oneios-fairplay: selector N from fairplayd` lines map the real ABI; the tool mirrors the table
-  (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two agree.
+- **Recovered shapes, assignments `[U]`**: the wire shapes 21/22/23/26 are facts from the shipped binaries, but
+  which operation rides each number is OneiOS's own until a staged boot's `oneios-fairplay: selector N from
+  fairplayd` lines map the real per-operation numbers (7/8 keep theirs uncontradicted); the tool mirrors the
+  table (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two
+  agree — and enforces the never-`0xE00002BD` doctrine and the three-leaf registration.
 - **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
   not flipped without one — host.sh enforces the off default).
 - Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
