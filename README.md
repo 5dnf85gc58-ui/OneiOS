@@ -21,7 +21,7 @@ Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS u
 - **Hardware bridges:** `xnuhost` exposes a `virtio-mmio` machine backed by `/dev/kgsl-3d0` (`drm2kgsl` + `metal2vulkan-rt` + Turnip), DRM/KMS 120 Hz takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
-[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
+[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
 ---
 
