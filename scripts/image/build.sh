@@ -86,6 +86,7 @@ relpath() {
 
 kernel= no_kernel=0 hook= no_hook=0 seed=tar pack=1 profile= os_root= sys_root= app_root=
 vm_backend=xnuhost allow_hosted_kernel=0 patch_fairplay=0 patch_sapd=0
+COREFP_SRC=${COREFP_SRC:-}
 while [ $# -gt 0 ]; do
   case "$1" in
   -h|--help) usage; exit 0 ;;
