@@ -228,6 +228,70 @@ fn direct_frames() {
     direct_case("never-answers", 0);
 }
 
+/// display-ack=send: the guest's flush is answered as soon as the frame's message is on the helper's socket, and the
+/// helper's own answer later is recorded, not answered again. A helper that falls `DIRECT_SLOTS - 1` frames behind
+/// (never answers) takes the last frames back to the done answer (then the 100 ms timeout answers it).
+#[test]
+fn the_send_answer() {
+    in_child("the_send_answer", "answers-at-the-send", |dir| {
+        let mut c = config(dir, Mode::Takeover, (DW, DH, 120), None);
+        c.set("display-ack", "send").unwrap();
+        let ram_fd = dsys::memfd("test-ram", RAM_BYTES).unwrap();
+        let mut map = Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap();
+        for (i, b) in map.bytes_mut().iter_mut().enumerate() {
+            *b = (i * 7 + i / 4096) as u8;
+        }
+        let map: &'static Map = Box::leak(Box::new(map));
+        init(&c).expect("display init");
+        let path = dir.join("display.sock");
+        let helper = std::thread::spawn(move || direct_helper(path, 1, map.bytes()));
+        set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
+        assert!(wait_for(direct), "the helper is direct");
+        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let done: Done = std::sync::Arc::new(|seq| {
+            ANSWERED_SEQ.store(seq, Ordering::SeqCst);
+            ANSWERED.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 2, &done));
+        // the send answered it, at once and with the frame's seq
+        assert_eq!(ANSWERED.load(Ordering::SeqCst), 1, "answered at the send");
+        assert_eq!(ANSWERED_SEQ.load(Ordering::SeqCst), 2);
+        let (ok, seq) = helper.join().unwrap().expect("the helper copied a frame");
+        assert!(ok && seq == 2);
+        // the helper's own answer is recorded only: no second answer
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(ANSWERED.load(Ordering::SeqCst), 1, "no second answer after the helper's");
+    });
+    in_child("the_send_answer", "falls-behind", |dir| {
+        let mut c = config(dir, Mode::Takeover, (DW, DH, 120), None);
+        c.set("display-ack", "send").unwrap();
+        let ram_fd = dsys::memfd("test-ram", RAM_BYTES).unwrap();
+        let map: &'static Map = Box::leak(Box::new(Map::new(ram_fd.as_fd(), RAM_BYTES, true).unwrap()));
+        init(&c).expect("display init");
+        let path = dir.join("display.sock");
+        let helper = std::thread::spawn(move || direct_helper(path, 0, map.bytes())); // never answers
+        set_ram(ram_fd.as_raw_fd(), RAM_PA, RAM_BYTES as u64);
+        assert!(wait_for(direct));
+        let segs = [Entry::new(RAM_PA + 0x3000, 0x1000), Entry::new(RAM_PA + 0x1000, 0x2000)]; // pages 3, then 1 and 2
+        let done: Done = std::sync::Arc::new(|seq| {
+            ANSWERED_SEQ.store(seq, Ordering::SeqCst);
+            ANSWERED.fetch_add(1, Ordering::SeqCst);
+        });
+        // the first DIRECT_SLOTS - 1 frames out unconfirmed are answered at the send
+        for seq in 2..2 + (DIRECT_SLOTS as u64 - 1) {
+            assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], seq, &done), "seq {seq} posted");
+            assert_eq!(ANSWERED.load(Ordering::SeqCst), (seq - 1) as u32, "seq {seq} answered at the send");
+        }
+        // the next one: the helper is DIRECT_SLOTS - 1 frames behind, the slot table would recycle over an unread
+        // frame: it is answered the old way, by the reader's timeout
+        assert!(post(&segs, 0, DSTRIDE, DW, DH, [0, 0, DW, DH], 5, &done));
+        assert_eq!(ANSWERED.load(Ordering::SeqCst), DIRECT_SLOTS - 1, "not answered at the send");
+        assert!(wait_for(|| ANSWERED.load(Ordering::SeqCst) == DIRECT_SLOTS), "answered by the timeout");
+        let (ok, seq) = helper.join().unwrap().expect("the helper copied a frame");
+        assert!(ok && seq == 5);
+    });
+}
+
 /// The posted frame (only it) ends a touch's wait for the guest's next frame, as a copied one does (flush).
 #[test]
 fn a_posted_frame_ends_the_touch_wait() {
@@ -479,20 +543,23 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
         rect,
         seq,
         posted_us: 1_000,
+        acked: false,
         done: dummy_done.clone(),
     };
     let mut q = DrmQueue::default();
     // Case A: untaken BGRA job superseded by a newer sync frame -> popped for damage union & fence retirement
-    let g1 = q.post(make_job(10, (0, 0, 100, 100))).unwrap();
+    let (g1, ack1) = q.post(make_job(10, (0, 0, 100, 100)), false).unwrap();
+    assert!(!ack1);
     assert!(q.is_current(g1));
     let old = q.supersede().expect("untaken job returned");
     assert_eq!(old.seq, 10);
     assert_eq!(old.rect, (0, 0, 100, 100));
+    assert!(!old.acked);
     assert!(q.take().is_none());
     assert!(!q.is_current(g1));
 
     // Case B: xh-drm-copy already popped job 11, then sync frame supersedes before copy acquires drm_write
-    let g2 = q.post(make_job(11, (10, 20, 30, 40))).unwrap();
+    let (g2, _) = q.post(make_job(11, (10, 20, 30, 40)), false).unwrap();
     let (popped_gen, popped_job) = q.take().unwrap();
     assert_eq!((popped_gen, popped_job.seq), (g2, 11));
     assert!(q.is_current(popped_gen));
@@ -500,20 +567,34 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
     // Case C: two rapid async posts union their damage rects
-    let g3 = q.post(make_job(12, (0, 0, 50, 50))).unwrap();
-    let g4 = q.post(make_job(13, (50, 50, 50, 50))).unwrap();
+    let (g3, _) = q.post(make_job(12, (0, 0, 50, 50)), false).unwrap();
+    let (g4, _) = q.post(make_job(13, (50, 50, 50, 50)), false).unwrap();
     assert!(!q.is_current(g3) && q.is_current(g4));
     let (_, merged) = q.take().unwrap();
     assert_eq!(merged.seq, 13);
     assert_eq!(merged.rect, (0, 0, 100, 100));
 
-    // Case D: close() retires any queued job and rejects subsequent posts so `xh-drm-copy` exits cleanly.
-    let g5 = q.post(make_job(14, (0, 0, 10, 10))).unwrap();
+    // Case D: display-ack=send on DRM path: empty mailbox acks at enqueue, a second unpopped frame falls back to done
+    // backpressure while preserving merged damage, and once popped the next frame acks at enqueue again.
+    let (g_send1, ack_send1) = q.post(make_job(20, (0, 0, 40, 40)), true).unwrap();
+    assert!(ack_send1, "empty DRM mailbox answers at enqueue under display-ack=send");
+    let (g_send2, ack_send2) = q.post(make_job(21, (40, 40, 40, 40)), true).unwrap();
+    assert!(!ack_send2, "second unpopped frame falls back to done backpressure");
+    assert!(!q.is_current(g_send1) && q.is_current(g_send2));
+    let (_, j_merged) = q.take().unwrap();
+    assert_eq!((j_merged.seq, j_merged.acked, j_merged.rect), (21, false, (0, 0, 80, 80)));
+    let (_, ack_send3) = q.post(make_job(22, (0, 0, 10, 10)), true).unwrap();
+    assert!(ack_send3, "once copy thread popped prior job, next frame acks at enqueue again");
+    let (_, j_acked) = q.take().unwrap();
+    assert_eq!((j_acked.seq, j_acked.acked), (22, true));
+
+    // Case E: close() retires any queued job and rejects subsequent posts so `xh-drm-copy` exits cleanly.
+    let (g5, _) = q.post(make_job(14, (0, 0, 10, 10)), false).unwrap();
     assert!(q.is_current(g5));
     let closed_job = q.close().expect("queued job returned on close");
     assert_eq!(closed_job.seq, 14);
     assert!(q.closed);
-    assert!(q.post(make_job(15, (0, 0, 10, 10))).is_none());
+    assert!(q.post(make_job(15, (0, 0, 10, 10)), true).is_none());
 }
 
 /// Samsung LTPO panel VRR / LFD sysfs helper: silent no-op on non-Samsung devices, read-only when already

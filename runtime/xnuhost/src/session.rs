@@ -593,6 +593,7 @@ fn set_switches(config: &Config) {
     crate::gpu3d_kgsl::DOWN_AT_BOTTOM.store(config.gpu_down == GpuDown::Bottom, Ordering::Relaxed);
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
+    crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
 }
 
 fn hostcalls_vector() -> u64 {
@@ -821,6 +822,7 @@ pub fn main() -> i32 {
         config.scale,
         s.fb.2,
         config.display_format,
+        config.display_ack_send,
     )
     .is_err()
     {

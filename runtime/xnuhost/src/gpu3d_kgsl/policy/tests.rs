@@ -1237,3 +1237,75 @@ fn slow_to_120hz_burst_snaps_budget_and_backs_off_mid_governor_pingpong() {
     let _ = p.frame_start(Class::Render, t, 0);
     assert_eq!(p.mid_down_need, 16);
 }
+
+/// Opt-in `gpu-anim-hold-ms` animation-window residency floor (default `0` = off):
+/// 1. When `anim_hold_ns == 0`, `anim_activity` is a no-op and `touch_activity` promotes only to `Mid` (today's behaviour).
+/// 2. When `anim_hold_ns = 1500 ms`, both `touch_activity` and `anim_activity` (new `Class::Front` app launch) promote
+///    immediately to `Level::Top`, lock the 120 Hz `8333 us` budget even when a launch-fault stall pushes `interval_us`
+///    above `SLOW_INTERVAL_US (35 ms)` past the 500 ms touch hold, and block `Top -> Mid -> Governor` step-downs until
+///    the 1500 ms window expires.
+/// 3. Once the hold expires, steady fast frames step smoothly down `Top -> Mid -> Governor`, and `display_off`/`quiesce`
+///    clear any active hold immediately.
+#[test]
+fn anim_hold_keeps_top_and_120hz_budget_across_app_launch_stalls_then_steps_down() {
+    let mut off = Policy::new(Mode::Deadline);
+    off.ratio_x16 = 200;
+    off.configure_mid(25);
+    let t0 = 10_000 * MS;
+    assert_eq!(off.anim_activity(t0), Action::None, "default anim_hold_ns=0 is a no-op");
+    assert_eq!(off.touch_activity(t0), Action::Mid, "default touch_activity keeps Mid pre-boost");
+
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200;
+    p.configure_mid(25);
+    p.anim_hold_ns = 1500 * MS;
+    let mut t = t0;
+
+    // 1. Touch-down immediately promotes Governor -> Top and suppresses background_min.
+    assert_eq!(p.touch_activity(t), Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert!(!p.background_min(t + 1000 * MS));
+
+    // 2. Simulate app-launch fault stalls (60 ms intervals > SLOW_INTERVAL_US, extending 700 ms past touch_up > 500 ms
+    //    TOUCH_HOLD_NS): budget must stay 8333 us and level must stay Top with zero step-downs!
+    for _ in 0..12 {
+        t += 60 * MS; // 720 ms total > TOUCH_HOLD_NS (500 ms), < anim_hold_ns (1500 ms)
+        let (a, f) = p.frame_start(Class::Render, t, 0);
+        assert_eq!(a, Action::Top);
+        assert_eq!(f.level, Level::Top);
+        assert_eq!(f.budget_us, 8333, "anim hold must keep 120 Hz budget despite interval_us > 35 ms");
+        p.frame_done(&f, 2000);
+        assert!(p.take_step_down_action().is_none(), "must not step down while anim hold is active");
+    }
+    assert!(p.interval_us > SLOW_INTERVAL_US, "launch stalls drove interval_us above SLOW_INTERVAL_US");
+    assert_eq!(p.level, Level::Top);
+    assert_eq!(p.downs, 0);
+
+    // 3. Continue steady 120 Hz frames past the 1500 ms hold expiry: once past anim_hold_until_ns, fast frames must
+    //    step smoothly down Top -> Mid via take_step_down_action().
+    let mut stepped_mid = false;
+    while t < t0 + 1800 * MS {
+        t += 8333 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 2000);
+        if p.take_step_down_action() == Some(Action::Mid) {
+            assert!(t >= t0 + 1500 * MS, "must not step down before anim_hold_until_ns");
+            stepped_mid = true;
+            break;
+        }
+    }
+    assert!(stepped_mid, "after anim hold expiry, fast frames must step down Top -> Mid");
+    assert_eq!(p.level, Level::Mid);
+
+    // 4. New foreground app launch (`anim_activity`) from Mid promotes straight back to Top.
+    t += 50 * MS;
+    assert_eq!(p.anim_activity(t), Action::Top);
+    assert_eq!(p.level, Level::Top);
+    assert!(p.in_anim_hold(t + 1000 * MS));
+
+    // 5. display_off clears the active animation hold immediately.
+    let (off_act, _) = p.display_off(t + 100 * MS, true);
+    assert_eq!(off_act, Action::Governor);
+    assert!(!p.in_anim_hold(t + 100 * MS));
+    assert_eq!(p.level, Level::Governor);
+}

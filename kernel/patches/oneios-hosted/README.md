@@ -2864,3 +2864,42 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   `iokit` record's flags), against the kernel headers; **not booted here**: what a staged boot must show is the
   start line, the selector map, `OneiOSFairPlayDeviceId` in the registry, and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang.
+
+## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
+
+Apple's shader-graph compiler in `backboardd` (`DG::GenerateFunctionDigraph`, `E5DB::GetE5FunctionInformation`,
+`DG::AddTensorLabel` in the 27.2.1 cache's shapes) opens `AGXAccelerator` with its escaped device type
+`0x41476e2x`, one open type the NativeAdreno bridge never served (`native_adreno_new_user_client` answers every
+type that is not `0x4149`/`0x4148`/the markers with `kIOReturnUnsupported`). The refusal was fatal: the compiler
+ran on the nil connection (x0=0, x1=0x200000003, x2=0x5080001513, the base `0x41476e20` twice in the faulting
+thread's registers) and took a translation fault (`esr=0x9200000f`, far page `managed=-1`, e.g. `0x1f6faebdc`,
+then `0x1e2826bdc` from the re-spawn) **in the same instant as the refusal**, every life of the process
+(`out/session-logs/2026-12-03-sbcrash/xnuhost.log`: refusals 61659.267 pid 63 → exit 61659.267; 61701.611 pid 246
+→ exit 61701.909; re-spawns 246, 318). `runningboardd` then killed SpringBoard and the widget extensions
+(Interactive resistance) and the loop restarted — the reason the phone sat in a backboardd crash loop.
+
+What changed (`iokit/Kernel/IOUserClient.cpp`, in `is_io_service_open_extended` right after the service's
+`newUserClient`): when the service is the accelerator, the open came back `kIOReturnUnsupported` with no client,
+and the type is in the audited range **0x41476e20..0x41476e23** (the low nibble is that one client's
+privilege/channel bits), the kernel re-enters the SAME service with the device surface that already works
+(open type `0x4149`, `AGXDeviceUserClient`) and answers the caller with its result:
+
+- `oneios-gpu-open-answer: backboardd[63] AGXAccelerator type 0x41476e23 -> answered as 0x4149 (this bridge's
+  software AGX device surface, AGXDeviceUserClient)` — once per type per boot; the 0031 `oneios-gpu-open` line
+  then shows the true final answer.
+- `oneios-gpu-open-answer=0` restores the plain refusal.
+- The answer is honest: the caller gets this boot's software AGX device surface (the same full connection the
+  Metal plug-in holds), not Apple's original escaped semantics, which this bridge does not implement.
+
+Audited against every client that died on a refusal (the whole boot log): only `0x41476e23` correlates with a
+death, exactly, both times, with no other refusal nearer than seconds. All the other refusals keep their answers:
+the plug-in's progress markers (their unsupported verdict is DATA — `NativeAdrenoMetalPlugin.mm` branches on it),
+its text rows (0039), IOGPU's type 1 (0111's opt-in surface, tolerated with a warning), and the already-served
+`0x4148`/`0x4149` never reach the hook (`*res` must be exactly unsupported with no client).
+
+Tests: `kernel/tests/host.sh` extracts the marked table fragment out of the patch (`oneios_gpu_open_answer_types_begin/_end`)
+and compiles it against `gpu/tests/test_open_answer.c` — the whole `0x4147xxxx` space walks to exactly the four
+answers, both sides of the range refuse, the coarse stride over all of 32 bits answers nothing stray, and the
+refusal audit of the sbcrash boot stands; the general guarded-hook check covers the new hook. Incremental build
+into the display work's tree: `HOSTED_OUT=s24u-frames120-24a kernel/build-hosted.sh` (joins `sheng-vsync-grid`
+and `display-ack=send` in the same `kernel.kc`).

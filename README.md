@@ -21,7 +21,7 @@ Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS u
 - **Hardware bridges:** `xnuhost` exposes a `virtio-mmio` machine backed by `/dev/kgsl-3d0` (`drm2kgsl` + `metal2vulkan-rt` + Turnip), DRM/KMS 120 Hz takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
-[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
+[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
 ---
 
@@ -224,3 +224,5 @@ Commit-by-commit attribution: [CREDITS.md](CREDITS.md) · Upstream pins and lice
 OneiOS's own code is licensed under the **MIT License** ([LICENSE](LICENSE)). Third-party and upstream components — including XNU patches under APSL-2.0 in `kernel/` and borrowed drivers/renderers listed in [docs/references.md](docs/references.md) and [kernel/NOTICE.kernel](kernel/NOTICE.kernel) — remain under their respective licenses.
 
 *OneiOS is an independent open-source project and is not affiliated with Apple Inc. or Samsung Electronics.*
+
+*perf-s24u-120fps (2026-12-03, not booted): native-120 fps opt-in switches built and host-tested for the S24 Ultra — `display-ack=send` (xnuhost conf: a direct frame's flush is answered at the send, the helper's copy beside the guest's next frame) and the `sheng-vsync-grid=1` boot-arg it stages with it (the vsync tick stays on its absolute 1/hz grid after a late fire); defaults untouched until the A/B phone boot (`frame:`/`touch:`/`thermal:` lines, oneios-display-report=10) — docs/switches.md "display-ack", docs/gpu.md "Frame pacing to 120 Hz".*

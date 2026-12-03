@@ -671,6 +671,7 @@ impl Bridges {
         if !config.thermal_cap {
             topts.cap_off = true;
         }
+        topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
         self.thermal = Thermal::open(&topts).map(Arc::new);
         if let Some(t) = &self.thermal {
             t.on_cap(Some(Arc::new(thermal_step)));

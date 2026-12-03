@@ -117,6 +117,9 @@ const OUTSTANDING: usize = 16;
 struct Outstanding {
     seq: u64,
     posted_us: i64,
+    /// display-ack=send: the guest's flush was already answered at the send (`done(seq)` ran); this entry only
+    /// tracks the helper's copy (its answer records the copy's time, never answers again).
+    acked: bool,
     done: Done,
 }
 
@@ -149,6 +152,12 @@ struct Stats {
     timeouts: u64,
     copies: u64,
     since_us: i64,
+    /// display-ack=send: flushes answered at the send (`acks`), the helper's confirming answers afterwards
+    /// (`copy_*`: the copy's own times; the frame's 10 s line's answer is the send, this the copy).
+    acks: u64,
+    copy_confirms: u64,
+    copy_total_us: u64,
+    copy_max_us: u64,
 }
 
 struct Table {
@@ -637,6 +646,8 @@ struct Display {
     serial_post: bool,
     /// display-present=ahb: the helper posts into write-only buffers on a child of its layer (docs/switches.md)
     present_ahb: bool,
+    /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
+    ack_send: bool,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
     /// helper connects (`helper_attach`): tells `gpu3d_kgsl` not to keep boosting the GPU/vCPUs while headless.
     headless: AtomicBool,
@@ -676,7 +687,8 @@ pub fn is_headless() -> bool {
 
 impl Client {
     /// Takes the frames up to `seq` (all of them: u64::MAX; or those posted before `older_than_us`) off the list into
-    /// `done`, for the caller to answer once the lock is let go.
+    /// `done`, for the caller to answer once the lock is let go. Frames already answered at the send (display-ack=send)
+    /// record only the helper's confirming copy time.
     fn take_done(&mut self, seq: u64, older_than_us: i64, done: &mut Taken, timed_out: bool) {
         let now = now_us();
         let mut kept = 0;
@@ -688,18 +700,28 @@ impl Client {
                 kept += 1;
                 continue;
             }
-            if timed_out {
-                self.stats.timeouts += 1;
+            let (o_seq, o_acked, o_done) = (o.seq, o.acked, o.done.clone());
+            if o_acked {
+                if !timed_out {
+                    let us = (now - o.posted_us) as u64;
+                    self.stats.copy_confirms += 1;
+                    self.stats.copy_total_us += us;
+                    self.stats.copy_max_us = self.stats.copy_max_us.max(us);
+                }
             } else {
-                let us = (now - o.posted_us) as u64;
-                crate::frame_path::answered(us);
-                self.stats.frames += 1;
-                self.stats.total_us += us;
-                self.stats.max_us = self.stats.max_us.max(us);
-            }
-            if done.n < OUTSTANDING {
-                done.items[done.n] = Some((o.seq, o.done.clone()));
-                done.n += 1;
+                if timed_out {
+                    self.stats.timeouts += 1;
+                } else {
+                    let us = (now - o.posted_us) as u64;
+                    crate::frame_path::answered(us);
+                    self.stats.frames += 1;
+                    self.stats.total_us += us;
+                    self.stats.max_us = self.stats.max_us.max(us);
+                }
+                if done.n < OUTSTANDING {
+                    done.items[done.n] = Some((o_seq, o_done));
+                    done.n += 1;
+                }
             }
         }
         self.out.truncate(kept);
@@ -884,6 +906,7 @@ fn post_locked(
     let sent = now_us();
     let m = Message::new(Kind::Frame, (seq % DIRECT_SLOTS as u64) as u32, seq as u32, (seq >> 32) as u32, sent as u32);
     let fd = c.fd.as_ref().unwrap();
+    let mut acked = false;
     if let Err(e) = m.send(fd.as_fd(), &[], libc::MSG_DONTWAIT) {
         if matches!(e, Errno(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN)) {
             logi!("display: the helper's socket is gone ({}): closed", e);
@@ -894,7 +917,18 @@ fn post_locked(
         }
         return false;
     }
-    c.out.push(Outstanding { seq, posted_us: sent, done: done.clone() });
+    // display-ack=send: while the helper is at most `DIRECT_SLOTS - 1` frames behind (the slot table's recycle
+    // distance: this frame's slot is rewritten by the one `DIRECT_SLOTS` seqs later), the guest's flush is answered
+    // now — the compositor may draw its next frame while the helper copies this one, and the helper's answer later
+    // only records the copy's time. A frame sent with 3 or more out unconfirmed (the helper fell behind) answers the
+    // old way, after the helper's answer: the slot table would be recycled over an unread frame otherwise.
+    if d.ack_send && c.out.len() < DIRECT_SLOTS as usize - 1 {
+        crate::frame_path::answered((now_us() - sent) as u64);
+        c.stats.acks += 1;
+        done(seq);
+        acked = true;
+    }
+    c.out.push(Outstanding { seq, posted_us: sent, acked, done: done.clone() });
     true
 }
 
@@ -950,12 +984,23 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         }
         done.answer();
         let now = now_us();
-        let (report, frames, total, max, timeouts, copies) = {
+        let (report, frames, total, max, timeouts, copies, acks, confirms, copy_total, copy_max) = {
             let mut c = client(d);
             c.take_done(0, now - DIRECT_TIMEOUT_MS * 1000, &mut done, true);
             let report = now - c.stats.since_us >= 10_000_000;
             let s = &c.stats;
-            let figures = (report, s.frames, s.total_us, s.max_us, s.timeouts, s.copies);
+            let figures = (
+                report,
+                s.frames,
+                s.total_us,
+                s.max_us,
+                s.timeouts,
+                s.copies,
+                s.acks,
+                s.copy_confirms,
+                s.copy_total_us,
+                s.copy_max_us,
+            );
             if report {
                 c.stats = Stats { since_us: now, ..Stats::default() };
             }
@@ -963,17 +1008,28 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         };
         crate::frame_path::report(now as u64);
         done.answer();
-        if report && (frames != 0 || timeouts != 0 || copies != 0) {
+        if report && (frames != 0 || timeouts != 0 || copies != 0 || acks != 0) {
+            let acked = if acks != 0 {
+                format!(
+                    "; {} answered at the send (display-ack=send), the helper's copies confirmed after: mean {:.1} ms, max {:.1} ms",
+                    acks,
+                    if confirms != 0 { copy_total as f64 / 1000.0 / confirms as f64 } else { 0.0 },
+                    copy_max as f64 / 1000.0
+                )
+            } else {
+                String::new()
+            };
             logi!(
                 "display: 10 s: {} frames copied by the helper from guest RAM (its answer: mean {:.1} ms, max {:.1} ms; since \
                  2026-11-23 the helper answers once the frame is in its snapshot, before its post), {} not answered \
-                 within {} ms, {} flushes of xnuhost's own copy",
+                 within {} ms, {} flushes of xnuhost's own copy{}",
                 frames,
                 if frames != 0 { total as f64 / 1000.0 / frames as f64 } else { 0.0 },
                 max as f64 / 1000.0,
                 timeouts,
                 DIRECT_TIMEOUT_MS,
-                copies
+                copies,
+                acked
             );
         }
     }
@@ -3443,8 +3499,10 @@ fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnM
     let ok = drm_frame_locked(d, m, &writer, damage, write);
     drop(writer);
     if let Some(old) = superseded {
-        crate::frame_path::answered((now_us() - old.posted_us).max(0) as u64);
-        (old.done)(old.seq);
+        if !old.acked {
+            crate::frame_path::answered((now_us() - old.posted_us).max(0) as u64);
+            (old.done)(old.seq);
+        }
     }
     ok
 }
@@ -3743,6 +3801,9 @@ struct DrmJob {
     rect: Rect,
     seq: u64,
     posted_us: i64,
+    /// `display-ack=send`: the guest's flush was already answered when queued (`drm_post` ran `done(seq)`);
+    /// `drm_copy_main`, `drm_sync_frame`, and `close` never answer a second time.
+    acked: bool,
     done: Done,
 }
 
@@ -3758,17 +3819,22 @@ struct DrmQueue {
 }
 
 impl DrmQueue {
-    fn post(&mut self, mut job: DrmJob) -> Option<u64> {
+    /// Queues `job` and returns `(generation, acked_at_send)`. Under `ack_send`, answers at enqueue only while the
+    /// mailbox was empty (backpressure: if an unpopped frame is still waiting, the copy thread fell behind so this
+    /// frame falls back to `done` completion).
+    fn post(&mut self, mut job: DrmJob, ack_send: bool) -> Option<(u64, bool)> {
         if self.closed {
             return None;
         }
         self.next_gen = self.next_gen.wrapping_add(1);
+        let can_ack = ack_send && self.job.is_none();
         if let Some((_, old)) = self.job.as_ref() {
             job.rect = rect_union(old.rect, job.rect);
         }
+        job.acked = can_ack;
         let gen = self.next_gen;
         self.job = Some((gen, job));
-        Some(gen)
+        Some((gen, can_ack))
     }
 
     fn take(&mut self) -> Option<(u64, DrmJob)> {
@@ -3810,22 +3876,32 @@ fn drm_post(
     if entries.iter().any(|e| xh_core::hooks::ram(e.addr, e.length as u64).is_none()) {
         return false;
     }
-    let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
-    if q.post(DrmJob {
-        entries: entries.to_vec(),
-        offset,
-        stride,
-        size,
-        rect: (x, y, w, h),
-        seq,
-        posted_us: now_us(),
-        done: done.clone(),
-    })
-    .is_none()
-    {
-        return false;
-    }
+    let sent = now_us();
+    let acked = {
+        let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, acked)) = q.post(
+            DrmJob {
+                entries: entries.to_vec(),
+                offset,
+                stride,
+                size,
+                rect: (x, y, w, h),
+                seq,
+                posted_us: sent,
+                acked: false,
+                done: done.clone(),
+            },
+            d.ack_send,
+        ) else {
+            return false;
+        };
+        acked
+    };
     d.drm_job_posted.notify_one();
+    if acked {
+        crate::frame_path::answered((now_us() - sent).max(0) as u64);
+        done(seq);
+    }
     true
 }
 
@@ -3860,8 +3936,10 @@ fn drm_copy_main() {
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
             lock_drm(m).chain.damage(job.rect);
             drop(writer);
-            crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
-            (job.done)(job.seq);
+            if !job.acked {
+                crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
+                (job.done)(job.seq);
+            }
             continue;
         }
         let mut bytes = 0u64;
@@ -3872,8 +3950,10 @@ fn drm_copy_main() {
         drop(writer);
         let done_us = now_us();
         note.note((done_us - t0).max(0) as u64, bytes);
-        crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
-        (job.done)(job.seq);
+        if !job.acked {
+            crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
+            (job.done)(job.seq);
+        }
     }
 }
 
@@ -3988,6 +4068,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         direct_enabled: c.display_direct,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
+        ack_send: c.display_ack_send,
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {
             // SAFETY: a new eventfd of ours, owned from here on.
@@ -4154,7 +4235,9 @@ pub fn close() {
         let pending_job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).close();
         d.drm_job_posted.notify_all();
         if let Some(old) = pending_job {
-            (old.done)(old.seq);
+            if !old.acked {
+                (old.done)(old.seq);
+            }
         }
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());
