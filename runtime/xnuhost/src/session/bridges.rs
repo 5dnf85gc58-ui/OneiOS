@@ -144,6 +144,7 @@ fn core_name(implementer: u32, part: u32) -> &'static str {
         (_, 0xd82) => "Cortex-X4",
         (_, 0xd46) => "Cortex-A510",
         (_, 0xd4d) => "Cortex-A715",
+        (_, 0xd47) => "Cortex-A710",
         (_, 0xd4e) => "Cortex-X3",
         (_, 0) => "unknown",
         _ => "an Arm core",
