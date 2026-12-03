@@ -29,7 +29,9 @@ pub fn devices_main(cli: DevicesCli) -> i32 {
     let table = crate::host::TABLE;
     if cli.json {
         let list: Vec<Value> = table.iter().map(device_json).collect();
-        println!("{}", json!({"devices": list}));
+        // Pretty-printed: the same manifest is committed at the repo root (devices.json) for the app to fetch
+        // from raw.githubusercontent.com, and a human reads it there.
+        println!("{}", serde_json::to_string_pretty(&json!({"devices": list})).unwrap_or_default());
     } else {
         for e in table {
             println!("{:<22} {}", e.name, e.label);
@@ -72,8 +74,8 @@ mod tests {
         });
         let value =
             json!({"devices": crate::host::TABLE.iter().map(device_json).collect::<Vec<_>>()});
-        // `devices --json` prints the value with Display and a trailing newline; the committed file is its output.
-        let want = format!("{value}\n");
+        // `devices --json` prints the value pretty-printed with a trailing newline; the committed file is its output.
+        let want = format!("{}\n", serde_json::to_string_pretty(&value).unwrap_or_default());
         assert!(
             committed == want,
             "the repo's devices.json is stale (the host table in runtime/bridges/hw/host_device.rs moved): regenerate it with \
