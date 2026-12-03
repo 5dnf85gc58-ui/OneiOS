@@ -651,11 +651,15 @@
 # 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
 # exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
 # service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
-# software IOService (class FairPlayIOKit, a user client answering and logging every selector) makes the channel
-# complete instead of hanging; the identity-provisioning surface is answered in software (selector 6 device
-# identity, 7 keyseed, 8 verify identity; per-device root from the Data store's identity, HMAC self-signed
-# certificate; numbers provisional until a staged boot maps the real ABI), the DRM operations are honest
-# refusals; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
+# software IOService (class FairPlayIOKit, a user client answering and logging every IOConnectCallStructMethod
+# selector) makes the channel complete instead of hanging; under the RECOVERED wire shapes of fairplayd.H2
+# (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out queries, 26 the 16-byte control op) the
+# identity-provisioning surface is answered in software — 21 scoped identity sign, 22 device identity, 23
+# hardware info (the AMS-evidenced 24-byte kind-tagged record, kinds 1..20 our allocation), 26 device type;
+# 7 keyseed and 8 verify identity keep the OneiOS numbers — the semantic assignment is ours [U] until a staged
+# boot logs the real per-operation numbers; the DRM operations are honest refusals, and no path returns
+# 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
+# sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
 # mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
 0118-fairplayiokit.patch

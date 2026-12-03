@@ -135,21 +135,28 @@ check "boot: AMSErrorDomain counted" grep -q "AMSErrorDomain: 2" "$W/boot-report
 check "boot: no evidence on a clean log" "$TOOL" corefp boot "$W/boot.clean.log" 2>&1 | grep -q "no Store/FairPlay evidence"
 cat > "$W/boot.fairplay.log" <<'EOF'
 13:45:00 launchd: Successfully spawned fairplayd.H2
-13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 6 device identity, 7 keyseed, 8 verify identity, 9 device type, 10 scoped identity sign (provisional numbers until the first staged boot maps fairplayd's real ABI); every other selector is a logged refusal. Not a security boundary.
-13:45:02 oneios-fairplay: selector 0 (open/init handshake) from fairplayd: 0x0
-13:45:03 oneios-fairplay: selector 6 (device identity) from fairplayd: 0x0
-13:45:04 oneios-fairplay: selector 9 (device type) from fairplayd: 0x0
-13:45:05 oneios-fairplay: selector 10 (scoped identity sign) from fairplayd: 0x0
-13:45:06 oneios-fairplay: selector 7 (keyseed) from securityd: 0x0
-13:45:07 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
+13:45:01 oneios-fairplay: FairPlayIOKit started in software (device root constant fallback (the Data store's node was not in the registry)): selector 21 scoped identity sign (552-byte in-place frame), 22 device identity, 23 hardware info (24-byte kind-tagged, kinds 1..20 ours), 26 device type (16-byte frame) — recovered wire shapes, semantic assignment ours [U]; 7 keyseed, 8 verify identity (OneiOS numbers kept, uncontradicted); every other selector is a logged refusal. Not a security boundary.
+13:45:02 oneios-fairplay: user client opened as com_apple_driver_FairPlayIOKitUserClient from fairplayd (registered spellings: com_apple_driver_FairPlayIOKitUserClient, AvpFairPlayUserClient, com_apple_driver_TestIOKitUserClient — all share the selector table)
+13:45:03 oneios-fairplay: selector 0 (open/init handshake) from fairplayd: 0x0
+13:45:04 oneios-fairplay: selector 22 (device identity) from fairplayd: 0x0
+13:45:05 oneios-fairplay: selector 26 (device type) from fairplayd: 0x0
+13:45:06 oneios-fairplay: selector 21 (scoped identity sign) from fairplayd: 0x0
+13:45:07 oneios-fairplay: selector 23 (hardware info) from fairplayd: 0x0
+13:45:08 oneios-fairplay: selector 7 (keyseed) from securityd: 0x0
+13:45:09 oneios-fairplay: selector 17 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
+13:45:10 oneios-fairplay: selector 6 (unimplemented) from fairplayd: 0xe00002c7 (not answered by this service)
+13:45:11 oneios-fairplay: user client opened as AvpFairPlayUserClient from fairplaydeviceidentityd (registered spellings: com_apple_driver_FairPlayIOKitUserClient, AvpFairPlayUserClient, com_apple_driver_TestIOKitUserClient — all share the selector table)
 EOF
 "$TOOL" corefp boot "$W/boot.fairplay.log" > "$W/boot-fairplay-report.log" 2>&1
 check "boot: the fairplay bridge start line is counted" grep -q "FairPlayIOKit bridge active: 1" "$W/boot-fairplay-report.log"
-check "boot: the bridge's selector map is named" grep -q "sel 6 from fairplayd: 0x0 (device identity)" "$W/boot-fairplay-report.log"
+check "boot: the bridge's selector map is named" grep -q "sel 22 from fairplayd: 0x0 (device identity)" "$W/boot-fairplay-report.log"
 check "boot: the handshake is named" grep -q "sel 0 from fairplayd: 0x0 (open/init handshake)" "$W/boot-fairplay-report.log"
-check "boot: the device-type selector is named" grep -q "sel 9 from fairplayd: 0x0 (device type)" "$W/boot-fairplay-report.log"
-check "boot: the scoped-identity sign is named" grep -q "sel 10 from fairplayd: 0x0 (scoped identity sign)" "$W/boot-fairplay-report.log"
+check "boot: the recovered workhorse selector is named" grep -q "sel 21 from fairplayd: 0x0 (scoped identity sign)" "$W/boot-fairplay-report.log"
+check "boot: the hardware-info selector is named" grep -q "sel 23 from fairplayd: 0x0 (hardware info)" "$W/boot-fairplay-report.log"
+check "boot: the recovered control selector is named" grep -q "sel 26 from fairplayd: 0x0 (device type)" "$W/boot-fairplay-report.log"
+check "boot: the kept keyseed selector is named" grep -q "sel 7 from securityd: 0x0 (keyseed)" "$W/boot-fairplay-report.log"
 check "boot: an unimplemented selector is refused and unannotated" grep -q "sel 17 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
+check "boot: a retired provisional number is refused and unannotated" grep -q "sel 6 from fairplayd: 0xe00002c7 (not answered by this service)" "$W/boot-fairplay-report.log"
 
 # ---- image fairplay-patch: patch an already-built set, local materials only
 PAT=$W/set; SEED=$W/seed
