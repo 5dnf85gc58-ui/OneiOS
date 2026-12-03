@@ -1042,6 +1042,78 @@ What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the t
   8-10 to 60 - a mapping for the thermal agent's caps and a ceiling for any future auto-refresh policy (this
   switch keeps 120 fixed and leaves heat to the thermal bridge).
 
+### The 50 ms beat loss between frames: warm cores and the gap probe (fix/120fps-latency, 2026-12-04, host-tested, not booted)
+
+**Where the beat goes.** The first fully-active full session with all the perf switches engaged
+(`out/session-logs/2026-12-04-owner-new/xnuhost.log`, runtime 0.1.59-main1722, `display-ack=send` +
+`sheng-vsync-grid=1` + `gpu-anim-hold-ms=1500` verified in its own lines; churn decayed, so it is not the excuse) still
+shows failing windows where the `frame:` line decomposes cleanly:
+
+```text
+interval 50.3/83.9/242.8; flush -> the next frame's first GPU submission 50.3/67.1/225.2;   <- ~everything
+first submission -> flush 2.6/14.7, of it GPU 1.8/10.5 and retired -> the guest's flush 0.3/0.8;  <- fits 8.33 ms
+the helper's answer 0.1/0.2/0.3
+```
+
+Render + GPU + helper sit near 3-15 ms (one beat), then the render server's next beat starts 50-67 ms (six to eight
+beats) late. Of the owner's hypotheses the evidence ranks a **cold core at the beat's start** first: with
+`uclamp-rule=work`, every guest `idle()` drops the vCPU thread's uclamp.min to 0 (`perf.rs`'s qos lines show only
+15-18% of each vCPU's wall carrying an iOS turn and 22-31% "waited for a host CPU" even in the healthy windows);
+between the compositor's beats (which are mostly waits on the vsync timer and Mach replies) schedutil sinks down its
+curve, so each beat's first burst - CoreAnimation's commit and its volley of hosted-path syscalls at roughly 70 us
+apiece - begins on a core that must ramp from a low OPP while holding a hard 8.33 ms deadline. Whole-beat losses
+(50.3 ms = 6 × 8.39 ms) rather than stretched compute point at missed or late starts, not slower work: once the
+render server has the core at clock, its work finishes inside a beat. Hypotheses (d)/(e) - guest timer slack, or
+something between the vsync tick and the client notification - are ruled out for these windows by
+`sheng-vsync-grid=1` being active and the helper's answer already at 0.1-0.3 ms; (c)'s futex doorbell path engages
+(the `perf:` line's 45k `KicksDirect` per 30 s) and its cost shows in the trap share, not the 50 ms scale.
+
+**The fix, `cpu-ui-hold-ms` (opt-in, default 0 = today's behaviour; config/`docs/switches.md`).** After an
+interactive (realtime/UI) turn is released, the vCPU's idle thread keeps that turn's quantized uclamp.min for the
+switch's milliseconds (default- and background-class turns extend neither the window nor the value, so the clamp can
+only ever relax back at the expiry; the switch off drops to 0 at once, exactly as before). Interactive supply comes
+from the released thread's floor (`cpu::release_floor`) already computed at the release, so the hold adds two atomic
+stores per interactive turn and one load per guest idle; a UI thread's own release path is untouched, the switch
+changes no host policy for other processes, and One UI's threads (outside xnuhost's cgroup's own clamps - these are
+per-thread sched_setattrs on xnuhost's own vCPU threads only) are unaffected. Turned on with
+`xnuhost conf set cpu-ui-hold-ms 250` - one beat-short-of-two-guard window that comfortably spans a beat gap; the
+A/B can sweep 100/250/500. Note this holds the *clock request*, not the core awake: idle WFI behaviour, the away
+power story, and the owner's way-back guarantees are untouched (a vCPU thread asleep in a futex is not polled or
+spun anywhere).
+
+**The measuring stick, `frame-gap-probe` (opt-in, default 0).** Attributing the gap so the next boot settles the
+argument with numbers instead of rankings: each flush samples every started vCPU's counter deltas over the just-ended
+gap - iOS turns (the four hint classes' ticks), the guest's idle (`TicksIdle`), the host's trap service (wall minus
+turn minus idle: the ~70 us-apiece syscall volley lands here), and runnable-not-running on the host
+(`/proc/<tid>/schedstat` wait, converted to counter ticks) - and the period's `frame-gap:` line tells the gaps by
+dominant attribution (a category owns a gap over a third of all started vCPUs' wall) plus the waited share. Off: one
+relaxed load per flush. Reading it with `cpu-ui-hold-ms=0`: gaps going `idle`- or `trap`-majority with rising
+schedutil exposure confirm the cold-core diagnosis and a positive A/B delta on `flush -> first submission`;
+`wait`-majority points instead at host runqueue placement (the next lever, not pulled here); `busy`-majority would
+say the render server is genuinely CPU-bound and the hold helps only partly.
+
+Host tests: `cpu::tests::ui_hold` (latch/extend/expiry, default and background turns inert, off), `frame_path::tests::
+gap_probe` (attribution by thirds, pauses excluded, per-period reset keeps only the spanning last flush),
+`config::tests::display_mode` extended for both switches' bounds and defaults.
+
+**The coordinator's boot recipe (A/B, phone `R5CX315X6FT`; all `oneios-tool phone …`, read-only here, no switch or
+stage run from this branch):**
+
+1. Baseline re-read (nothing new staged): `oneios-tool phone log --save` an idle then interacted session as-is.
+2. Stage the branch's runtime (`out/stage-120fix`): `oneios-tool phone stage runtime-asis out/stage-120fix`.
+3. Conf: `oneios-tool phone conf set display-ack send`, `… gpu-anim-hold-ms 1500`, then the two new ones
+   `oneios-tool phone conf set cpu-ui-hold-ms 250`, `oneios-tool phone conf set frame-gap-probe 1`; `conf show`
+   verifies all five.
+4. `phone switch`, then ~3 min of interaction including app launches; `phone pull-log out/ab-120fix-hold250/`.
+5. Repeat steps 3-5 with `cpu-ui-hold-ms 0` (probe stays on) for the same interaction script - the A/B half.
+6. Expected in the `hold250` boot's `frame:` lines versus baseline: `flush -> the next frame's first GPU submission`
+   p50 50.3 -> ≤ 8.4 ms and p95 67.1 -> ≤ 16.7 ms in the previously-failing windows (interval p50 follows to
+   ≈ 8.4-16.8 ms, since the first-submission->flush and helper stages are already ≤ 8.33/≤ 0.3 ms); app-launch
+   `touch -> next flush` p95 167 -> ≤ 66 ms; `the helper's answer` unchanged (0.1/0.2/0.3). The `frame-gap:` line
+   should shift from idle/trap-attributed gaps toward fewer gaps overall; if instead `waited for a host CPU` %
+   rises and `flush -> first submission` stays high, the residue is host-placement and the next fix takes the
+   `wait`-majority evidence from the same line.
+
 
 
 ## 3. Tests on the PC

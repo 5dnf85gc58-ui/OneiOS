@@ -1130,6 +1130,14 @@ fn display_mode() {
     assert!(r.set("gpu-anim-hold-ms", "0").is_ok() && r.gpu_anim_hold_ms == 0);
     assert!(r.set("gpu-anim-hold-ms", "10001").is_err());
     assert!(r.set("gpu-anim-hold-ms", "-1").is_err());
+    assert_eq!(c.cpu_ui_hold_ms, 0, "cpu-ui-hold-ms defaults to 0 (S24 Ultra unchanged, fix/120fps-latency)");
+    assert!(r.set("cpu-ui-hold-ms", "150").is_ok() && r.cpu_ui_hold_ms == 150);
+    assert!(r.set("cpu-ui-hold-ms", "0").is_ok() && r.cpu_ui_hold_ms == 0);
+    assert!(r.set("cpu-ui-hold-ms", "10001").is_err());
+    assert!(!c.frame_gap_probe, "frame-gap-probe defaults off");
+    assert!(r.set("frame-gap-probe", "1").is_ok() && r.frame_gap_probe);
+    assert!(r.set("frame-gap-probe", "0").is_ok() && !r.frame_gap_probe);
+    assert!(r.set("frame-gap-probe", "sometimes").is_err());
     assert_eq!(c.display_mode(None), pm(1440, 3120, 120)); // nothing readable: the S24 Ultra's
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 144))), pm(1260, 2800, 144)); // another panel: its own
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 0))).hz, 120); // a mode without a rate

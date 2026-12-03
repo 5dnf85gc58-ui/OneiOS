@@ -931,6 +931,8 @@ pub const KEYS: &[Key] = &[
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
     int("gpu-anim-hold-ms", 0, 10000),
+    int("cpu-ui-hold-ms", 0, 10000),
+    flag("frame-gap-probe"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),

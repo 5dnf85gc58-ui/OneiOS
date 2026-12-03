@@ -208,6 +208,15 @@ pub struct Vcpu {
     pub own_uclamp: AtomicU32,
     /// Counter tick when `own_uclamp` was last raised or refreshed during active execution (2 ms downward hysteresis).
     pub own_uclamp_at: AtomicU64,
+    /// cpu-ui-hold-ms (fix/120fps-latency): the last interactive (realtime/UI) turn's clamp, held by [`idle_clamp`]
+    /// until this counter tick (0: expired) so the next beat's work does not start on a cold host core.
+    pub ui_until: AtomicU64,
+    /// The clamp held over that window ([`stamp_ui_turn`]).
+    pub ui_clamp: AtomicU32,
+    /// frame-gap-probe bookkeeping ([`gap_sample`]): the counter at this vCPU's last sample, and its thread's
+    /// schedstat wait ns then. Written only while the probe is on.
+    pub snap_wall: AtomicU64,
+    pub snap_wait: AtomicU64,
     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
     pub kind: AtomicU8,
     pub perf: Perf,
@@ -241,6 +250,10 @@ impl Vcpu {
             run_kicked_at: AtomicU64::new(0),
             own_uclamp: AtomicU32::new(0),
             own_uclamp_at: AtomicU64::new(0),
+            ui_until: AtomicU64::new(0),
+            ui_clamp: AtomicU32::new(0),
+            snap_wall: AtomicU64::new(0),
+            snap_wait: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             perf: Perf::new(),
         }
@@ -519,6 +532,105 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     }
     own_uclamp(v, want);
     v.own_uclamp_at.store(now_ticks, Relaxed);
+}
+
+/// cpu-ui-hold-ms in counter ticks (0: off; fix/120fps-latency, session.rs sets it once at the start). The switch's
+/// how and why: the measured `frame:` line's failing windows have their flush -> next first-submission spans at whole
+/// beats (50.3 ms p50 = six 8.39 ms beats; 2026-12-04's owner boot) while the render+GPU end of the pipe fits the
+/// 8.33 ms beat — the render server loses runs because the beat's first work begins on a cold core: under
+/// uclamp-rule=work every guest idle drops the vCPU thread's clamp to 0 (`idle()`), schedutil falls down its curve
+/// between beats, and CoreAnimation's next commit pays the ramp (plus the ~70 us hosted-path tax per syscall of its
+/// volley). This keeps the clamp of the last interactive turn on the idle thread for the switch's window.
+pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// What cpu-ui-hold-ms gives an idle vCPU's thread at `now` (`config.rs`'s switch): the clamp of its last interactive
+/// turn ([`stamp_ui_turn`]) while the hold lasts, else 0 as before. Pure apart from the loads.
+#[inline]
+pub fn idle_clamp(v: &Vcpu, now: u64) -> u32 {
+    if now < v.ui_until.load(Relaxed) {
+        v.ui_clamp.load(Relaxed)
+    } else {
+        0
+    }
+}
+
+/// session.rs: cpu-ui-hold-ms (ms) as counter ticks.
+pub fn set_ui_hold(ms: u64) {
+    UI_HOLD_TICKS.store(ms * counter_hz() / 1000, Relaxed);
+}
+
+// ---- frame-gap-probe (fix/120fps-latency) --------------------------------------------------------------------------
+
+/// frame-gap-probe's accounting unit (doc comment on the type, 2026-12-04): one vCPU's counter ticks since the last
+/// probe sample spent in an iOS thread's turn (`busy`, all four hint classes summed), asleep in the guest's idle
+/// ([`idle`]), in the host's kernel on its behalf (its traps: hostcalls, faults, signal and timer service; wall -
+/// busy - idle, saturated), and runnable-but-not-running on the host (`wait`, from the thread's schedstat, converted
+/// to counter ticks). All zero for a vCPU that has not started. The frame_path line's flush -> next first-submission
+/// gap attributes itself by the fractions of these four over all started vCPUs' walls: busy beats hint at a CPU-bound
+/// stretch at a fallen clock (the warm-core fix), trap-majority at the hosted-path syscall volley, idle at a missed
+/// or late wake (timers), wait at host runqueue starvation.
+#[derive(Default, Clone, Copy)]
+pub struct GapPart {
+    pub busy: u64,
+    pub idle: u64,
+    pub kernel: u64,
+    pub wait: u64,
+}
+
+/// The whole probe sample: the per-vCPU parts (indexed by vCPU; not-started ones zero) of the wall to `now`.
+#[derive(Clone, Copy)]
+pub struct GapSample {
+    pub part: [GapPart; MAX_GAP_PARTS],
+}
+
+pub const MAX_GAP_PARTS: usize = 16;
+
+/// The four hint classes' tick counts, for [`gap_sample`].
+const CLASS_OF: [crate::perf::Count; 4] = [
+    crate::perf::Count::TicksRt,
+    crate::perf::Count::TicksUi,
+    crate::perf::Count::TicksDefault,
+    crate::perf::Count::TicksBg,
+];
+
+/// One probe sample at `now` (frame_path::flush calls it, opt-in): each started vCPU's counters minus what its
+/// previous sample saw ([`Vcpu::snap_wall`]/[`Vcpu::snap_wait`], both probe bookkeeping), the schedstat wait
+/// converted to counter ticks, `now` remembered. The first sample comes back as zeroes.
+pub fn gap_sample(now: u64) -> GapSample {
+    let hz = counter_hz().max(1);
+    let mut out = GapSample { part: [GapPart::default(); MAX_GAP_PARTS] };
+    for (i, v) in vcpus().iter().enumerate().take(MAX_GAP_PARTS) {
+        if !v.started.load(Acquire) {
+            continue;
+        }
+        let p = &v.perf;
+        let busy = (0..4).map(|c| p.get(CLASS_OF[c])).sum();
+        let idle = p.get(crate::perf::Count::TicksIdle);
+        let prev = v.snap_wall.swap(now, Relaxed);
+        let wall = now.saturating_sub(prev);
+        if wall == 0 {
+            continue;
+        }
+        let wait_ns = crate::perf::thread_wait_ns(v.tid.load(Relaxed));
+        let prev_wait = v.snap_wait.swap(wait_ns, Relaxed);
+        let wait_ticks = wait_ns.saturating_sub(prev_wait) * hz / 1_000_000_000;
+        out.part[i] = GapPart { busy, idle, kernel: wall.saturating_sub(busy).saturating_sub(idle), wait: wait_ticks };
+    }
+    out
+}
+
+/// The end of an interactive (realtime/UI) turn at `entered` (task.rs' release, where the hint's class is known):
+/// latch the turn's clamp as this idle thread's held clamp and extend the hold. Default-class turns refresh neither
+/// (the held value only ever relaxes back at the expiry), and a background turn leaves both as they are.
+pub fn stamp_ui_turn(v: &Vcpu, class: usize, now: u64, clamp_lo: u32) {
+    if class > 1 {
+        return; // default or background
+    }
+    if clamp_lo != 0 {
+        v.ui_clamp.store(clamp_lo, Relaxed);
+    }
+    // Held until `now + hold` always, so the switch off (0 ticks) also expires what came before.
+    v.ui_until.store(now + UI_HOLD_TICKS.load(Relaxed), Relaxed);
 }
 
 pub fn set_place(f: Option<PlaceFn>) {
@@ -935,7 +1047,9 @@ mod machine {
         // An idle vCPU's thread carries no floor: what wakes it (a timer, an IPI) is the kernel's own short work, and a
         // clamp left from the last thread it ran made each of those wakes ask the host for that thread's clock (the
         // guest's request "keeps its request" while idle, DroidVMCpufreq.c). Its next release or request sets it again.
-        own_uclamp(v, 0);
+        // cpu-ui-hold-ms (fix/120fps-latency): except within the hold after the last interactive turn, whose clamp
+        // stays so the next beat's work begins on a warm core.
+        own_uclamp(v, idle_clamp(v, began));
         if session::stopping() {
             park_stopping(v);
         }
@@ -1788,6 +1902,45 @@ pub(crate) mod tests {
 
     pub(crate) fn machine() -> std::sync::MutexGuard<'static, ()> {
         MACHINE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) use super::*;
+
+    /// cpu-ui-hold-ms (fix/120fps-latency): a UI turn latches its clamp and extends the hold; idle keeps it while it
+    /// lasts and 0 after; default turns extend nothing and cannot hold a 0; the switch off (0 ticks) holds nothing.
+    #[test]
+    fn ui_hold() {
+        let _m = machine();
+        init(2).unwrap();
+        use super::{counter_hz, idle_clamp, set_ui_hold, stamp_ui_turn, vcpu};
+        use std::sync::atomic::Ordering::Relaxed;
+        let hz = counter_hz();
+        let v = vcpu(0);
+        set_ui_hold(10);
+        let hold = 10 * hz / 1000;
+        let (now, lo) = (100 * hz, 1024u32);
+        stamp_ui_turn(v, 1, now, lo); // a UI turn
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        assert_eq!(idle_clamp(v, now + hold - 1), 1024); // held to the last tick
+        assert_eq!(idle_clamp(v, now + hold), 0); // expired
+        assert_eq!(idle_clamp(v, now), 1024);
+        // a default-class turn neither holds nor refreshes
+        stamp_ui_turn(v, 2, now + 5 * hz, 512);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a background turn neither
+        stamp_ui_turn(v, 3, now + 5 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + hold);
+        // a realtime turn refreshes the window, keeping the older clamp when its own is 0
+        stamp_ui_turn(v, 0, now + 8 * hz, 0);
+        assert_eq!(v.ui_until.load(Relaxed), now + 8 * hz + hold);
+        assert_eq!(v.ui_clamp.load(Relaxed), 1024);
+        // off: the window expires at once (and clears what came before)
+        set_ui_hold(0);
+        stamp_ui_turn(v, 1, now + 20 * hz, 768);
+        assert_eq!(v.ui_until.load(Relaxed), now + 20 * hz);
+        assert_eq!(idle_clamp(v, now + 20 * hz), 0);
+        set_ui_hold(10);
     }
 
     /// The floor a release gives (2026-11-23): drm2kgsl's animation clamp only reaches the frame's threads.

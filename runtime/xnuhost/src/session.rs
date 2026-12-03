@@ -594,6 +594,8 @@ fn set_switches(config: &Config) {
     crate::gpu3d_kgsl::UI_RB.store(config.gpu_kgsl_ui_rb, Ordering::Relaxed);
     crate::gpu3d_kgsl::OFF_LEVEL.store(config.gpu_off_level, Ordering::Relaxed);
     crate::gpu3d_kgsl::ANIM_HOLD_MS.store(u64::from(config.gpu_anim_hold_ms), Ordering::Relaxed);
+    crate::cpu::set_ui_hold(u64::from(config.cpu_ui_hold_ms));
+    crate::frame_path::set_probe(config.frame_gap_probe);
 }
 
 fn hostcalls_vector() -> u64 {

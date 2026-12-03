@@ -831,6 +831,15 @@ pub struct Config {
     /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
     /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
     pub gpu_anim_hold_ms: u32,
+    /// cpu-ui-hold-ms (0, off; fix/120fps-latency): ms an idle vCPU's thread keeps the clamp of its last interactive
+    /// (realtime/UI) turn before `idle()` drops it to 0 (uclamp-rule=work's "0 at idle"). Holds the host OPP up across
+    /// the beats between frames so the next beat's first work (CoreAnimation's commit, the render server's volley of
+    /// ~70 us hostcalls) does not start on a cold core racing a schedutil ramp.
+    pub cpu_ui_hold_ms: u32,
+    /// frame-gap-probe (0, off): the `frame:` line grows a `frame-gap:` line attributing each flush -> next
+    /// first-submission gap to where the vCPUs' wall went (iOS turns / idle / host trap service / host runqueue wait).
+    /// Opt-in: it reads each started vCPU's schedstat at every flush.
+    pub frame_gap_probe: bool,
     /// stop-loop (wait): for the fork's stop loop; xnuhost checks it and names it in the switches line
     pub stop_loop: StopLoop,
     /// uclamp-rule (work): who sets the vCPU threads' clamps and where drm2kgsl's boost goes
@@ -1140,6 +1149,8 @@ impl Config {
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
+            cpu_ui_hold_ms: 0,
+            frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
             task_trim: true,
@@ -1400,6 +1411,8 @@ impl Config {
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
+            "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
+            "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
             "task-trim" => self.task_trim = flag(value)?,
@@ -1745,6 +1758,8 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        take!(self, image, "cpu-ui-hold-ms", cpu_ui_hold_ms);
+        take!(self, image, "frame-gap-probe", frame_gap_probe);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
@@ -2950,6 +2965,8 @@ impl Config {
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
+            "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
+            "frame-gap-probe" => on(self.frame_gap_probe),
             "vm-backend" => self.vm_backend.as_str().to_string(),
             "gunyah-mem-mib" => self.gunyah_mem_mib.to_string(),
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
