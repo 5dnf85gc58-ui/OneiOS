@@ -3319,14 +3319,62 @@ a peak above 0 with nothing heard is the host's side (AAudio, the HAL, the route
 Clysmic590/OneIOS-s25plus `224aba7d` (its S25+ played silence; the line told the two apart). One compare per sample
 under the ring's lock, already held for the copy. Host test: `aaudio_helper::pcm_signal_tests`. Not booted.
 
+### Mid-song cutoffs, crackles, and underruns on Safari playback (2026-12-03; host-tested, not yet booted)
+
+Traced from S24 Ultra session logs (`out/session-logs/2026-11-23-mac-s1824/xnuhost-2.log`,
+`out/session-logs/2026-12-03/s24u-batch11-all/`, and `out/session-logs/2026-12-03/s24u-batch12-all/`):
+
+1. **Mid-song cutoff #1 — priming deadlock above MMAP `buffer_capacity` (`xnuhost-2.log`).** S24 Ultra MMAP exclusive
+   has `buffer_capacity = 3072` frames (64.0 ms) and `burst = 96` frames (2 ms), while `target_max_ms` is 80 ms (3840
+   frames). Once underruns raised `target` to 65 ms (3120 frames > 3072 capacity) and set `priming = true`, `writer()`
+   waited for `queued >= need` inside AAudio alone — impossible because `queued` can never exceed `buffer_capacity` —
+   freezing `played` at `2607360` for 90+ s while `overflows` climbed to 1,268 (`3,651,840` frames dropped).
+   - **Fix (`runtime/bridges/audio/aaudio_helper.rs`):** `buffer_fit()` now syncs before reading `buffer_size` /
+     `buffer_capacity`; `aaudio_prime_cap()` caps AAudio's priming fill to `buffer_size - burst` on MMAP (full
+     `buffer_size` on Legacy mixer), and priming exits once `r.count >= CHUNK && queued >= aaudio_need && (need <=
+     aaudio_cap || count + queued >= need)` so any target headroom above 62 ms buffers cleanly in `r.ring`.
+2. **Mid-song cutoff #2 — `AAUDIO_ERROR_DISCONNECTED` (`-899`) never reopened (`aaudio_helper.rs`).** On `n < 0` from
+   `AAudioStream_write`, `writer()` only logged, slept 50 ms, and retried on the dead stream forever.
+   - **Fix:** `Reopen::{FallbackLegacy, Reconnect}` triggers `restart_speaker()` on `AAUDIO_ERROR_DISCONNECTED` or 3
+     consecutive write errors, reopening on the current path while preserving `guest_on` and the adapted `target`, and
+     escalating to Legacy mixer after 2 disconnects without a read (or any disconnect before the first read on MMAP).
+3. **Crackles & runaway slip oscillation (`s24u-batch11-all/xnuhost-safari-video.log`).**
+   - Cutting a burst of silent chunks from `r.ring` blindly subtracted `CHUNK` from the slow 1 s EMA `level` (which had
+     not absorbed the burst yet), plunging `level` far below actual AAudio fill (39–51 ms) and driving runaway
+     `slips_up`/`slips_down` (`+1038/-673`). **Fix:** clamp `level` to `(margin - CHUNK)` and `ring_average` to
+     `r.count`, and scale MMAP's downward slip deadband (`1..=5 ms`, `target / 4`).
+   - Hard DC-step transitions to/from zero on underruns, partial stop tails, ring overflows, and resume after silence
+     produced sharp clicks/crackles. **Fix:** `declick_chunk()` applies a 64-frame (~1.33 ms) micro-ramp only at those
+     boundaries while leaving steady-state audio (including +-1..3 frame slip chunks) bit-exact.
+4. **Repeated underruns under 700–800% CPU load (`s24u-batch11-all/xnuhost-safari-video.log`).** Guest Speaker periods
+   arrived 5–88 ms late (172 periods > 5 ms, 48 > 20 ms of 7,285; 0 AAudio xruns during playback), causing 6 audible
+   underruns as `target` crawled +5 ms at a time from 10 ms to 40 ms.
+   - **Fix:** `Ring::maybe_proactive_raise()` steps `target` up by +5 ms on MMAP when a real guest stall (`>= 4 ms`
+     inter-period gap) drains `ring + queued` within 3 ms of the writer's underrun threshold `low` (with a 100 ms
+     cooldown after any raise so back-to-back events do not double-step); `writer()` tightens its condvar wait from 2
+     ms to 1 ms when MMAP `queued < low + 3 ms`; `AudioHelper::send()` (`backend.rs`) and `Helper::run()`
+     (`aaudio_helper.rs`) avoid per-period heap allocations. S24 Ultra defaults (`target_ms = 5`, new MMAP stream at
+     10 ms, `SCHED_OTHER`, `nice = 0`, `uclamp.min = 512`, no realtime host threads) are unchanged.
+5. **Batch 12 `owner-hide-vmm` regression (`s24u-batch12-all/`):** adding `audiomxd` to `owner-hide-vmm` prevented
+   `HapticServerManager` from initializing `com.apple.audio.hapticd` (552+ `AVHapticClient` XPC timeouts, `haptics
+   server up 0`); Batch 11 without `audiomxd` in `owner-hide-vmm` published both Speaker (`pspk`) and Actuator (`pact`)
+   and started `hapticd`. Adding `mediaplaybackd` caused Safari's `mediaplaybackd` to select a Buffered AirPlay
+   pipeline instead of local Speaker output. Keep `airplayd` in `owner-hide-vmm` (which enables AirPlay discovery) and
+   keep `audiomxd` and `mediaplaybackd` out.
+
+Phone proof lines for the next S24 Ultra boot: `oneios-audio: speaker running:` shows `played` advancing continuously
+even if `target` reaches 65–80 ms (`0 overflows`, `0 dropped`), no runaway `slips` oscillation (`slips +N/-M` near
+zero-drift), any route/server disconnect logs `reopening the speaker stream` and resumes without stopping playback, and
+`oneios-tool ioslog health` shows `audio: started 1` and `haptics: server up 1`.
+
 ### Missing, unknown
 
-- **Not run yet in a test cycle of mine:** `owner-hide-vmm=audiomxd,com.apple.WebKit.GPU` (VirtualAudio's Null device
-  when the guest says it is a VM; audiomxd took both devices without it, so whether it changes the routes is [U]),
-  the kernel's self-test tone, a sound iOS is asked for (the lock click with the power key; [U] iOS's ringer state:
-  the buttons' Ring Enable bit is 0, which may mean silent, so UI sounds may be muted), the microphone in a session,
-  and the helper with the stall fix. The Mac `kernel.kc` I built before (`61d926d8`, `636ec3fa`) is superseded:
-  `kernel.kc` from main has the archive and boots.
+- **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
+  (keep only `wifip2pd,cameracaptured,airplayd`) — hiding VMM from `audiomxd` breaks `HapticServerManager` / `hapticd`
+  startup and hiding VMM from `mediaplaybackd` breaks local Speaker routing, while VirtualAudio already publishes
+  Speaker (`pspk`) and Actuator (`pact`) without them. Still not verified in a clean session: the
+  kernel's self-test tone, the lock click with the power key ([U] iOS's ringer state: the buttons' Ring Enable bit is 0,
+  which may mean silent, so UI sounds may be muted), and the microphone in a session.
 - Playback from uid 0 with system_server gone works (above). [U] Recording in a session: whether the record app-op
   silences uid 0 without system_server (AppOpsManager is a system_server service) is not measured yet.
 - [U] Whether VirtualAudio of iPhone18,2 builds its speaker route on "Speaker" and "Mic" (UniXNU-droidvm's iPad
@@ -3711,6 +3759,59 @@ In `out/session-logs/2026-12-02/s24u-batch6-120hz/ioslog/ioslog.txt` and `out/se
 Proof lines on next phone boot (`session-mode=takeover`):
 - iOS log: no `lensIDcf && actuatorIDcf && integratorIDcf` / `err=-12783` recovery loop; `ONEIOS CAMERA: ios: ... stream ...: the graph starts the stream`, `stream: posted StreamStarted`, `the first frame:`, `PrimaryScaler: the first picture given`.
 - `xnuhost.log`: `oneios-camera: hal: camera 0 (wide) ...` (or front `1`), `camera: on: WxH at N fps`, and `cameracaptured`/`Camera` CPU drops from 226%/154% spin to steady streaming.
+
+### Batch 12 `cameracaptured` crashes (`Unknown pixel format ()`, `-12780`) + Flashlight/Torch (2026-12-03; built and host-tested, not yet booted)
+
+In Batch 12 (`out/session-logs/2026-12-03/s24u-batch12-all/ioslog/ioslog.txt`, `session-mode=takeover`, iOS 27.2.1
+`24B156`), the `ModuleInfo` fix eliminated the 1,806 `err=-12783` assertions, advancing graph build into
+`BWMultiStreamCameraSourceNode`, where two remaining plug-in gaps blocked the live viewfinder and caused 2 of the 3
+`cameracaptured` corpses (the 3rd corpse, `cameracaptured[418]`, was an `InactiveHard 150 MB` jetsam kill during
+background `ShaderPreloader` + Metal shader compilation):
+
+- **Root cause #1 (2x SIGABRT crashes in `cameracaptured[61]` & `[413]`):** Switching to Video mode (format 27) threw
+  `NSInternalInconsistencyException: 'Unknown pixel format ()'` in `_FigCapturePixelFormatBytesPerPixel(0)` <-
+  `-[BWMultiStreamCameraSourceNode _bytesPerOutputBufferForOutputConfiguration:outputID:]` <-
+  `-[BWMultiStreamCameraSourceNode _preferIntermediateTapOverSecondaryScalerForPreviewOutputBasedOnBandwidth]`.
+  `OneiOSCaptureDevice.c` omitted `"IntermediateTap"` from `SupportedOutputs`, so `_supportedPixelFormatsForOutputID:`
+  returned empty and `_FigCapturePixelFormatWithLeastAverageBandwidth` returned `0`.
+  **Fix:** `OneiOSCaptureDevice.c` now publishes `"IntermediateTap"` and `"StillImageIntermediateTap"` in
+  `SupportedOutputs`, and adds `"IntermediateTap"` to the plug-in's active rendered outputs (`OUTPUTS = 4`).
+- **Root cause #2 (Photo-mode `-12780` graph teardown loop):** `BWMultiStreamCameraSourceNode` asserted
+  `metadataOutputCapabilities[semanticMaskType]` (`BWMultiStreamCameraSourceNode.m:5351`), then
+  `ltmThumbnailConfiguration` (`BWMultiStreamCameraSourceNode.m:8677`), then failed with `err=-12780`
+  (`BWMultiStreamCameraSourceNode.m:1781`) because `SupportedOutputs` lacked `"Metadata"` (`LTMThumbnail`,
+  `PreLTMThumbnail`, `PostColorProcessingThumbnail`, and semantic mask capabilities) AND `stream_set_property` /
+  `stream_copy_property` dropped `"Metadata"` from `VideoOutputConfigurations` instead of preserving and returning its
+  feature configurations (`Width`, `Height`, `PixelFormat`, alignment).
+  **Fix:** `OneiOSCaptureDevice.c` now populates `SupportedOutputs["Metadata"]` (`LTMThumbnail` with
+  `PostLTMThumbnailSupported=true` & `MaxOutputDimensions`, `PreLTMThumbnail`, `PostColorProcessingThumbnail`, and
+  `'L008'` semantic mask capabilities), preserves and merges all extra keys in `VideoOutputConfigurations` and
+  `VideoOutputsEnabled` (with H16ISP-compatible default `Width`/`Height`/`PixelFormat`/alignment on readback), and
+  exposes `FaceDetectionConfiguration` and `SupportedISPProcessionSessionTypes` to clear noisy `-12787` errors.
+- **Flashlight / Torch end-to-end (`userland/camera/` + `runtime/bridges/camera/`):**
+  - `OneiOSCaptureDevice.c` now stores and serves `TorchLevel`, `TorchActive`, `TorchBeamWidth`,
+    `LowCurrentTorchEnabled`, `HighCurrentTorchEnabled`, and `FlashMode`, and forwards `TorchLevel` (`0.0..1.0` ->
+    `0..1000` milli-units) via `oneios_camera_reader_set_torch()` (`ONEIOS_CAMERA_TORCH = 7`) both while streaming (on
+    the worker's open reader) and standalone (transient reader for Control Center `FigFlashlightLocal`), turning torch
+    OFF cleanly on `stream_finalize`.
+  - `runtime/bridges/camera/` (`proto.rs`, `msg.rs`, `meta.rs`, `core.rs`, `link.rs`, `helper.rs`, `virtio_camera.rs`,
+    `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_ndk.rs`, `camctl.rs`) adds `OC_CMD_TORCH = 4` / `Kind::Torch = 7`,
+    reads `ANDROID_FLASH_INFO_AVAILABLE` (`0x50000`) & `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL` (`0x50002`), drives
+    Samsung S24 Ultra's AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7) / `setTorchMode` (method 6)
+    when idle, patches `ANDROID_FLASH_MODE` (`0x40002`) in capture requests while streaming, falls back to Qualcomm
+    `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`, guarantees
+    torch OFF on `HalBackend`/`NdkBackend`/`Core` drop, helper exit, and virtio reset, and adds `camctl torch off|1..100`.
+  - **Remaining kernel/loader wiring needed for Control Center Flashlight UI:** `FlashlightModule.bundle` and
+    `+[AVFlashlight hasFlashlight]` require MobileGestalt `"camera-flash"` (DeviceTree `/product/camera` `flash = <1>`
+    in `runtime/loader/src/machine.rs`), and the kernel driver `drivers/camera/` needs a ~15-line pass-through from
+    `ONEIOS_CAMERA_TORCH` (`7`) to `OC_CMD_TORCH` (`4`).
+
+Proof lines on Batch 13 phone boot (`session-mode=takeover`):
+- iOS log: zero `Unknown pixel format ()` crashes, zero `metadataOutputCapabilities[semanticMaskType]` /
+  `ltmThumbnailConfiguration` / `BWMultiStreamCameraSourceNode.m:1781 err=-12780` errors, and live
+  `stream ...: the graph starts the stream` -> `the first frame:` -> `the first picture given`.
+- Host / `camctl`: `camctl --backend hal list` shows `flash(1..5)` on camera 0 (`wide`); `camctl --backend hal torch 50`
+  logs `hal: camera 0 torch 500/1000 (strength ...)` and turns off cleanly on exit.
 
 ### Missing, unknown
 

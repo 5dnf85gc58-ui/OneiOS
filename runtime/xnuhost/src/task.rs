@@ -164,11 +164,46 @@ pub fn trim_idle_s(idle: u32, pressed: bool) -> u32 {
     if pressed { idle.min(crate::config::TASK_TRIM_IDLE_PRESSED) } else { idle }.max(1)
 }
 
+/// Minimum host page-table size (`VmPTE`, bytes) before a task is worth an `XS_OP_UNMAP` order: an already-empty or
+/// stub-only task holds ~12-14 KiB of host PTEs, so skipping tasks at or below 64 KiB avoids needless `mmap_lock`
+/// contention and service-thread wakeups.
+pub const TRIM_MIN_PTE_BYTES: u64 = 64 << 10;
+
 /// Minimum seconds between two trims of the same task: `task-trim-idle` (at least 1 s). Under pressure (`idle_s`
 /// narrowed to TASK_TRIM_IDLE_PRESSED = 10 s), a task that has not been trimmed recently is still trimmed after 10 s
 /// idle, but if it wakes up and refaults it is not trimmed again until `task-trim-idle` (30 s) has elapsed.
 pub fn trim_cooldown_s(idle: u32) -> u32 {
     idle.max(1)
+}
+
+/// Updates a task's thrash-backoff streak when evaluating whether to trim it again. A periodic daemon that wakes up
+/// within `2 * base_idle_ticks` of being trimmed is backed off (up to streak 3), while a genuinely cold task that
+/// stayed trimmed for at least `4 * base_idle_ticks` resets its streak to 0.
+pub fn trim_next_streak(streak: u32, last_trim: u64, last_release: u64, base_idle_ticks: u64) -> u32 {
+    if last_trim == 0 || last_release <= last_trim {
+        return 0;
+    }
+    let awake_after = last_release - last_trim;
+    if awake_after < base_idle_ticks.saturating_mul(2) {
+        streak.saturating_add(1).min(3)
+    } else if awake_after >= base_idle_ticks.saturating_mul(4) {
+        0
+    } else {
+        streak.min(3)
+    }
+}
+
+/// Per-task re-trim cooldown with exponential backoff for periodic daemons that wake and refault right after a trim
+/// (Batch 12: 176-280 trims/min, up to 5.7 s/min in `munmap` and 651k faults/30 s). Calm: 30 -> 60 -> 120 -> 240 s;
+/// under host memory pressure (`pressed`): capped at 120 s so real memory pressure can still reclaim page tables.
+pub fn trim_backoff_cooldown_s(base_idle: u32, streak: u32, pressed: bool) -> u32 {
+    let base = trim_cooldown_s(base_idle);
+    if streak == 0 {
+        return base;
+    }
+    let shift = streak.min(if pressed { 2 } else { 3 });
+    let cap = base.max(if pressed { 120 } else { 240 });
+    base.saturating_mul(1u32 << shift).min(cap)
 }
 
 /// What the trim did, summed from the session's start (the trim's 60 s line).
@@ -421,6 +456,7 @@ mod machine {
         /// whether its host mappings were dropped since its last release.
         last_release: AtomicU64,
         last_trim: AtomicU64,
+        trim_streak: AtomicU32,
         trimmed: AtomicBool,
     }
 
@@ -441,6 +477,7 @@ mod machine {
                 unmaps_out: AtomicBool::new(false),
                 last_release: AtomicU64::new(0),
                 last_trim: AtomicU64::new(0),
+                trim_streak: AtomicU32::new(0),
                 trimmed: AtomicBool::new(false),
             }
         }
@@ -1190,7 +1227,6 @@ mod machine {
             let base_idle_s = TRIM_IDLE_S.load(Relaxed);
             let idle_s = trim_idle_s(base_idle_s, pressed);
             let idle = u64::from(idle_s) * hz;
-            let cooldown = u64::from(trim_cooldown_s(base_idle_s)) * hz;
             let awake_for = u64::from(base_idle_s) * hz;
             let mut look = TrimLook::default();
             for t in TASKS.iter() {
@@ -1203,15 +1239,11 @@ mod machine {
                 if now.saturating_sub(last) < awake_for {
                     look.awake += 1;
                 }
-                if trim_due(
-                    now,
-                    last,
-                    t.last_trim.load(Relaxed),
-                    t.running.load(SeqCst),
-                    t.trimmed.load(Relaxed),
-                    idle,
-                    cooldown,
-                ) {
+                let last_trim = t.last_trim.load(Relaxed);
+                let streak = trim_next_streak(t.trim_streak.load(Relaxed), last_trim, last, awake_for);
+                let cooldown = u64::from(trim_backoff_cooldown_s(base_idle_s, streak, pressed)) * hz;
+                if trim_due(now, last, last_trim, t.running.load(SeqCst), t.trimmed.load(Relaxed), idle, cooldown) {
+                    t.trim_streak.store(streak, Relaxed);
                     trim_one(t, last, (now - last) / hz, pressed);
                 }
                 look.trimmed += t.trimmed.load(Relaxed) as u32;
@@ -1232,6 +1264,13 @@ mod machine {
         let pte = || xh_core::fs::proc_values(&status, &["VmPTE"])[0].unwrap_or(0);
         let before = pte();
         if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
+            return;
+        }
+        if before <= TRIM_MIN_PTE_BYTES {
+            t.trimmed.store(true, SeqCst);
+            if t.running.load(SeqCst) != 0 || t.last_release.load(Relaxed) != last {
+                t.trimmed.store(false, Relaxed);
+            }
             return;
         }
         t.trimmed.store(true, SeqCst);
@@ -1552,6 +1591,7 @@ mod machine {
         t.unmaps_out.store(false, Relaxed);
         t.last_release.store(cpu::counter(), Relaxed);
         t.last_trim.store(0, Relaxed);
+        t.trim_streak.store(0, Relaxed);
         t.trimmed.store(false, Relaxed);
         tb.areas[ti] = [0; AREA_BYTES];
         tb.reply_ready = false;
@@ -2612,6 +2652,21 @@ mod tests {
         assert_eq!(trim_cooldown_s(30), 30);
         assert_eq!(trim_cooldown_s(1), 1);
         assert_eq!(trim_cooldown_s(0), 1);
+        // Periodic-daemon re-trim backoff: waking within 2*base_idle increments streak (30 -> 60 -> 120 -> 240 s calm,
+        // capped at 120 s under memory pressure); staying asleep >= 4*base_idle resets to 0.
+        assert_eq!(trim_next_streak(0, 0, 500 * hz, idle), 0);
+        assert_eq!(trim_next_streak(0, 500 * hz, 520 * hz, idle), 1); // woke 20 s (< 60 s) after trim
+        assert_eq!(trim_next_streak(1, 500 * hz, 559 * hz, idle), 2);
+        assert_eq!(trim_next_streak(2, 500 * hz, 510 * hz, idle), 3);
+        assert_eq!(trim_next_streak(3, 500 * hz, 510 * hz, idle), 3); // capped at 3
+        assert_eq!(trim_next_streak(2, 500 * hz, 580 * hz, idle), 2); // 80 s (2x..4x): holds streak
+        assert_eq!(trim_next_streak(3, 500 * hz, 620 * hz, idle), 0); // 120 s (>= 4x): resets to cold
+        assert_eq!(trim_backoff_cooldown_s(30, 0, false), 30);
+        assert_eq!(trim_backoff_cooldown_s(30, 1, false), 60);
+        assert_eq!(trim_backoff_cooldown_s(30, 2, false), 120);
+        assert_eq!(trim_backoff_cooldown_s(30, 3, false), 240);
+        assert_eq!(trim_backoff_cooldown_s(30, 3, true), 120); // pressure cap
+        assert_eq!(trim_backoff_cooldown_s(1, 3, false), 8); // test kernel task-trim-idle=1 stays fast
     }
 
     #[test]

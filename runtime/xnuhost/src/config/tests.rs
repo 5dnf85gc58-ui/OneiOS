@@ -1003,6 +1003,15 @@ fn boot_argument_helpers() {
     assert_eq!(g.len() - 15, 108);
     assert_eq!(boot_args_hide_vmm_add(&mut g, 200, "cameracaptured"), Ok(true));
     assert_eq!(boot_args_hide_vmm_add(&mut g, 200, "anotherprocess"), Err(NoRoom));
+    // Safe Wi-Fi + AirPlay + Camera set (wifip2pd,airplayd,cameracaptured) fits comfortably without audiomxd/bluetoothd.
+    let mut safe = String::from("-v");
+    for name in ["wifip2pd", "airplayd", "cameracaptured"] {
+        assert_eq!(boot_args_hide_vmm_add(&mut safe, 256, name), Ok(true));
+    }
+    assert_eq!(safe, "-v owner-hide-vmm=wifip2pd,airplayd,cameracaptured");
+    assert!(boot_args_hides_vmm_from(&safe, "airplayd"));
+    assert!(!boot_args_hides_vmm_from(&safe, "audiomxd"));
+    assert!(boot_args_hides_vmm_from("owner-hide-vmm=wifip2pd,audiomxd,airplayd", "audiomxd"));
     // camera-vm=: hide by default, show; nothing else
     let mut c = Config::new();
     assert_eq!(c.camera_vm, CameraVm::Hide);

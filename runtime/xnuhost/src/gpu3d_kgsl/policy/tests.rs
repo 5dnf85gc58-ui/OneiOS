@@ -229,7 +229,7 @@ fn levels() {
     assert_eq!(f.budget_us, 1000); // at least 1 ms
     let (_, f) = p.frame_start(Class::Render, 32000 * MS + 10 * MS, 0);
     assert_eq!(f.budget_us, 8333); // 10 ms active burst (<= SLOW_INTERVAL_US) keeps 120 Hz budget
-    // Sustained slow idle cadence (50 ms apart > SLOW_INTERVAL_US) widens the budget to slow_budget_us (16.7 ms).
+                                   // Sustained slow idle cadence (50 ms apart > SLOW_INTERVAL_US) widens the budget to slow_budget_us (16.7 ms).
     let mut t_slow = 32000 * MS + 10 * MS;
     let mut f_slow = Frame::default();
     for _ in 0..6 {
@@ -1033,7 +1033,11 @@ fn three_tier_touch_preboost_no_oscillation_and_smooth_step_down() {
     for i in 0..60u64 {
         t += 8333 * US;
         if i % 10 == 0 {
-            assert_eq!(p.touch_activity(t), Action::None, "refreshing touch hold while at Mid emits no redundant action");
+            assert_eq!(
+                p.touch_activity(t),
+                Action::None,
+                "refreshing touch hold while at Mid emits no redundant action"
+            );
         }
         let (a, f) = p.frame_start(Class::Render, t, 0);
         assert_eq!(a, Action::None, "frame {i}: staying at Mid needs no repeated sysfs/ioctl");
@@ -1172,4 +1176,64 @@ fn mid_ratio_outlier_cannot_deadlock_top_and_steps_to_mid_on_steady_2500us_frame
     let dl = p.next_idle_deadline_ns().expect("Mid must have idle deadline");
     assert_eq!(p.expire_idle(dl), Some(Action::Governor));
     assert_eq!(p.level, Level::Governor);
+}
+
+/// Regression test for Batch 12 GPU clock ping-pong (`[6163]`..`[6244]`):
+/// 1. Transitioning from a slow 10 Hz screen (`interval_us` ~95 ms > `SLOW_INTERVAL_US`) into a 120 Hz burst must
+///    snap `interval_us` down immediately on the first fast frame so `budget_us` is 8333 us instead of staying widened
+///    to 16667 us for 5-7 EMA frames.
+/// 2. A `Governor` miss when `has_mid` is true must back off `mid_down_need` so `Mid <-> Governor` does not ping-pong
+///    every 16 frames, and brief 150 ms inter-swipe pauses (`idle_us <= gap < quiet_us`) must preserve half of the
+///    backoff instead of resetting `down_need` / `mid_down_need` to their minimums.
+#[test]
+fn slow_to_120hz_burst_snaps_budget_and_backs_off_mid_governor_pingpong() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200; // S24U 80-1000 MHz
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 10_000 * MS;
+
+    // 1. Run a slow ~11 Hz screen (90 ms interval, < 100 ms idle_us so !cold): interval_us climbs to ~90 ms.
+    for _ in 0..10 {
+        t += 90_000 * US;
+        let (_, f) = p.frame_start(Class::Render, t, 0);
+        p.frame_done(&f, 3000);
+    }
+    assert!(p.interval_us > SLOW_INTERVAL_US, "11 Hz screen must exceed SLOW_INTERVAL_US, got {}", p.interval_us);
+
+    // 2. First fast 120 Hz frame (8.33 ms later): must snap interval_us <= SLOW_INTERVAL_US and restore 8333 us budget!
+    t += 8333 * US;
+    let (_, f) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f.budget_us, 8333, "first 120 Hz burst frame after slow screen must get 8333 us budget");
+    assert!(p.interval_us <= SLOW_INTERVAL_US);
+    p.frame_done(&f, 3000);
+
+    // 3. Repeated Governor misses with has_mid must back off mid_down_need (16 -> 32 -> 64) and survive a 150 ms gap.
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    t += 8333 * US;
+    let (_, f1) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f1.level, Level::Governor);
+    p.frame_done(&f1, 7400); // > 6666 us fit -> promotes to Mid and doubles mid_down_need (16 -> 32)
+    assert_eq!(p.level, Level::Mid);
+    assert_eq!(p.mid_down_need, 32);
+
+    // Force a second miss at Governor -> 32 -> 64.
+    p.level = Level::Governor;
+    p.told = Level::Governor;
+    p.gov_us = 0;
+    t += 8333 * US;
+    let (_, f2) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(f2.level, Level::Governor);
+    p.frame_done(&f2, 7400);
+    assert_eq!(p.mid_down_need, 64);
+
+    // Brief 150 ms pause (< quiet_us = 500 ms): keeps half of backoff (64 -> 32), does not wipe to 16.
+    t += 150 * MS;
+    let _ = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.mid_down_need, 32);
+
+    // Genuine 600 ms quiet pause (>= quiet_us = 500 ms): resets cleanly to 16.
+    t += 600 * MS;
+    let _ = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.mid_down_need, 16);
 }

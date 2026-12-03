@@ -775,8 +775,8 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::async_driver::{
-        open_with_fallback, qti_low_latency_name, AsyncCodec, AsyncDecoder, AsyncEvent, AsyncInbox, AttemptError,
-        OpenAttempt,
+        needs_decode_order, open_with_fallback, qti_low_latency_name, AsyncCodec, AsyncDecoder, AsyncEvent, AsyncInbox,
+        AttemptError, OpenAttempt,
     };
     use super::DecodeLog;
     use crate::decoder::{
@@ -965,14 +965,17 @@ mod tests {
 
     #[test]
     fn low_latency_open_prefers_qti_low_latency_and_falls_back_cleanly() {
-        // 1. S24 Ultra happy path: all 4 codecs pick their `c2.qti.*.decoder.low_latency` component on attempt #1.
-        for (codec, expected) in [
-            (MEDIA_PIXFMT_H264, c"c2.qti.avc.decoder.low_latency"),
-            (MEDIA_PIXFMT_HEVC, c"c2.qti.hevc.decoder.low_latency"),
-            (MEDIA_PIXFMT_VP9, c"c2.qti.vp9.decoder.low_latency"),
-            (MEDIA_PIXFMT_AV1, c"c2.qti.av1.decoder.low_latency"),
+        // 1. S24 Ultra happy path: all 4 codecs pick their `c2.qti.*.decoder.low_latency` component on attempt #1;
+        //    H.264 and HEVC additionally enable `decode_order` (`vendor.qti-ext-dec-picture-order.enable = 1`) while
+        //    VP9 and AV1 leave `decode_order` off.
+        for (codec, expected, want_decode_order) in [
+            (MEDIA_PIXFMT_H264, c"c2.qti.avc.decoder.low_latency", true),
+            (MEDIA_PIXFMT_HEVC, c"c2.qti.hevc.decoder.low_latency", true),
+            (MEDIA_PIXFMT_VP9, c"c2.qti.vp9.decoder.low_latency", false),
+            (MEDIA_PIXFMT_AV1, c"c2.qti.av1.decoder.low_latency", false),
         ] {
             assert_eq!(qti_low_latency_name(codec), Some(expected));
+            assert_eq!(needs_decode_order(codec), want_decode_order);
             let mut seen = Vec::new();
             let (tag, chosen) = open_with_fallback(codec, |attempt| {
                 seen.push(attempt);
@@ -983,11 +986,17 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(
                 chosen,
-                OpenAttempt { codec_name: Some(expected), low_latency: true, non_realtime_priority: true }
+                OpenAttempt {
+                    codec_name: Some(expected),
+                    low_latency: true,
+                    decode_order: want_decode_order,
+                    non_realtime_priority: true,
+                }
             );
         }
 
-        // 2. QTI firmware rejecting priority=1 on `.low_latency`: retries `.low_latency` without priority=1.
+        // 2. QTI firmware rejecting priority=1 on `.low_latency`: retries `.low_latency` without priority=1 while
+        //    preserving `decode_order = true` for H.264.
         let mut seen = Vec::new();
         let (_, chosen) = open_with_fallback(MEDIA_PIXFMT_H264, |attempt| {
             seen.push(attempt);
@@ -1004,12 +1013,36 @@ mod tests {
             OpenAttempt {
                 codec_name: Some(c"c2.qti.avc.decoder.low_latency"),
                 low_latency: true,
+                decode_order: true,
                 non_realtime_priority: false,
             }
         );
 
-        // 3. Non-QTI phone (Exynos/Google/MediaTek): NotFound on named QTI codec skips duplicate named retry and
-        //    succeeds on createDecoderByType + low-latency=1.
+        // 3. QTI firmware rejecting `vendor.qti-ext-dec-picture-order.enable = 1`: falls back to `.low_latency`
+        //    without `decode_order` (attempt #3 for H.264/HEVC).
+        let mut seen = Vec::new();
+        let (_, chosen) = open_with_fallback(MEDIA_PIXFMT_H264, |attempt| {
+            seen.push(attempt);
+            if attempt.decode_order {
+                Err(AttemptError::Failed { step: "AMediaCodec_configure", rc: -22 })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 3, "expected 2 decode_order attempts then decode_order=false fallback: {seen:?}");
+        assert_eq!(
+            chosen,
+            OpenAttempt {
+                codec_name: Some(c"c2.qti.avc.decoder.low_latency"),
+                low_latency: true,
+                decode_order: false,
+                non_realtime_priority: false,
+            }
+        );
+
+        // 4. Non-QTI phone (Exynos/Google/MediaTek): NotFound on named QTI codec skips ALL remaining named retries
+        //    and succeeds on createDecoderByType + low-latency=1.
         let mut seen = Vec::new();
         let (_, chosen) = open_with_fallback(MEDIA_PIXFMT_VP9, |attempt| {
             seen.push(attempt);
@@ -1020,10 +1053,31 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(seen.len(), 2, "must skip second named attempt after NotFound, got {seen:?}");
-        assert_eq!(chosen, OpenAttempt { codec_name: None, low_latency: true, non_realtime_priority: true });
+        assert_eq!(seen.len(), 2, "must skip remaining named attempts after NotFound, got {seen:?}");
+        assert_eq!(
+            chosen,
+            OpenAttempt { codec_name: None, low_latency: true, decode_order: false, non_realtime_priority: true }
+        );
 
-        // 4. Legacy HAL rejecting low-latency=1 on default decoder: falls back to default decoder without low-latency.
+        // Same NotFound skip for H.264 (which has 3 named attempts): still skips directly to createDecoderByType.
+        let mut seen = Vec::new();
+        let (_, chosen) = open_with_fallback(MEDIA_PIXFMT_H264, |attempt| {
+            seen.push(attempt);
+            if attempt.codec_name.is_some() {
+                Err(AttemptError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2, "must skip all 3 named H.264 attempts after first NotFound, got {seen:?}");
+        assert_eq!(
+            chosen,
+            OpenAttempt { codec_name: None, low_latency: true, decode_order: true, non_realtime_priority: true }
+        );
+
+        // 5. Legacy HAL rejecting low-latency=1 on default decoder: falls back to default decoder without low-latency
+        //    or decode-order.
         let mut seen = Vec::new();
         let (_, chosen) = open_with_fallback(MEDIA_PIXFMT_HEVC, |attempt| {
             seen.push(attempt);
@@ -1037,7 +1091,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen.len(), 3, "expected named NotFound + default low-latency fail + default fallback: {seen:?}");
-        assert_eq!(chosen, OpenAttempt { codec_name: None, low_latency: false, non_realtime_priority: true });
+        assert_eq!(
+            chosen,
+            OpenAttempt { codec_name: None, low_latency: false, decode_order: false, non_realtime_priority: true }
+        );
     }
 
     /// Simulates a zero-reorder low-latency codec (`c2.qti.*.decoder.low_latency` with `low-latency=1`) that emits
@@ -1149,6 +1206,30 @@ mod tests {
         assert_eq!(got.len(), 2, "expected Format + Frame without drain, got {got:?}");
         assert!(matches!(got[1], DecEvent::Frame { index: 0, pts: 1, error: false, .. }));
         assert_eq!(mem[0], frame0.iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+
+        // Streaming B-frame sequence in DECODE_ORDER (P frame id=2, B frame id=3, B frame id=4): every frame emits
+        // immediately without EOS and preserves its exact input frame ID (`pts` = VideoToolbox `,frm`) and payload.
+        let stream: &[(i64, &[u8])] =
+            &[(2, &[0, 0, 0, 1, 0x41, 0x10]), (3, &[0, 0, 0, 1, 0x01, 0x20]), (4, &[0, 0, 0, 1, 0x01, 0x30])];
+        for (idx, &(frm_id, payload)) in stream.iter().enumerate() {
+            let cap_idx = (idx + 1) as u32;
+            let cap_off = u64::from(cap_idx) * cap.bytes();
+            dec.capture(cap_idx, cap_off, cap.bytes());
+            dec.feed(payload, frm_id).unwrap();
+            let want_len = 2 + idx + 1;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && events.lock().unwrap().len() < want_len {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let got = events.lock().unwrap().clone();
+            assert_eq!(got.len(), want_len, "decode-order frame {frm_id} must emit without drain: {got:?}");
+            assert!(matches!(
+                got[want_len - 1],
+                DecEvent::Frame { index, pts, error: false, .. } if index == cap_idx && pts == frm_id
+            ));
+            let expected_luma = payload.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+            assert_eq!(mem[cap_off as usize], expected_luma);
+        }
         drop(dec);
     }
 }

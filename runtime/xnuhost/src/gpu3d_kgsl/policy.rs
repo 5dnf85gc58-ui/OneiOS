@@ -421,6 +421,8 @@ pub struct Policy {
     pub mid_over_fit: u32,
     /// Consecutive easy `Mid` frames after `touch_hold_until_ns` before stepping `Mid -> Governor`.
     pub mid_easy: u32,
+    /// Required consecutive easy `Mid` frames before stepping `Mid -> Governor` (backs off on `Governor` misses).
+    pub mid_down_need: u32,
     pub easy: u32,
     pub down_need: u32,
     /// consecutive fast frames at TOP (would fit at DOWN_GUESS_X16), reset on a heavy TOP frame or a governor miss:
@@ -462,11 +464,11 @@ const POST_MISS_DECAY_DELAY: u32 = 256;
 /// After [`POST_MISS_DECAY_DELAY`] fast frames at TOP following a miss, decay `gov_x16` by 1 every N fast frames.
 const POST_MISS_DECAY_STEP: u32 = 8;
 /// Consecutive fast frames at TOP (fitting at hardware `mid_hw_x16`) before an elevated `mid_x16` decays back toward
-/// `mid_hw_x16`: much shorter than [`POST_MISS_DECAY_DELAY`] because Mid is ~63% of Top (1.56x), not bottom clock
-/// (12.5x).
-const MID_DECAY_DELAY: u32 = 16;
+/// `mid_hw_x16`: long enough to prevent 133 ms `Top <-> Mid` oscillation after a Mid miss, while still recovering on
+/// genuinely light 120 Hz workloads.
+const MID_DECAY_DELAY: u32 = 32;
 /// After [`MID_DECAY_DELAY`] fast frames at TOP, decay `mid_x16` by 1 every N fast frames toward `mid_hw_x16`.
-const MID_DECAY_STEP: u32 = 2;
+const MID_DECAY_STEP: u32 = 4;
 
 fn avg(avg: u32, sample: u32) -> u32 {
     if avg != 0 {
@@ -489,6 +491,7 @@ impl Policy {
             fit_pct: 80,
             down_frames: 8,
             down_need: 8,
+            mid_down_need: MID_DOWN_FRAMES,
             idle_us: 100_000,
             follow_us: 1_000_000,
             quiet_us: 500_000,
@@ -583,11 +586,7 @@ impl Policy {
         if self.level != Level::Mid {
             return None;
         }
-        let frame_until = if self.last_frame_ns != 0 {
-            self.last_frame_ns.saturating_add(TOUCH_HOLD_NS)
-        } else {
-            0
-        };
+        let frame_until = if self.last_frame_ns != 0 { self.last_frame_ns.saturating_add(TOUCH_HOLD_NS) } else { 0 };
         let deadline = self.touch_hold_until_ns.max(frame_until);
         (deadline != 0).then_some(deadline)
     }
@@ -604,6 +603,7 @@ impl Policy {
         self.downs += 1;
         self.mid_easy = 0;
         self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
         Some(Action::Governor)
     }
 
@@ -637,7 +637,15 @@ impl Policy {
                 let since = (now_ns - self.last_render_ns) / 1000;
                 if since >= 500 {
                     // a second submission of one frame is not an interval
-                    self.interval_us = avg(self.interval_us, since.min(u32::MAX as u64) as u32);
+                    let sample = since.min(u32::MAX as u64) as u32;
+                    // Entering an active burst (<= SLOW_INTERVAL_US, >28 fps) from a slow idle cadence
+                    // (> SLOW_INTERVAL_US) must restore the 120 Hz budget immediately instead of taking 5-7 EMA
+                    // frames stuck at slow_budget_us (Batch 12: 88 fps burst with interval_us 49-75 ms).
+                    self.interval_us = if sample <= SLOW_INTERVAL_US && self.interval_us > SLOW_INTERVAL_US {
+                        sample
+                    } else {
+                        avg(self.interval_us, sample)
+                    };
                 }
             }
             self.last_render_ns = now_ns;
@@ -681,7 +689,15 @@ impl Policy {
             self.easy = 0;
             self.mid_easy = 0;
             self.mid_over_fit = 0;
-            self.down_need = self.down_frames;
+            if gap_us >= self.quiet_us as u64 {
+                self.down_need = self.down_frames;
+                self.mid_down_need = MID_DOWN_FRAMES;
+            } else {
+                // Keep half the miss backoff across brief 100..500 ms inter-swipe pauses so Top <-> Mid and
+                // Mid <-> Governor do not immediately reset and ping-pong on the next gesture.
+                self.down_need = (self.down_need / 2).max(self.down_frames);
+                self.mid_down_need = (self.mid_down_need / 2).max(MID_DOWN_FRAMES);
+            }
         } else if bg_min_active {
             want = Level::Top;
         } else if self.has_mid {
@@ -847,7 +863,8 @@ impl Policy {
                 let touch_held = self.touch_hold_until_ns != 0 && self.last_frame_ns < self.touch_hold_until_ns;
                 if !touch_held && self.at_governor_from_mid(gpu_us) <= fit {
                     self.mid_easy += 1;
-                    if self.level == Level::Mid && self.mid_easy >= MID_DOWN_FRAMES {
+                    let need = self.mid_down_need.max(MID_DOWN_FRAMES);
+                    if self.level == Level::Mid && self.mid_easy >= need {
                         self.level = Level::Governor;
                         self.downs += 1;
                         self.mid_easy = 0;
@@ -881,7 +898,9 @@ impl Policy {
             self.mid_easy = 0;
             self.mid_over_fit = 0;
             self.fast_at_top = 0;
-            if !self.has_mid {
+            if self.has_mid {
+                self.mid_down_need = (self.mid_down_need.max(MID_DOWN_FRAMES) * 2).min(128);
+            } else {
                 self.down_need = if self.down_need < 64 { self.down_need * 4 } else { 64 };
             }
         }
@@ -914,6 +933,7 @@ impl Policy {
         self.easy = 0;
         self.mid_easy = 0;
         self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
         let action = if self.level != Level::Governor || self.told != Level::Governor {
             self.level = Level::Governor;
             self.told = Level::Governor;
@@ -936,6 +956,7 @@ impl Policy {
         self.easy = 0;
         self.mid_easy = 0;
         self.mid_over_fit = 0;
+        self.mid_down_need = MID_DOWN_FRAMES;
         self.fast_at_top = 0;
         self.touch_hold_until_ns = 0;
     }

@@ -641,10 +641,13 @@ impl Bridges {
             logi!("brightness: no light sensor: sensors=ssc and the sensor hub has no ambient_light (the rear sensor is not used)");
         }
         self.brightness = Bright::open(&bright).map(Arc::new);
-        // The hub's streams: motion frames to the guest's motion device, light readings to the brightness bridge.
+        // The hub's streams: motion frames to the guest's motion device (capped at 50 Hz so a 236 Hz sensor hub does
+        // not flood the shared virtio-input IRQ/worker), light readings to the brightness bridge.
         if let Some((hub, motion_dev)) = sensors {
-            let motion: Option<MotionFn> =
-                motion_dev.map(|dev| Arc::new(move |m: &Motion| crate::motion::send(&dev, m)) as MotionFn);
+            let motion: Option<MotionFn> = motion_dev.map(|dev| {
+                let limiter = crate::motion::RateLimiter::new(crate::motion::MIN_INTERVAL_NS);
+                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
+            });
             let light: Option<LightFn> = self
                 .brightness
                 .clone()
@@ -759,15 +762,21 @@ impl Bridges {
                     if net_device(slots, &net, open) {
                         self.wifi_up = true;
                         // iOS 27's wifip2pd rejects AirDrop/AWDL XPC clients with "virtual machine does not support
-                        // Wi-Fi" when kern.hv_vmm_present is 1 (observed live on SM-S928B v0.1.47, 2026-11-28).
-                        match cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, "wifip2pd") {
-                            Ok(added) => logi!(
-                                "wifi: wifip2pd is not told of the VM (owner-hide-vmm{}): AirDrop/AWDL XPC stays enabled",
-                                if added { " gets it" } else { " has it" }
-                            ),
-                            Err(_) => loge!(
-                                "wifi: no room in the boot arguments for owner-hide-vmm=wifip2pd: wifip2pd refuses XPC in a VM"
-                            ),
+                        // Wi-Fi" when kern.hv_vmm_present is 1 (observed live on SM-S928B v0.1.47, 2026-11-28), and
+                        // airplayd requires the same to bring up Bonjour/AWDL AirPlay discovery (Batch 12, 2026-12-03).
+                        for (daemon, why) in [
+                            ("wifip2pd", "AirDrop/AWDL XPC stays enabled"),
+                            ("airplayd", "AirPlay discovery stays enabled"),
+                        ] {
+                            match cfg::boot_args_hide_vmm_add(&mut config.boot_args, cfg::BOOT_ARGS_SIZE, daemon) {
+                                Ok(added) => logi!(
+                                    "wifi: {daemon} is not told of the VM (owner-hide-vmm{}): {why}",
+                                    if added { " gets it" } else { " has it" }
+                                ),
+                                Err(_) => loge!(
+                                    "wifi: no room in the boot arguments for owner-hide-vmm={daemon}: {daemon} refuses features in a VM"
+                                ),
+                            }
                         }
                     } else {
                         onebridges::wifi::wlan::close();

@@ -834,6 +834,21 @@ pub fn main() -> i32 {
     if config::boot_args_hides_vmm_from(&config.boot_args, "bluetoothd") {
         loge!("boot arguments: owner-hide-vmm names bluetoothd: it crashes in a loop that way (docs/hardware.md 4); take it out");
     }
+    // Batch 12 (SM-S928B, 2026-12-03): hiding the VM from audiomxd makes it skip HapticServerManager /
+    // com.apple.audio.hapticd startup right after reading kern.hv_vmm_present -> 0, leaving CoreHaptics clients
+    // (SpringBoard, MobileSafari, Spotlight, Camera) in 1 s synchronous XPC timeouts (1,104 timeouts vs 0 in Batch 11).
+    if config::boot_args_hides_vmm_from(&config.boot_args, "audiomxd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names audiomxd: audiomxd skips HapticServerManager/com.apple.audio.hapticd \
+             outside a VM, causing CoreHaptics XPC timeouts and UI hangs; take it out"
+        );
+    }
+    if config::boot_args_hides_vmm_from(&config.boot_args, "mediaplaybackd") {
+        loge!(
+            "boot arguments: owner-hide-vmm names mediaplaybackd: Safari picks a Buffered AirPlay PTP media clock \
+             instead of the local speaker and stalls playback (Batch 12); take it out"
+        );
+    }
     // bt-transport-override=N replaces the transport-encoding bluetoothd reads. Since 2026-11-23 the guest's Bluetooth
     // driver gives it 10 (in a VM its power init passes only with 10) and the kernel adds BT_HCI_TRANSPORT=H4:POSIX to
     // its environment (hosted 0087), which keeps its HCI on our transport: so 10 changes nothing, any other N makes its

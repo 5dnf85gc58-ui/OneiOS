@@ -13,7 +13,7 @@ run on a phone yet**.
 
 ```sh
 cd runtime
-cargo test -p onecamera     # 27 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
+cargo test -p onecamera     # 32 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
                             # against a C probe (2) and the NDK's (1); no phone, no Apple files
 ./build.sh STAGE            # STAGE/bin/oneios-camera and STAGE/bin/camctl (dynamic), with the rest of the runtime
 cargo build --release --target aarch64-linux-android -p onecamera --bins   # the two alone: target/aarch64-linux-android/release/
@@ -318,3 +318,13 @@ are at the top of this file.
     on failure. In `session-mode=takeover` on S24 Ultra, `takeover-stops=default` already stops `cameraserver` and keeps
     `sec-camera-provider` (`ICameraProvider/internal/0`) running, so `oneios-camera` uses `HalBackend` directly (`hal: 5
     cameras` -> `the helper has 3 cameras`).
+- **Torch / Flashlight support (2026-12-03, host-tested + Android cross-built, not yet phone-booted):**
+  - Protocol & transport: `OC_CMD_TORCH = 4` (`proto.rs`, `virtio_camera.rs`), `Kind::Torch = 7` (`msg.rs`, `link.rs`,
+    `helper.rs`), `Core::set_torch` (`core.rs`), and `camctl torch off|1..100` (`camctl.rs`, with `camctl list` showing
+    `flash(1..N)` from `ANDROID_FLASH_INFO_AVAILABLE` / `ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL`).
+  - `backend_hal.rs` / `backend_hal/ffi.rs`: calls AIDL v2 `ICameraDevice::turnOnTorchWithStrengthLevel` (method 7,
+    vtable-verified in S24 Ultra `camx.device-impl.so`) or `setTorchMode` (method 6) when idle, patches
+    `ANDROID_FLASH_MODE` (`0x40002`) in capture request settings when the rear camera is streaming, and falls back to
+    Qualcomm `pm8350c-flash-led` (`/sys/class/leds/led:torch_0/brightness`) or `/sys/class/camera/flash/rear_flash`.
+  - Cleanup guarantee: `HalBackend::drop`, `NdkBackend::drop`, `Core::drop`, `helper.rs` exit, and `virtio_camera::reset`
+    all turn torch OFF so returning to One UI never leaves the flashlight stuck on.

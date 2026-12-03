@@ -10,7 +10,10 @@ use super::*;
 use crate::cam_log;
 use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink};
-use crate::meta::{set_i32, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE};
+use crate::meta::{
+    set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
+    FLASH_MODE_OFF, FLASH_MODE_TORCH,
+};
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::null_mut;
@@ -331,8 +334,14 @@ struct Stream {
     /// one-shot flag so AHardwareBuffer_lockPlanes / plane stride failures are logged once per stream
     lock_err_logged: bool,
     buffers: Vec<Buffer>,
-    /// the preview template with our frame rate, sent with frame 0
+    /// the preview template with our frame rate, sent with frame 0 (and updated on torch changes)
     settings: Vec<u8>,
+    /// original preview template kept so torch toggles can patch CAM_TAG_FLASH_MODE cleanly
+    base_settings: Vec<u8>,
+    /// active camera id while streaming (so set_torch knows whether to patch request settings vs device AIDL)
+    active_id: String,
+    /// torch level in 0..=1000 applied to the active capture stream
+    torch_level: u32,
     next_frame: u32,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
@@ -356,6 +365,9 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     lock_err_logged: false,
     buffers: Vec::new(),
     settings: Vec::new(),
+    base_settings: Vec::new(),
+    active_id: String::new(),
+    torch_level: 0,
     next_frame: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
@@ -569,9 +581,9 @@ fn submit() {
         let frame = st.next_frame;
         st.next_frame += 1;
         st.inflight += 1;
-        // The settings go with the first request only (empty = as the request before); a buffer's handle only on
-        // its first trip.
-        let settings = if frame == 0 { std::mem::take(&mut st.settings) } else { Vec::new() };
+        // The settings go with the first request and whenever torch state changes (empty = as the request before);
+        // a buffer's handle only on its first trip.
+        let settings = std::mem::take(&mut st.settings);
         let handle = buffer.and_then(|b| {
             st.buffers[b].state.held = true;
             (!st.buffers[b].state.sent).then(|| handle_of(st.buffers[b].buffer)).flatten()
@@ -617,6 +629,10 @@ pub struct HalBackend {
     callback: usize,
     devices: Vec<(String, usize)>,
     submitter: Option<JoinHandle<()>>,
+    /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
+    torch_device_id: Option<String>,
+    /// Sysfs fallback path if used (so Drop always restores it to 0 cleanly).
+    torch_sysfs: Option<String>,
 }
 
 impl HalBackend {
@@ -711,6 +727,9 @@ impl HalBackend {
         }
         st.inflight = 0;
         st.settings = Vec::new();
+        st.base_settings = Vec::new();
+        st.active_id.clear();
+        st.torch_level = 0;
     }
 
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
@@ -736,7 +755,14 @@ impl HalBackend {
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
         }
-        stream().settings = settings;
+        {
+            let mut st = stream();
+            st.base_settings = settings.clone();
+            if st.torch_level > 0 {
+                let _ = set_u8(&mut settings, CAM_TAG_FLASH_MODE, &[FLASH_MODE_TORCH]);
+            }
+            st.settings = settings;
+        }
 
         let step = "configureStreams";
         let (width, height) = {
@@ -898,6 +924,7 @@ impl Backend for HalBackend {
         {
             let mut st = stream();
             (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
+            st.active_id = camera.id.clone();
             st.lock_err_logged = false;
             st.sink = Some(sink);
             st.stamps = [(u32::MAX, u64::MAX); 64];
@@ -948,6 +975,83 @@ impl Backend for HalBackend {
         }
         stream().sink = None;
         self.teardown();
+    }
+
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        self.init()?;
+        let level = level_milli.min(1000);
+        // If this camera is currently streaming, patch CAM_TAG_FLASH_MODE in the capture request settings
+        // (ICameraDevice::setTorchMode returns CAMERA_IN_USE while a capture session is open).
+        {
+            let mut st = stream();
+            if st.running && st.active_id == camera.id {
+                st.torch_level = level;
+                if !st.base_settings.is_empty() {
+                    let mut patched = st.base_settings.clone();
+                    let mode = if level > 0 { FLASH_MODE_TORCH } else { FLASH_MODE_OFF };
+                    if set_u8(&mut patched, CAM_TAG_FLASH_MODE, &[mode]).is_ok() {
+                        st.settings = patched;
+                        WAKE.notify_all();
+                        cam_log!("hal: camera {} torch {level}/1000 via capture request", camera.id);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let device =
+            self.devices.iter().find(|(id, _)| *id == camera.id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
+        if level == 0 {
+            let aidl_ok =
+                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some();
+            self.torch_device_id = None;
+            let prev_sysfs = self.torch_sysfs.take();
+            if let Some(path) = prev_sysfs.as_deref() {
+                set_sysfs_torch(0, Some(path));
+            }
+            if aidl_ok || prev_sysfs.is_some() {
+                cam_log!("hal: camera {} torch off", camera.id);
+                return Ok(());
+            }
+            return Err(libc::EIO);
+        }
+        let strength = torch_strength_level(level, camera.flash_max_level);
+        let aidl_ok = if camera.flash_max_level > 1 {
+            call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                write_torch_strength(p, strength)
+            })
+            .is_some()
+                || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        } else {
+            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        };
+        if aidl_ok {
+            self.torch_device_id = Some(camera.id.clone());
+            cam_log!(
+                "hal: camera {} torch {level}/1000 (strength {strength}/{})",
+                camera.id,
+                camera.flash_max_level.max(1)
+            );
+            return Ok(());
+        }
+        if let Some(path) = set_sysfs_torch(level, self.torch_sysfs.as_deref()) {
+            cam_log!("hal: camera {} torch {level}/1000 via sysfs {path}", camera.id);
+            self.torch_sysfs = Some(path);
+            return Ok(());
+        }
+        Err(libc::EIO)
+    }
+}
+
+impl Drop for HalBackend {
+    fn drop(&mut self) {
+        if let Some(id) = self.torch_device_id.take() {
+            if let Some(device) = self.devices.iter().find(|(did, _)| *did == id).map(|d| d.1 as *mut AIBinder) {
+                drop(call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(off on drop)", |p| write_torch_mode(p, false)));
+            }
+        }
+        if let Some(path) = self.torch_sysfs.take() {
+            set_sysfs_torch(0, Some(&path));
+        }
     }
 }
 

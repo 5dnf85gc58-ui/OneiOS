@@ -1094,8 +1094,11 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
   after the kernel's own flush of a whole pmap (`hosted_tlb_flush_pmap`, which unmaps `[0, user_va_limit)` too). Each
   release stamps the task (`last_release`, one store); a thread `xnuhost-trim` (nice 10, never realtime) looks every 5 s
   (every second when `task-trim-idle` is under 5 s) and orders a task none of whose threads is released (`running` 0),
-  whose last release is `task-trim-idle` s old (10 s in the pressure mode, 2.2), and whose last trim is at least
-  `task-trim-idle` s old (per-task re-trim cooldown) one `XS_OP_UNMAP` of `[0, the stub
+  whose last release is `task-trim-idle` s old (10 s in the pressure mode, 2.2), whose `VmPTE` exceeds 64 KiB
+  (`TRIM_MIN_PTE_BYTES`: stub-only tasks at ~12–14 KiB are marked trimmed without issuing `XS_OP_UNMAP`), and whose last
+  trim is at least its per-task re-trim cooldown old (`task-trim-idle` s initially, backing off exponentially to
+  60/120/240 s calm or 60/120 s under pressure when a periodic daemon wakes within `2 * task-trim-idle` s of a trim,
+  resetting after staying idle `>= 4 * task-trim-idle` s) one `XS_OP_UNMAP` of `[0, the stub
   region)` through its service thread, like any order: under the task's order lock, after the maps and unmaps queued
   before it (which it undoes). Linux frees the task's VMAs and page tables there; the stub region (threads' slots,
   signal stacks, the service page) stays. `trim_one` re-checks `running == 0` and `last_release` after reading
@@ -1699,7 +1702,12 @@ bridge device that serves only it. One log line says which:
 `bluetooth: on: the phone's controller through its HAL 1.1, address ...`, `bluetooth: on: a stand-in controller
 (bluetooth=sim), address ...` or `bluetooth: off (...)` with the reason. Boot arguments whose `owner-hide-vmm=` list
 names bluetoothd get an error line (`boot arguments: owner-hide-vmm names bluetoothd: ...`) and are left as they are:
-24A446's bluetoothd crashes in a loop with the virtual machine hidden ([hardware.md](hardware.md) 4). The guest's
+24A446's bluetoothd crashes in a loop with the virtual machine hidden ([hardware.md](hardware.md) 4). Likewise,
+`owner-hide-vmm=` lists naming `audiomxd` or `mediaplaybackd` get error lines (Batch 12 on SM-S928B proved hiding the VM
+from `audiomxd` skips `HapticServerManager` / `com.apple.audio.hapticd` startup, causing 1,104 CoreHaptics XPC timeouts,
+and hiding it from `mediaplaybackd` forces a Buffered AirPlay PTP media clock that stalls Safari playback). When Wi-Fi
+is up (`wifi=auto`), xnuhost automatically adds `wifip2pd` and `airplayd` to `owner-hide-vmm=` so AirDrop/AWDL XPC and
+AirPlay discovery stay enabled. The guest's
 Bluetooth driver changes the nub's transport-encoding from 1 to 10 when the host serves a controller, and the kernel
 adds `BT_HCI_TRANSPORT=H4:POSIX` to bluetoothd's environment (hosted 0087; since 2026-11-23): in a VM bluetoothd powers
 on only with 10, and the variable keeps its HCI on the H4 transport ([hardware.md](hardware.md) 4, "Bluetooth powers
@@ -2016,6 +2024,12 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
     events (`BTN_TOUCH`, side keys), contact down/lift lifecycles, partially drained reports, S Pen / motion-sensor
     reports, and the first motion report after touch-down (`first_motion_end`, so edge-swipe start is never lost) stay
     strict FIFO.
+  - **Batched virtio-input report interrupts & input reader priority** (`runtime/core/src/virtio.rs`,
+    `src/virtio_input.rs`, `src/input.rs`; host-tested in `drain_batches_full_report_before_single_interrupt`, not yet
+    booted): `drain()` writes every event of a report (through `SYN_REPORT`) into the used ring with `push_quiet()` and
+    raises a single queue interrupt via `signal_queue(0)` at the end of the batch so the guest never wakes mid-report,
+    and the `xh-input` reader thread runs at normal CFS nice `-5` (never realtime) to avoid multi-millisecond evdev read
+    delays under vCPU saturation.
   - **Power-key autorepeat dropped** (`src/input.rs`, ported 2026-11-29 from `Clysmic590/OneIOS-s25plus` `e5b1ccdc`;
     host-tested in `power_key_autorepeat_dropped`, not yet booted): Linux `KEY_POWER` autorepeat events (`value == 2`)
     are dropped rather than forwarded to iOS; press (`1`) and release (`0`) pass unchanged.
@@ -2144,8 +2158,10 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   gravity vector, 256 per g, +-16 g; `ABS_RX/RY/RZ` 16 per degree per second, +-2000; `ABS_HAT0X/HAT0Y/HAT1X` 16 per
   microtesla with a magnetometer), and `oneios-motion=7` (15 with a magnetometer) is added to the guest's command line
   unless it has an `oneios-motion=`; with a light sensor `oneios-als-spu=1` likewise. The bridges then start the hub's
-  thread: one frame per accelerometer sample to that device (none while more than 60 events wait for the guest's
-  buffers: counted as dropped), each light reading to the brightness bridge (`Bright::als_feed`; the evdev `als_rear` is
+  thread: one frame per accelerometer sample to that device, rate-limited to at most 50 Hz (`motion::RateLimiter`,
+  `MIN_INTERVAL_NS = 20 ms`, so a 200+ Hz sensor hub such as SM-S928B SSC's 236 Hz does not flood the shared
+  virtio-input IRQ/worker; host-tested in `rate_limiter_caps_high_rate_hub_to_50hz`, not yet booted) and none while more
+  than 60 events wait for the guest's buffers (counted as dropped), each light reading to the brightness bridge (`Bright::als_feed`; the evdev `als_rear` is
   then not opened); the streams stop while iOS's display is off (the bridge device's `OB_BRIGHT_POWER`) and at the stop
   (`Bridges::close`, first). No hub (no QRTR, no service 400, no answer): `sensors=auto` boots as with `off` (one line);
   `sensors=ssc` too, but with no light sensor at all (the rear one gives 0 lux on the S24). Log lines: `sensors: on: ssc

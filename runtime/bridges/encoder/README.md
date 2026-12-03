@@ -342,14 +342,22 @@ paravirtualized decoder had nothing to use. The guest's side and 24A446's messag
   into an `AsyncInbox` (reading `on_format` keys directly from its `AMediaFormat*` argument) and wake a per-session
   `dec-worker` thread sleeping on a `Condvar` (zero polling). `dec-worker` owns all `AMediaCodec_*` calls and discards
   stale pre-flush callback indices via a generation counter on `Restart`. The helper's main thread only reads the socket.
-- **Low-latency mode (`c2.qti.*.decoder.low_latency` + `"low-latency" = 1`, fixed 2026-12-03):** Safari/WebKit's
-  `videocodecd` feeds a single preroll IDR (`dfrm`) and waits for its `Demt` before advancing playback. Standard
-  `c2.qti.*.decoder` on S24 Ultra (`media_codecs_pineapple_vendor.xml`) omits `<Feature name="low-latency" />` and runs
-  Iris 3.3 (`msm_video.ko`) in `OUTPUT_ORDER = DISPLAY_ORDER`, holding frame 0 in its DPB until more frames or `dfin`
-  (EOS) arrive (8–137 s stalls observed in Batch 11 `xnuhost-safari-video.log`). `decode_ndk.rs` now opens
-  `c2.qti.{avc,hevc,vp9,av1}.decoder.low_latency` via `AMediaCodec_createCodecByName` with `AMEDIAFORMAT_KEY_LOW_LATENCY`
-  (`"low-latency" = 1`), falling back cleanly to `.low_latency` without `priority=1`, then `createDecoderByType` with
-  `"low-latency" = 1` (for non-QTI Android 11+ HALs), and finally default `createDecoderByType`. Host-tested only
+- **Low-latency + decode-order mode (`c2.qti.*.decoder.low_latency` + `"low-latency" = 1` + `"vendor.qti-ext-dec-picture-order.enable" = 1`, updated 2026-12-03):**
+  Safari/WebKit's `AVSampleBufferVideoRenderer` / `videocodecd` feeds a single preroll IDR (`dfrm`) and waits for its
+  `Demt` (`readyForDisplay = YES`) before advancing `HTMLMediaElement.readyState` past `HaveMetadata` and starting
+  playback. Batch 12 (`out/session-logs/2026-12-03/s24u-batch12-all/xnuhost-test.log`) plus disassembly of S24 Ultra's
+  `libqcodec2_v4l2codec.so` (`QC2V4l2Decoder::handleConfigureV2`) and `msm_video.ko` (`msm_vidc_adjust_output_order`)
+  proved that `c2.qti.avc.decoder.low_latency` with `"low-latency" = 1` alone only calls
+  `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` (`LOWLATENCY_MODE = 0x39`) and leaves `OUTPUT_ORDER = DISPLAY_ORDER` — so
+  0-reorder streams (`360x360`, sessions 9–11) decoded in 23–104 ms, while B-frame streams (`max_num_reorder_frames > 0`,
+  YouTube `640x360 avc1.4D401E`, sessions 3–8) still held frame 0 in Iris 3.3's DPB for 3.5–40.2 s until session
+  teardown sent `dfin` (EOS). `decode_ndk.rs` now opens `c2.qti.{avc,hevc,vp9,av1}.decoder.low_latency` via
+  `AMediaCodec_createCodecByName` with `"low-latency" = 1` and (for H.264/HEVC)
+  `"vendor.qti-ext-dec-picture-order.enable" = 1`, which calls `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
+  (`DISPLAY_DELAY = 0`) + `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST = 1` so `msm_video.ko` switches to
+  `OUTPUT_ORDER = DECODE_ORDER` (each `Demt` carries VideoToolbox's opaque `,frm` ID and iOS `FigVideoQueue` orders
+  display by `CMSampleBuffer` PTS), falling back cleanly to `.low_latency` without `priority=1`, `.low_latency` without
+  `picture-order`, `createDecoderByType` with `"low-latency" = 1`, and default `createDecoderByType`. Host-tested only
   (not yet phone-booted).
 
 **The pictures' copies.**
