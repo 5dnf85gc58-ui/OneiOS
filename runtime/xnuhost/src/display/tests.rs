@@ -543,20 +543,23 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
         rect,
         seq,
         posted_us: 1_000,
+        acked: false,
         done: dummy_done.clone(),
     };
     let mut q = DrmQueue::default();
     // Case A: untaken BGRA job superseded by a newer sync frame -> popped for damage union & fence retirement
-    let g1 = q.post(make_job(10, (0, 0, 100, 100))).unwrap();
+    let (g1, ack1) = q.post(make_job(10, (0, 0, 100, 100)), false).unwrap();
+    assert!(!ack1);
     assert!(q.is_current(g1));
     let old = q.supersede().expect("untaken job returned");
     assert_eq!(old.seq, 10);
     assert_eq!(old.rect, (0, 0, 100, 100));
+    assert!(!old.acked);
     assert!(q.take().is_none());
     assert!(!q.is_current(g1));
 
     // Case B: xh-drm-copy already popped job 11, then sync frame supersedes before copy acquires drm_write
-    let g2 = q.post(make_job(11, (10, 20, 30, 40))).unwrap();
+    let (g2, _) = q.post(make_job(11, (10, 20, 30, 40)), false).unwrap();
     let (popped_gen, popped_job) = q.take().unwrap();
     assert_eq!((popped_gen, popped_job.seq), (g2, 11));
     assert!(q.is_current(popped_gen));
@@ -564,20 +567,34 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
     // Case C: two rapid async posts union their damage rects
-    let g3 = q.post(make_job(12, (0, 0, 50, 50))).unwrap();
-    let g4 = q.post(make_job(13, (50, 50, 50, 50))).unwrap();
+    let (g3, _) = q.post(make_job(12, (0, 0, 50, 50)), false).unwrap();
+    let (g4, _) = q.post(make_job(13, (50, 50, 50, 50)), false).unwrap();
     assert!(!q.is_current(g3) && q.is_current(g4));
     let (_, merged) = q.take().unwrap();
     assert_eq!(merged.seq, 13);
     assert_eq!(merged.rect, (0, 0, 100, 100));
 
-    // Case D: close() retires any queued job and rejects subsequent posts so `xh-drm-copy` exits cleanly.
-    let g5 = q.post(make_job(14, (0, 0, 10, 10))).unwrap();
+    // Case D: display-ack=send on DRM path: empty mailbox acks at enqueue, a second unpopped frame falls back to done
+    // backpressure while preserving merged damage, and once popped the next frame acks at enqueue again.
+    let (g_send1, ack_send1) = q.post(make_job(20, (0, 0, 40, 40)), true).unwrap();
+    assert!(ack_send1, "empty DRM mailbox answers at enqueue under display-ack=send");
+    let (g_send2, ack_send2) = q.post(make_job(21, (40, 40, 40, 40)), true).unwrap();
+    assert!(!ack_send2, "second unpopped frame falls back to done backpressure");
+    assert!(!q.is_current(g_send1) && q.is_current(g_send2));
+    let (_, j_merged) = q.take().unwrap();
+    assert_eq!((j_merged.seq, j_merged.acked, j_merged.rect), (21, false, (0, 0, 80, 80)));
+    let (_, ack_send3) = q.post(make_job(22, (0, 0, 10, 10)), true).unwrap();
+    assert!(ack_send3, "once copy thread popped prior job, next frame acks at enqueue again");
+    let (_, j_acked) = q.take().unwrap();
+    assert_eq!((j_acked.seq, j_acked.acked), (22, true));
+
+    // Case E: close() retires any queued job and rejects subsequent posts so `xh-drm-copy` exits cleanly.
+    let (g5, _) = q.post(make_job(14, (0, 0, 10, 10)), false).unwrap();
     assert!(q.is_current(g5));
     let closed_job = q.close().expect("queued job returned on close");
     assert_eq!(closed_job.seq, 14);
     assert!(q.closed);
-    assert!(q.post(make_job(15, (0, 0, 10, 10))).is_none());
+    assert!(q.post(make_job(15, (0, 0, 10, 10)), true).is_none());
 }
 
 /// Samsung LTPO panel VRR / LFD sysfs helper: silent no-op on non-Samsung devices, read-only when already

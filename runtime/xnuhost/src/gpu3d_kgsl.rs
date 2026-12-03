@@ -30,6 +30,8 @@ pub static DOWN_AT_BOTTOM: AtomicBool = AtomicBool::new(false);
 pub static UI_RB: AtomicBool = AtomicBool::new(false);
 /// gpu-off-level=1 (docs/switches.md), set once by session.rs before the GPU opens.
 pub static OFF_LEVEL: AtomicBool = AtomicBool::new(true);
+/// gpu-anim-hold-ms=N (default 0 = off; docs/gpu.md), set once by session.rs before the GPU opens.
+pub static ANIM_HOLD_MS: AtomicU64 = AtomicU64::new(0);
 /// True once `open()` has initialized `drm2kgsl` in this process, so `quiesce()` never touches uninitialized C state.
 static OPENED: AtomicBool = AtomicBool::new(false);
 
@@ -810,7 +812,7 @@ impl Gpu3d for Kgsl {
         if !d2k::context_exists(id) {
             return;
         }
-        let (first, was, cls, lowest, shown, name, name_len, number, background, front) = {
+        let (first, was, cls, lowest, shown, name, name_len, number, background, front, anim_action) = {
             let mut g = st();
             let Some(s) = g.as_mut() else { return };
             let Some(i) = s.ctx.iter().position(|c| c.id == id) else { return };
@@ -837,6 +839,16 @@ impl Gpu3d for Kgsl {
             if said {
                 s.context_lines += 1;
             }
+            // Opt-in gpu-anim-hold-ms: an app/extension entering Class::Front (scene create / launch) arms the
+            // animation-window Top residency floor so app-open animations do not drop Mid/Governor across launch faults.
+            let display_on = !OFF_LEVEL.load(Ordering::Relaxed)
+                || (onebridges::brightness::display_on() && !crate::display::is_headless());
+            let anim_action =
+                if display_on && !ctx.render && new_cls == Class::Front && (first || c.cls != Class::Front) {
+                    s.pol.anim_activity(now_us() * 1000)
+                } else {
+                    Action::None
+                };
             (
                 first,
                 c.cls,
@@ -848,8 +860,12 @@ impl Gpu3d for Kgsl {
                 said.then_some(s.context_lines),
                 s.background.clone(),
                 s.front.clone(),
+                anim_action,
             )
         };
+        if anim_action != Action::None {
+            apply_action(anim_action);
+        }
         if first || cls != was {
             d2k::set_class(id, cls as u32, lowest);
         }
@@ -1132,6 +1148,14 @@ fn level_start(s: &mut St) {
     }
     s.pol = Policy::new(m);
     s.pol.down_at_bottom = DOWN_AT_BOTTOM.load(Ordering::Relaxed);
+    let anim_hold_ms = std::env::var("ONEIOS_GPU_ANIM_HOLD_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| ANIM_HOLD_MS.load(Ordering::Relaxed))
+        .min(10_000);
+    s.pol.anim_hold_ns = anim_hold_ms.saturating_mul(1_000_000);
+    let anim_desc =
+        if anim_hold_ms != 0 { format!("; anim hold {anim_hold_ms} ms (gpu-anim-hold-ms)") } else { String::new() };
     if top != 0 && bottom != 0 && top > bottom {
         s.pol.ratio_x16 = (top * 16 / bottom) as u32;
     }
@@ -1161,7 +1185,7 @@ fn level_start(s: &mut St) {
     d2k::set_tier(0); // drm2kgsl's level is ours from now on (patch 0008/0015)
     say!(
         1,
-        "gpu: level: {}; KGSL's clocks {}-{} MHz (top/lowest x{}.{:02}){}; touch_wake={}; priority by the owner's class {}; \
+        "gpu: level: {}; KGSL's clocks {}-{} MHz (top/lowest x{}.{:02}){}{}; touch_wake={}; priority by the owner's class {}; \
          background by name (never on screen): {}",
         match m {
             Mode::Hold => "hold (every render-server frame at the top, to 150 ms after it: gpu-level=hold)",
@@ -1174,6 +1198,7 @@ fn level_start(s: &mut St) {
         s.pol.ratio_x16 / 16,
         s.pol.ratio_x16 % 16 * 100 / 16,
         mid_desc,
+        anim_desc,
         if tw { "on" } else { "off" },
         if off {
             "off (gpu-priority=0)"

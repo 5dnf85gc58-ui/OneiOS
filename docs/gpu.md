@@ -993,14 +993,37 @@ Two switches, one boot (both opt-in; the S24 Ultra defaults stay until an A/B bo
 2026-11-29):
 
 - `display-ack=send` (xnuhost conf; default `done` = the old behaviour): the guest's direct-path flush is answered as
-  soon as the frame reaches the helper, while at most `DIRECT_SLOTS - 1` frames are out unconfirmed - the compositor
-  draws its next frame while the helper copies this one; a helper that falls behind or cannot copy takes the done
-  behaviour back (runtime/xnuhost/src/display.rs, `docs/switches.md` "display-ack"). With `sheng-vsync` above 60 Hz
-  it also puts `sheng-vsync-grid=1` on the boot args.
+  soon as the frame is queued to the display helper (`DisplayBackend::Shm`, while at most `DIRECT_SLOTS - 1` frames are
+  out unconfirmed) or to `xh-drm-copy` (`DisplayBackend::Drm`, while the copy mailbox is empty) — the compositor draws
+  its next frame while the copy runs beside it; falling behind takes the `done` behaviour back
+  (runtime/xnuhost/src/display.rs, `docs/switches.md` "display-ack"). With `sheng-vsync` above 60 Hz it also puts
+  `sheng-vsync-grid=1` on the boot args.
 - `sheng-vsync-grid=1` (guest boot-arg, `staged/display.rs` VSYNC in the display archive): the vsync tick's next
   beat rejoins the tick's absolute 1/hz grid after a late fire (whole missed beats skipped, no notification burst)
   and is scheduled before the client notifications go out, so the intervals stay a constant 1/hz apart
   (kernel/patches/oneios-hosted/display/README.md, "The tick's grid").
+- `gpu-anim-hold-ms=N` (`0..=10000`, default `0` = off; also `ONEIOS_GPU_ANIM_HOLD_MS`): opt-in animation-window GPU
+  residency floor wired to touch activity (`touch_activity`) and foreground app launches (`hint()` entering
+  `Class::Front`). Holds `Level::Top` and the 120 Hz `8333 us` budget across the animation/launch window (e.g.
+  `1500` ms) so spawn-fault stalls (`interval_us > 35 ms`) past the 500 ms touch hold do not double the budget to
+  `16667 us` and step `Top -> Mid -> Governor` mid-animation; steps down normally once the window expires and clears
+  on `display_off` / `quiesce`.
+
+**2026-12-03 FPS-reality audit (`out/session-logs/2026-12-03-addon24446/xnuhost3.log`, runtime `0.1.58-perf0119`):**
+- `display-ack=send` was ignored by that older binary (`ignoring unknown key display-ack`), `sheng-vsync-grid=1` was
+  absent from boot-args, and `9da5d2fd` had only wired `display-ack=send` into `Shm` (`post_locked`), missing the
+  `Drm` (`drm_post`) KMS path S24 Ultra actually boots (fixed here).
+- Across all 12 active `gpu: 10 s level` windows (`frames >= 10`, 3,327 frames): 5/12 windows (41.7%, 1,560 frames;
+  97.8% during pre-touch lock wallpaper) ran `<= 10 ms` (~120 fps), 2/12 (16.7%, 532 frames) ran `10-18 ms`, and 5/12
+  (41.7%, 1,235 frames) ran `> 18 ms` (24-62 ms). Window p50 = `12.77 ms`, p90 = `61.81 ms`, frame-weighted mean =
+  `23.32 ms` (`42.9` effective fps). In `frame: 10 s:`, 0/7 post-touch windows hit `8.4 ms` p50 (app opens: `12.6-16.8 ms`
+  p50, `83.9-134.2 ms` p95; late idle/poster windows: `50.3 ms` p50).
+- Animation slowness is driven by (1) CPU/page-fault saturation during app/poster spawn storms (`725-741%` of `800%`
+  host CPU, `22-43%` vCPU runnable-not-running wait, `551k-933k` faults/30 s, `VM_compressor` + `tasks: trim` pressure),
+  (2) GPU clock-ladder thrashing (`up +87 / down +85`, `missed +81`, `over budget +257`, `mid 7.6-68.9 ms`) as
+  launch-stall intervals > `35 ms` relaxed the budget after 500 ms, and (3) `drm_post` holding the guest flush across
+  the `1.6-5.7 ms` CPU copy. Thermal hit `trapping` (`46.0-47.8 C` case, `95-96 C` SoC) with 0 xnuhost CPU caps
+  (`step 2` = 0, CPU clocks 97-100% of top), so `thermal-cap-dwell-ms` would not change this session.
 
 What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the target), the helper's answer stage
 (the 10 s `display:` line), `touch -> next flush`, and the guest's `oneios-display-report=10` counters (vsync

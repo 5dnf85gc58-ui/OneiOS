@@ -1125,6 +1125,11 @@ fn display_mode() {
     assert!(r.set("thermal-cap", "0").is_ok() && !r.thermal_cap);
     assert!(r.set("thermal-cap", "1").is_ok() && r.thermal_cap);
     assert!(r.set("thermal-cap", "sometimes").is_err());
+    assert_eq!(c.gpu_anim_hold_ms, 0, "gpu-anim-hold-ms defaults to 0 (S24 Ultra unchanged)");
+    assert!(r.set("gpu-anim-hold-ms", "1500").is_ok() && r.gpu_anim_hold_ms == 1500);
+    assert!(r.set("gpu-anim-hold-ms", "0").is_ok() && r.gpu_anim_hold_ms == 0);
+    assert!(r.set("gpu-anim-hold-ms", "10001").is_err());
+    assert!(r.set("gpu-anim-hold-ms", "-1").is_err());
     assert_eq!(c.display_mode(None), pm(1440, 3120, 120)); // nothing readable: the S24 Ultra's
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 144))), pm(1260, 2800, 144)); // another panel: its own
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 0))).hz, 120); // a mode without a rate

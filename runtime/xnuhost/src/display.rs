@@ -3499,8 +3499,10 @@ fn drm_sync_frame(d: &Display, m: &Mutex<Drm>, damage: Rect, write: &mut dyn FnM
     let ok = drm_frame_locked(d, m, &writer, damage, write);
     drop(writer);
     if let Some(old) = superseded {
-        crate::frame_path::answered((now_us() - old.posted_us).max(0) as u64);
-        (old.done)(old.seq);
+        if !old.acked {
+            crate::frame_path::answered((now_us() - old.posted_us).max(0) as u64);
+            (old.done)(old.seq);
+        }
     }
     ok
 }
@@ -3799,6 +3801,9 @@ struct DrmJob {
     rect: Rect,
     seq: u64,
     posted_us: i64,
+    /// `display-ack=send`: the guest's flush was already answered when queued (`drm_post` ran `done(seq)`);
+    /// `drm_copy_main`, `drm_sync_frame`, and `close` never answer a second time.
+    acked: bool,
     done: Done,
 }
 
@@ -3814,17 +3819,22 @@ struct DrmQueue {
 }
 
 impl DrmQueue {
-    fn post(&mut self, mut job: DrmJob) -> Option<u64> {
+    /// Queues `job` and returns `(generation, acked_at_send)`. Under `ack_send`, answers at enqueue only while the
+    /// mailbox was empty (backpressure: if an unpopped frame is still waiting, the copy thread fell behind so this
+    /// frame falls back to `done` completion).
+    fn post(&mut self, mut job: DrmJob, ack_send: bool) -> Option<(u64, bool)> {
         if self.closed {
             return None;
         }
         self.next_gen = self.next_gen.wrapping_add(1);
+        let can_ack = ack_send && self.job.is_none();
         if let Some((_, old)) = self.job.as_ref() {
             job.rect = rect_union(old.rect, job.rect);
         }
+        job.acked = can_ack;
         let gen = self.next_gen;
         self.job = Some((gen, job));
-        Some(gen)
+        Some((gen, can_ack))
     }
 
     fn take(&mut self) -> Option<(u64, DrmJob)> {
@@ -3866,22 +3876,32 @@ fn drm_post(
     if entries.iter().any(|e| xh_core::hooks::ram(e.addr, e.length as u64).is_none()) {
         return false;
     }
-    let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
-    if q.post(DrmJob {
-        entries: entries.to_vec(),
-        offset,
-        stride,
-        size,
-        rect: (x, y, w, h),
-        seq,
-        posted_us: now_us(),
-        done: done.clone(),
-    })
-    .is_none()
-    {
-        return false;
-    }
+    let sent = now_us();
+    let acked = {
+        let mut q = d.drm_job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, acked)) = q.post(
+            DrmJob {
+                entries: entries.to_vec(),
+                offset,
+                stride,
+                size,
+                rect: (x, y, w, h),
+                seq,
+                posted_us: sent,
+                acked: false,
+                done: done.clone(),
+            },
+            d.ack_send,
+        ) else {
+            return false;
+        };
+        acked
+    };
     d.drm_job_posted.notify_one();
+    if acked {
+        crate::frame_path::answered((now_us() - sent).max(0) as u64);
+        done(seq);
+    }
     true
 }
 
@@ -3916,8 +3936,10 @@ fn drm_copy_main() {
             // buffers, never draw stale pixels over the newer frame, and retire its flush cleanly.
             lock_drm(m).chain.damage(job.rect);
             drop(writer);
-            crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
-            (job.done)(job.seq);
+            if !job.acked {
+                crate::frame_path::answered((now_us() - job.posted_us).max(0) as u64);
+                (job.done)(job.seq);
+            }
             continue;
         }
         let mut bytes = 0u64;
@@ -3928,8 +3950,10 @@ fn drm_copy_main() {
         drop(writer);
         let done_us = now_us();
         note.note((done_us - t0).max(0) as u64, bytes);
-        crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
-        (job.done)(job.seq);
+        if !job.acked {
+            crate::frame_path::answered((done_us - job.posted_us).max(0) as u64);
+            (job.done)(job.seq);
+        }
     }
 }
 
@@ -4211,7 +4235,9 @@ pub fn close() {
         let pending_job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).close();
         d.drm_job_posted.notify_all();
         if let Some(old) = pending_job {
-            (old.done)(old.seq);
+            if !old.acked {
+                (old.done)(old.seq);
+            }
         }
         {
             let mut drm = drm.lock().unwrap_or_else(|e| e.into_inner());

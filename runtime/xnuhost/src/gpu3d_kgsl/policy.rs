@@ -417,6 +417,12 @@ pub struct Policy {
     pub mid_us: u32,
     /// Monotonic ns deadline until which touch/gesture hysteresis keeps `Level::Mid` from dropping to `Level::Governor`.
     pub touch_hold_until_ns: u64,
+    /// Opt-in animation-window residency floor (`gpu-anim-hold-ms`, default `0` = off): when non-zero, touch activity
+    /// and foreground app-launch transitions (`Class::Front`) hold `Level::Top` and the 120 Hz `budget_us` for this
+    /// many nanoseconds so app open/close animations do not drop `Top -> Mid -> Governor` across launch-stall gaps.
+    pub anim_hold_ns: u64,
+    /// Monotonic ns deadline for the active animation-window `Level::Top` residency floor (`0` when inactive).
+    pub anim_hold_until_ns: u64,
     /// Consecutive `Mid` frames exceeding `fit` (escalates `Mid -> Top` at 2, or immediately on hard budget miss).
     pub mid_over_fit: u32,
     /// Consecutive easy `Mid` frames after `touch_hold_until_ns` before stepping `Mid -> Governor`.
@@ -556,9 +562,39 @@ impl Policy {
         (top_us as u64 * self.ratio_x16 as u64 / 16) as u32
     }
 
+    /// True while the opt-in animation-window residency floor (`anim_hold_ns > 0`) is active at `now_ns`.
+    pub fn in_anim_hold(&self, now_ns: u64) -> bool {
+        self.anim_hold_ns != 0 && self.anim_hold_until_ns != 0 && now_ns < self.anim_hold_until_ns
+    }
+
+    /// Animation/transaction activity arrived at `now_ns` (touch or new `Class::Front` app launch): when opt-in
+    /// `anim_hold_ns > 0`, extends `anim_hold_until_ns` and promotes immediately to `Level::Top` so the animation
+    /// window never starts cold at `Governor`/`Mid` or steps down mid-launch.
+    pub fn anim_activity(&mut self, now_ns: u64) -> Action {
+        if self.mode != Mode::Deadline || self.anim_hold_ns == 0 {
+            return Action::None;
+        }
+        let until = now_ns.saturating_add(self.anim_hold_ns);
+        if until > self.anim_hold_until_ns {
+            self.anim_hold_until_ns = until;
+        }
+        self.easy = 0;
+        self.mid_easy = 0;
+        self.mid_over_fit = 0;
+        self.last_bg_min_ns = 0;
+        if self.level != Level::Top {
+            self.level = Level::Top;
+            self.told = Level::Top;
+            self.ups += 1;
+            return Action::Top;
+        }
+        Action::None
+    }
+
     /// Touch input arrived at `now_ns`: extends interactive hysteresis (`TOUCH_HOLD_NS`) and, when 3-tier `Mid` is
     /// enabled and the GPU is at `Governor`, immediately pre-boosts `Governor -> Mid` so opening frames of a gesture
-    /// never suffer cold-start governor lag.
+    /// never suffer cold-start governor lag. When opt-in `anim_hold_ns > 0`, extends `anim_hold_until_ns` and promotes
+    /// to `Level::Top` instead.
     pub fn touch_activity(&mut self, now_ns: u64) -> Action {
         if self.mode != Mode::Deadline {
             return Action::None;
@@ -566,6 +602,9 @@ impl Policy {
         let until = now_ns.saturating_add(TOUCH_HOLD_NS);
         if until > self.touch_hold_until_ns {
             self.touch_hold_until_ns = until;
+        }
+        if self.anim_hold_ns != 0 {
+            return self.anim_activity(now_ns);
         }
         if self.has_mid && self.level == Level::Governor {
             self.level = Level::Mid;
@@ -587,7 +626,8 @@ impl Policy {
             return None;
         }
         let frame_until = if self.last_frame_ns != 0 { self.last_frame_ns.saturating_add(TOUCH_HOLD_NS) } else { 0 };
-        let deadline = self.touch_hold_until_ns.max(frame_until);
+        let anim_until = if self.anim_hold_ns != 0 { self.anim_hold_until_ns } else { 0 };
+        let deadline = self.touch_hold_until_ns.max(frame_until).max(anim_until);
         (deadline != 0).then_some(deadline)
     }
 
@@ -652,10 +692,11 @@ impl Policy {
         }
         self.last_frame_ns = now_ns;
         let in_touch_hold = self.touch_hold_until_ns != 0 && now_ns < self.touch_hold_until_ns;
+        let in_anim = self.in_anim_hold(now_ns);
         let mut budget = self.budget_us;
         if deadline_us != 0 {
             budget = deadline_us.max(1000);
-        } else if !cold && !in_touch_hold && self.interval_us > SLOW_INTERVAL_US {
+        } else if !cold && !in_touch_hold && !in_anim && self.interval_us > SLOW_INTERVAL_US {
             budget = self.interval_us.min(self.slow_budget_us);
         }
         let fit = self.fit(budget);
@@ -663,6 +704,8 @@ impl Policy {
         let bg_min_active = self.last_bg_min_ns != 0 && now_ns.saturating_sub(self.last_bg_min_ns) < 200_000_000;
         if self.mode == Mode::Hold {
             want = Level::Top; // 0005's rule: every frame at the top
+        } else if in_anim {
+            want = Level::Top; // opt-in gpu-anim-hold-ms: keep Top across touch/app-launch animation window
         } else if cold {
             // After a pause the governor sits at its bottom clock: prefer Interactive Mid (~63% clock) when available
             // instead of slamming 1000 MHz Turbo immediately, escalating to Top only if Mid is known too slow or
@@ -764,6 +807,10 @@ impl Policy {
             if self.mode != Mode::Deadline {
                 return;
             }
+            if self.in_anim_hold(self.last_frame_ns) {
+                self.easy = 0;
+                return;
+            }
             if self.has_mid {
                 // Step down smoothly one tier (`Top -> Mid`) once frames fit comfortably at the ~63% mid-tier clock.
                 let cost = self.at_mid(gpu_us);
@@ -859,8 +906,9 @@ impl Policy {
                 self.mid_easy = 0;
             } else {
                 self.mid_over_fit = 0;
-                // Never drop Mid -> Governor while interactive touch hysteresis is active.
-                let touch_held = self.touch_hold_until_ns != 0 && self.last_frame_ns < self.touch_hold_until_ns;
+                // Never drop Mid -> Governor while interactive touch or animation-window hysteresis is active.
+                let touch_held = (self.touch_hold_until_ns != 0 && self.last_frame_ns < self.touch_hold_until_ns)
+                    || self.in_anim_hold(self.last_frame_ns);
                 if !touch_held && self.at_governor_from_mid(gpu_us) <= fit {
                     self.mid_easy += 1;
                     let need = self.mid_down_need.max(MID_DOWN_FRAMES);
@@ -930,6 +978,7 @@ impl Policy {
     /// lowest level (`PWR_MIN`), so the first wake frame cancels the constraint even if it arrives inside `idle_us`.
     pub fn display_off(&mut self, now_ns: u64, priority_on: bool) -> (Action, bool) {
         self.touch_hold_until_ns = 0;
+        self.anim_hold_until_ns = 0;
         self.easy = 0;
         self.mid_easy = 0;
         self.mid_over_fit = 0;
@@ -959,12 +1008,14 @@ impl Policy {
         self.mid_down_need = MID_DOWN_FRAMES;
         self.fast_at_top = 0;
         self.touch_hold_until_ns = 0;
+        self.anim_hold_until_ns = 0;
     }
 
     /// Whether background contexts get the lowest level now: no counted frame for quiet_us and no active touch hold.
     pub fn background_min(&mut self, now_ns: u64) -> bool {
         if self.mode != Mode::Deadline
             || (self.touch_hold_until_ns != 0 && now_ns < self.touch_hold_until_ns)
+            || self.in_anim_hold(now_ns)
             || (self.last_frame_ns != 0 && now_ns - self.last_frame_ns < self.quiet_us as u64 * 1000)
         {
             return false;

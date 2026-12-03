@@ -562,6 +562,7 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-down",
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
+    "gpu-anim-hold-ms",
     "stop-loop",
     "uclamp-rule",
     "task-trim",
@@ -825,6 +826,11 @@ pub struct Config {
     pub gpu_kgsl_ui_rb: bool,
     /// gpu-off-level (1): hold KGSL at its lowest level while iOS's display is off
     pub gpu_off_level: bool,
+    /// gpu-anim-hold-ms (0, off): opt-in animation-window GPU residency floor in ms (0..=10000; also
+    /// `ONEIOS_GPU_ANIM_HOLD_MS`). Holds `Level::Top` and the 120 Hz 8.33 ms budget across touch gestures and new
+    /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
+    /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
+    pub gpu_anim_hold_ms: u32,
     /// stop-loop (wait): for the fork's stop loop; xnuhost checks it and names it in the switches line
     pub stop_loop: StopLoop,
     /// uclamp-rule (work): who sets the vCPU threads' clamps and where drm2kgsl's boost goes
@@ -1133,6 +1139,7 @@ impl Config {
             gpu_down: GpuDown::Governor,
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
+            gpu_anim_hold_ms: 0,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
             task_trim: true,
@@ -1392,6 +1399,7 @@ impl Config {
             "gpu-down" => self.gpu_down = named(GpuDown::parse(value))?,
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
+            "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
             "task-trim" => self.task_trim = flag(value)?,
@@ -1736,6 +1744,7 @@ impl Config {
         take!(self, image, "gpu-down", gpu_down);
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
+        take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
