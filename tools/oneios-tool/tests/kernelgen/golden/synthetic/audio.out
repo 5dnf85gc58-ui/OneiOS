@@ -81,11 +81,6 @@ extern "C" { volatile uint64_t oneios_actuator_frames; void proc_selfname(char *
     if (device->isActuator) oneios_haptic_actuator_event(5, type, 0);   // OneiOS: a mapping
 // (before anchor 19)
 uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count);
-// OneiOS (fix-mic-volume): the Mic's control builders and the engine's gain (defined with the setters below).
-OSArray *oneiosMicVolumeControl();
-OSArray *oneiosMicControls();
-OSArray *oneiosMicAllControls();
-void oneiosMicGain(int16_t *s, uint32_t n);
 // OneiOS (fix-audio-latency): the speaker's ring (oneios-audio-ring) and its engine's timing (OneiOSAudio.c reports it).
 uint32_t oneios_speaker_ring = 1920;
 // OneiOS (fix-audio-curve): oneios-audio-curve (1: UniXNU-sheng's curve, 0: linear -64 dB) and the applied dB of
@@ -456,22 +451,6 @@ OSArray *oneiosMicVolumeControl() {
     OSSafeReleaseNULL(c); OSSafeReleaseNULL(range); OSSafeReleaseNULL(map);
     return list;
 }
-// The Mic's whole control list: the data sources ('dsrc') the HAL's recording route asks for and the input
-// volume whose range decides whether PhysicalDevice keeps the device at all.
-OSArray *oneiosMicAllControls() {
-    OSArray *list = oneiosMicControls();
-    if (OSArray *v = oneiosMicVolumeControl()) {
-        if (list) list->setObject(v);
-        v->release();
-    }
-    return list;
-}
-// One period of the mic's capture at the input volume's gain, in place (480 multiplies a 5 ms period; unity above).
-void oneiosMicGain(int16_t *s, uint32_t n) {
-    const int32_t g = int32_t(oneios_mic_gain);
-    if (g >= 65536) return;
-    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
-}
 OSArray *oneiosMicControls() {
     OSArray *list = OSArray::withCapacity(1), *items = OSArray::withCapacity(OneiosMicSources), *value = OSArray::withCapacity(OneiosMicSources);
     OSDictionary *c = OSDictionary::withCapacity(12);
@@ -498,6 +477,24 @@ OSArray *oneiosMicControls() {
     }
     OSSafeReleaseNULL(items); OSSafeReleaseNULL(value); OSSafeReleaseNULL(c);
     return list;
+}
+// OneiOS (fix-mic-volume): the Mic's whole control list, defined after oneiosMicControls above (namespace
+// scope, like every other free function here; the members' definitions precede all of their callers):
+// the data sources ('dsrc') the HAL's recording route asks for and the input volume whose range decides
+// whether PhysicalDevice keeps the device at all.
+OSArray *oneiosMicAllControls() {
+    OSArray *list = oneiosMicControls();
+    if (OSArray *v = oneiosMicVolumeControl()) {
+        if (list) list->setObject(v);
+        v->release();
+    }
+    return list;
+}
+// One period of the mic's capture at the input volume's gain, in place (480 multiplies a 5 ms period; unity above).
+void oneiosMicGain(int16_t *s, uint32_t n) {
+    const int32_t g = int32_t(oneios_mic_gain);
+    if (g >= 65536) return;
+    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
 }
 // (before anchor 34)
             const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);
