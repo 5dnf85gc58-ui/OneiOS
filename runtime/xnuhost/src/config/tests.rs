@@ -1049,34 +1049,41 @@ fn boot_argument_helpers() {
     assert_eq!(view_boot_args(&mut String::new(), 20, 12 << 30, 4 << 30), Err(NoRoom)); // no room
                                                                                         // the display driver's switches on the kernel's command line: added once, a given value stays
     let mut a = "-v debug=0x8".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "-v debug=0x8 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
-    assert!(display_boot_args(&mut a, 128, 2, 60, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 60, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "-v debug=0x8 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
     let mut a = "sheng-vsync=90 not-sheng-vsync=1".to_owned();
-    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync=90 not-sheng-vsync=1 offline-legacy-unit-scale=2 sheng-vsync-fixed=1");
     // 60 Hz does not add sheng-vsync-fixed; an explicit sheng-vsync-fixed=0 opts into the 60..120 Hz range
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 3, 60, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 60, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "offline-legacy-unit-scale=3 sheng-vsync=60");
     let mut a = "sheng-vsync-fixed=0".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync-fixed=0 offline-legacy-unit-scale=3 sheng-vsync=120");
     let mut a = "sheng-vsync-fixed=1".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "sheng-vsync-fixed=1 offline-legacy-unit-scale=3 sheng-vsync=120");
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8).is_ok());
+    assert!(display_boot_args(&mut a, 128, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
     assert_eq!(a, "offline-legacy-unit-scale=2 sheng-vsync=120 sheng-vsync-fixed=1");
-    assert!(display_boot_args(&mut a, 64, 2, 120, DisplayFormat::Bgrx8).is_ok());
-    assert_eq!(display_boot_args(&mut String::new(), 60, 2, 120, DisplayFormat::Bgrx8), Err(NoRoom)); // no room
-                                                                                                      // a half-float frame: the guest is told to hand its half-float surfaces over as they are; a given value stays
+    assert!(display_boot_args(&mut a, 64, 2, 120, DisplayFormat::Bgrx8, false).is_ok());
+    assert_eq!(display_boot_args(&mut String::new(), 60, 2, 120, DisplayFormat::Bgrx8, false), Err(NoRoom)); // no room
+                                                                                                             // display-ack=send: the guest's tick stays on its 1/hz grid; a given value stays
     let mut a = String::new();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, true).is_ok());
+    assert_eq!(a, "offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1 sheng-vsync-grid=1");
+    let mut a = "sheng-vsync-grid=0".to_owned();
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Bgrx8, true).is_ok());
+    assert_eq!(a, "sheng-vsync-grid=0 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
+    // a half-float frame: the guest is told to hand its half-float surfaces over as they are; a given value stays
+    let mut a = String::new();
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f, false).is_ok());
     assert_eq!(a, "oneios-display-wide=1 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
     let mut a = "oneios-display-wide=0".to_owned();
-    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f).is_ok());
+    assert!(display_boot_args(&mut a, 128, 3, 120, DisplayFormat::Rgba16f, false).is_ok());
     assert_eq!(a, "oneios-display-wide=0 offline-legacy-unit-scale=3 sheng-vsync=120 sheng-vsync-fixed=1");
 }
 
@@ -1736,6 +1743,7 @@ fn the_switches() {
     assert!(c.decoder == Decoder::Auto && c.decoder_codecs == 0xf);
     assert!(c.gpu_blob_entries == 65532 && c.stop_loop == StopLoop::Wait);
     assert!(!c.display_post_serial);
+    assert!(!c.display_ack_send, "display-ack=done by default");
     assert!(c.timer_coalesce);
     assert!(c.memory_class == MemoryClass::Off && !c.brightness_hold_off && c.haptic_min_intensity == 0);
     for (k, v) in [
@@ -1755,6 +1763,7 @@ fn the_switches() {
         ("uclamp-rule", "all"),
         ("display-post", "serial"),
         ("display-present", "window"),
+        ("display-ack", "send"),
         ("timer-coalesce", "0"),
         ("astc", "0"),
         ("memory-class", "auto"),
@@ -1764,6 +1773,7 @@ fn the_switches() {
         assert!(c.set(k, v).is_ok(), "{k}={v}");
     }
     assert!(c.display_post_serial && !c.display_present_ahb);
+    assert!(c.display_ack_send);
     assert!(c.memory_class == MemoryClass::Auto && c.brightness_hold_off && c.haptic_min_intensity == 150);
     assert!(Config::default().display_present_ahb, "display-present=ahb by default");
     for (k, v) in [
@@ -1783,6 +1793,7 @@ fn the_switches() {
         ("display-post", "1"),
         ("display-present", "1"),
         ("timer-coalesce", "sometimes"),
+        ("display-ack", "later"),
         ("astc", "on"),
         ("memory-class", "5"),
         ("memory-class", ""),
@@ -1805,7 +1816,9 @@ fn the_switches() {
     let line = c.switches_line();
     assert!(line.contains(" wifi-joined-scan=plain ") && line.contains(" gpu-blob-entries=16384 "), "{line}");
     assert!(
-        line.contains(" display-post=serial display-present=window decoder=off decoder-codecs=vp9,av1 astc=0 "),
+        line.contains(
+            " display-post=serial display-present=window display-ack=send decoder=off decoder-codecs=vp9,av1 astc=0 "
+        ),
         "{line}"
     );
     assert!(line.contains(" memory-class=auto brightness-hold-off=1 haptic-min-intensity=150 "), "{line}");
@@ -1854,7 +1867,7 @@ fn the_switches() {
     assert!(
         line.ends_with(
             "not at the default: stop-loop timer-coalesce uclamp-rule gpu-down gpu-kgsl-ui-rb gpu-off-level gpu-blob-entries wifi-ring-wait wifi-send-wait \
-             wifi-buffers wifi-joined-scan encoder-10bit encoder-warmup display-post display-present decoder decoder-codecs astc \
+             wifi-buffers wifi-joined-scan encoder-10bit encoder-warmup display-post display-present display-ack decoder decoder-codecs astc \
              memory-class brightness-hold-off haptic-min-intensity \
              oneios-wifi-rssi oneios-telemetry-jobs oneios-pool-cut oneios-pressure-big oneios-disable-allowed \
              oneios-nested-exact oneios-upgrade-flush oneios-fill-fast-fault oneios-audio-rt oneios-audio-curve \

@@ -821,6 +821,7 @@ pub fn main() -> i32 {
         config.scale,
         s.fb.2,
         config.display_format,
+        config.display_ack_send,
     )
     .is_err()
     {

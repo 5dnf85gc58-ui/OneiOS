@@ -554,6 +554,7 @@ const GIVEN_KEYS: &[&str] = &[
     "encoder-warmup",
     "display-post",
     "display-present",
+    "display-ack",
     "decoder",
     "decoder-codecs",
     "astc",
@@ -800,6 +801,15 @@ pub struct Config {
     /// display-post (apart): the display helper reads and answers each frame while it waits for a buffer and posts
     /// the last (fix/frame-path); serial: it reads no frame until the last is posted (before 2026-11-24)
     pub display_post_serial: bool,
+    /// display-ack (done): when the guest's direct-path scanout flush is answered, i.e. when the compositor may draw
+    /// into its surface again. done: when the helper says the frame is in its layer (2026-11-23; its copy costs the
+    /// answer 1.3-3.7 ms in every logged frame). send: while at most `DIRECT_SLOTS - 1` frames are out unconfirmed,
+    /// the flush is answered as soon as the frame's message is on the helper's socket and its slot is written; the
+    /// helper's later answer is counted only (its copy time), never answered again. With `sheng-vsync` above 60 Hz
+    /// this also puts `sheng-vsync-grid=1` on the boot args (the guest tick stays on its absolute 1/hz grid after a
+    /// late fire instead of restarting its cadence from the late time). The A/B switch for the phone's 120 fps boot
+    /// (out/session-logs/2026-12-03: interval p50 16.8 ms = two 8.33 ms beats while all pipe stages fit in one).
+    pub display_ack_send: bool,
     /// display-present (ahb, 2026-11-25): the helper posts its frames in write-only AHardwareBuffers on a child of the
     /// layer (oneios-display xhd::present, ported from YumikoHayamato/OneiOS cdb297bbf: no CPU cache maintenance of the
     /// whole buffer at each lock and post); window: through the layer's window, as before
@@ -1116,6 +1126,7 @@ impl Config {
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
+            display_ack_send: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
@@ -1365,6 +1376,13 @@ impl Config {
                 self.display_present_ahb = named(match value {
                     "ahb" => Some(true),
                     "window" => Some(false),
+                    _ => None,
+                })?
+            }
+            "display-ack" => {
+                self.display_ack_send = named(match value {
+                    "send" => Some(true),
+                    "done" => Some(false),
                     _ => None,
                 })?
             }
@@ -1710,6 +1728,7 @@ impl Config {
         take!(self, image, "encoder-warmup", encoder_warmup);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
+        take!(self, image, "display-ack", display_ack_send);
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
         take!(self, image, "astc", astc);
@@ -2595,6 +2614,7 @@ pub fn display_boot_args(
     scale: u32,
     hz: u32,
     format: DisplayFormat,
+    ack_send: bool,
 ) -> Result<(), NoRoom> {
     if format == DisplayFormat::Rgba16f && !has_switch(args, "oneios-display-wide") {
         append_arg(args, size, "oneios-display-wide=1")?;
@@ -2614,6 +2634,13 @@ pub fn display_boot_args(
     // stops submitting frames. Explicit `sheng-vsync-fixed=0` stays opt-in.
     if hz > 60 && !has_switch(args, "sheng-vsync-fixed") {
         append_arg(args, size, "sheng-vsync-fixed=1")?;
+    }
+    // display-ack=send keeps the guest tick on its absolute 1/hz grid (NativeLegacyDisplay's vsyncTick, opt-in there:
+    // the boot argument `sheng-vsync-grid=1`): after a late fire the next beat rejoins the 1/hz grid instead of
+    // restarting the cadence from the late time, so the compositor's deadlines stay a constant 1/hz apart. A value
+    // given on the command line stays.
+    if ack_send && !has_switch(args, "sheng-vsync-grid") {
+        append_arg(args, size, "sheng-vsync-grid=1")?;
     }
     Ok(())
 }
@@ -2898,6 +2925,7 @@ impl Config {
             "encoder-10bit" => self.encoder_10bit.as_str().to_string(),
             "encoder-warmup" => on(self.encoder_warmup),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
+            "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
             "decoder" => self.decoder.as_str().to_string(),
             "decoder-codecs" => oneencoder::switches::codecs_text(self.decoder_codecs),
