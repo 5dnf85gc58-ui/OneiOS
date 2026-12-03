@@ -242,6 +242,12 @@ userland/camera/build.sh          # -> out/userland/camera/H9ISP.mediacapture, c
   shows that folder instead of the seed's. With a rebuilt Metal plug-in too, one sidecar holds both: `oneios-tool ios
   addon OUT --metal out/userland/NativeAdrenoMetal.bundle --camera out/userland/camera`, then `phone addon OUT`.
   `phone addon --remove` goes back to the seed's plug-ins. The kernel must have 0090.
+- **`phone addon` REPLACES the whole sidecar** (2026-12-03 lesson, live: a camera-only stage left the boot with
+  `0 of the Metal plug-in`, `NativeAdrenoMetal.clients "*": not written`, no Metal at all until a combined sidecar went
+  on). When the currently-staged sidecar has a Metal plug-in, never stage a camera-only `H9ISP.gpuaddon`: build the
+  COMBINED one (the `--metal` command above; 0.1.57's bundle: `out/release-local/0.1.57/guest-24B156/NativeAdrenoMetal.bundle`)
+  and check at the next boot: `oneios-camera-addon: … 5 of the Metal plug-in (addons/)` and
+  `oneios-gpu-plugin: … library validation of NativeAdrenoMetal: error 0`.
 - The kernel must have AppleH9CamIn and hosted 0056 (one kernel build has both).
 - Off without a rebuild: the boot argument `oneios-camera-plugin=0` (no AppleH9CamIn, no mount), or the file
   `/private/var/oneios/camera/off` (the plug-in makes no device).
