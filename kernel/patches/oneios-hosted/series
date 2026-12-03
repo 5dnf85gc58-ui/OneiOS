@@ -648,3 +648,14 @@
 # MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
 # frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
 0117-malloc-deferred-reclaim.patch
+# 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
+# exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
+# service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
+# software IOService (class FairPlayIOKit, a user client answering and logging every selector) makes the channel
+# complete instead of hanging; the identity-provisioning surface is answered in software (selector 6 device
+# identity, 7 keyseed, 8 verify identity; per-device root from the Data store's identity, HMAC self-signed
+# certificate; numbers provisional until a staged boot maps the real ABI), the DRM operations are honest
+# refusals; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
+# oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
+# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
+0118-fairplayiokit.patch

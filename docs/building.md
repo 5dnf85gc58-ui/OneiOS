@@ -78,6 +78,17 @@ scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend auto --kernel out/k
 scripts/bg.sh image scripts/image/build.sh "$P" --vm-backend gunyah --kernel out/kernel-native-vm/24A446/kernel.kc
 ```
 
+**The optional FairPlay kit (`--patch-fairplay`, 2026-12-03).** Off by default: the default build is
+byte-for-byte unchanged. With the flag, build.sh verifies the local materials are present
+(`inputs/corefp` or `out/corefp`, git-ignored; `COREFP_SRC=APK|DIR` names another source — nothing is
+downloaded at patch time) and hands them to the guest as `overlay/userland/corefp` plus the Data
+seed's `/private/var/oneios/corefp` (`scripts/image/corefp-stage.sh` → `oneios-tool image
+fairplay-patch`). The actual FairPlay piece is the kernel-side **FairPlayIOKit bridge** (kernel
+series 0118, `oneios-tool kernel gen fairplay`, default off — `oneios-fairplay=1`; build the kernel
+with the archive and pass it as `--kernel`). What it is and its honest limits:
+[userland.md](userland.md) 4a. On an **already-built** set the same patch runs in place:
+`oneios-tool image fairplay-patch out/image/24A446 --kernel /path/kernel.kc` (section 10 "corefp").
+
 For `auto`, `kvm`, or `gunyah`, `build.sh` inspects the sibling kernel build record (`xnu.macho.build.json` /
 `${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
 `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and `hw-backend=auto` into
@@ -1425,6 +1436,16 @@ Built on the build laptop on 2026-11-25 (iPhoneOS 26.5 SDK headers, the 20F66 st
 - the gpuaddon with both bundles: 8 files, 8,819,328 bytes.
 Nothing of it has run in iOS.
 
+### The storefront-signing service (`tools/sapd`)
+
+`sapd` is a Rust service (built by `scripts/sapd/build.sh` into `out/sapd`) that makes the App Store /
+Weather chain's `X-Apple-ActionSignature` on the phone, by running Apple's x86-64 CoreFP under Unicorn
+(opt-in `--patch-sapd`; docs/sapd.md). Its own Rust crate is `tools/sapd` (a separate workspace, so it
+does not disturb `oneios-tool`). Host build ↔ the prebuilt `libunicorn.so.2`; iOS build ↔ a cmake-built
+Unicorn for `aarch64-apple-ios`. `scripts/sapd/host-test.sh` runs the host tests (unit + the real sign
+against Apple). On this build host the iOS cross-link and the inject dylib still need the SDK/ld64/ldid
+(docs/sapd.md "The build").
+
 ## 10. Rust tools (`oneios-tool`)
 
 `tools/oneios-tool` is one binary with the project's host tools in Rust: `sym` (the backtrace symbolizer; it replaced
@@ -1442,6 +1463,11 @@ section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by
 `tests/tweakspy/compare-python.sh`, 33 of 33 the same, before the Python and that script were deleted on 2026-11-21).
+Since 2026-12-03 also `corefp` (Apple Music Android's libCoreFP.so set: `unpack`, `deps`, `run`, `boot`) and its
+`image fairplay-patch` for an already-built set — the App Store/FairPlay story of section 1's `--patch-fairplay`,
+[userland.md](userland.md) 4a — and `image sapd-patch` (the storefront-signing kit of `--patch-sapd`:
+docs/sapd.md), which stages the `tools/sapd` Rust service and hakios's Mescal inject library into an
+already-built set.
 **None of the three has run on the real phone yet**: sections 6 and 7 show the CLI first and, as the fallback, the
 scripts and adb lines that were run. Commands, crates, and each tool's comparison with the Python tool it replaces:
 [tools/oneios-tool/README.md](../tools/oneios-tool/README.md); what is left:

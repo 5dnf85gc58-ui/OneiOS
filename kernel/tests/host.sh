@@ -79,10 +79,10 @@ if [ -x "$tool" ]; then
   t=$(mktemp -d)
   cp kernel/device/board.toml kernel/device/configs/oneios_hosted_defconfig "$t/"
   "$tool" kernel hosted-series "$t/board.toml" "$ROOT/kernel/patches/oneios-hosted/series" || fail "hosted-series"
-  entries=(); for name in storage board aes keystore net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
+  entries=(); for name in storage board aes keystore fairplay net hid audio gpu display; do entries+=("oneios-tool kernel gen $name"); done
   "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" "${entries[@]}" || fail "hosted-archives"
   grep -q "\"$ROOT/kernel/patches/oneios-hosted/series\"\]" "$t/board.toml" || fail "hosted-series: no hosted series in board.toml"
-  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 9 ] || fail "hosted-archives: not the nine archives"
+  [ "$(grep -c '"oneios-tool kernel gen ' "$t/board.toml")" = 10 ] || fail "hosted-archives: not the ten archives"
   [ "$(tail -1 "$t/oneios_hosted_defconfig")" = CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y ] || fail "hosted-archives: defconfig"
   ! "$tool" kernel hosted-archives "$t/board.toml" "$t/oneios_hosted_defconfig" x 2> /dev/null || fail "hosted-archives took an edited board.toml again"
   rm -rf "$t"
@@ -90,6 +90,51 @@ if [ -x "$tool" ]; then
 else
   echo "skipped: patch series and profile, build record (no $tool: cargo build --release --manifest-path tools/oneios-tool/Cargo.toml)"
 fi
+# Hosted 0118's FairPlayIOKit bridge (kernel/patches/oneios-hosted/fairplay): the archive is in the build list and
+# the defconfig's force-load order; the patch wires oneios_fairplay_start into oneios_board_late_start; the start
+# gate is checked before the service is allocated; the boot default is off (an S24 Ultra default is not flipped
+# without a booted A/B comparison).
+fairplay=kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp
+p0118=kernel/patches/oneios-hosted/0118-fairplayiokit.patch
+grep -q 'for name in storage board aes keystore fairplay net' kernel/build-hosted.sh ||
+  fail "0118: build-hosted.sh must add the fairplay archive"
+grep -q 'keystore fairplay net hid audio gpu display' kernel/tests/host.sh ||
+  fail "0118: host.sh must add the fairplay archive"
+grep -q 'oneios_fairplay_start();' "$p0118" || fail "0118 must call oneios_fairplay_start from oneios_board_late_start"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read oneios-fairplay"
+[ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
+  fail "0118: the gate must be checked before the service is allocated"
+grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
+grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+# The software device-identity surface (2026-12-03), mirrored in the corefp crate: the selectors it answers,
+# the self-test, the gate-before-crypto order, and the mirrored table's agreement so a remap of either breaks
+# the other instead of drifting.
+sel=tools/oneios-tool/crates/oneios-corefp/src/selectors.rs
+grep -q 'kSelDeviceIdentity = 6' "$fairplay" && grep -q 'kSelKeySeed        = 7' "$fairplay" && grep -q 'kSelVerifyIdentity = 8' "$fairplay" \
+  && grep -q 'kSelDeviceType     = 9' "$fairplay" && grep -q 'kSelScopedSign     = 10' "$fairplay" ||
+  fail "0118: OneiOSFairPlay.cpp must define kSelDeviceIdentity=6, kSelKeySeed=7, kSelVerifyIdentity=8, kSelDeviceType=9, kSelScopedSign=10"
+grep -q 'bool selfTest()' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have a start self-test"
+grep -q '0xb0,0x34,0x4c,0x61,0xd8,0xdb' "$fairplay" || fail "0118: the self-test must pin the RFC 4231 HMAC-SHA-256 vector"
+grep -q 'HMAC-SHA-256 of "Hi There"' "$fairplay" || fail "0118: the self-test's HMAC comment"
+grep -q 'bool storeRoot\|storeRoot(' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must read the per-device store identity"
+grep -q 'kScopedMagic\|OFS1' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have the scoped-identity blob (selector 10)"
+grep -q 'kOneiOSDeviceType' "$fairplay" || fail "0118: OneiOSFairPlay.cpp must have the OneiOS device-type constant (selector 9)"
+gate_line=$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | head -1 | cut -d: -f1)
+make_line=$(grep -n '|| !selfTest())' "$fairplay" | head -1 | cut -d: -f1)   # the call, not the definition
+[ -n "$gate_line" ] && [ -n "$make_line" ] && [ "$make_line" -gt "$gate_line" ] ||
+  fail "0118: the identity crypto must run only after the enabled gate"
+grep -q 'FairPlayIOKit started in software' "$fairplay" || fail "0118: the start line must say FairPlayIOKit started in software"
+grep -q 'selector 6 device identity' "$fairplay" && grep -q '7 keyseed' "$fairplay" && grep -q '8 verify identity' "$fairplay" \
+  && grep -q '9 device type' "$fairplay" && grep -q '10 scoped identity sign' "$fairplay" ||
+  fail "0118: the start line must list the implemented selectors"
+# The mirrored Rust table agrees with the kernel (same provisional numbers and names).
+grep -q 'pub const DEVICE_IDENTITY: u32 = 6' "$sel" && grep -q 'pub const KEY_SEED: u32 = 7' "$sel" && grep -q 'pub const VERIFY_IDENTITY: u32 = 8' "$sel" \
+  && grep -q 'pub const DEVICE_TYPE: u32 = 9' "$sel" && grep -q 'pub const SCOPED_SIGN: u32 = 10' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's numbers (6,7,8,9,10)"
+grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
+  && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; software identity surface (6-10) self-tested and mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller
