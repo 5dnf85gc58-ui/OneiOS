@@ -14,6 +14,14 @@ service back up in the exact shape of the software `AppleKeyStore` (`kernel/patc
 0022) and answers the FairPlay **device-identity provisioning** surface a software identity provider can
 answer.
 
+**What it is for: a *working FairPlay channel* on this iOS boot, nothing more.** The goal is that
+`fairplayd` and the daemons behind it find the FairPlayIOKit service, open it, and carry the software
+device-identity surface (device identity, keyseed, verify, device type) — so the channel works instead of
+hanging or restart-looping on a missing service. It is **explicitly not** about content: **no content
+decryption of any kind, no playback-license emulation, no App Store purchase bypass.** Those operations stay
+refused (`0xe00002c7`, logged) because they need **Apple's server-issued keys for a recognized device** — key
+material this phone (no SEP) and this bridge do not have and do not fake.
+
 ## Why
 
 fairplayd has run since 2026-11-23 ("App Store apps need it"; daemon policy group extra) but its IOKit channel
@@ -70,7 +78,11 @@ Where the 9 and 10 shapes come from: **Apple's own Android client produces its F
 software, with no Secure Enclave and no platform keychain.** That is the factual finding of reading the
 7.1.0-beta bundle (`/tmp/apkm7/so/lib/arm64-v8a/`; `oneios-tool` has no command for this — it was read with
 `readelf`/`strings` on the host). It is not protocol bytes — the crypto in the FPDI library is internal — but
-the interface names, JNI signatures, bag keys and callbacks below are real strings from the binaries.
+the interface names, JNI signatures, bag keys and callbacks below are real strings from the binaries. What a
+**working FairPlay channel** needs from the identity provider is exactly this surface: a device type, a device
+identity to present, and a way to sign channel data with it. The content side (the FPS content-key-context
+check and the DRM license-challenge callback below) is where the channel would *decrypt*, and is the boundary
+this bridge refuses.
 
 - **The provider interfaces (`libAMSKit.so`, namespace `AMSCore`, JavaCPP bindings).** Two virtual interfaces
   and a dlopen provider:
@@ -169,10 +181,11 @@ RFC 2104 HMAC as the identity blob, over the same cross-checked SHA-256/HMAC pri
 
 ## Honest limits (keystore/README.md's list, mirrored)
 
-- **Not the real FairPlay, not a security boundary.** The DRM key/attestation operations that need Apple's
-  per-device key material or Apple's provisioning servers (any App Store sign-in, content playback keys, the SEP
-  /attestation) are **not answered**: they would be faking acceptance. They come back `0xe00002c7` and are
-  logged with the calling process.
+- **It is a working channel, not content decryption.** The DRM key/attestation operations — content-key
+  decryption, playback-license emulation, any App Store purchase bypass, the SEP/attestation — are **not
+  answered**, for one reason: they need **Apple's server-issued keys for a recognized device**, per-device key
+  material (sealed in a Secure Enclave on a real iPhone) this phone has no path to. Claiming them would be
+  faking acceptance, so they come back `0xe00002c7` and are logged with the calling process.
 - No RSA keypair (kernel `rsa.h` is pub-only), no Apple-signed certificate. A caller that demands an Apple
   certificate will not get one from this service, and the README says so.
 - The **device-type answer (9) is OneiOS's own enum** — `1` = "OneiOS hosted software FairPlay device" plus the
@@ -217,6 +230,40 @@ phone); what a staged boot must show: the start line, the `oneios-fairplay: sele
 lines (the selector map, and which of 6-10 fairplayd actually reaches), `OneiOSFairPlayDeviceId` and
 `OneiOSFairPlayDeviceType(Model)` in the registry, and `corefp boot LOG` free of fairplayd's `error = 3` and
 the lockdownd/accountsd hang.
+
+## What fairplayd fronts on this boot (the channel) — and how the boot proves it works
+
+**The channel.** On this boot the FairPlay *channel* is: `fairplayd.H2` (launchd label
+`com.apple.fairplayd.H2`; daemon policy group extra — enabled since 2026-11-23, "App Store apps need it"; the
+kernel's `oneios-jobs:` enable-list keeps it on for a Data store from an older seed, and
+`oneios-disable-jobs=` with 0053's three labels + `com.apple.fairplayd.H2` is the off-switch) looks up the
+`FairPlayIOKit` class through IOKit, `IOServiceOpen`s it and drives the user client with
+`IOConnectCallMethod` selectors. In a boot *without* this bridge that lookup finds nothing and fairplayd
+restart-loops (the 22-PID evidence above); in a boot *with* it the service is present, the open/init handshake
+(selectors 0-5) succeeds, and the software device-identity surface (device identity, keyseed, verify, device
+type) answers with real data — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
+appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. That is the whole surface
+this archive promises: the channel carries the identity, and the DRM-seeded operations (content keys, playback
+licenses, SE attestation) are refused with `0xe00002c7` because they need Apple's server-issued keys for a
+recognized device.
+
+**The staged-boot evidence lines that the channel works** (in order, all in `phone log --save FILE` or a
+pulled `ioslog.txt`, read with `oneios-tool corefp boot`):
+
+1. `oneios-fairplay: FairPlayIOKit started in software (device root …) …` — the service is up and self-tested.
+2. `oneios-fairplay: selector N (name) from fairplayd: 0x0` — fairplayd opens the class and drives the
+   handshake + the identity surface: this is the **selector map** (which of 6-10 fairplayd reaches; provisional
+   until here).
+3. `OneiOSFairPlayDeviceId` / `OneiOSFairPlayDeviceType(Model)` in `ioreg -c FairPlayIOKit` (or the phone
+   tooling) — the identity is published for the channel's clients.
+4. The fairplayd restart loop is gone: no fresh fairplayd.PID every ~10-30 s (the 2026-11-23 shape), no
+   `fairplayd: error = 3` after the first, no `Hang detected: lockdownd/accountsd` in `corefp boot LOG` — the
+   daemon stays alive on the channel.
+5. `oneios-jobs:` keeps `com.apple.fairplayd.H2` enabled — the policy still wants it, and now it has its
+   service.
+Any selector the real fairplayd uses that is not 0-10 appears as `selector N (unimplemented) from fairplayd:
+0xe00002c7 (not answered by this service)`; a DRM-seeded op appears the same way *by design* (no decryption,
+no playback licenses, no purchase bypass — the one-line reason is above and in "Honest limits").
 
 ## The first staged boot finalizes the selector map
 

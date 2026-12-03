@@ -2839,8 +2839,11 @@ including the scoped-identity blob) starts nothing if it fails; the identity is 
   (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two agree.
 - **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
   not flipped without one — host.sh enforces the off default).
-- Not a security boundary and **not the real FairPlay**: the DRM key/attestation operations need Apple's
-  per-device key material (no SEP here), so they are not claimed; the device certificate is self-signed, not
+- Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
+  service is present, opens, and answers the software device-identity surface), not content decryption — the
+  DRM key/attestation operations (content keys, playback licenses, SE attestation, any purchase bypass) need
+  Apple's server-issued keys for a recognized device (no SEP here), so they are not claimed and answer
+  `0xe00002c7`, logged; the device certificate is self-signed, not
   Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only); the extracted `libCoreFP.so` /
   `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
   the crypto (they name the client-side device-identity interface, not the kernel ABI).

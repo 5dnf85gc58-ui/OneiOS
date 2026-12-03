@@ -3953,8 +3953,11 @@ code it is, and — the part that moves the App Store/FairPlay goal — the **ma
 behind it — droidvm's evidence) plus the extracted lib set as the staged audit artifact of the selector mapping.
 The honest finding, verified on the real file: the .so is an ARM64 **Android ELF** importing only 31 bionic
 `@LIBC` functions and exporting `JNI_OnLoad`, so it is not the bridge — the bridge is the kernel IOKit service
-(series 0118, default off, `oneios-fairplay=1`) — and it contains no FairPlay key code; the DRM key/attestation
-operations (no Apple device key/SE) are not claimed. Nothing of Apple's is in git: the tools read/stage the
+(series 0118, default off, `oneios-fairplay=1`) — and it contains no FairPlay key code. The bridge's purpose is
+a **working FairPlay channel** (service present, opens, the software device-identity surface answers), not
+content decryption: the DRM key/attestation operations (content keys, playback licenses, SE attestation, any
+purchase bypass) need Apple's server-issued keys for a recognized device (no Apple device key/SE) and are not
+claimed — they answer `0xe00002c7`, logged. Nothing of Apple's is in git: the tools read/stage the
 extracted set from `inputs/corefp` or `out/corefp` (both git-ignored), never download at patch time, and never
 write the .so or the kernel into a release.
 

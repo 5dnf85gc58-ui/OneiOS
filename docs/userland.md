@@ -184,7 +184,10 @@ functions and exporting `JNI_OnLoad` (`oneios-tool corefp deps`, reading the rea
 iOS's dyld cannot load (Mach-O) and which contains no FairPlay key code.
 
 **The kit (2026-12-03).** A hosted **FairPlayIOKit bridge** in the kernel, in the exact shape of the
-software `AppleKeyStore` (keystore/, 0022):
+software `AppleKeyStore` (keystore/, 0022). Its purpose is a **working FairPlay channel** on this boot:
+fairplayd and the daemons behind it find the service, open it, and carry the software device-identity surface —
+no content decryption, no playback licenses, no purchase bypass (those stay refused; "Honest limits"
+below):
 
 - `kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp` + series **0118**: an `IOService` of
   class **`FairPlayIOKit`** (with the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit`)
@@ -216,11 +219,14 @@ software `AppleKeyStore` (keystore/, 0022):
   `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
   comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
   enforces the off default and that the gate precedes the identity crypto).
-- **Honest limits:** this is not a security boundary and not the real FairPlay. The DRM
-  key/attestation operations need Apple's per-device key material (a Secure Enclave / attestation
-  this phone has no path to), so they are not claimed; the device certificate is self-signed, not
-  Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only). A full App Store sign-in
-  stays out of reach until the staged boots' logs (and Apple's services answering) prove more.
+- **Honest limits — a working channel, not content decryption.** This is not a security boundary and not the
+  real FairPlay. The goal is that fairplayd and the daemons behind it find `FairPlayIOKit`, open it, and carry
+  the software device-identity surface (device identity, keyseed, verify, device type) — the channel works
+  instead of hanging or restart-looping. **No content decryption, no playback-license emulation, no App Store
+  purchase bypass**: the DRM key/attestation operations (content keys, playback licenses, the SEP/attestation)
+  need Apple's server-issued keys for a recognized device — per-device key material sealed in a Secure Enclave
+  this phone has no path to — so they are not claimed and answer `0xe00002c7`, logged. The device certificate
+  is self-signed, not Apple-issued, and there is no RSA keypair (kernel `rsa.h` is pub-only).
 
 **How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
 

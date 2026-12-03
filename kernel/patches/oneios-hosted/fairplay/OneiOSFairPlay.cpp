@@ -62,9 +62,14 @@
 // Apple's per-device key material or Apple's provisioning servers are therefore not answered: they would be
 // faking acceptance.
 //
-// Honest limits (keystore/README.md's list, mirrored): no DRM key crypto, no Apple-signed cert, no App Store
-// sign-in, no Secure Enclave, no playback keys. A full App Store sign-in stays out of reach until the staged
-// boots' logs (and Apple's services) prove more.
+// What this file is FOR: a working FairPlay channel on this boot — fairplayd finds the service, opens it, and
+// carries the software device-identity surface (device identity, keyseed, verify, device type, scoped sign).
+// It is NOT about content: no content decryption of any kind, no playback-license emulation, no App Store
+// purchase bypass. Those stay refused (0xe00002c7, logged) because they need Apple's server-issued keys for a
+// recognized device — per-device key material this phone (no SEP) does not have and this file does not fake.
+//
+// Honest limits (keystore/README.md's list, mirrored): no DRM key crypto, no Apple-signed cert, no Secure
+// Enclave, no playback keys.
 //
 // Default off: oneios-fairplay=1 starts it (no booted A/B comparison exists yet; an S24 Ultra default is not
 // flipped). The opt-in kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
