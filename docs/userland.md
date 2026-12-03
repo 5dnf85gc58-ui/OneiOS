@@ -256,6 +256,32 @@ below):
   `iokit` record's flags) and **nothing is booted on a phone yet** [F]. The .so stays in git-ignored
   `inputs/`/`out/`; only the tooling and these docs are in git.
 
+### 4b. The storefront-signing kit (`sapd`, `--patch-sapd`)
+
+Administered **beside** the FairPlayIOKit bridge above: the kernel bridge keeps fairplayd's IOKit channel
+complete, and `sapd` (docs/sapd.md) makes the `X-Apple-ActionSignature` the App Store / Weather chain's
+requests must carry, by running Apple's x86-64 CoreFP under Unicorn **on the phone**. On the boot it
+listens on `127.0.0.1:8099` (loopback only) and answers `POST /sign`, so storefront / catalog / Today /
+Weather browse as content **without an Apple ID**. It is a OneiOS-native port (Rust, `tools/sapd`, built
+by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; hakios's `inject_mescal.m` /
+`inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
+daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
+
+- `scripts/image/build.sh --patch-sapd` and `oneios-tool image sapd-patch` / `scripts/image/sapd-stage.sh`
+  stage it (opt-in, local materials only, default image unchanged): a `oneios-init` service
+  (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;
+  the binary, the four Apple files (under `sapd-home`, read-only) and the dylibs land in the seed tree /
+  overlay; the inject library is added to the store daemons through the launchd cache (`--os-root`) via
+  `EnvironmentVariables: DYLD_INSERT_LIBRARIES` (opt-in, not a default).
+- **Boundary (docs/sapd.md): sapd signs; it does not decrypt or bypass.** The signature has no Secure
+  Enclave and no Apple-issued per-device key; Apple's servers decide what it may buy. Content/install/
+  streaming stay server-gated. This is the design, not a secret.
+- Host-tested (2026-12-03): the Rust unit tests, the four pinned assets fetched + SHA-256 verified, and a
+  **real signature against Apple's servers** (`scripts/sapd/host-test.sh`) — a 501-byte
+  `X-Apple-ActionSignature`. The iOS cross-link and the inject dylib need the SDK/ld64/ldid (docs/sapd.md
+  "The build"); nothing is booted on a phone yet [F]. Nothing of Apple's is committed (out/ is
+  git-ignored).
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the

@@ -1468,6 +1468,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oneios-sapd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "oneios-common",
+ "oneios-tweaks",
+]
+
+[[package]]
 name = "oneios-serve"
 version = "0.1.0"
 dependencies = [
@@ -1541,6 +1550,7 @@ dependencies = [
  "oneios-package",
  "oneios-phone",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-serve",
  "oneios-sym",
  "oneios-testkit",

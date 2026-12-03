@@ -242,6 +242,15 @@ kernel's `oneios-jobs:` enable-list keeps it on for a Data store from an older s
 restart-loops (the 22-PID evidence above); in a boot *with* it the service is present, the open/init handshake
 (selectors 0-5) succeeds, and the software device-identity surface (device identity, keyseed, verify, device
 type) answers with real data — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
+appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. **`sapd` (docs/sapd.md,
+opt-in `--patch-sapd`) runs beside this bridge on the same boot**: it is a *different layer* — the
+storefront-signing service that makes the `X-Apple-ActionSignature` the App Store / Weather chain's requests
+need (fairplayd's IOKit channel stays as-is; sapd signs via Apple's CoreFP under Unicorn, not via the kernel
+bridge). Both run; neither is the other.
+
+Starting with this commit, **both fairplayd's bridge and sapd are the "do they run together on the boot"**
+question the owner asked: the fairplay stage (0118) + `--patch-fairplay` and the sapd stage (docs/sapd.md) +
+`--patch-sapd` are two opt-in stages of the same make-image run. — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
 appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. That is the whole surface
 this archive promises: the channel carries the identity, and the DRM-seeded operations (content keys, playback
 licenses, SE attestation) are refused with `0xe00002c7` because they need Apple's server-issued keys for a

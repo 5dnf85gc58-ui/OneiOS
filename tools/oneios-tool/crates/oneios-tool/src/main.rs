@@ -159,6 +159,11 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("fairplay-patch") {
         std::process::exit(oneios_corefp::patch::main(&args[3..]));
     }
+    // `image sapd-patch` (oneios-sapd): stage the opt-in storefront-signing service (sapd) and the
+    // hakios Mescal inject library into an already-built set (docs/sapd.md)
+    if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
+        std::process::exit(oneios_sapd::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {

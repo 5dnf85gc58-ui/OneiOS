@@ -35,6 +35,7 @@ oneios-package = { path = "crates/oneios-package" }
 oneios-testkit = { path = "crates/oneios-testkit" }
 oneios-serve = { path = "crates/oneios-serve" }
 oneios-tweaks = { path = "crates/oneios-tweaks" }
+oneios-sapd = { path = "crates/oneios-sapd" }
 oneios-imagebuild = { path = "crates/oneios-imagebuild" }
 oneios-json = { path = "crates/oneios-json" }
 oneios-ios = { path = "crates/oneios-ios" }
