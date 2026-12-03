@@ -14,7 +14,8 @@
 //   boot-args-add=oneios-bb-block-mib=N   opt-in backboardd METAL2VULKAN_BLOCK_MIB (clamped 1..=64; unset by default;
 //                                         /private/var/ngpu/debug/block-mib still wins).
 //   boot-args-add=oneios-bb-reserve-ms=N  opt-in backboardd METAL2VULKAN_FREE_RESERVE_MS (>0; unset by default).
-//   boot-args-add=oneios-bb-idle-ms=N     opt-in backboardd METAL2VULKAN_IDLE_MS (clamped 50..=60000; default 5000).
+//   boot-args-add=oneios-bb-idle-ms=N     opt-in backboardd METAL2VULKAN_IDLE_MS (clamped 50..=60000; default 2000).
+//   boot-args-add=oneios-bb-idle-max-mib=N opt-in backboardd METAL2VULKAN_IDLE_MAX_MIB (0..=2048; default 96).
 //   boot-args-add=oneios-bb-bo-cache-mb=N opt-in backboardd TU_DARWIN_BO_CACHE_MB (clamped 4..=128; small budget
 //                                         clamp(N/6, 2..=16); default 48/12 when unset).
 #include <CoreFoundation/CoreFoundation.h>
@@ -126,10 +127,11 @@ __attribute__((constructor)) static void rtSwitches() {
         const bool wantSysmem = haveArgs && bootWord(args, "oneios-sysmem=1");
         setenv("TU_DEBUG", wantSysmem ? "sysmem,nocb" : "nocb", 0);
     }
-    // Keep backboardd's long/surplus GPU allocations warm for 5 s (rt 0026 METAL2VULKAN_IDLE_MS=5000) and cap its
-    // Turnip freed-BO cache at 48 + 12 MiB (enough for active Liquid Glass targets without holding ~112 MiB of idle
-    // host udmabufs); turnip-idle-bo-cache.patch still trims after 30 s idle. Clients keep 16 + 8 MiB BO cache
-    // (NativeAdrenoMetalPlugin.mm) and match METAL2VULKAN_IDLE_MS to their reserve age. overwrite=0 so explicit
+    // Keep backboardd's active working set warm for 2 s (rt 0026 METAL2VULKAN_IDLE_MS=2000) while capping
+    // surplus idle pool memory at 96 MiB (METAL2VULKAN_IDLE_MAX_MIB=96, preventing Batch 12's 35-37 idle blocks /
+    // 550-580 MiB burst overhang from starving host MemAvailable) and its Turnip freed-BO cache at 48 + 12 MiB;
+    // turnip-idle-bo-cache.patch still trims after 30 s idle. Clients keep 16 + 8 MiB BO cache
+    // (NativeAdrenoMetalPlugin.mm) and bound both idle age and idle surplus bytes. overwrite=0 so explicit
     // overrides still win.
     if (renderServer) {
         unsigned long v = 0;
@@ -154,7 +156,15 @@ __attribute__((constructor)) static void rtSwitches() {
             snprintf(buf, sizeof buf, "%lu", v);
             setenv("METAL2VULKAN_IDLE_MS", buf, 0);
         } else {
-            setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
+            setenv("METAL2VULKAN_IDLE_MS", "2000", 0);
+        }
+        if (haveArgs && bootUInt(args, "oneios-bb-idle-max-mib=", &v)) {
+            if (v > 2048) v = 2048;
+            char buf[24];
+            snprintf(buf, sizeof buf, "%lu", v);
+            setenv("METAL2VULKAN_IDLE_MAX_MIB", buf, 0);
+        } else {
+            setenv("METAL2VULKAN_IDLE_MAX_MIB", "96", 0);
         }
         if (haveArgs && bootUInt(args, "oneios-bb-bo-cache-mb=", &v)) {
             if (v < 4) v = 4;
@@ -173,45 +183,57 @@ __attribute__((constructor)) static void rtSwitches() {
         }
     } else if (name && !strcmp(name, "SpringBoard")) {
         // SpringBoard stays resident and draws on every gesture, notification, and transition: 8 MiB units and a
-        // 15 s idle reserve + surplus idle age keep interactive pauses from freeing and re-allocating
-        // Private/Shared/Staging udmabufs every 250 ms or 2 s, while still releasing idle blocks on a still screen.
+        // 15 s idle reserve + surplus idle age (capped at 32 MiB idle) keep interactive pauses from freeing and
+        // re-allocating Private/Shared/Staging udmabufs while still releasing idle blocks on a still screen.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "8", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "15000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "15000", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "32", 0);
     } else if (name && !strcmp(name, "iconservicesagent")) {
         // iconservicesagent has a tight 15 MiB InactiveHard jetsam limit and renders icons in short bursts before
         // going inactive: holding 5 s pool reserves/surplus blocks or a 16+8 MiB Turnip freed-BO cache triggered
         // JETSAM_REASON_MEMORY_PERPROCESSLIMIT kills (93.5 MiB / 27.0 MiB in Batch 6). Keep 2 MiB blocks, fast
-        // reserve/surplus eviction (300 ms / 100 ms), and a 4+2 MiB Turnip BO cache so it returns below 15 MiB
-        // immediately after icon generation.
+        // reserve/surplus eviction (300 ms / 100 ms / 4 MiB idle cap), and a 4+2 MiB Turnip BO cache so it returns
+        // below 15 MiB immediately after icon generation.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "2", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "300", 0);
         setenv("METAL2VULKAN_IDLE_MS", "100", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "4", 0);
         setenv("TU_DARWIN_BO_CACHE_MB", "4", 0);
         setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "2", 0);
     } else if (name && !strncmp(name, "WidgetRenderer", 14)) {
-        // WidgetRenderer extensions re-render live widgets across Home Screen swipes: 4 MiB blocks and 5 s
-        // reserve/surplus idle age avoid 250 ms udmabuf churn during animations without affecting jetsam-capped
-        // system daemons.
+        // WidgetRenderer extensions re-render live widgets across Home Screen swipes: 4 MiB blocks, 5 s
+        // reserve/surplus idle age, and a 16 MiB idle cap avoid 250 ms udmabuf churn during animations without
+        // letting idle widgets hold 56 MiB spikes (Batch 12) or affecting jetsam-capped system daemons.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "5000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "5000", 0);
-    } else if (name && (!strcmp(name, "MobileSafari") || strstr(name, "WebKit.GPU"))) {
-        // Safari and WebKit.GPU render bursty web layers/tiles and can accumulate large GPU pools under navigation:
-        // 4 MiB blocks with a 2 s reserve and surplus idle age keep scroll animations warm while releasing stale
-        // tab/tile allocations promptly so host udmabuf RSS stays bounded.
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "16", 0);
+    } else if (name && strstr(name, "WebKit.GPU")) {
+        // WebKit.GPU renders web tiles, canvases, and WebGL targets whose allocations cluster in 4-16 MiB (Batch 12
+        // showed 145-187 blobs/10s @ 2.3-3.7 ms when block_mib=4 forced every >4 MiB tile into exact-size long
+        // allocations). Use 16 MiB pooled units so 4-16 MiB tiles share blocks without udmabuf churn, with 2 s
+        // reserve / 1.5 s idle age and a 48 MiB idle cap so tabs release promptly and host RSS stays bounded.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "16", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "1500", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "48", 0);
+    } else if (name && !strcmp(name, "MobileSafari")) {
+        // MobileSafari's UI process uses modest GPU memory (~14 MiB; heavy web/WebGL rendering runs in WebKit.GPU):
+        // keep 4 MiB blocks, 2 s reserve/idle age, and a 16 MiB idle cap.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "2000", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "16", 0);
     } else {
-        // Default client/daemon pooled GPU memory (rt 0019 + 0026): 4 MiB blocks, 1 s reserve age, and the
-        // default 250 ms surplus idle age (METAL2VULKAN_IDLE_MS unset) so memory-capped background daemons
-        // (cameracaptured, extensions) release idle GPU allocations promptly and stay below per-process jetsam
-        // limits; backboardd keeps 16 MiB and 5 s idle + 48/12 MiB BO cache. overwrite=0, and
-        // /private/var/ngpu/debug/block-mib (the plug-in's boundPooledBlocks(), which runs later with overwrite=0
-        // too) still wins when the file is there.
+        // Default client/daemon pooled GPU memory (rt 0019 + 0026): 4 MiB blocks, 1 s reserve age, default 250 ms
+        // surplus idle age, and a 16 MiB idle cap so memory-capped background daemons (cameracaptured, extensions)
+        // release idle GPU allocations promptly and stay below per-process jetsam limits; backboardd keeps 16 MiB,
+        // 2 s idle / 96 MiB idle cap, and 48/12 MiB BO cache. overwrite=0, and /private/var/ngpu/debug/block-mib
+        // (the plug-in's boundPooledBlocks(), which runs later with overwrite=0 too) still wins when present.
         if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "1000", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "16", 0);
     }
     const char *tu = getenv("TU_DEBUG");
     const char *dc = getenv("METAL2VULKAN_DONT_CARE_STORES");
@@ -219,12 +241,14 @@ __attribute__((constructor)) static void rtSwitches() {
     const char *block = getenv("METAL2VULKAN_BLOCK_MIB");
     const char *reserve = getenv("METAL2VULKAN_FREE_RESERVE_MS");
     const char *idle = getenv("METAL2VULKAN_IDLE_MS");
+    const char *idleMax = getenv("METAL2VULKAN_IDLE_MAX_MIB");
     os_log(OS_LOG_DEFAULT,
            "OneiOS rt switches: TU_DEBUG=%{public}s dont_care=%{public}s queue_priority=%{public}s block_mib=%{public}s "
-           "free_reserve_ms=%{public}s idle_ms=%{public}s ca_disable=%u(%{public}s) iosurface_compression=%{public}s bootargs=%d",
+           "free_reserve_ms=%{public}s idle_ms=%{public}s idle_max_mib=%{public}s ca_disable=%u(%{public}s) "
+           "iosurface_compression=%{public}s bootargs=%d",
            tu ? tu : "(unset)", dc ? dc : "0", qp ? qp : "(default)", block ? block : "(default)",
-           reserve ? reserve : "(default)", idle ? idle : "(default)", disabled, compression,
-           prefIsFalse(CFSTR("CAEnableIOSurfaceCompression")) ? "off" : "on?", haveArgs ? 1 : 0);
+           reserve ? reserve : "(default)", idle ? idle : "(default)", idleMax ? idleMax : "(default)",
+           disabled, compression, prefIsFalse(CFSTR("CAEnableIOSurfaceCompression")) ? "off" : "on?", haveArgs ? 1 : 0);
 }
 
 }  // namespace oneios_rt

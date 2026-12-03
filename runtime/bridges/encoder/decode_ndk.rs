@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 //! The Android decoder backend (2026-11-24; README.md "The decoder"): the NDK's AMediaCodec in asynchronous mode, in the
 //! oneios-encoder helper process. "video/avc", "video/hevc", "video/x-vnd.on2.vp9" and "video/av01" reach the phone's
-//! own hardware decoders (`c2.qti.*.decoder.low_latency` with `"low-latency" = 1` on Qualcomm SoCs such as the S24
-//! Ultra, falling back to `createDecoderByType` + `"low-latency" = 1` and then default mode on other HALs; the open's
-//! line names the component). Low-latency mode disables Iris 3.3's firmware DPB reorder hold (`OUTPUT_ORDER =
-//! DECODE_ORDER`) so single-frame prerolls (Safari/WebKit `videocodecd` feeding frame 0 and waiting for `Demt` before
-//! starting playback) emit `on_format` + frame 0 immediately instead of stalling until `dfin` (EOS). ByteBuffer output
-//! asked as NV12 (COLOR_FormatYUV420SemiPlanar), with no surface: each picture is copied from MediaCodec's output
-//! buffer straight into a CAPTURE buffer of the guest's, in the media pool the helper maps ([`crate::decoder::Core`]
-//! does the copy, the format's stride, slice height and crop as MediaCodec says them; a P010 picture of a 10-bit stream
-//! comes out 8-bit, its high bytes).
+//! own hardware decoders (`c2.qti.*.decoder.low_latency` with `"low-latency" = 1` and, for H.264/HEVC,
+//! `"vendor.qti-ext-dec-picture-order.enable" = 1` on Qualcomm SoCs such as the S24 Ultra, falling back to
+//! `createDecoderByType` + `"low-latency" = 1` and then default mode on other HALs; the open's line names the
+//! component). On Qualcomm Iris 3.3 (`libqcodec2_v4l2codec.so` + `msm_video.ko`), `"low-latency" = 1` alone only sets
+//! `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` (`LOWLATENCY_MODE`) and leaves `OUTPUT_ORDER = DISPLAY_ORDER`, so B-frame
+//! streams (`max_num_reorder_frames > 0`, e.g. Safari/YouTube 640x360 `avc1.4D401E`) still hold frame 0 in DPB until
+//! subsequent frames or `dfin` (EOS) arrive. Adding `"vendor.qti-ext-dec-picture-order.enable" = 1` sets
+//! `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1` (with `DISPLAY_DELAY = 0`), switching `msm_vidc_adjust_output_order`
+//! to `OUTPUT_ORDER = DECODE_ORDER` (plus `LOWLATENCY_REQUEST = 1`) so single-frame prerolls emit `on_format` + frame 0
+//! immediately (~5–25 ms); each `Demt` carries VideoToolbox's opaque `,frm` ID and iOS `FigVideoQueue` orders display
+//! by `CMSampleBuffer` PTS. ByteBuffer output asked as NV12 (COLOR_FormatYUV420SemiPlanar), with no surface: each
+//! picture is copied from MediaCodec's output buffer straight into a CAPTURE buffer of the guest's, in the media pool
+//! the helper maps ([`crate::decoder::Core`] does the copy, the format's stride, slice height and crop as MediaCodec
+//! says them; a P010 picture of a 10-bit stream comes out 8-bit, its high bytes).
 //!
 //! **CRITICAL (`ALooper` re-entrancy rule, fixed 2026-12-03):** `libmediandk.so` dispatches `AMediaCodec`'s async
 //! callbacks (`onAsyncInputAvailable`, `onAsyncOutputAvailable`, `onAsyncFormatChanged`, `onAsyncError`) on the SAME
@@ -37,9 +42,12 @@ mod async_driver {
     pub(crate) struct OpenAttempt {
         /// Explicit codec name (`AMediaCodec_createCodecByName`), or `None` for `AMediaCodec_createDecoderByType`.
         pub(crate) codec_name: Option<&'static CStr>,
-        /// Configure Android 11+ `KEY_LOW_LATENCY` (`"low-latency" = 1`) so hardware decoders emit frames without
-        /// holding frame 0 in a DPB reorder queue waiting for subsequent frames or EOS.
+        /// Configure Android 11+ `KEY_LOW_LATENCY` (`"low-latency" = 1`) for low-latency work mode.
         pub(crate) low_latency: bool,
+        /// Configure Qualcomm `vendor.qti-ext-dec-picture-order.enable = 1` (`V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
+        /// -> `OUTPUT_ORDER = DECODE_ORDER` in `msm_video.ko`) for H.264/HEVC so B-frame streams (`max_num_reorder_frames > 0`)
+        /// emit frame 0 immediately instead of holding it in DPB until frame 1..N or EOS.
+        pub(crate) decode_order: bool,
         /// Configure `priority = 1` (non-realtime) so Iris 3.3 DCVS scales video/DDR/LLCC clocks to playback FPS.
         pub(crate) non_realtime_priority: bool,
     }
@@ -51,6 +59,12 @@ mod async_driver {
         NotFound,
         /// Codec existed but `setAsyncNotifyCallback`, `configure`, or `start` returned a non-OK status.
         Failed { step: &'static str, rc: i32 },
+    }
+
+    /// Whether `codec` uses B-frame DPB display reordering (`max_num_reorder_frames > 0`) that requires Qualcomm
+    /// `vendor.qti-ext-dec-picture-order.enable = 1` (`OUTPUT_ORDER = DECODE_ORDER`) to avoid single-frame preroll stalls.
+    pub(crate) const fn needs_decode_order(codec: u32) -> bool {
+        matches!(codec, MEDIA_PIXFMT_H264 | MEDIA_PIXFMT_HEVC)
     }
 
     /// Qualcomm SM8650 / Codec2 low-latency decoder component name (`media_codecs_pineapple_vendor.xml`).
@@ -67,19 +81,44 @@ mod async_driver {
     }
 
     /// Ordered decoder open attempts:
-    /// 1. QTI `.low_latency` component with `low-latency=1` + `priority=1` (S24 Ultra primary path).
-    /// 2. QTI `.low_latency` component with `low-latency=1` alone (if a firmware rejects `priority=1` on `.low_latency`;
-    ///    skipped immediately when attempt 1 returns [`AttemptError::NotFound`] on non-QTI devices).
-    /// 3. Default `createDecoderByType` with `low-latency=1` (Exynos / Google / MediaTek Android 11+ low-latency).
-    /// 4. Default `createDecoderByType` without `low-latency` (legacy HAL fallback).
+    /// 1. QTI `.low_latency` component with `low-latency=1` + `picture-order=1` (H.264/HEVC) + `priority=1` (S24 Ultra primary path).
+    /// 2. QTI `.low_latency` without `priority=1` (if a firmware rejects `priority=1` on `.low_latency`).
+    /// 3. QTI `.low_latency` without `picture-order=1` (if a firmware rejects the vendor picture-order key).
+    ///    (Attempts 2–3 are skipped immediately when attempt 1 returns [`AttemptError::NotFound`] on non-QTI devices.)
+    /// 4. Default `createDecoderByType` with `low-latency=1` + `picture-order=1` (standard QTI / Exynos / Google / MediaTek).
+    /// 5. Default `createDecoderByType` without `low-latency` or `picture-order` (legacy HAL fallback).
     pub(crate) fn open_attempts(codec: u32) -> Vec<OpenAttempt> {
-        let mut attempts = Vec::with_capacity(4);
+        let decode_order = needs_decode_order(codec);
+        let mut attempts = Vec::with_capacity(5);
         if let Some(name) = qti_low_latency_name(codec) {
-            attempts.push(OpenAttempt { codec_name: Some(name), low_latency: true, non_realtime_priority: true });
-            attempts.push(OpenAttempt { codec_name: Some(name), low_latency: true, non_realtime_priority: false });
+            attempts.push(OpenAttempt {
+                codec_name: Some(name),
+                low_latency: true,
+                decode_order,
+                non_realtime_priority: true,
+            });
+            attempts.push(OpenAttempt {
+                codec_name: Some(name),
+                low_latency: true,
+                decode_order,
+                non_realtime_priority: false,
+            });
+            if decode_order {
+                attempts.push(OpenAttempt {
+                    codec_name: Some(name),
+                    low_latency: true,
+                    decode_order: false,
+                    non_realtime_priority: false,
+                });
+            }
         }
-        attempts.push(OpenAttempt { codec_name: None, low_latency: true, non_realtime_priority: true });
-        attempts.push(OpenAttempt { codec_name: None, low_latency: false, non_realtime_priority: true });
+        attempts.push(OpenAttempt { codec_name: None, low_latency: true, decode_order, non_realtime_priority: true });
+        attempts.push(OpenAttempt {
+            codec_name: None,
+            low_latency: false,
+            decode_order: false,
+            non_realtime_priority: true,
+        });
         attempts
     }
 
@@ -620,9 +659,10 @@ mod ffi {
                             (self.log)(
                                 false,
                                 &format!(
-                                    "decoder: {what}: {} (priority={}) {step} failed ({rc}); trying fallback",
+                                    "decoder: {what}: {} (priority={}, decode-order={}) {step} failed ({rc}); trying fallback",
                                     name.to_string_lossy(),
                                     u8::from(attempt.non_realtime_priority),
+                                    u8::from(attempt.decode_order),
                                 ),
                             );
                         }
@@ -640,9 +680,20 @@ mod ffi {
                     AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, height as i32);
                     AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_NV12);
                     if attempt.low_latency {
-                        // Android 11+ KEY_LOW_LATENCY (`AMEDIAFORMAT_KEY_LOW_LATENCY` = "low-latency"): disables
-                        // Iris 3.3 DPB reorder hold so single-frame prerolls emit immediately without waiting for EOS.
+                        // Android 11+ KEY_LOW_LATENCY (`AMEDIAFORMAT_KEY_LOW_LATENCY` = "low-latency"): enables
+                        // low-latency decoder work mode (`V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` on Iris 3.3).
                         AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
+                    }
+                    if attempt.decode_order {
+                        // Qualcomm SM8650 Iris 3.3 (`libqcodec2_v4l2codec.so` `PictureOrderOutputHelper` + `msm_video.ko`
+                        // `msm_vidc_adjust_output_order`): `"low-latency" = 1` alone leaves `OUTPUT_ORDER = DISPLAY_ORDER`,
+                        // holding frame 0 in DPB on B-frame streams (`max_num_reorder_frames > 0`, e.g. Safari/YouTube
+                        // 640x360 avc1.4D401E) until subsequent frames or EOS. Setting
+                        // `vendor.qti-ext-dec-picture-order.enable = 1` calls `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
+                        // (`DISPLAY_DELAY = 0`) + `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST = 1`, switching Iris 3.3 to
+                        // `OUTPUT_ORDER = DECODE_ORDER` so frame 0 emits immediately (~5-25 ms); `CCodecConfig` ignores
+                        // this vendor key on non-QTI HALs.
+                        AMediaFormat_setInt32(f, c"vendor.qti-ext-dec-picture-order.enable".as_ptr(), 1);
                     }
                     if attempt.non_realtime_priority {
                         // Let Iris 3.3 DCVS scale video/DDR/LLCC clocks down to playback FPS (priority=1 non-realtime).
@@ -705,7 +756,12 @@ mod ffi {
                         return None;
                     }
                 };
-                let mode = if attempt.low_latency { " (low-latency)" } else { "" };
+                let mode = match (attempt.low_latency, attempt.decode_order) {
+                    (true, true) => " (low-latency, decode-order)",
+                    (true, false) => " (low-latency)",
+                    (false, true) => " (decode-order)",
+                    (false, false) => "",
+                };
                 (self.log)(
                     false,
                     &format!("decoder: {what}: {named}{mode}, opened in {} ms", start.elapsed().as_millis()),

@@ -10,7 +10,10 @@
 # 2. `tu6_sysmem_render_end` (`tu_cmd_buffer.cc`): did not emit `FD_CCU_CLEAN_BLIT_CACHE`
 #    (unlike `tu6_gmem_render_end`), and `TU_CMD_FLAG_BLIT_CACHE_CLEAN` is excluded from
 #    `TU_CMD_FLAG_ALL_CLEAN`, allowing subsequent `vkCmdCopyImageToBuffer` display scanout or
-#    follow-up passes to race with `BLIT_EVENT_CLEAR`.
+#    follow-up passes to race with `BLIT_EVENT_CLEAR`. Track `sysmem_blit_dirty` on
+#    `tu_cmd_state` (set on actual clears/blits, cleared on `TU_CMD_FLAG_BLIT_CACHE_CLEAN` and
+#    `tu_reset_render_pass`) so `tu6_sysmem_render_end` emits `FD_CCU_CLEAN_BLIT_CACHE` only on
+#    SYSMEM passes that actually dirtied the BLIT cache.
 # 3. `tu_clear_attachments_generic` (`tu_clear_blit.cc`): did not record
 #    `TU_ACCESS_BLIT_WRITE_GMEM` or clear `cmd->state.blit_cache_cleaned` after
 #    `tu_emit_resolve_group<A7XX>` (and `tu7_generic_clear_attachment` left `blit_cache_cleaned`
@@ -21,7 +24,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
 index ef0f376..ad14530 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
 +++ b/src/freedreno/vulkan/tu_clear_blit.cc
-@@ -4971,6 +4971,10 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
+@@ -4971,6 +4971,11 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
     }
  
     tu_emit_resolve_group<A7XX>(cmd, cs, &resolve_group);
@@ -29,18 +32,20 @@ index ef0f376..ad14530 100644
 +   tu_flush_for_access(&cmd->state.renderpass_cache,
 +                       TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
 +   cmd->state.blit_cache_cleaned = false;
++   cmd->state.sysmem_blit_dirty = true;
  }
  
  template <chip CHIP>
-@@ -5195,6 +5199,7 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
+@@ -5195,6 +5200,8 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
  
     tu_flush_for_access(&cmd->state.renderpass_cache,
                         TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
 +   cmd->state.blit_cache_cleaned = false;
++   cmd->state.sysmem_blit_dirty = true;
  
     trace_end_generic_clear(&cmd->rp_trace, cs);
  }
-@@ -5393,8 +5398,9 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
+@@ -5393,8 +5400,10 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
        event_blit_run<CHIP>(cmd, cs, attachment, fdl_view, i, separate_stencil, true);
     }
  
@@ -48,6 +53,7 @@ index ef0f376..ad14530 100644
 +   tu_flush_for_access(&cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM,
                         TU_ACCESS_NONE);
 +   cmd->state.blit_cache_cleaned = false;
++   cmd->state.sysmem_blit_dirty = true;
  }
  
  static bool
@@ -55,22 +61,41 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 index e43130a..ca1d491 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -3425,6 +3425,14 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+@@ -590,6 +590,7 @@ tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
+ 
+    if (cache->flush_bits & TU_CMD_FLAG_BLIT_CACHE_CLEAN) {
+       cmd_buffer->state.blit_cache_cleaned = true;
++      cmd_buffer->state.sysmem_blit_dirty = false;
+    }
+    tu6_emit_flushes<CHIP>(cmd_buffer, cs, cache);
+ }
+@@ -3425,6 +3426,16 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        tu_cs_emit(cs, 0); /* value */
     }
  
 +   /* Generic clear (BLIT_EVENT_CLEAR) writes through the BLIT cache even in
 +    * SYSMEM mode, and TU_CMD_FLAG_BLIT_CACHE_CLEAN is not in ALL_CLEAN. Clean
-+    * the BLIT cache at SYSMEM renderpass end (matching tu6_gmem_render_end) so
-+    * subsequent copies/scanout and passes never race with BLIT_EVENT_CLEAR.
++    * the BLIT cache at SYSMEM renderpass end (matching tu6_gmem_render_end)
++    * when this pass dirtied the BLIT cache so subsequent copies/scanout and
++    * passes never race with BLIT_EVENT_CLEAR without penalizing LOAD_OP_LOAD
++    * or split passes.
 +    */
-+   if (cmd->device->physical_device->info->props.has_generic_clear)
++   if (cmd->device->physical_device->info->props.has_generic_clear &&
++       cmd->state.sysmem_blit_dirty)
 +      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
 +
     cmd->device->autotune->end_renderpass(cmd, cs, rp_ctx);
  
     tu_cs_sanity_check(cs);
-@@ -6860,6 +6868,31 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
+@@ -4152,6 +4163,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+    cmd_buffer->state.clear_values = NULL;
+    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* invalid value to prevent looking up gmem offsets */
+    cmd_buffer->state.gmem_layout_divisor = 0;
++   cmd_buffer->state.sysmem_blit_dirty = false;
+    memset(&cmd_buffer->state.rp, 0, sizeof(cmd_buffer->state.rp));
+ }
+ 
+@@ -6860,6 +6872,32 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
     if (cmd->state.fdm_enabled)
        tu_cs_set_writeable(cs, true);
  
@@ -83,6 +108,7 @@ index e43130a..ca1d491 100644
 +   }
 +
 +   if (clear_aspects) {
++      cmd->state.sysmem_blit_dirty = true;
 +      /* Generic clear bypasses CCU in SYSMEM mode, so flush (clean+invalidate)
 +       * CCU before BLIT_EVENT_CLEAR (matching tu_clear_attachments_generic).
 +       */
@@ -102,3 +128,15 @@ index e43130a..ca1d491 100644
     tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
                            CP_COND_REG_EXEC_0_GMEM |
                            CP_COND_REG_EXEC_0_SYSMEM);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 55b9bb3..5c2fa81 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -591,6 +591,7 @@ struct tu_cmd_state
+    bool raster_order_attachment_access;
+    bool raster_order_attachment_access_valid;
+    bool blit_cache_cleaned;
++   bool sysmem_blit_dirty;
+    VkImageAspectFlags pipeline_feedback_loops;
+    bool pipeline_writes_shading_rate;
+    bool pipeline_reads_shading_rate;

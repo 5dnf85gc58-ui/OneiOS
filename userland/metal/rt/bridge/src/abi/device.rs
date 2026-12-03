@@ -158,14 +158,16 @@ pub fn open(loader: &str, cache: Option<&str>) -> Result<NmbDevice, String> {
         // rt 0019 + 0026: the pool's footprint of this process, set before its first device (a later set is refused
         // and changes nothing): METAL2VULKAN_BLOCK_MIB the unit (1..=64 MiB, default 16),
         // METAL2VULKAN_FREE_RESERVE_MS how long the idle reserves, the last empty texture block and the staging
-        // region are kept (default 0: for the device's life, made ahead of need), and METAL2VULKAN_IDLE_MS how long
+        // region are kept (default 0: for the device's life, made ahead of need), METAL2VULKAN_IDLE_MS how long
         // surplus idle allocations (including > block_len long allocations) stay warm before vkFreeMemory (default
-        // 250 ms; clamped 50..=60000 ms when nonzero).
+        // 250 ms; clamped 50..=60000 ms when nonzero), and METAL2VULKAN_IDLE_MAX_MIB the cap on surplus idle bytes
+        // per class above which the oldest idle allocation is freed immediately (default 0: unlimited).
         let var = |name: &str| std::env::var(name).ok();
-        rt::Footprint::set(rt::Footprint::parse_with_idle(
+        rt::Footprint::set(rt::Footprint::parse_full(
             var("METAL2VULKAN_BLOCK_MIB").as_deref(),
             var("METAL2VULKAN_FREE_RESERVE_MS").as_deref(),
             var("METAL2VULKAN_IDLE_MS").as_deref(),
+            var("METAL2VULKAN_IDLE_MAX_MIB").as_deref(),
         ));
         // A driver may refuse the priority (VK_ERROR_NOT_PERMITTED_KHR: ANV without CAP_SYS_NICE): the device is made
         // at the default one then, as Vulkan asks of an application.
@@ -805,7 +807,10 @@ pub unsafe extern "C" fn m2v_memory_census(out: *mut u64, count: usize) -> usize
         let words = [
             g.private_units,
             g.shared_allocation_bytes + g.private_allocation_bytes,
-            g.shared_placed_bytes + g.private_placed_bytes + g.texture_block_bytes,
+            // `private_placed_bytes` already includes texture blocks (`Places::place`), so use
+            // `private_take_bytes` (consumer buffer/heap takes) + `texture_block_bytes` (placed
+            // textures) to avoid double-counting texture bytes.
+            g.shared_placed_bytes + g.private_take_bytes + g.texture_block_bytes,
             idle.div_ceil(rt::MemoryClass::Private.block_len()),
             idle,
             0,

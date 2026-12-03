@@ -25,9 +25,15 @@ use metal2vulkan::pipeline::{
 use metal2vulkan_runtime as rt;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// Allow up to 60 s wall-clock per translation (up from `Budget::standard()`'s 20 s) so
+// complex QuartzCore/WebGL uber-shaders are not falsely refused under multi-process CPU
+// contention during boot or Safari launches.
+const COMPILE_DEADLINE: Duration = Duration::from_secs(60);
 
 fn budget() -> metal2vulkan::Budget {
-    metal2vulkan::Budget::standard()
+    metal2vulkan::Budget::with_deadline(Instant::now().checked_add(COMPILE_DEADLINE))
 }
 
 fn name_of<'a>(name: *const c_char) -> Result<&'a str, String> {

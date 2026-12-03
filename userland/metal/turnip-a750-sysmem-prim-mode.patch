@@ -1,19 +1,23 @@
-# OneiOS: Emit `FLUSH_PER_OVERLAP_AND_OVERWRITE` for SYSMEM feedback / raster-order draws on Adreno 750
+# OneiOS: Emit `FLUSH_PER_OVERLAP` for dynamic feedback / input-attachment draws on Adreno 750
 #
-# On Adreno 750 (`has_coherent_ubwc_flag_caches = true`), Turnip skips
-# `TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM` (which aliases `TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE`
-# in the 32-slot hardware draw-state table) and reuses `TU_DRAW_STATE_PRIM_MODE_GMEM` for both
-# GMEM and SYSMEM. That left `GRAS_SC_CNTL.single_prim_mode` at:
-#   - `NO_FLUSH` (`0x0`) on dynamic feedback-loop draws (`vkCmdSetAttachmentFeedbackLoopEnableEXT`),
-#   - GMEM-only `FLUSH_PER_OVERLAP` (`0x3`) on `VK_EXT_rasterization_order_attachment_access`
-#     pipelines running in SYSMEM (instead of `FLUSH_PER_OVERLAP_AND_OVERWRITE` `0x1`, which keeps
-#     RB/CCU and TP/UCHE coherent in bypass/SYSMEM mode per `a6xx.xml`).
+# On Adreno 750 (`has_coherent_ubwc_flag_caches = true`), UBWC main and flag caches are coherent
+# in hardware, so Turnip skips `TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM` (which aliases
+# `TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE` in the 32-slot hardware draw-state table) and
+# reuses `TU_DRAW_STATE_PRIM_MODE_GMEM` for both GMEM and SYSMEM.
 #
-# Dynamically override `TU_DRAW_STATE_PRIM_MODE_GMEM` to `FLUSH_PER_OVERLAP_AND_OVERWRITE` in
-# `tu6_draw_common()` on `has_coherent_ubwc_flag_caches` whenever feedback loops, dynamic input
-# attachments, or SYSMEM rasterization-order access are active (and restore
-# `pipeline_prim_order_gmem` when switching back to non-feedback draws, preserving GMEM
-# `FLUSH_PER_OVERLAP` and `NO_FLUSH` without consuming a 33rd draw-state slot).
+# Pipelines with `VK_EXT_rasterization_order_attachment_access` (e.g. `[[color(n)]]` framebuffer
+# fetch via `metal2vulkan-rt` patch 0030) already carry `GRAS_SC_CNTL.single_prim_mode =
+# FLUSH_PER_OVERLAP` in `pipeline->prim_order.state_gmem` for both GMEM and SYSMEM. However,
+# dynamic feedback-loop draws (`vkCmdSetAttachmentFeedbackLoopEnableEXT`) or dynamic input
+# attachment draws on pipelines without `rasterization_order_attachment_access` stayed at
+# `NO_FLUSH` (`0x0`).
+#
+# Dynamically override `TU_DRAW_STATE_PRIM_MODE_GMEM` to `FLUSH_PER_OVERLAP` (`0x3`) — NOT
+# A6xx's `FLUSH_PER_OVERLAP_AND_OVERWRITE` (`0x1`), which regressed Adreno 750 `backboardd` GPU
+# time 3.5x (`3.3 ms -> 11.4 ms`, `over budget +203`) in Batch 12 — whenever dynamic feedback
+# loops or dynamic input attachments are active on a pipeline that does not already have
+# `raster_order_attachment_access`, and restore `pipeline_prim_order_gmem` when switching back
+# to non-feedback draws (preserving `NO_FLUSH` without consuming a 33rd draw-state slot).
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 index ca1d491..0d9a6ef 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
@@ -27,19 +31,17 @@ index ca1d491..0d9a6ef 100644
     cmd->state.pipeline_sysmem_single_prim_mode = pipeline->prim_order.sysmem_single_prim_mode;
     cmd->state.pipeline_has_tess = pipeline->active_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
     cmd->state.pipeline_disable_gmem = gfx_pipeline->feedback_loop_may_involve_textures;
-@@ -8730,6 +8732,50 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8730,6 +8732,48 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        dirty_fs_params = true;
     }
  
 +   /* On a7xx (has_coherent_ubwc_flag_caches), TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM
-+    * is skipped and TU_DRAW_STATE_PRIM_MODE_GMEM covers both GMEM and SYSMEM,
-+    * which leaves GRAS_SC_CNTL.single_prim_mode at NO_FLUSH for dynamic
-+    * feedback loops and at GMEM-only FLUSH_PER_OVERLAP for rasterization-order
-+    * pipelines running in SYSMEM. Override TU_DRAW_STATE_PRIM_MODE_GMEM to
-+    * FLUSH_PER_OVERLAP_AND_OVERWRITE whenever feedback loops, dynamic input
-+    * attachments, or SYSMEM rasterization-order access are active, keeping
-+    * pipeline->prim_order.state_gmem (NO_FLUSH / GMEM FLUSH_PER_OVERLAP)
-+    * untouched for non-feedback GMEM draws.
++    * is skipped and TU_DRAW_STATE_PRIM_MODE_GMEM covers both GMEM and SYSMEM.
++    * Pipelines with raster_order_attachment_access already emit FLUSH_PER_OVERLAP
++    * in pipeline->prim_order.state_gmem; dynamic feedback loops and dynamic input
++    * attachments on non-raster-order pipelines still need FLUSH_PER_OVERLAP
++    * (avoiding A6xx's FLUSH_PER_OVERLAP_AND_OVERWRITE, which stalls A750 3.5x
++    * because UBWC flag caches are already hardware-coherent).
 +    */
 +   bool dirty_prim_order = false;
 +   if (cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
@@ -48,30 +50,29 @@ index ca1d491..0d9a6ef 100644
 +      bool dyn_input = cmd->state.shaders[MESA_SHADER_FRAGMENT] &&
 +                       cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.dynamic_input_attachments_used;
 +      bool rast_order = cmd->state.raster_order_attachment_access || TU_DEBUG(RAST_ORDER);
-+      bool need_sysmem_prim =
-+         feedback || dyn_input ||
-+         (rast_order && (cmd->state.rp.disable_gmem || TU_DEBUG(SYSMEM)));
-+      if (need_sysmem_prim)
-+         cmd->state.rp.sysmem_single_prim_mode = true;
++      bool need_overlap_flush = (feedback || dyn_input) && !rast_order;
 +      bool prim_state_changed =
 +         (dirty & (TU_CMD_DIRTY_RAST_ORDER | TU_CMD_DIRTY_FEEDBACK_LOOPS |
 +                   TU_CMD_DIRTY_FS | TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_DRAW_STATE)) ||
 +         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
 +                     MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
-+      if (prim_state_changed && (need_sysmem_prim || cmd->state.prim_order_override)) {
-+         if (need_sysmem_prim) {
-+            struct tu_cs prim_cs;
-+            cmd->state.prim_order_gmem = tu_cs_draw_state(&cmd->sub_cs, &prim_cs, 2);
-+            tu_cs_emit_regs(&prim_cs, GRAS_SC_CNTL(CHIP,
-+               .single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE,
-+               .ccusinglecachelinesize = 2,
-+            ));
-+            cmd->state.prim_order_override = true;
++      if (prim_state_changed && (need_overlap_flush || cmd->state.prim_order_override)) {
++         if (need_overlap_flush) {
++            if (!cmd->state.prim_order_override) {
++               struct tu_cs prim_cs;
++               cmd->state.prim_order_gmem = tu_cs_draw_state(&cmd->sub_cs, &prim_cs, 2);
++               tu_cs_emit_regs(&prim_cs, GRAS_SC_CNTL(CHIP,
++                  .single_prim_mode = FLUSH_PER_OVERLAP,
++                  .ccusinglecachelinesize = 2,
++               ));
++               cmd->state.prim_order_override = true;
++               dirty_prim_order = true;
++            }
 +         } else {
 +            cmd->state.prim_order_gmem = cmd->state.pipeline_prim_order_gmem;
 +            cmd->state.prim_order_override = false;
++            dirty_prim_order = true;
 +         }
-+         dirty_prim_order = true;
 +      }
 +   }
 +
