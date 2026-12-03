@@ -204,6 +204,9 @@ chmod 0644 "$STAGE/lib/switches.json"
 # 1e. The supported OneiOS host phones (runtime/bridges/hw/host_device.rs, the source of truth) as lib/devices.json,
 # written by this tree's oneios-tool (`oneios-tool devices --json`): the OneOS app's device-support check and the
 # switch's host-row warning can read it with `bin/oneios-tool devices --json`, so a phone added to the host table is
+# in the manifest with no other change. The repo also commits the same manifest at its root as `devices.json` (the
+# oneios-phone guard test keeps it in step) for the app's fetch from raw.githubusercontent.com before any runtime is
+# staged; this step stays generated from the tree, so a package always carries its own tree's table.
 # offered with no app edit (tools/oneios-tool/README.md, "devices"; docs/hardware.md 7h).
 "$ONEIOS_TOOL" devices --json > "$STAGE/lib/devices.json" ||
   { echo "package: oneios-tool devices --json failed" >&2; exit 1; }
