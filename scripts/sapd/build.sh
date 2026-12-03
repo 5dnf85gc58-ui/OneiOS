@@ -37,7 +37,7 @@ JOBS=${JOBS:-$(nproc)}
 UNICORN_SRC=${UNICORN_SRC:-$ROOT/out/unicorn-src}
 UNICORN_SHA=ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4
 UNICORN_TARBALL=${UNICORN_TARBALL:-}
-HAKIOS_INJECT_COMMIT=${HAKIOS_INJECT_COMMIT:-63fc2b4}
+HAKIOS_INJECT_COMMIT=${HAKIOS_INJECT_COMMIT:-507298ae}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -187,9 +187,10 @@ build_inject() {
   rm -rf "$work"; mkdir -p "$work" "$OUT/lib"
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$HAKIOS_INJECT_COMMIT/components/apple-id/src/inject_mescal.m" -o "$work/inject_mescal.m"
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$HAKIOS_INJECT_COMMIT/components/apple-id/src/inject_store.c" -o "$work/inject_store.c"
+  curl -fsSL --retry 3 "https://raw.githubusercontent.com/oosexgang/hakios-xnu-kernel/$HAKIOS_INJECT_COMMIT/components/apple-id/src/absinthe_bag.h" -o "$work/absinthe_bag.h" 2>/dev/null || true
   "$ROOT/scripts/ios/ios-clang" -dynamiclib -fobjc-arc -framework Foundation \
     "$work/inject_mescal.m" -o "$work/libhakios-mescal.dylib"
-  "$ROOT/scripts/ios/ios-clang" -dynamiclib "$work/inject_store.c" -o "$work/libhakios-store.dylib"
+  "$ROOT/scripts/ios/ios-clang" -dynamiclib -framework Foundation -framework CoreFoundation "$work/inject_store.c" -o "$work/libhakios-store.dylib"
   ldid -S "$work/libhakios-mescal.dylib"
   ldid -S "$work/libhakios-store.dylib"
   cp "$work/libhakios-mescal.dylib" "$work/libhakios-store.dylib" "$OUT/lib/"
