@@ -120,16 +120,17 @@ build_unicorn() {
     # Unicorn's configure invokes the compiler directly; wrap clang like the reference.
     local wrap=$ROOT/out/unicorn/ios-bin
     mkdir -p "$wrap"
+    local unicorn_min=${UNICORN_IOS_MIN:-16.5}
     for cc in clang clang++; do
       cat > "$wrap/$cc" <<EOF
 #!/bin/sh
-exec /usr/bin/$cc -target arm64-apple-ios16.5 -isysroot "\$IOS_SDK" -Qunused-arguments --ld-path="\$IOS_LD" "\$@"
+exec /usr/bin/$cc -target arm64-apple-ios${unicorn_min} -isysroot "\$IOS_SDK" -Qunused-arguments --ld-path="\$IOS_LD" "\$@"
 EOF
       chmod +x "$wrap/$cc"
     done
     archflags=( -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=arm64
       -DCMAKE_OSX_SYSROOT="$IOS_SDK" -DCMAKE_OSX_ARCHITECTURES=arm64
-      -DCMAKE_OSX_DEPLOYMENT_TARGET=16.5
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="$unicorn_min"
       -DCMAKE_C_COMPILER="$wrap/clang" -DCMAKE_CXX_COMPILER="$wrap/clang++" )
   fi
   cmake -S "$UNICORN_SRC"/unicorn-2.1.4 -B "$builddir" -G Ninja \
