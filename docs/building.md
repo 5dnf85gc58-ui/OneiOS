@@ -847,6 +847,10 @@ with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `i
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
 
+With One UI running, `oneios-tool phone pull-kernel NEW_DIR` saves the current `kernel.kc` and
+`kernel.kc.hashes` before a test boot. It verifies the bytes against the phone's image manifest.
+Use `oneios-tool phone manifest NEW_DIR --stage` to restore those verified files.
+
 ### System apps after an iOS upgrade
 
 With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first

@@ -549,6 +549,49 @@ pub fn phone_image_record(adb: &Adb) -> Result<(json::Value, BTreeMap<String, St
     Ok((manifest, parse_image_sums(&sums)))
 }
 
+/// Read both rollback files and verify their bytes against the staged manifest.
+pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
+    use std::{io, path::Path};
+
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let (manifest, sums) = phone_image_record(adb)?;
+    let entries = manifest_entries(&manifest)?;
+    let files = ["kernel.kc", "kernel.kc.hashes"].map(|name| {
+        entries.iter().find(|(path, hash, size)| {
+            path == name && *size > 0 && sums.get(name) == Some(hash)
+        }).ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {name}"))
+    });
+    let [kernel, chunks] = files;
+    let files = [kernel?, chunks?];
+    let dir = Path::new(dir);
+    fs::DirBuilder::new().create(dir).with_context(|| format!("creating new rollback directory {}", dir.display()))?;
+    let save = |(name, hash, size): &(String, String, u64)| -> Result<()> {
+        let path = dir.join(name);
+        let mut file = fs::File::create_new(&path)?;
+        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/image/{name}")))?;
+        let copied = io::copy(&mut child.stdout.take().expect("piped stdout"), &mut file);
+        if !child.wait()?.success() || copied? != *size {
+            bail!("copying {name} from the phone failed or produced the wrong size");
+        }
+        if hash_file(&path.to_string_lossy())?.1 != *hash {
+            bail!("the copied {name} does not match the staged SHA-256");
+        }
+        Ok(())
+    };
+    for e in files {
+        if let Err(error) = save(e) {
+            for name in ["kernel.kc", "kernel.kc.hashes"] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+            let _ = fs::remove_dir(dir);
+            return Err(error);
+        }
+    }
+    println!("saved verified kernel rollback files to {}", dir.display());
+    Ok(())
+}
+
 /// manifest.json's `files`: (path, sha256, size) of each entry.
 pub fn manifest_entries(manifest: &json::Value) -> Result<Vec<(String, String, u64)>> {
     let files = manifest.get("files").and_then(|f| f.as_list()).ok_or_else(|| anyhow!("manifest.json has no \"files\" list"))?;

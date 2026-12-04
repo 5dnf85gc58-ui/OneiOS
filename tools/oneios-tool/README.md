@@ -2229,6 +2229,9 @@ lines and one crash only, so the tables (`gpu`, `cpu`, `display`, `perf`) and `t
 their test on real lines is the Mac's run of the first round (67 commands on four real session logs, all status 0)
 and the 7 unit tests on synthetic log text.
 
+Before replacing a staged kernel, run `oneios-tool phone pull-kernel NEW_DIR` in One UI to save
+both kernel rollback files and verify them against the staged manifest.
+
 ## phone
 
 `oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);
