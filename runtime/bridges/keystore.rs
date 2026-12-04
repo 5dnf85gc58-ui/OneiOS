@@ -40,8 +40,10 @@ impl Pending {
             _ => false,
         };
         let expected = match (header.code, header.scope) {
-            (1, 0..=31) | (3, 255) if valid_plain(body.len()) => body.len().next_multiple_of(8) + KEYSTORE_OVERHEAD,
-            (2, 0..=31) | (4, 255) if body.len() <= KEYSTORE_MAX_BODY => {
+            (KEYSTORE_WRAP, 0..=31) | (3, 255) if valid_plain(body.len()) => {
+                body.len().next_multiple_of(8) + KEYSTORE_OVERHEAD
+            }
+            (KEYSTORE_UNWRAP, 0..=31) | (4, 255) if body.len() <= KEYSTORE_MAX_BODY => {
                 let aad = body.get(..8)?;
                 let len = u16::from_le_bytes([aad[6], aad[7]]) as usize;
                 if !valid_plain(len)
