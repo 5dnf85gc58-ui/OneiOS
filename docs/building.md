@@ -845,8 +845,10 @@ select **Clear request** in the same panel.
 On the upgrade boot, check for `oneios-apps: upgrade staging: stage 2` with files copied and zero failures,
 then `Data migration complete` in the iOS log. On a recovery boot, check for
 `oneios-apps: registration rebuild removed` and the count of caches removed. Confirm that Safari, Camera,
-and App Store have regular icons and open. The registration rebuild has yet to be verified on the
-24B156 Data store with demoted placeholders.
+and App Store have regular icons and open. On the Galaxy S24 Ultra on 2026-12-04, the recovery
+boot (kernel.kc `8d23621de81a`) removed both caches on the existing 24B156 Data store. LaunchServices
+reported successful registration for App Store, Safari, and Camera. Launching the apps and testing
+upgrade preparation with a pre-upgrade Data store are separate checks.
 
 ### Test cycle on the phone
 
