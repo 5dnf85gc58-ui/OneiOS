@@ -67,6 +67,11 @@ Unknown or not a goal: Cellular modem, Face ID, Passcode, Phone calls, SMS, Wall
 Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).
 <!-- tracker:s24-ultra:end -->
 
+On 2026-12-04, the S24 Ultra upgraded an existing 27.0.1 Data store to 27.2.1 in 479 seconds. A subsequent
+recovery boot re-registered the stock Safari, Camera, and App Store bundles from the staged system image.
+See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result) and
+[app recovery steps](docs/building.md#system-apps-after-an-ios-upgrade).
+
 [Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) · [Kernel patch series](kernel/patches/oneios-hosted/README.md)
 
 ---

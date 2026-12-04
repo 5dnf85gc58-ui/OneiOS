@@ -3011,4 +3011,7 @@ This action changes only those caches. See [the phone workflow](../../../docs/bu
 for the CLI, desktop GUI, and phone verification.
 
 The hosted 24B156 kernel compiled, linked, and prelinked. The three CLI actions passed nine stand-in
-checks and the desktop GUI passed `cargo check --locked`. Phone verification is pending.
+checks and the desktop GUI passed `cargo check --locked`. On the S24 Ultra, the existing 24B156 Data
+store booted with mode 2, logged `registration rebuild removed 2 LaunchServices caches`, and iOS
+reported successful registration for Safari, Camera, and App Store. Upgrade preparation on a
+pre-upgrade Data store and launching the restored apps still need verification.
