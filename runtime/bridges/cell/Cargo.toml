@@ -1,0 +1,20 @@
+# onecell: the phone's cellular state, read from Android's own text (getprop, `dumpsys telephony.registry`,
+# `dumpsys isub`, `ip -4 route get`), and whether xnuhost's `wifi=cell` uplink would carry iOS over mobile data
+# (docs/cellular.md). No dependency, no I/O, no private identifier kept (ICCID, IMSI, numbers are never stored).
+# Meant for `oneios-tool phone sim` (a path dependency, as oneios-switches) and xnuhost's cellular uplink check.
+#   cargo test --manifest-path runtime/bridges/cell/Cargo.toml
+# Its fields are written out, not taken from runtime/'s workspace, because oneios-tool's workspace will build it too.
+# The empty [workspace] keeps it standalone until it is a member of runtime/Cargo.toml (then remove the table).
+[package]
+name = "onecell"
+description = "The phone's SIM, registration, data and uplink state from Android's text, for phone sim and wifi=cell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
