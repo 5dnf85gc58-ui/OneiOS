@@ -371,6 +371,48 @@ static UCLAMP: AtomicUsize = AtomicUsize::new(0);
 /// Only [`release_floor`] reads it: the frame's threads get it at their release, nothing else (2026-11-23).
 pub static GPU_VCPU_BOOST: AtomicU32 = AtomicU32::new(0);
 
+/// The uclamp.max every iOS thread gets at its release (1024: no ceiling, the default). Only the thermal step of
+/// `thermal-cap-uclamp-max` (session/bridges.rs `thermal_step`, opt-in) lowers it, while the case or the cell is at its
+/// critical temperature, in place of narrowing the vCPUs to fewer host cores: in the 2026-12-05 session (S24 Ultra) the
+/// cores step put eight vCPUs and the iOS threads they run on four cores (0x63) and the guest all but stopped for each
+/// 30 s step, six times in 13 minutes (`perf:` task traps 47000/s -> 5500/s; `perf: cpuN: ... 86-95% kernel, 3-8% an
+/// iOS thread's turn, waited for a host CPU 51-59%`; iOS's 10 s `oneios-cpu-sys` lines 17-25 s apart; Safari's video
+/// `dfrm to Demt ... max 1478575 us`): vCPUs spinning in XNU on locks held by vCPUs the host had preempted.
+pub static THERMAL_UCLAMP_MAX: AtomicU32 = AtomicU32::new(1024);
+
+/// `thermal-cap-uclamp-max=N` (`ONEIOS_THERMAL_CAP_UCLAMP_MAX`): the step's ceiling, 1..=1023; anything else (0, unset,
+/// 1024 or more, not a number) is 0: the step narrows the cores as before.
+pub fn parse_thermal_ceiling(text: &str) -> u32 {
+    match text.trim().parse::<u32>() {
+        Ok(n) if (1..1024).contains(&n) => n,
+        _ => 0,
+    }
+}
+
+/// The uclamp.max for thermal step `cap` under `thermal-cap-uclamp-max=ceiling`: None with no ceiling (0: the cores
+/// step, as before), else the ceiling while a step stands and 1024 (none) at step 0.
+#[inline]
+pub const fn thermal_ceiling(cap: u32, ceiling: u32) -> Option<u32> {
+    if ceiling == 0 || ceiling >= 1024 {
+        None
+    } else if cap != 0 {
+        Some(ceiling)
+    } else {
+        Some(1024)
+    }
+}
+
+/// An iOS thread's (uclamp.min, uclamp.max) at its release: `lo` never above `hi` (sched_setattr refuses a pair with
+/// its min above its max, EINVAL, and the thread would keep its old clamp).
+#[inline]
+pub const fn thread_clamp(lo: u32, hi: u32) -> (u32, u32) {
+    if lo > hi {
+        (hi, hi)
+    } else {
+        (lo, hi)
+    }
+}
+
 /// The uclamp.min an iOS thread gets at its release, and its vCPU's thread with it (the kernel's work after the
 /// thread's trap is done for it): `hint` the kernel's perf_hint (0075), `request` its vCPU's request ([`UclampFn`]),
 /// `boost` drm2kgsl's animation clamp ([`GPU_VCPU_BOOST`]).
@@ -1910,6 +1952,27 @@ pub(crate) mod tests {
     }
 
     pub(crate) use super::*;
+
+    /// thermal-cap-uclamp-max: the switch's values, the step's ceiling, and the release pair never min above max.
+    #[test]
+    fn thermal_ceiling_and_thread_clamp() {
+        assert_eq!(parse_thermal_ceiling("448"), 448);
+        assert_eq!(parse_thermal_ceiling(" 1 "), 1);
+        for off in ["0", "1024", "4096", "", "-1", "high"] {
+            assert_eq!(parse_thermal_ceiling(off), 0, "{off:?} is off");
+        }
+        assert_eq!(thermal_ceiling(2, 0), None); // off: the cores step, as before
+        assert_eq!(thermal_ceiling(0, 0), None);
+        assert_eq!(thermal_ceiling(2, 1024), None);
+        assert_eq!(thermal_ceiling(2, 448), Some(448)); // a step stands: the ceiling
+        assert_eq!(thermal_ceiling(1, 448), Some(448));
+        assert_eq!(thermal_ceiling(0, 448), Some(1024)); // step 0: no ceiling again
+        assert_eq!(thread_clamp(0, 1024), (0, 1024));
+        assert_eq!(thread_clamp(1024, 1024), (1024, 1024));
+        assert_eq!(thread_clamp(768, 448), (448, 448)); // a UI floor above the ceiling: the pair stays valid
+        assert_eq!(thread_clamp(384, 448), (384, 448));
+        assert_eq!(THERMAL_UCLAMP_MAX.load(Relaxed), 1024); // the default: no ceiling
+    }
 
     #[test]
     fn gap_delta_uses_consecutive_samples() {

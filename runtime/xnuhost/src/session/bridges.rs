@@ -3,6 +3,7 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -108,12 +109,47 @@ fn cpufreq_apply(vcpu: usize, util: u32) {
     }
 }
 
+/// thermal-cap-uclamp-max (0: off, the default): the thermal step's uclamp.max ceiling in place of fewer cores
+/// ([`set_thermal_ceiling`]; `cpu::THERMAL_UCLAMP_MAX` says why).
+static THERMAL_CEILING: AtomicU32 = AtomicU32::new(0);
+
+/// Sets thermal-cap-uclamp-max's ceiling (1..=1023; 0 off) before the thermal bridge opens: the config key's value, or
+/// else `ONEIOS_THERMAL_CAP_UCLAMP_MAX` from xnuhost's environment.
+pub fn set_thermal_ceiling(ceiling: u32) {
+    THERMAL_CEILING.store(if ceiling < 1024 { ceiling } else { 0 }, Relaxed);
+}
+
 /// The thermal bridge's step (cap_for): the vCPUs and the iOS threads they run keep to fewer, slower cores while the
-/// phone is hot. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
+/// phone is hot; with thermal-cap-uclamp-max, all their cores at a uclamp.max instead. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
 /// the process is written, so a SIGKILL leaves nothing to restore.
 fn thermal_step(state: &thermal::State) {
     let Some(p) = PLACEMENT.get() else { return };
     let Some(host) = &p.host else { return };
+    if let Some(hi) = cpu::thermal_ceiling(state.cap, THERMAL_CEILING.load(Relaxed)) {
+        // thermal-cap-uclamp-max (opt-in): every vCPU keeps its cores (the plan is not narrowed, no thread is moved);
+        // the step is a uclamp.max on the vCPU threads now (UTIL_CLAMP_MAX alone: own_uclamp's UTIL_CLAMP_MIN keeps
+        // it) and on each iOS thread at its next release (cpu::THERMAL_UCLAMP_MAX, task.rs thread_run). Linux's
+        // governor then clocks the cores lower for xnuhost's work; nothing outside the process is written, and the
+        // clamps end with the threads.
+        cpu::THERMAL_UCLAMP_MAX.store(hi, Relaxed);
+        let mut set = 0;
+        for i in 0..p.plan.nvcpu() {
+            let tid = vcpu_tid(i);
+            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MAX
+            if tid > 0 && task::sched_setattr_uclamp(tid, 0x18 | 0x40, 0, hi) == 0 {
+                set += 1;
+            }
+        }
+        logi!(
+            "thermal: step {} ({}): every vCPU keeps its host CPUs; uclamp.max {} on {} vCPU threads and on the iOS \
+             threads at their next release (thermal-cap-uclamp-max)",
+            state.cap,
+            thermal::level_name(state.level),
+            hi,
+            set
+        );
+        return;
+    }
     p.plan.cap(&p.base, host, state.cap);
     task::PLACE_EPOCH.fetch_add(1, AcqRel);
     for i in 0..p.plan.nvcpu() {
@@ -675,6 +711,19 @@ impl Bridges {
             topts.cap_off = true;
         }
         topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        if THERMAL_CEILING.load(Relaxed) == 0 {
+            if let Ok(text) = std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX") {
+                set_thermal_ceiling(cpu::parse_thermal_ceiling(&text));
+            }
+        }
+        let ceiling = THERMAL_CEILING.load(Relaxed);
+        if ceiling != 0 && !topts.cap_off {
+            logi!(
+                "thermal: the step keeps every core and sets uclamp.max {} on the vCPUs and the iOS threads instead \
+                 (thermal-cap-uclamp-max)",
+                ceiling
+            );
+        }
         self.thermal = Thermal::open(&topts).map(Arc::new);
         if let Some(t) = &self.thermal {
             t.on_cap(Some(Arc::new(thermal_step)));
