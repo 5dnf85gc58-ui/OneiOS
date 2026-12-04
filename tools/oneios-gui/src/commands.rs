@@ -29,6 +29,13 @@ pub fn phone_status(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec {
     oneios_tool_cmd(paths, args, "Phone Status")
 }
 
+pub fn phone_system_apps(paths: &RepoPaths, serial: Option<&str>, action: &str, label: &str) -> CommandSpec {
+    let mut args = vec!["phone".to_owned()];
+    push_serial_flag(&mut args, serial);
+    args.extend(["system-apps".to_owned(), action.to_owned()]);
+    oneios_tool_cmd(paths, args, label)
+}
+
 pub fn phone_switch(
     paths: &RepoPaths,
     serial: Option<&str>,

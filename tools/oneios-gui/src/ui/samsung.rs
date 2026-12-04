@@ -34,6 +34,7 @@ pub fn page(s: &Studio, p: &Pal) -> El {
         .gap(28.0)
         .child(session(p))
         .child(staging(s, p))
+        .child(system_apps(p))
         .child(app(s, p))
         .child(conf(s, p));
     col()
@@ -101,6 +102,29 @@ fn session(p: &Pal) -> El {
         "Session",
         "Switch starts iOS beside One UI; Return brings Android back. The side keys always work.",
         col().w_full().gap(12.0).child(main).child(check),
+    )
+}
+
+fn system_apps(p: &Pal) -> El {
+    section(
+        p,
+        "sam-system-apps",
+        "System apps",
+        "In One UI, prepare stock apps before booting an upgrade or request a rebuild if stock apps show cloud icons. Switch to iOS to apply, then clear the request after checking the apps.",
+        actions("sam-system-app-actions", vec![
+            btn(p, "sam-app-prepare", "Prepare upgrade", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "prepare-upgrade", "Prepare system apps for upgrade");
+                s.run_hub(spec)
+            }),
+            btn(p, "sam-app-restore", "Restore stock app registrations", ButtonVariant::Neutral, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "restore", "Rebuild stock app registrations");
+                s.run_hub(spec)
+            }),
+            btn(p, "sam-app-clear", "Clear request", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
+                let spec = commands::phone_system_apps(&s.paths, s.serial().as_deref(), "clear", "Clear system app request");
+                s.run_hub(spec)
+            }),
+        ]),
     )
 }
 

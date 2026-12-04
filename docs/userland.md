@@ -83,6 +83,11 @@ tested on the fake root and not used by the image build.
 
 ## 3. The tweaks
 
+The staged-app tweak exposes stock bundles under `/Applications`. During an iOS upgrade, Apple's System
+App Migrator also needs its writable staging directory on Data. Hosted patch 0123 provides that directory
+when an upgrade is requested. The desktop GUI and CLI can also request a LaunchServices cache rebuild using
+the visible stock bundles. See the [system app upgrade and recovery steps](building.md#system-apps-after-an-ios-upgrade).
+
 Sources: **UniXNU** = https://github.com/UniXNU/UniXNU, **droidvm** = https://github.com/Droid-VM/UniXNU-droidvm,
 **ownervisor** = https://github.com/Droid-VM/ownervisor, **iOSPlus10** = https://github.com/akshaynexus/iOSPlus10
 (with ios-sweet's tools it vendors), **vphone** = vphone-android (`android/vphone-native`, `android/create/installer`)

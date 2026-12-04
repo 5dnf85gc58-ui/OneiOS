@@ -188,6 +188,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfCommand,
     },
+    /// Prepare stock system apps for an upgrade or rebuild their registrations after one
+    SystemApps {
+        #[command(subcommand)]
+        command: SystemAppsCommand,
+    },
     /// Stage a boot addon (`ios addon`'s: the Metal plug-in, the capture plug-in) as image/kernel.kc.gpuaddon with the
     /// phone's owner-trust.json plus its CDHashes and a manifest for both: the kernel writes it into the Data store at the
     /// next boot (hosted 0031, 0090), no new seed. --remove: no addon at the next boot
@@ -252,6 +257,16 @@ pub enum Command {
         #[arg(long)]
         expect_size: Option<u64>,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub enum SystemAppsCommand {
+    /// Prepare the staged image's stock apps for Apple's migrator on the next boot (requires hosted patch 0123)
+    PrepareUpgrade,
+    /// Request a LaunchServices registration rebuild on the next boot (requires hosted patch 0123)
+    Restore,
+    /// Clear the request after booting and checking the apps
+    Clear,
 }
 
 #[derive(clap::Subcommand)]
@@ -462,6 +477,7 @@ pub fn main(cli: Cli) -> i32 {
             }
             ConfCommand::Clear => phone::conf_clear(&adb),
         }),
+        Command::SystemApps { command } => Adb::connect(serial).and_then(|adb| phone::system_apps(&adb, command)),
         Command::Addon { file, cdhashes, remove } => Adb::connect(serial).and_then(|adb| match (remove, file) {
             (true, _) => phone::addon_remove(&adb),
             (false, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),

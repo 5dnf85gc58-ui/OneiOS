@@ -697,3 +697,6 @@
 # explicit opt-out. Invalid paths or any failed service write: no service mounts. Metal/camera counting and mounts
 # (0090) are independent; merged addons keep them. oneios-init's uid/mode checks stay. README.md, "0121". Not booted.
 0121-oneios-service-boot-addon.patch
+# System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
+# before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
+0123-stage-system-apps-upgrade.patch

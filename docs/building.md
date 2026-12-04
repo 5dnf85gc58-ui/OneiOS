@@ -831,6 +831,23 @@ with `oneios-tool phone conf set KEY=VALUE` / `phone conf push FILE` (outside `i
 `phone manifest --stage` and never invalidates the image set). Legacy `image/overlay/userland/xnuhost.conf` is still read
 as a lower-precedence fallback and ignored by manifest verification.
 
+### System apps after an iOS upgrade
+
+With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
+switch into the new iOS version, run `oneios-tool phone system-apps prepare-upgrade`. The boot copies
+the stock bundles from that image into the writable staging directory for Apple's System App Migrator.
+For an already-upgraded phone that shows cloud icons for bundled apps, run
+`oneios-tool phone system-apps restore` beside One UI and switch into iOS to rebuild the app registrations.
+In OneiOS Studio these actions are under **Samsung → System apps**. Both use the installed image's stock
+bundles. After checking the apps, return to One UI and run `oneios-tool phone system-apps clear`, or
+select **Clear request** in the same panel.
+
+On the upgrade boot, check for `oneios-apps: upgrade staging: stage 2` with files copied and zero failures,
+then `Data migration complete` in the iOS log. On a recovery boot, check for
+`oneios-apps: registration rebuild removed` and the count of caches removed. Confirm that Safari, Camera,
+and App Store have regular icons and open. The registration rebuild has yet to be verified on the
+24B156 Data store with demoted placeholders.
+
 ### Test cycle on the phone
 
 **Phone and app work goes through `oneios-tool`** (`phone`, `app`, `cycle`; `tools/oneios-tool/README.md` has every
@@ -1521,7 +1538,8 @@ Apple-file check, manifest and archive) and `debug` (the tests' helpers). `image
 (the key from Apple's key service, every byte authenticated), on the PC and, as `serve`'s `aea`, on the phone. Since the third Linux round also `phone` (the adb
 workflow of section 6: status, stage, sums, switch, return, log, the Data store's copy, and in a session the display
 helper's restart, the touch IC's wake and the panel's level; since 2026-11-23 `phone procs`, the process list with CPU
-and RAM; since 2026-11-25 `phone qrtr`, whether the sensor hub answers over QRTR, read only), `app` (the fork's app of
+and RAM; since 2026-11-25 `phone qrtr`, whether the sensor hub answers over QRTR, read only;
+`phone system-apps` prepares upgrade staging or requests a stock-app registration rebuild in section 6), `app` (the fork's app of
 section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test cycle: build, tests, stage, switch, watch, hold, return, collect). Since 2026-11-21 also
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by

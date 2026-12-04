@@ -749,6 +749,15 @@ pub const SWITCHES: &[Switch] = &[
         "Silence speaker volume steps 0..N to gain 0 (e.g. 12 silences slider 0 on routes that stop at -58 dB). 0: \
          only step 0 is silent.",
     ),
+    Switch {
+        line: false,
+        ..text(
+            arg("oneios-app-stage", Kind::Int { min: 0, max: 2 }, "0", None),
+            "Apps",
+            "System app maintenance",
+            "1: prepare stock apps for an upgrade. 2: rebuild stock app registrations. 0: regular boot.",
+        )
+    },
     text(
         arg("oneios-gpu-role", BOOL, "0", None),
         "GPU",

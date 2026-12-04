@@ -2985,3 +2985,20 @@ test models both manager-less and existing-manager unions and runs their service
 `oneios-service-addon:` mounts reach stage 5 status 0, the addon manager starts both the seed's existing services and
 sapd, other seed binaries remain visible, manager and sapd CDHashes are accepted, and a merged Metal/camera boot is
 unchanged. Not phone-booted here.
+
+## 0123-stage-system-apps-upgrade.patch (2026-12-04)
+
+In the 24B156 upgrade log, the read-only app view mounted successfully over `/Applications`. Apple's
+System App Migrator still reported missing staged bundles for Safari, Camera, and App Store and created
+demoted placeholders. It needs a writable copy on Data before launchd. With `oneios-app-stage=1`, the
+kernel copies the stock apps from the OS booted in this session and publishes the tree at
+`/private/var/staged_system_apps` after the copy succeeds. An interrupted copy stays in a private directory
+scoped to the OS version. If Apple's destination already exists, the kernel leaves it in place.
+
+`oneios-app-stage=2` removes the per-user and system-content LaunchServices database caches after verifying
+that the stock app view mounted. On the next boot LaunchServices can register the visible bundles again.
+This action changes only those caches. See [the phone workflow](../../../docs/building.md#system-apps-after-an-ios-upgrade)
+for the CLI, desktop GUI, and phone verification.
+
+The hosted 24B156 kernel compiled, linked, and prelinked. The three CLI actions passed nine stand-in
+checks and the desktop GUI passed `cargo check --locked`. Phone verification is pending.

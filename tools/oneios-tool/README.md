@@ -2261,6 +2261,9 @@ oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE
 oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf in place (no manifest update)
 oneios-tool phone conf unset NAME...          # remove settings from STAGE/config/xnuhost.conf
 oneios-tool phone conf clear                  # remove STAGE/config/xnuhost.conf (fall back to image/host defaults)
+oneios-tool phone system-apps prepare-upgrade # before switching into an updated image: stage stock apps for migration
+oneios-tool phone system-apps restore         # rebuild stock-app registrations from the current image on the next boot
+oneios-tool phone system-apps clear           # after returning to One UI: clear the app request from session config
 oneios-tool phone addon FILE [--cdhashes LIST]   # a boot addon (ios addon) as image/kernel.kc.gpuaddon, owner-trust.json plus its CDHashes, a manifest
 oneios-tool phone addon --remove              # no boot addon at the next boot (owner-trust.json is left as it is)
 oneios-tool phone switch [--version-code N]   # busybox setsid sh oneios_root.sh switch <the installed app's versionCode> 1

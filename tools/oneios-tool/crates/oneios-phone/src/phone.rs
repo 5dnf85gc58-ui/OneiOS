@@ -610,8 +610,7 @@ pub fn manifest_problems(manifest: &json::Value, sums: &BTreeMap<String, String>
     Ok(problems)
 }
 
-/// The check before a switch: the staged manifest.json lists the staged files. Err with every difference.
-pub fn image_check(adb: &Adb) -> Result<usize> {
+fn checked_image_manifest(adb: &Adb) -> Result<json::Value> {
     let (manifest, sums) = phone_image_record(adb)?;
     let problems = manifest_problems(&manifest, &sums, &[])?;
     if !problems.is_empty() {
@@ -620,7 +619,12 @@ pub fn image_check(adb: &Adb) -> Result<usize> {
             problems.join("\n  ")
         );
     }
-    Ok(manifest_entries(&manifest)?.into_iter().filter(|(p, _, _)| !is_session_config(p)).count())
+    Ok(manifest)
+}
+
+/// The check before a switch: the staged manifest.json lists the staged files. Err with every difference.
+pub fn image_check(adb: &Adb) -> Result<usize> {
+    Ok(manifest_entries(&checked_image_manifest(adb)?)?.into_iter().filter(|(p, _, _)| !is_session_config(p)).count())
 }
 
 /// Updates `manifest`'s `"files"` list with `(path, size, sha256)` entries from `updates`.
@@ -1015,6 +1019,41 @@ pub fn conf_clear(adb: &Adb) -> Result<()> {
          if [ -f {USER_CONF} ]; then rm -f {USER_CONF}; sync; echo \"removed {USER_CONF}\"; else echo \"no {USER_CONF}\"; fi\n"
     );
     print!("{}", adb.root_ok(&script, "clearing config/xnuhost.conf")?);
+    Ok(())
+}
+
+/// Configure a repair on the next boot. The kernel and iOS do the staging and registration.
+pub fn system_apps(adb: &Adb, command: crate::SystemAppsCommand) -> Result<()> {
+    use crate::SystemAppsCommand::*;
+
+    const STAGE: &str = "oneios-app-stage";
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+
+    if matches!(command, Clear) {
+        let current = read_user_conf_text(adb)?.unwrap_or_default();
+        let parsed = oneios_conf::conf::parse(&oneios_conf::catalog::Catalog::builtin(), &current);
+        if parsed.boot_args_add.iter().any(|(name, _)| name == STAGE) {
+            conf_edit(adb, &[(STAGE.to_owned(), None)])?;
+        } else {
+            println!("No system app request is set.");
+        }
+        return Ok(());
+    }
+
+    let manifest = checked_image_manifest(adb)?;
+    let (_, hash, _) = manifest_entries(&manifest)?.into_iter().find(|(p, _, _)| p == "os.img")
+        .ok_or_else(|| anyhow!("the staged image has no os.img entry"))?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("the staged OS has an invalid SHA-256");
+    }
+    let (mode, action) = if matches!(command, PrepareUpgrade) {
+        ("1", "Upgrade preparation")
+    } else {
+        ("2", "Registration rebuild")
+    };
+    conf_edit(adb, &[(STAGE.to_owned(), Some(mode.to_owned()))])?;
+    println!("{action} queued for OS {}. Requires hosted patch 0123. Switch to iOS to apply, then clear the request in One UI.", &hash[..12]);
     Ok(())
 }
 
