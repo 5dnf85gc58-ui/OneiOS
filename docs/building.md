@@ -92,6 +92,20 @@ scripts/setup/get-references.sh        # the main table of docs/references.md (-
 kernel/fetch.sh                        # the kernel's sources at the commits of kernel/pins.sh
 ```
 
+**Cleaning up (2026-12-05).** `./clean.sh` (repo root) removes build outputs and caches. Without `--yes` it is a dry
+run that lists each path and its size. Categories: `build` (the default: cargo `target/` and `target-*` dirs, the
+runtime's and the app's `build/` and `.gradle`), `kernel` (`out/kernel*`, `out/hosted-*`, `out/prelink*`), `tests`,
+`release`, `logs` (`logs/`, `out/session-logs`), `images` (`out/image*`, only when named), `worktrees` (only those
+merged into `origin/main` with no uncommitted changes), `all` (everything but `images` and `worktrees`). It never
+touches `inputs/`, `secrets/`, `external/`, `Firmware/`, tracked files or a directory that holds one. It checks
+each path with git, the `app/` submodule's paths with that submodule's git.
+
+```sh
+./clean.sh                  # what `build` would remove (2026-12-05 on the laptop: 33 GB in OneiOS-120fix)
+./clean.sh --yes build kernel
+./clean.sh worktrees        # merged, clean worktrees and their branches; --yes removes them
+```
+
 ## 1. The iOS 27 image set
 
 ```sh
