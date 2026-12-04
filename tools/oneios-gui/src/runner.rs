@@ -77,6 +77,87 @@ pub enum StreamEvent {
     Error(String),
 }
 
+/// Optional fields let a compiler phase report activity before it knows the amount of work.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BuildProgress {
+    phase: Option<String>,
+    done: Option<f64>,
+    total: Option<f64>,
+    unit: Option<String>,
+    rate: Option<f64>,
+    eta_secs: Option<f64>,
+    elapsed_secs: Option<f64>,
+}
+
+impl BuildProgress {
+    pub fn phase(&self) -> Option<&str> {
+        self.phase.as_deref()
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        serde_json::from_str(line.strip_prefix("@@BUILD_PROGRESS ")?).ok()
+    }
+
+    pub fn label(&self) -> String {
+        let mut fields = Vec::new();
+        if let Some(phase) = self.phase.as_deref().filter(|s| !s.is_empty()) {
+            fields.push(phase.replace('-', " "));
+        }
+        let unit = self.unit.as_deref().unwrap_or("");
+        let bytes = matches!(unit, "B" | "byte" | "bytes");
+        if let Some(done) = self.done.filter(|d| *d >= 0.0) {
+            if let Some(total) = self.total.filter(|t| *t > 0.0) {
+                let percent = (100.0 * done / total).clamp(0.0, 100.0);
+                if bytes {
+                    fields.push(format!("{} / {} ({percent:.0}%)", byte_size(done), byte_size(total)));
+                } else {
+                    let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+                    fields.push(format!("{done:.0} / {total:.0}{suffix} ({percent:.0}%)"));
+                }
+            } else if done > 0.0 {
+                if bytes {
+                    fields.push(byte_size(done));
+                } else if !unit.is_empty() {
+                    fields.push(format!("{done:.0} {unit}"));
+                }
+            }
+        }
+        if let Some(rate) = self.rate.filter(|r| *r > 0.0) {
+            if bytes {
+                fields.push(format!("{}/s", byte_size(rate)));
+            } else if !unit.is_empty() {
+                fields.push(format!("{rate:.1} {unit}/s"));
+            }
+        }
+        if let Some(eta) = self.eta_secs.filter(|t| *t >= 0.0) {
+            fields.push(format!("ETA {}", duration(eta)));
+        } else if let Some(elapsed) = self.elapsed_secs.filter(|t| *t > 0.0) {
+            fields.push(format!("{} elapsed", duration(elapsed)));
+        }
+        fields.join(" · ")
+    }
+}
+
+fn byte_size(bytes: f64) -> String {
+    for (size, unit) in [(1_073_741_824.0, "GiB"), (1_048_576.0, "MiB"), (1_024.0, "KiB")] {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes / size);
+        }
+    }
+    format!("{bytes:.0} B")
+}
+
+fn duration(seconds: f64) -> String {
+    let seconds = seconds.round() as u64;
+    if seconds >= 3600 {
+        format!("{}h {}m", seconds / 3600, seconds % 3600 / 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 /// Handle to cancel a running background process.
 #[derive(Clone)]
 pub struct CancelHandle {
@@ -297,5 +378,23 @@ mod tests {
             spec.preview_command(),
             "HOSTED_OUT=gui-test sh script.sh \"path with space\""
         );
+    }
+
+    #[test]
+    fn build_progress_formats_speed_eta_and_elapsed_time() {
+        let progress = BuildProgress::parse(
+            r#"@@BUILD_PROGRESS {"phase":"download","done":536870912,"total":1073741824,"unit":"bytes","rate":33554432,"eta_secs":16,"elapsed_secs":12}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            progress.label(),
+            "download · 512.0 MiB / 1.0 GiB (50%) · 32.0 MiB/s · ETA 16s"
+        );
+        let compiling = BuildProgress::parse(
+            r#"@@BUILD_PROGRESS {"phase":"camera compile","done":null,"total":null,"unit":null,"rate":null,"eta_secs":null,"elapsed_secs":3}"#,
+        )
+        .unwrap();
+        assert_eq!(compiling.label(), "camera compile · 3s elapsed");
+        assert!(BuildProgress::parse("ordinary compiler output").is_none());
     }
 }

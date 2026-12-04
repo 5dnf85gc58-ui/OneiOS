@@ -381,18 +381,25 @@ pub fn build_oneios_tool(paths: &RepoPaths) -> CommandSpec {
     .with_cwd(paths.root.clone())
 }
 
+/// Build every hosted-iOS dependency and the final image with one progress stream.
+pub fn build_everything(paths: &RepoPaths) -> CommandSpec {
+    oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "all", "--profile", "24B156"].map(str::to_owned).to_vec(),
+        "Build Complete iOS 27.2.1 Runtime and Image",
+    )
+}
+
 pub fn build_runtime(paths: &RepoPaths, stage_dir: &str) -> Result<CommandSpec, String> {
     let stage = stage_dir.trim();
     if stage.is_empty() {
         return Err("Runtime stage directory cannot be empty.".to_string());
     }
-    let script = paths.script("runtime/build.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string(), stage.to_string()],
-        "Build Runtime (runtime/build.sh)",
-    )
-    .with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "runtime", stage].map(str::to_owned).to_vec(),
+        "Build Android Runtime",
+    ))
 }
 
 /// Validates `HOSTED_OUT` so `kernel/build-hosted.sh` NEVER uses the default shared build tree.
@@ -419,14 +426,11 @@ pub fn validate_hosted_out(name: &str) -> Result<String, String> {
 
 pub fn build_hosted_kernel(paths: &RepoPaths, hosted_out: &str) -> Result<CommandSpec, String> {
     let valid_out = validate_hosted_out(hosted_out)?;
-    let script = paths.script("kernel/build-hosted.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
-        format!("Build Hosted Kernel (HOSTED_OUT={valid_out})"),
-    )
-    .with_cwd(paths.root.clone())
-    .with_env("HOSTED_OUT", valid_out))
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "kernel", "--no-prelink", "--out", &valid_out].map(str::to_owned).to_vec(),
+        "Build Hosted XNU",
+    ))
 }
 
 pub fn build_prelink(paths: &RepoPaths, kernel_macho: &str) -> Result<CommandSpec, String> {
@@ -434,14 +438,21 @@ pub fn build_prelink(paths: &RepoPaths, kernel_macho: &str) -> Result<CommandSpe
     if kernel.is_empty() {
         return Err("Path to hosted xnu.macho is required for prelink.".to_string());
     }
-    let script = paths.script("kernel/prelink/build.sh");
-    Ok(CommandSpec::new(
-        "sh",
-        vec![script.display().to_string()],
+    let record = paths.root.join(format!("{kernel}.build.json"));
+    let profile = match std::fs::read(&record) {
+        Ok(bytes) => {
+            let metadata: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", record.display()))?;
+            metadata.get("profile").and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("{} is missing its kernel profile", record.display()))?.to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "24B156".to_owned(),
+        Err(e) => return Err(format!("{}: {e}", record.display())),
+    };
+    Ok(oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "kernel", "--kernel", kernel, "--profile", &profile, "--out", "gui-prelink"].map(str::to_owned).to_vec(),
         "Build Prelinked Kernel (kernel.kc)",
-    )
-    .with_cwd(paths.root.clone())
-    .with_env("KERNEL", kernel))
+    ))
 }
 
 pub fn build_image(
@@ -453,16 +464,15 @@ pub fn build_image(
     if prof.is_empty() {
         return Err("Image profile TOML path is required.".to_string());
     }
-    let script = paths.script("scripts/image/build.sh");
-    let mut args = vec![script.display().to_string(), prof.to_string()];
+    let mut args = ["build", "--progress", "json", "image", prof, "--repo", ".", "--no-fetch", "--pack"].map(str::to_owned).to_vec();
     let kc = kernel_kc.trim();
     if kc.is_empty() {
         args.push("--no-kernel".to_string());
     } else {
-        args.push("--kernel".to_string());
+        args.push("--kernel-kc".to_string());
         args.push(kc.to_string());
     }
-    Ok(CommandSpec::new("sh", args, "Build iOS Image Set").with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(paths, args, "Build iOS Image Set"))
 }
 
 pub fn test_runtime_host(paths: &RepoPaths) -> CommandSpec {
@@ -671,6 +681,12 @@ mod tests {
     }
 
     #[test]
+    fn complete_build_uses_one_progress_stream() {
+        let command = build_everything(&dummy_paths());
+        assert_eq!(command.args, ["build", "--progress", "json", "all", "--profile", "24B156"]);
+    }
+
+    #[test]
     fn enforces_non_empty_non_default_hosted_out() {
         let paths = dummy_paths();
         assert!(build_hosted_kernel(&paths, "").is_err());
@@ -680,7 +696,7 @@ mod tests {
         assert!(build_hosted_kernel(&paths, "bad/name").is_err());
 
         let ok = build_hosted_kernel(&paths, "gui-24A446").unwrap();
-        assert_eq!(ok.env, vec![("HOSTED_OUT".to_string(), "gui-24A446".to_string())]);
+        assert_eq!(ok.args, ["build", "--progress", "json", "kernel", "--no-prelink", "--out", "gui-24A446"]);
     }
 
     #[test]

@@ -105,7 +105,8 @@ grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOS
 [ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
   fail "0118: the gate must be checked before the service is allocated"
 grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
-grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+grep -q 'uint32_t enabled = 1;' "$fairplay" || fail "0118: oneios-fairplay must be on by default in this branch"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: oneios-fairplay=0 must disable the bridge"
 # The software device-identity surface under the RECOVERED wire shapes (2026-12-03, ABI-fairplayd.md), mirrored
 # in the corefp crate: the selectors it answers (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out
 # queries, 26 the 16-byte control op — shapes recovered, semantic assignment ours [U]; 7/8 kept OneiOS numbers),
@@ -150,7 +151,7 @@ grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_ID
 grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
   && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
   fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
-ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, on by default with an explicit disable, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller

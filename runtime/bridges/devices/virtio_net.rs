@@ -69,7 +69,7 @@ thread_local! {
     /// The per-frame packet buffer of this backend thread (12-byte virtio_net_hdr + frame), reused: the receive
     /// path's drain (wifi::wlan's `receive`) walks bursts frame by frame, and a heap allocation per frame showed in
     /// the 2026-12-04 session's pump (8687 frames/60 s, a malloc and a free among every ~70 us of hostcalls).
-    static PACKET: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static PACKET: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The device's state.

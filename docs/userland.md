@@ -2,7 +2,7 @@
 
 Owner: userland. Code: `userland/`. Date: 2026-11-11.
 
-**State: run on the real root and booted on the PC; nothing has run on the phone.** `scripts/image/build.sh` with
+**State: run on the real root and booted on the PC; nothing has run on the phone.** `oneios-tool build image` with
 the hook builds the image set of 24A446 from the real images, and the hosted kernel boots that set under
 qemu-aarch64 to launchd and about 120 processes. In that boot launchd applies the daemon policy (section 10 has
 the numbers and how to check a run). The guest helpers are not built (the iOS toolchain of
@@ -17,10 +17,10 @@ booter must present, where our own programs and the Metal plugin go, and how the
 
 ## 1. How to run it
 
-The image build runs it (`scripts/image/build.sh` calls the userland hook, hook API 1 of
+The image build runs it (`oneios-tool build image` calls the userland hook, hook API 1 of
 `docs/image-format.md` section 6). Since 2026-11-21 the tweaks are Rust, `oneios-tool image tweaks` (crate
 `tools/oneios-tool/crates/oneios-tweaks`, the port of `userland/roottweak` and `userland/image-hook`; the same seed
-and overlay byte for byte: `tools/oneios-tool/README.md` "image tweaks"), and build.sh runs that hook by default;
+and overlay byte for byte: `tools/oneios-tool/README.md` "image tweaks"), and the builder runs that hook by default;
 on the phone the OneOS app runs the same code (`oneios-tool serve`, request `tweaks`). By hand:
 
 ```sh
@@ -246,9 +246,9 @@ below):
     rides Apple requests as `X-Apple-FPDISignature` (kernel/patches/oneios-hosted/fairplay/README.md "What
     Apple Music does on Android", from the 7.1.0-beta bundle);
 - `oneios-tool kernel gen fairplay` (the archive, force-loaded like keystore), wired into
-  `kernel/build-hosted.sh`; **default off — `oneios-fairplay=1` starts it** (no booted A/B
-  comparison exists yet; an S24 Ultra default is not flipped without one; `kernel/tests/host.sh`
-  enforces the off default and that the gate precedes the identity crypto).
+  `kernel/build-hosted.sh`; **on by default in this branch — `oneios-fairplay=0` disables it** (do not publish
+  the default before its S24 Ultra A/B boot; `kernel/tests/host.sh` enforces the default, the disable gate,
+  and that the gate precedes the identity crypto).
 - **Honest limits — a working channel, not content decryption.** This is not a security boundary and not the
   real FairPlay. The goal is that fairplayd and the daemons behind it find `FairPlayIOKit`, open it, and carry
   the software device-identity surface (device identity, keyseed, verify, device type) — the channel works
@@ -266,10 +266,10 @@ the App Store app itself; the bridge starts. What still breaks the store browse,
    is fairplayd-binary-level (the exit guard after the class-12 container lookup), not a policy or bridge
    change: the bridge is up and unanswered.
 2. **The store has no OneiOS userland stage**: `OneiOS launch policy: no /private/var/oneios/bin/oneios-init
-   in this seed: no service manager` — the owner's daily store predates the stage; `image sapd-patch` /
-   `--patch-fairplay` write a NEW seed's `/private/var/oneios` tree, so a rebuilt store (or a restored
-   backup that adopts it) is required before **sapd** (`out/sapd` is built) or the corefp var tree can exist
-   on the guest.
+   in this seed: no service manager` — the owner's daily store predates the stage. `image sapd-patch --addon
+   OUT.gpuaddon` can now add sapd's service files without replacing that store (hosted 0121, host-tested; see
+   docs/sapd.md). The addon also carries a signed `oneios-init` by default, with a fourth read-only union for
+   `/private/var/oneios/bin`; the phone boot must prove the manager and sapd together.
 3. **No storefront**: the iTunesStore account is `username = local, storefront = (null)` and AMS refuses the
    chain — `AMSBagActiveAccountProvider ... The local account doesn't have a storefront` (itunescloudd),
    `AMSErrorDomain Code=7 "Account Not Found"` (fitcored/Fitness), `AMSErrorDomain Code=2` GUID-parameter
@@ -277,11 +277,11 @@ the App Store app itself; the bridge starts. What still breaks the store browse,
    bag chain may answer once sapd is in, or the account must be seeded — unresolved by evidence here.
 4. storekitd and sapd never appear in the log (sapd: item 2; storekitd: job state not examined).
 
-**How the tooling installs it.** Local materials only, opt-in, default image byte-for-byte unchanged:
+**How the tooling installs it.** Local materials only, on by default in this branch with explicit opt-outs:
 
 - kernel: build with the fairplay archive (series 0118; or the standalone kernel build that
   `image fairplay-patch --kernel` verifies).
-- `scripts/image/build.sh --patch-fairplay` (make-image) and `oneios-tool image fairplay-patch SET`
+- `oneios-tool build image --patch-fairplay` (make-image) and `oneios-tool image fairplay-patch SET`
   (an **already-built** set, in place): verify the local materials, inject
   `overlay/userland/corefp` (the overlay files the runtime hands to the guest —
   docs/image-format.md section 6) and the seed tree's `/private/var/oneios/corefp`, and with
@@ -316,8 +316,8 @@ by `scripts/sapd/build.sh` into `out/sapd`) of ipatool v2.7.0's SAP engine; haki
 `inject_store.c` (built from a pinned hakios commit) hook the AMS Mescal classes in the store/AMS
 daemons and delegate signing to sapd, falling back to the phone's own path when sapd is absent.
 
-- `oneios-tool build image ... --patch-sapd out/sapd` and `scripts/image/build.sh --patch-sapd`
-  stage it from local materials: a `oneios-init` service
+- `oneios-tool build image ... --patch-sapd out/sapd`
+  stages it from local materials: a `oneios-init` service
   (`oneios/services.d/sapd.conf` + `enabled/sapd`) under `/private/var/oneios` starts `sapd-ios` at boot;
   the binary, the four Apple files (under `sapd-home`, read-only) and the dylibs land in the seed tree /
   overlay. These builds leave the launchd cache intact. The separate `image sapd-patch --os-root DIR`
@@ -370,7 +370,7 @@ The UI scale is a setting, at full resolution either way:
 **Setting it.** One value, in every place that states it:
 
 ```sh
-ONEIOS_SCALE=2 scripts/image/build.sh PROFILE          # the image: roottweak apply --scale 2
+oneios-tool build image PROFILE --repo . --scale 2 --kernel-kc KERNEL   # the image: roottweak apply --scale 2
 xnuhost ... --set scale=2                              # one run, over the image's value (bench)
 ```
 
@@ -610,7 +610,7 @@ overrides). Also read there: `<Name>.publish` and `<Name>.primelist` are looked 
 is where they are placed; `<Name>.clients` is read by the kernel's GPU driver, not the plug-in; and the
 plug-in's debug switches are fixed paths under `/private/var/ngpu/debug`, not under `/private/var/oneios`.
 GPU tests once it runs: droidvm `package/metalcheck`, `gfxprobe`, `gfxbench`.
-Where the bundle comes from: on a PC `--metal-plugin` (`scripts/image/build.sh`: `out/userland/NativeAdrenoMetal.bundle`); on
+Where the bundle comes from: on a PC `--metal-plugin` (`oneios-tool build image`: `out/userland/NativeAdrenoMetal.bundle`); on
 the phone (Make iOS image, `serve make-image`, since 2026-11-24) the staged runtime's `lib/guest/` copy, with the
 capture plug-in, when its `oneios-target` is the image's ([image-format.md](image-format.md), "The Metal plug-in of an
 image made on the phone").

@@ -224,17 +224,16 @@ RFC 2104 HMAC as the identity blob, over the same cross-checked SHA-256/HMAC pri
   that a device identity (key + self-signed cert), keyseed keys, a device-type answer and a scoped identity
   sign are computable without Apple, and the DRM operations are not.
 
-## It is off by default
+## It is on by default in this branch
 
-`oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is not flipped without
-one, per the owner's rule). The archive is force-loaded like `keystore`; `oneios-fairplay=0` is never needed in
-a boot that does not pass `=1`.
+`oneios-fairplay=0` disables it. Do not publish this default in a tagged release before its S24 Ultra A/B boot,
+per the owner's rule. The archive is force-loaded like `keystore`; no boot argument is needed to enable it.
 
 ## Host checks
 
 `kernel/tests/host.sh` (the 0118 block): the archive is in `build-hosted.sh`'s entry list and the defconfig's
 force-load list; the patch wires `oneios_fairplay_start` into `oneios_board_late_start`; the start gate is
-checked before the service is allocated **and before the identity crypto runs**; the boot default is off; the
+checked before the service is allocated **and before the identity crypto runs**; the branch default is on and `=0` disables; the
 recovered selectors are defined (21 scoped identity sign, 22 device identity, 23 hardware info, 26 device type;
 7 keyseed and 8 verify identity kept), **no path returns `kIOReturnUnsupported`** (the 0xE00002BD reopen
 trigger) and the doctrine comment is in the source; the three entitled user-client spellings register
@@ -271,14 +270,14 @@ restart-loops (the 22-PID evidence above); in a boot *with* it the service is pr
 (selectors 0-5) succeeds, and the software device-identity surface (device identity, keyseed, verify, device
 type) answers with real data — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
 appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. **`sapd` (docs/sapd.md,
-opt-in `--patch-sapd`) runs beside this bridge on the same boot**: it is a *different layer* — the
+default-on `--patch-sapd`, `--no-sapd` to disable) runs beside this bridge on the same boot**: it is a *different layer* — the
 storefront-signing service that makes the `X-Apple-ActionSignature` the App Store / Weather chain's requests
 need (fairplayd's IOKit channel stays as-is; sapd signs via Apple's CoreFP under Unicorn, not via the kernel
 bridge). Both run; neither is the other.
 
 Starting with this commit, **both fairplayd's bridge and sapd are the "do they run together on the boot"**
 question the owner asked: the fairplay stage (0118) + `--patch-fairplay` and the sapd stage (docs/sapd.md) +
-`--patch-sapd` are two opt-in stages of the same make-image run. — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
+`--patch-sapd` are default-on stages of the same make-image run in this branch (`--no-fairplay` / `--no-sapd` opt out). — the identity fairplayd and the Store-chain daemons behind it (itunesstored,
 appstored, itunescloudd, amsaccountsd, …) would carry into their request signing. That is the whole surface
 this archive promises: the channel carries the identity, and the DRM-seeded operations (content keys, playback
 licenses, SE attestation) are refused with `0xe00002c7` because they need Apple's server-issued keys for a

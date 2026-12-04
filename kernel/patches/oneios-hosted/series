@@ -648,8 +648,8 @@
 # MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
 # frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
 0117-malloc-deferred-reclaim.patch
-# 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
-# exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
+# 0118 (2026-12-03): the FairPlayIOKit bridge, on by default in this branch (oneios-fairplay=0 disables;
+# no tagged release before its S24 Ultra A/B boot). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
 # service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
 # software IOService (class FairPlayIOKit, a user client answering and logging every IOConnectCallStructMethod
 # selector) makes the channel complete instead of hanging; under the RECOVERED wire shapes of fairplayd.H2
@@ -686,3 +686,14 @@
 # sandbox's verdict. docs/userland.md, "Sandbox grants for the paravirtualized services"; host-checked by
 # kernel/tests/host.sh (0120's grant line, XNU_HOSTED gate and 16-character names).
 0120-root-domain-grant.patch
+# sapd existing-Data migration (2026-12-04): an NGPUADD2 addon may carry oneios/services.d/NAME.conf,
+# oneios/enabled/NAME, oneios/sapd/** and exactly oneios/bin/oneios-init (oneios-tool image sapd-patch --addon, or
+# ios addon --service-tree). The tool requires the manager to be mode 0755 and a signed arm64e Mach-O, and emits its
+# CDHash with the addon trust. The installer validates every service path and mode before any write and never traverses
+# an existing symlink below its two OneiOS roots. 0121 then shows only services.d, enabled, sapd and bin from
+# /private/var/ngpu/oneios over their counterparts in /private/var/oneios as read-only unions: an old Data store gains
+# both oneios-init and its sapd service without replacing data.seed or writing Apple's OS/launchd cache, while other
+# seed binaries stay visible beside the addon manager. Present addons mount by default; oneios-service-addon=0 is the
+# explicit opt-out. Invalid paths or any failed service write: no service mounts. Metal/camera counting and mounts
+# (0090) are independent; merged addons keep them. oneios-init's uid/mode checks stay. README.md, "0121". Not booted.
+0121-oneios-service-boot-addon.patch

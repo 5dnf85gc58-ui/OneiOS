@@ -11,6 +11,12 @@ the old add-on (624bab3, standalone `userland/metal/build.sh` with `METAL_RUNTIM
 
 Pin of this port: `development` **89fb42079** (2026-11-27; bumped 2026-11-28 from `6462199fa`, +494 upstream commits: unattached trailing color attachments, lock-free arena block take, host-confirmed event values, Managed texture `synchronizeResource:`, float/half function-constant predicates, barrier-cause metrics, undefined-layout copy-in).
 
+**Build entry point:** `oneios-tool build guest metal-rt source|check|test` and
+`oneios-tool build guest metal-rt ios --out OUT.a`. The full plug-in is `oneios-tool build guest metal`.
+`userland/metal/rt/build.sh` is only a compatibility launcher for those Rust actions. Normal guest builds do
+not run the test actions. `JOBS=N` or top-level `--jobs N` bounds compilation; Turnip and the iOS bridge split
+one budget when built in parallel.
+
 What is here:
 
 | Path | What |

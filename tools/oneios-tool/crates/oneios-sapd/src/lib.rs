@@ -13,14 +13,20 @@
 //!   the Mescal signing library and sapd finds its assets read-only on flash;
 //! - `store.conf` (the hakios STORE_CONF switches) for the store library;
 //! - optionally the launchd compiled-cache edit (--os-root) that adds
-//!   `EnvironmentVariables: DYLD_INSERT_LIBRARIES` to the store/AMS daemons.
+//!   `EnvironmentVariables: DYLD_INSERT_LIBRARIES` to the store/AMS daemons;
+//! - with `--addon OUT`, the same service plus the signed arm64e `oneios-init` manager as an NGPUADD2 boot addon for
+//!   an existing Data store (hosted 0121). The manager defaults to `out/userland/helpers/oneios-init`;
+//!   `--no-service-manager` is only for a store that already has one. `--merge EXISTING` replaces prior sapd entries
+//!   and keeps Metal/camera and unrelated service files.
 //!
-//! Everything is opt-in (`--patch-sapd` in scripts/image/build.sh); the default
-//! image is unchanged, and no S24 Ultra default is flipped.
+//! A staged service is enabled by default. `--disable-sapd` stages its payload and configuration without
+//! `enabled/sapd`; the addon boot path has the independent `oneios-service-addon=0` opt-out. The default image
+//! without the sapd patch is unchanged, and no S24 Ultra hardware default is flipped.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use oneios_ios::addon as boot_addon;
 
 /// Files shipped under `out/sapd` by scripts/sapd/build.sh.
 pub const SAPD_DAEMON: &str = "sapd-ios";
@@ -47,6 +53,12 @@ pub const DEFAULT_PROCS: [&str; 8] = [
 
 const DEFAULT_SET: &str = "out/image/24A446";
 const DEFAULT_SAPD_DIR: &str = "out/sapd";
+const DEFAULT_SERVICE_MANAGER: &str = "out/userland/helpers/oneios-init";
+const SAPD_SERVICE_CONF: &[u8] =
+    b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
+arg=/private/var/oneios/sapd/sapd-ios\n\
+keepalive=1\n\
+throttle=5\n";
 
 struct Opts {
     set: PathBuf,
@@ -57,12 +69,21 @@ struct Opts {
     procs: Vec<String>,
     store_conf: Option<String>,
     no_launchd: bool,
+    /// Write a boot addon for an existing Data store (hosted 0121), without replacing data.seed.
+    addon: Option<PathBuf>,
+    /// Keep the Metal/camera and unrelated service files of this existing addon.
+    merge: Option<PathBuf>,
+    /// The signed arm64e manager to union over oneios/bin, or None for a store that already has one.
+    service_manager: Option<PathBuf>,
+    /// Stage the payload but no enabled/sapd marker (the service is enabled by default otherwise).
+    disable_sapd: bool,
 }
 
 fn usage() {
     eprintln!(
         "usage: oneios-tool image sapd-patch [SET|--set SET] [--sapd-dir DIR] [--seed-tree D]\n\
-                [--overlay O] [--os-root R] [--procs \"a b c\"] [--store-conf \"K=V;K=V\"] [--no-launchd]"
+                [--overlay O] [--os-root R] [--procs \"a b c\"] [--store-conf \"K=V;K=V\"] [--no-launchd]\n\
+                [--addon OUT [--merge EXISTING] [--service-manager FILE|--no-service-manager]] [--disable-sapd]"
     );
 }
 
@@ -76,6 +97,10 @@ fn parse(args: &[String]) -> Option<Opts> {
         procs: DEFAULT_PROCS.iter().map(|s| s.to_string()).collect(),
         store_conf: None,
         no_launchd: false,
+        addon: None,
+        merge: None,
+        service_manager: Some(PathBuf::from(DEFAULT_SERVICE_MANAGER)),
+        disable_sapd: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -92,6 +117,11 @@ fn parse(args: &[String]) -> Option<Opts> {
             }
             "--store-conf" => { o.store_conf = Some(args.get(i + 1)?.to_string()); i += 2; }
             "--no-launchd" => { o.no_launchd = true; i += 1; }
+            "--addon" => { o.addon = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
+            "--merge" => { o.merge = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
+            "--service-manager" => { o.service_manager = Some(PathBuf::from(args.get(i + 1)?)); i += 2; }
+            "--no-service-manager" => { o.service_manager = None; i += 1; }
+            "--disable-sapd" => { o.disable_sapd = true; i += 1; }
             a if a.starts_with('-') => return None,
             _ => { o.set = PathBuf::from(args[i].clone()); i += 1; }
         }
@@ -147,7 +177,7 @@ fn verify_materials(sapd_dir: &Path) -> Result<()> {
 }
 
 /// Stage the sapd files into a Data seed tree (the guest's /private/var/oneios).
-fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>) -> Result<()> {
+fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabled: bool) -> Result<()> {
     // binary (sapd-ios, or sapd-host for a host test) + cache
     let daemon_src = if sapd_dir.join(SAPD_DAEMON).is_file() {
         sapd_dir.join(SAPD_DAEMON)
@@ -171,14 +201,15 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>) -> Re
         }
     }
     // the oneios-init service
-    write_bytes(
-        &tree.join("oneios/services.d/sapd.conf"),
-        b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
-arg=/private/var/oneios/sapd/sapd-ios\n\
-keepalive=1\n\
-throttle=5\n",
-    )?;
-    write_bytes(&tree.join("oneios/enabled/sapd"), b"")?;
+    write_bytes(&tree.join("oneios/services.d/sapd.conf"), SAPD_SERVICE_CONF)?;
+    if enabled {
+        write_bytes(&tree.join("oneios/enabled/sapd"), b"")?;
+    } else {
+        let marker = tree.join("oneios/enabled/sapd");
+        if marker.exists() {
+            std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+        }
+    }
     // the store library's switches (hakios STORE_CONF)
     if let Some(conf) = store_conf {
         let mut text = String::new();
@@ -191,6 +222,116 @@ throttle=5\n",
         write_bytes(&tree.join("oneios/sapd/store.conf"), text.as_bytes())?;
     }
     Ok(())
+}
+
+/// The service addon's files in memory. Paths are exactly the seed layout, so 0121 can show them over the four
+/// OneiOS-owned directories without changing the service configuration or any Apple file.
+fn service_files(
+    sapd_dir: &Path,
+    service_manager: Option<&Path>,
+    store_conf: Option<&str>,
+    enabled: bool,
+) -> Result<Vec<boot_addon::AddonFile>> {
+    fn push(
+        files: &mut Vec<boot_addon::AddonFile>,
+        source: &Path,
+        name: String,
+        mode: u32,
+    ) -> Result<()> {
+        let data = std::fs::read(source).with_context(|| source.display().to_string())?;
+        boot_addon::validate_service_data(&name, mode, &data)?;
+        files.push((name, mode, data));
+        Ok(())
+    }
+    let mut files = Vec::new();
+    if let Some(manager) = service_manager {
+        if !manager.is_file() {
+            bail!(
+                "service manager {} is missing; build it with `oneios-tool build helpers core out/userland/helpers`, or pass --no-service-manager only when the Data store already has /private/var/oneios/bin/oneios-init",
+                manager.display()
+            );
+        }
+        push(&mut files, manager, boot_addon::SERVICE_MANAGER.into(), 0o755)
+            .with_context(|| format!("service manager {}", manager.display()))?;
+    }
+    let daemon = if sapd_dir.join(SAPD_DAEMON).is_file() {
+        sapd_dir.join(SAPD_DAEMON)
+    } else {
+        sapd_dir.join("sapd-host")
+    };
+    push(&mut files, &daemon, "oneios/sapd/sapd-ios".into(), 0o755)?;
+    for name in ASSET_NAMES {
+        push(
+            &mut files,
+            &sapd_dir.join(SAPD_ASSETS_DIR).join(name),
+            format!("oneios/sapd/{SAPD_ASSETS_DIR}/{name}"),
+            0o644,
+        )?;
+    }
+    for (source, dest) in [
+        (
+            sapd_dir.join(MESCAL_DYLIB),
+            "oneios/sapd/lib/libhakios-mescal.dylib",
+        ),
+        (
+            sapd_dir.join(STORE_DYLIB),
+            "oneios/sapd/lib/libhakios-store.dylib",
+        ),
+    ] {
+        if source.is_file() {
+            push(&mut files, &source, dest.into(), 0o755)?;
+        }
+    }
+    files.push((
+        "oneios/services.d/sapd.conf".into(),
+        0o644,
+        SAPD_SERVICE_CONF.to_vec(),
+    ));
+    if enabled {
+        files.push(("oneios/enabled/sapd".into(), 0o644, Vec::new()));
+    }
+    if let Some(conf) = store_conf {
+        let mut text = String::new();
+        for kv in conf.split(';') {
+            if !kv.trim().is_empty() {
+                text.push_str(kv.trim());
+                text.push('\n');
+            }
+        }
+        files.push(("oneios/sapd/store.conf".into(), 0o644, text.into_bytes()));
+    }
+    Ok(files)
+}
+
+fn is_sapd_entry(name: &str) -> bool {
+    matches!(name, "oneios/services.d/sapd.conf" | "oneios/enabled/sapd")
+        || name.starts_with("oneios/sapd/")
+}
+
+/// Build a service addon, optionally retaining every non-sapd file of an existing sidecar. Replacing only sapd's own
+/// namespace makes updates safe for Metal, camera and unrelated OneiOS services. A newly supplied manager replaces an
+/// older addon's manager; with no manager supplied, an existing addon manager is retained. `enabled = false` is the
+/// explicit opt-out: the payload and configuration remain, but no enabled/sapd marker is emitted.
+pub fn service_addon_files(
+    sapd_dir: &Path,
+    service_manager: Option<&Path>,
+    store_conf: Option<&str>,
+    enabled: bool,
+    existing: Option<&[u8]>,
+) -> Result<Vec<boot_addon::AddonFile>> {
+    let replace_manager = service_manager.is_some();
+    let mut files = if let Some(bytes) = existing {
+        let old = boot_addon::read(bytes).context("existing boot addon")?;
+        old.into_iter()
+            .filter(|(name, _, _)| {
+                !is_sapd_entry(name) && !(replace_manager && name == boot_addon::SERVICE_MANAGER)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    files.extend(service_files(sapd_dir, service_manager, store_conf, enabled)?);
+    boot_addon::merge(&[], &files)
 }
 
 /// Edit the OS-volume launchd compiled cache so the store/AMS daemons load the
@@ -249,7 +390,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     match run(&o) {
         Ok(()) => {
-            println!("oneios-tool image sapd-patch: staged. Boot: oneios-init starts sapd; see docs/sapd.md for the evidence lines.");
+            println!("oneios-tool image sapd-patch: staged. When enabled, oneios-init starts sapd; see docs/sapd.md for the evidence lines.");
             0
         }
         Err(e) => {
@@ -262,9 +403,44 @@ pub fn main(args: &[String]) -> i32 {
 fn run(o: &Opts) -> Result<()> {
     let _ = &o.set; // the set folder is where build.sh's seed/overlay get written
     verify_materials(&o.sapd_dir)?;
+    if o.merge.is_some() && o.addon.is_none() {
+        bail!("--merge needs --addon OUT");
+    }
+    if o.addon.is_some() && o.os_root.is_some() && !o.no_launchd {
+        bail!("the existing-Data addon path never edits Apple's launchd cache; pass --no-launchd (not --os-root)");
+    }
+    if let Some(output) = &o.addon {
+        let existing = o
+            .merge
+            .as_ref()
+            .map(|path| std::fs::read(path).with_context(|| path.display().to_string()))
+            .transpose()?;
+        let files = service_addon_files(
+            &o.sapd_dir,
+            o.service_manager.as_deref(),
+            o.store_conf.as_deref(),
+            !o.disable_sapd,
+            existing.as_deref(),
+        )?;
+        let (blob, hashes) = boot_addon::write(output, &files)?;
+        println!(
+            "sapd addon: {}: {} files, {} bytes, {} CDHashes; enabled={}; service-manager={}; Metal/camera and unrelated service files kept={}",
+            output.display(),
+            files.len(),
+            blob.len(),
+            hashes.lines().count(),
+            !o.disable_sapd,
+            o.service_manager.is_some(),
+            o.merge.is_some()
+        );
+        println!(
+            "sapd addon: stage it and its trust with: oneios-tool phone addon {}",
+            output.display()
+        );
+    }
 
     if let Some(tree) = &o.seed_tree {
-        stage_seed_tree(tree, &o.sapd_dir, o.store_conf.as_deref())
+        stage_seed_tree(tree, &o.sapd_dir, o.store_conf.as_deref(), !o.disable_sapd)
             .with_context(|| format!("stage into seed tree {}", tree.display()))?;
         eprintln!("oneios-tool sapd-patch: seed tree: /private/var/oneios staged (oneios-init service + sapd + cache + dylibs)");
     }
@@ -272,7 +448,7 @@ fn run(o: &Opts) -> Result<()> {
         // A second copy under overlay/userland/sapd for the runtime to hand the
         // guest (fairplay's pattern); the seed tree is authoritative for oneios-init.
         let seed = overlay.join("userland/sapd");
-        stage_seed_tree(&seed, &o.sapd_dir, o.store_conf.as_deref())
+        stage_seed_tree(&seed, &o.sapd_dir, o.store_conf.as_deref(), !o.disable_sapd)
             .with_context(|| format!("stage into overlay {}", overlay.display()))?;
         eprintln!("oneios-tool sapd-patch: overlay: overlay/userland/sapd staged");
     }
@@ -285,3 +461,6 @@ fn run(o: &Opts) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

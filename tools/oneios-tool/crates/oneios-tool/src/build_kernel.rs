@@ -4,7 +4,6 @@ use clap::{Args as ClapArgs, ValueEnum};
 use oneios_common::{job, json};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Crypto {
@@ -53,11 +52,20 @@ fn text(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("path is not UTF-8: {}", path.display()))
 }
 
-fn prepare_inputs(root: &Path, build: &str, profile: &str) -> Result<PathBuf, String> {
+fn prepare_inputs(
+    root: &Path,
+    build: &str,
+    profile: &str,
+    pin: &str,
+    jobs: usize,
+) -> Result<PathBuf, String> {
     let out = root.join("out/kernel-inputs").join(build);
     let cache = out.join("kernelcache.macho");
     let tree = out.join("devicetree.bin");
-    if cache.is_file() && tree.is_file() {
+    if cache.is_file()
+        && tree.is_file()
+        && oneios_image::sha256_of(text(&cache)?).map_err(|e| e.to_string())? == pin
+    {
         println!("build kernel: using decoded inputs in {}", out.display());
         return Ok(cache);
     }
@@ -94,7 +102,7 @@ fn prepare_inputs(root: &Path, build: &str, profile: &str) -> Result<PathBuf, St
         oneios_image::fetch(
             profile,
             text(&inputs)?,
-            4,
+            jobs,
             Some("kernelcache,devicetree,buildmanifest"),
             None,
             true,
@@ -103,22 +111,65 @@ fn prepare_inputs(root: &Path, build: &str, profile: &str) -> Result<PathBuf, St
     }
 
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for (input, output) in [(cache_member, &cache), (tree_member, &tree)] {
+    let decode = |input, output: &Path| -> Result<_, String> {
         let mut tmp = output.as_os_str().to_os_string();
         tmp.push(".partial");
         let tmp = job::temp(PathBuf::from(tmp));
-        println!(
-            "{}",
-            oneios_image::im4p::cmd(text(&inputs.join(input))?, text(tmp.path())?)
-                .map_err(|e| e.to_string())?
-        );
+        let note = oneios_image::im4p::cmd(text(&inputs.join(input))?, text(tmp.path())?)
+            .map_err(|e| e.to_string())?;
+        let sha = oneios_image::sha256_of(text(tmp.path())?).map_err(|e| e.to_string())?;
+        Ok((tmp, sha, note))
+    };
+    let cache_task = || decode(cache_member, &cache);
+    let tree_task = || decode(tree_member, &tree);
+    let (cache_result, tree_result) = if jobs > 1 {
+        rayon::join(cache_task, tree_task)
+    } else {
+        (cache_task(), tree_task())
+    };
+    let (decoded_cache, cache_hash, cache_note) = cache_result?;
+    let (decoded_tree, tree_hash, tree_note) = tree_result?;
+    if cache_hash != pin {
+        return Err(format!(
+            "{build} kernelcache has sha256 {cache_hash}, expected {pin}"
+        ));
+    }
+    println!("{cache_note}\n{tree_note}");
+    for (tmp, output) in [(decoded_cache, &cache), (decoded_tree, &tree)] {
         fs::rename(tmp.path(), output).map_err(|e| format!("{}: {e}", output.display()))?;
         tmp.keep();
     }
+    let sums = format!("{cache_hash}  kernelcache.macho\n{tree_hash}  devicetree.bin\n");
+    let sums_temp = job::temp(out.join("SHA256SUMS.partial"));
+    fs::write(sums_temp.path(), sums)
+        .map_err(|e| format!("{}: {e}", sums_temp.path().display()))?;
+    fs::rename(sums_temp.path(), out.join("SHA256SUMS"))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(cache)
 }
 
 pub fn run(args: Args, root: &Path) -> Result<(), String> {
+    let jobs = if job::jobs_given() {
+        job::jobs()
+    } else if let Some(value) = std::env::var_os("JOBS") {
+        value
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "JOBS must be a positive integer".to_owned())?
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    };
+    // The nested prelink algorithms use Rayon. Scope their worker count here so it
+    // matches the compiler job budget, including legacy JOBS overrides.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|e| format!("could not start {jobs} kernel build workers: {e}"))?
+        .install(|| run_with_jobs(args, root, jobs))
+}
+
+fn run_with_jobs(args: Args, root: &Path, jobs: usize) -> Result<(), String> {
     let root = root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", root.display()))?;
@@ -155,10 +206,18 @@ pub fn run(args: Args, root: &Path) -> Result<(), String> {
     let cache = if args.no_prelink {
         None
     } else {
+        oneios_common::job::step("kernel inputs");
+        let pin_path = root
+            .join("kernel/unixnu/profiles/os")
+            .join(os)
+            .join("profile.toml");
+        let pin = oneios_prelink::build::pinned(text(&pin_path)?).map_err(|e| format!("{e:#}"))?;
         Some(prepare_inputs(
             &root,
             build,
             text(&root.join("profiles").join(ipsw))?,
+            &pin,
+            jobs,
         )?)
     };
 
@@ -180,29 +239,22 @@ pub fn run(args: Args, root: &Path) -> Result<(), String> {
     } else {
         let tool =
             std::env::current_exe().map_err(|e| format!("find oneios-tool executable: {e}"))?;
-        let crypto = match args.crypto {
-            Crypto::Original => "original",
-            Crypto::Source => "source",
+        let (crypto, hosted_crypto) = match args.crypto {
+            Crypto::Original => ("original", oneios_kernel::hosted_build::Crypto::Original),
+            Crypto::Source => ("source", oneios_kernel::hosted_build::Crypto::Source),
         };
-        println!("build kernel: compiling hosted {os} ({crypto} corecrypto)");
-        let status = Command::new(root.join("kernel/build-hosted.sh"))
-            .current_dir(&root)
-            .env("ONEIOS_TOOL", tool)
-            .env("HOSTED_OUT", &name)
-            .env("ONEIOS_OS_PROFILE", os)
-            .env("ONEIOS_CRYPTO", crypto)
-            .env(
-                "XNU_FILESET_REFERENCE",
-                if args.reference { "1" } else { "0" },
-            )
-            .status()
-            .map_err(|e| format!("start kernel/build-hosted.sh: {e}"))?;
-        if !status.success() {
-            return Err(format!("kernel/build-hosted.sh failed ({status})"));
-        }
-        output
-            .join(format!("current-hosted-{name}"))
-            .join("xnu.macho")
+        println!("build kernel: compiling hosted {os} ({crypto} corecrypto, {jobs} jobs)");
+        oneios_common::job::step("hosted kernel compile");
+        oneios_kernel::hosted_build::run(&oneios_kernel::hosted_build::Config {
+            root: &root,
+            name: &name,
+            profile: os,
+            jobs,
+            crypto: hosted_crypto,
+            reference: args.reference,
+            tool: &tool,
+        })
+        .map_err(|e| format!("{e:#}"))?
     };
 
     let Some(cache) = cache else { return Ok(()) };

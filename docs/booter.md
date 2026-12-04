@@ -8,7 +8,7 @@ became a Rust module of the same name (`src/<name>.c` -> `src/<name>.rs`; `main.
 `src/session/{board,bridges,host,memory}.rs`, `return.c` -> `src/ret.rs`, `arch_aarch64.S` -> `src/arch.rs`'s
 `global_asm!` thunks; xnuhost's `log.c`, `virtio.c`, `mmio.c` and `insn.c` -> the shared crate `xh-core`,
 `runtime/core/src/`), with the same settings, log lines and exit codes ([runtime/RUST.md](../runtime/RUST.md) has the
-crate map and the rules). The task stub is `runtime/xnuhost/stub` (no_std, `aarch64-unknown-none`, `stub/build.sh`),
+crate map and the rules). The task stub is `runtime/xnuhost/stub` (no_std, `aarch64-unknown-none`),
 the test kernel `runtime/xnuhost/testkernel` (`testkernel/build.sh`), the loader's tools the bins `xnuloader-inspect`
 and `mkkernel`. What stays C: the guest-facing headers the kernel's C includes,
 `runtime/xnuhost/include/xnuhost/{hostcall,pixels,free_report,free_report_runs}.h`, each mirrored in Rust
@@ -45,8 +45,8 @@ runtime/xnuhost/check-arm64.sh bench|parallel|rpc|ab   # the trap path's costs, 
 
 Both build hosts work: a Linux x86_64 PC and a Mac (`runtime/ndk-cc`, cargo's linker, finds the NDK's `linux-x86_64`
 or `darwin-x86_64` tools). The host unit tests are Linux tests. On a target that can run the kernel (AArch64 Linux or
-Android) `build.rs` sets `cfg(xh_machine)` and the real vCPUs, thunks and task layer are built (and the stub, by
-`stub/build.sh`, embedded by `arch.rs`); elsewhere, and in the unit tests, `cpu.rs` and `task.rs` build their
+Android) `build.rs` sets `cfg(xh_machine)` and builds the stub that `arch.rs` embeds. The real vCPUs, thunks and
+task layer are built on that target. Elsewhere, and in the unit tests, `cpu.rs` and `task.rs` build their
 stand-ins ([building.md](building.md) section 4).
 
 Command line (the first line is what the OneOS fork runs, `oneos/interface.md` section 4):
@@ -1023,7 +1023,7 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
 - **Factory.** Forked from xnuhost before it has threads or the RAM mapped; it never execs, and neither do
   the tasks it forks. So xnuhost and every task hold the **same PAC keys**, which is what arm64e's shared
   cache needs (a pointer the kernel signs authenticates in any task). `--selftest` checks it on the host.
-- **Stub** (`runtime/xnuhost/stub/src/main.rs`, a no_std crate for `aarch64-unknown-none`; `stub/build.sh` links it at 0 with `stub.ld` into a 3.4 KB position-independent blob with no data, no relocations, no panic path and no libc, which `src/arch.rs` embeds; `stub/stub.c` until 2026-11-23). In a new task it
+- **Stub** (`runtime/xnuhost/stub/src/main.rs`, a no_std crate for `aarch64-unknown-none`; xnuhost's Cargo build script links it at 0 with `stub.ld` into a position-independent blob with no data, no relocations, no panic path and no libc, which `src/arch.rs` embeds; `stub/stub.c` until 2026-11-23). In a new task it
   unmaps the whole address space but its region, installs the handlers and the seccomp filter, optionally
   drops to another uid, and becomes the service thread.
 - **System calls.** The filter returns `SECCOMP_RET_TRAP` for every system call whose instruction pointer is

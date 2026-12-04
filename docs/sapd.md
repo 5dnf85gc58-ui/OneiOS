@@ -38,7 +38,7 @@ certificate → exchange → sign), the same numbers, the same boundary. The por
 implementation of the protocol (not a copy of the Go code), verified against the reference's own image
 data on this host.
 
-The crate is one source tree that builds for two targets (`scripts/sapd/build.sh`):
+The crate is one source tree that builds for two targets (`oneios-tool build guest sapd`):
 
 | Target | Use |
 |---|---|
@@ -55,34 +55,40 @@ the shim services the Apple binaries import), `protocol` (the SAP setup certific
 
 ## The build
 
-`scripts/sapd/build.sh` (no Python, no Go module in the tree, no Apple file in the repo — everything it
-downloads or builds lands in git-ignored `out/`):
+The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
+repo — everything it downloads or builds lands in git-ignored `out/`):
 
-```
-scripts/sapd/build.sh [--out DIR] [--host] [--ios] [--inject] [JOBS=N]
+```sh
+oneios-tool build guest sapd                                  # host + verified assets
+oneios-tool build guest sapd --component host,ios,assets,inject  # the complete phone kit
+oneios-tool build guest sapd --component inject               # injection alone
+oneios-tool --jobs 8 build guest sapd --ios --inject          # host/assets + iOS + injection
 ```
 
-1. **Unicorn 2.1.4** — the pinned tarball (SHA-256 checked), with ipatool's iOS patch
-   (`tools/sapd/patches/unicorn-ios.patch`, MIT, credited in docs/references.md), built by cmake into a
-   static `libunicorn.a` for the host and/or for arm64-apple-ios.
-2. **The Rust crate** — `cargo build` for the host (the asset fetch + tests) and/or `--target
-   aarch64-apple-ios` for the phone; the iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist`
-   (`get-task-allow`, `no-container`, `dynamic-codesigning` — the emulator generates code).
-3. **The Apple assets** — `sapd assets fetch` (the Rust binary) pulls the four pinned files from Apple's
-   OS X 10.9 update package, verifies them, and caches them under `out/sapd/sapd-home/.../apple-assets-v2`.
-4. **The inject dylibs** (opt-in `--inject`, needs the iOS SDK + ldid) — hakios's `inject_mescal.m` +
+`--out DIR` selects the kit directory (default `out/sapd`), and `JOBS=N` or the top-level `--jobs N`
+bounds compile lanes. Independent host, iOS and injection lanes split that budget; the standalone default
+is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,assets,inject`) unless
+`--no-sapd` is explicit. Normal builds do not run test suites.
+
+1. **Unicorn 2.1.4** — the pinned, SHA-256-verified host wheel; for iOS, the pinned tarball with
+   ipatool's iOS patch (`tools/sapd/patches/unicorn-ios.patch`, MIT), built by cmake into `libunicorn.a`.
+2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
+   iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
+   default kit also requires ldid for its injection libraries and fails clearly when it is absent.
+3. **The Apple assets** — `sapd assets fetch` pulls the four pinned files from Apple's OS X 10.9 update
+   package, verifies them, and caches them under `out/sapd/sapd-home/.../apple-assets-v2`.
+4. **The inject dylibs** (`--component inject`, needs the iOS SDK + ldid) — hakios's `inject_mescal.m` +
    `inject_store.c`, fetched from a pinned hakios commit and compiled with the repo's `scripts/ios`
    toolchain into `out/sapd/lib/libhakios-mescal.dylib` / `libhakios-store.dylib`.
 
 Result (`out/sapd`, the reference's `SAPD_DIR`): `sapd-ios`, `sapd-host`, the four Apple files under
-`sapd-home/`, and the inject dylibs under `lib/`.
+`sapd-home/`, and the inject dylibs under `lib/`. `build guest all` also validates the local FairPlay
+CoreFP kit and writes `fairplay-kit.json` beside the guest addon unless `--no-fairplay` is explicit.
 
-**What this build host has:** cargo/rustc, clang + llvm tools, cmake, ninja, curl, network to Apple —
-so the host binary, the asset fetch, the engine and the real signature are all **tested here**
-(`scripts/sapd/host-test.sh`). **What is missing here** for the full phone build: the `aarch64-apple-ios`
-Rust target's **ld64 linker** (`scripts/setup/ios-toolchain.sh --ld`), `ldid`, and (for the dylibs) the
-theos-equivalent SDK — those are built/fetched on the Mac or on a host that has them. The iOS cross-link
-and the inject dylib are the only unbuilt steps; they are mechanical (same Rust/C sources).
+**Build-host requirements:** cargo/rustc, clang + llvm tools, cmake, ninja, curl and network to Apple for
+host/assets. The iOS component additionally needs the repo's ld64 SDK toolchain and Rust target; injection
+needs ldid (found in `PATH` or the iOS cctools directory). Missing tools for an explicitly selected
+component are errors. A phone boot remains a separate Mac-driven test.
 
 ## Staging into the image (opt-in)
 
@@ -103,16 +109,29 @@ mapping is:
   phone's own (broken) path, so the default-off build is safe.
 
 Use `oneios-tool build image ... --patch-sapd out/sapd` (also `oneios-tool image build`) to install the
-service in a new seed. The legacy `scripts/image/build.sh --patch-sapd` uses the same seed and overlay
-layout. Both leave the stock OS launchd cache intact. `oneios-tool image sapd-patch --os-root DIR` is a
-separate operation for a writable OS tree. A phone already running a Data store from an older seed
-does not pick up this service from an image update alone. The kit is opt-in.
+service in a new seed; it is on by default in this branch, with `--no-sapd` as the opt-out. This leaves the
+stock OS launchd cache intact. `oneios-tool image sapd-patch --os-root DIR` is a separate operation for a
+writable OS tree.
+
+For an **existing Data store**, build a service addon instead of replacing `data.seed`:
+
+```sh
+oneios-tool build helpers core                 # oneios-init for a store that has no service manager
+oneios-tool image sapd-patch --sapd-dir out/sapd --no-launchd --addon out/sapd-service.gpuaddon
+oneios-tool phone addon out/sapd-service.gpuaddon
+```
+
+Use `--merge EXISTING.gpuaddon` to preserve Metal, camera, and unrelated services in one sidecar. Hosted patch
+0121 mounts only OneiOS's `services.d`, `enabled`, and `sapd` directories, read-only, over the existing store;
+other seed services remain visible and Apple's launchd cache is untouched. Service mounts are on by default
+(`oneios-service-addon=0` disables them), and `--disable-sapd` stages sapd without its enabled marker. The phone
+boot must prove the mounts, signatures, and listener; this migration was host-tested only.
 
 The inject library is **hakios's own code** (`components/apple-id/src/inject_mescal.m`,
 `inject_store.c`; MIT for hakios's own work — docs/references.md), fetched from a pinned hakios commit and
 built here; it does not embed Apple code (it hooks Apple's ObjC classes at runtime) so it is not
 committed — it is built from hakios's pinned sources, credited in docs/references.md, and the exact
-pinned commit is in `scripts/sapd/build.sh` (`HAKIOS_INJECT_COMMIT`).
+pinned commit is the guest builder's `HAKIOS_INJECT_COMMIT` / `--hakios-inject-commit` setting.
 
 ## Host tests
 
@@ -125,8 +144,10 @@ pinned commit is in `scripts/sapd/build.sh` (`HAKIOS_INJECT_COMMIT`).
    exchange to `fpinit.itunes.apple.com`) and a real `/sign` — a 501-byte `X-Apple-ActionSignature`.
 4. the HTTP surface over the loopback (`POST /sign` 200, `GET /healthz` ok).
 
-Not covered here: the `aarch64-apple-ios` cross-link and the inject dylib (need the SDK/ld64/ldid), and a
-phone boot (the Mac drives the phone).
+The migrated Rust guest build was also host-verified on 2026-12-04: the complete three-lane kit produced a
+signed Mach-O arm64 `sapd-ios` with the expected three entitlements and both signed arm64e injection dylibs.
+The direct Cargo fallback (no `SAPD_UNICORN_LIB`) passed the same 20 unit tests. **Not covered here:** a phone
+boot (the Mac drives the phone).
 
 ### What a staged boot on the phone must show
 

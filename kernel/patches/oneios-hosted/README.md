@@ -2846,8 +2846,8 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   fairplayd` lines map the real per-operation numbers (7/8 keep theirs uncontradicted); the tool mirrors the
   table (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two
   agree — and enforces the never-`0xE00002BD` doctrine and the three-leaf registration.
-- **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
-  not flipped without one — host.sh enforces the off default).
+- **Default on in this branch**: `oneios-fairplay=0` disables it. Do not publish the default in a tagged release
+  before its S24 Ultra A/B boot; host.sh enforces the branch default and the explicit disable gate.
 - Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
   service is present, opens, and answers the software device-identity surface), not content decryption — the
   DRM key/attestation operations (content keys, playback licenses, SE attestation, any purchase bypass) need
@@ -2857,7 +2857,7 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
   the crypto (they name the client-side device-identity interface, not the kernel ABI).
 - Host-tested: `kernel/tests/host.sh` (archive in the build list and defconfig force-loads, the call from
-  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the off default, the
+  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the branch default and disable gate, the
   in-series entry, the selector constants, the self-test and the mirrored tool table), `cargo test` of the
   generator wiring and the `corefp boot` selector report, `tools/oneios-tool/tests/corefp/run.sh` (synthetic
   fairplay boot-log checks). The archive itself compiles inside a kernel build (`kernel gen fairplay`, the
@@ -2929,3 +2929,59 @@ beside the user client class inside the init (the function's `registerService()`
 bound on each granted name; the patch applies to the pristine xnu
 feed at its pin (checked on the build host, xnu-12377.121.6 / ac9718f). The next phone boot must show no
 `IOUC RootDomainUserClient failed MACF` lines. Not yet phone-booted.
+
+## 0121-oneios-service-boot-addon.patch (sapd on an existing Data store, 2026-12-04)
+
+The sapd seed layout is useful only to a new Data store: an older store never sees a newly built `data.seed`'s
+`oneios/services.d/sapd.conf`, `oneios/enabled/sapd`, daemon, assets or inject dylibs. 0121 gives that exact layout a
+narrow boot-addon namespace, without replacing the seed and without editing the sealed OS or launchd cache:
+
+- `oneios/services.d/NAME.conf`, `oneios/enabled/NAME`, regular payload files below `oneios/sapd/`, and exactly
+  `oneios/bin/oneios-init` are the only accepted service paths. Service names and payload components are checked byte
+  by byte; configurations must be non-empty mode 0644, enabled markers empty mode 0644, payload mode 0644 or 0755, and
+  the manager non-empty mode 0755. The tool also requires every manager slice to be a signed arm64e Mach-O and emits
+  its CDHash in `OUTPUT.cdhashes`. Any other `oneios/bin` file, unknown OneiOS path, traversal, absolute path, unsafe
+  mode or duplicate path is refused; the kernel repeats the path/mode/size checks for the whole sidecar before its
+  first write.
+- `native_gpu_addon_install` still writes only below `/private/var/ngpu`. For service files it additionally checks each
+  existing directory with `VNODE_LOOKUP_NOFOLLOW`, before and after creating missing parents, so a symlink or regular
+  file in an old Data store cannot redirect the write. Any service-file write failure suppresses all service mounts.
+- Four independent read-only bindfs unions show `/private/var/ngpu/oneios/{services.d,enabled,bin,sapd}` over exactly
+  `/private/var/oneios/{services.d,enabled,bin,sapd}`. Existing services, enabled markers and other seed binaries remain
+  visible beside the addon's. The bin union is made only when the sidecar carries the manager, so a manager-less addon
+  does not create an empty or duplicate bin mount; with a manager addon there is still exactly one union and the lower
+  store is not overwritten. No union is made over `/System`, `/usr`, launchd, or the whole `/private/var/oneios` root,
+  and `oneios-init` keeps its existing root-ownership and non-group/world-writable configuration checks. After a
+  complete install, enabled markers absent from the current sidecar are pruned only from the addon-owned upper enabled
+  directory; a stale marker therefore cannot re-enable sapd when another service still needs that union. A read,
+  overflow or unlink failure suppresses the mounts instead.
+- The mounts are **on by default when a service addon is present**. `oneios-service-addon=0` is the boot-time opt-out.
+  The addon builder's `--disable-sapd` instead omits only `enabled/sapd`, leaving its payload and configuration
+  available but not started. Metal (`addons/`) and camera (`camera/`) retain 0090's separate successful-file counts and
+  mount decisions, so a service-only or merged addon cannot displace either.
+
+Build and stage the migration (the second command also merges every Mach-O CDHash into owner-trust.json through the
+existing trust path):
+
+```sh
+oneios-tool image sapd-patch --sapd-dir out/sapd --no-launchd --addon out/sapd-service.gpuaddon
+oneios-tool phone addon out/sapd-service.gpuaddon
+```
+
+The addon command discovers `out/userland/helpers/oneios-init` by default. `--service-manager FILE` selects another
+build; `--no-service-manager` is the explicit choice for a Data store that already has the manager. A missing default
+is a clear error rather than an addon that can never start sapd. `--merge EXISTING.gpuaddon` keeps all non-sapd files
+of an existing sidecar while replacing prior sapd entries and, when supplied, its previous manager; with
+`--no-service-manager`, an existing addon manager is kept. The lower-level `oneios-tool ios addon OUT --service-tree
+TREE [--metal BUNDLE] [--camera DIR] [--merge OLD]` composes the same service namespace with the existing Metal/camera
+builder. No phone staging was run for this patch.
+
+Host coverage: `oneios-ios` tests NGPUADD2 round trips, duplicate and malformed records, truncated/trailing bytes,
+service names, refusal of arbitrary bin files, manager architecture/mode/signature validation and CDHash emission, and
+merge preservation; `oneios-sapd` tests manager-less migration, manager trust, default discovery and clear refusal of
+a missing manager, default enablement, `--disable-sapd`, and replacement/preservation during merges. The userland host
+test models both manager-less and existing-manager unions and runs their services beside the seed's.
+`kernel/tests/host.sh` checks the series and hosted-patch invariants. A phone boot still has to prove all four
+`oneios-service-addon:` mounts reach stage 5 status 0, the addon manager starts both the seed's existing services and
+sapd, other seed binaries remain visible, manager and sapd CDHashes are accepted, and a merged Metal/camera boot is
+unchanged. Not phone-booted here.

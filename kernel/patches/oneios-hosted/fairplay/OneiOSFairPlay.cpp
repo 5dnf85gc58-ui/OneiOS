@@ -86,9 +86,9 @@
 // Honest limits (keystore/README.md's list, mirrored): no DRM key crypto, no Apple-signed cert, no Secure
 // Enclave, no playback keys.
 //
-// Default off: oneios-fairplay=1 starts it (no booted A/B comparison exists yet; an S24 Ultra default is not
-// flipped). The opt-in kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
-// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build.sh --patch-fairplay;
+// Default on in this branch: oneios-fairplay=0 disables it. Do not publish the default before its S24 A/B boot.
+// The kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
+// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build image --patch-fairplay;
 // the boot-log evidence it produces is the `oneios-fairplay: ...` lines and the per-selector accounting.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -944,11 +944,11 @@ extern "C" IOService *native_fairplay_allocate(void) { return new FairPlayIOKit;
 void oneios_fairplay_start(void)
 {
     if (oneios_fairplay_stage) return;
-    uint32_t enabled = 0;
+    uint32_t enabled = 1;
     PE_parse_boot_argn("oneios-fairplay", &enabled, sizeof enabled);
     if (!enabled) {
         oneios_fairplay_stage = 0x40;
-        IOLog("oneios-fairplay: off (oneios-fairplay=1 starts it; no booted A/B comparison yet)\n");
+        IOLog("oneios-fairplay: off (oneios-fairplay=0; the branch default is on)\n");
         return;
     }
     const OSSymbol *name = OSSymbol::withCString("FairPlayIOKit");

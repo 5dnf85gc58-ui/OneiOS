@@ -7,13 +7,23 @@
 //! and 1 for wrong arguments, everything else exits 2.
 
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 
+mod build_all;
+mod build_bars;
 mod build_guest;
+mod build_helpers;
 mod build_kernel;
+mod build_package;
+mod build_progress;
 mod build_runtime;
 
 #[derive(Subcommand)]
 enum BuildCommand {
+    /// Build the complete runtime, guest kit, kernel and image
+    All,
+    /// Download and prepare local IPSW inputs
+    Fetch(oneios_image::build_fetch::FetchArgs),
     /// Compile hosted XNU and prelink the matching kernel collection
     Kernel(build_kernel::Args),
     /// Build the Android runtime and display helpers
@@ -22,6 +32,10 @@ enum BuildCommand {
     Guest,
     /// Assemble and verify an iOS image set
     Image,
+    /// Assemble a runtime stage or release package
+    Package,
+    /// Build optional guest service and debug helpers
+    Helpers,
 }
 
 fn build_root() -> Result<std::path::PathBuf, String> {
@@ -43,6 +57,9 @@ struct Top {
 enum Tool {
     /// Build the kernel, runtime, guest plugins, or image
     Build {
+        /// Progress display (standard logs are preserved in all modes)
+        #[arg(long, value_enum, default_value = "text")]
+        progress: build_progress::Mode,
         #[command(subcommand)]
         command: BuildCommand,
     },
@@ -179,12 +196,43 @@ fn main() {
         std::process::exit(2);
     }
     if args.get(1).map(String::as_str) == Some("build") {
+        let mut mode = if args.get(2).map(String::as_str) == Some("all") && std::io::stderr().is_terminal() {
+            build_progress::Mode::Bars
+        } else {
+            build_progress::Mode::Text
+        };
+        if args.get(2).map(String::as_str) == Some("--progress") {
+            match args.get(3).map(String::as_str) {
+                Some("text") => {}
+                Some("json") => mode = build_progress::Mode::Json,
+                Some("bars") => mode = build_progress::Mode::Bars,
+                Some("off") => mode = build_progress::Mode::Off,
+                _ => {
+                    eprintln!("build: --progress needs text, json, bars or off");
+                    std::process::exit(2);
+                }
+            }
+            args.drain(2..4);
+        }
+        build_progress::install(mode);
         match args.get(2).map(String::as_str) {
+            Some("all") => std::process::exit(match build_root() {
+                Ok(root) => build_all::run(&root, &args[3..]),
+                Err(error) => { eprintln!("build all: {error}"); 2 }
+            }),
             Some("image") => std::process::exit(oneios_imagebuild::main(&args[3..])),
             Some("runtime") => std::process::exit(build_runtime::run(&args[3..])),
             Some("guest") => std::process::exit(match build_root() {
                 Ok(root) => build_guest::run(&root, &args[3..]),
                 Err(error) => { eprintln!("build guest: {error}"); 2 }
+            }),
+            Some("package") => std::process::exit(match build_root() {
+                Ok(root) => build_package::run(&root, &args[3..]),
+                Err(error) => { eprintln!("build package: {error}"); 2 }
+            }),
+            Some("helpers") => std::process::exit(match build_root() {
+                Ok(root) => build_helpers::run(&root, &args[3..]),
+                Err(error) => { eprintln!("build helpers: {error}"); 2 }
             }),
             _ => {}
         }
@@ -220,7 +268,13 @@ fn main() {
     }
     let status = match Top::try_parse_from(&args) {
         Ok(top) => match top.tool {
-            Tool::Build { command: BuildCommand::Kernel(args) } => match build_root() {
+            Tool::Build { command: BuildCommand::Fetch(args), .. } => {
+                match oneios_image::build_fetch::run(args, build_root().ok().as_deref()) {
+                    Ok(()) => 0,
+                    Err(error) => { eprintln!("build fetch: {error}"); 1 }
+                }
+            }
+            Tool::Build { command: BuildCommand::Kernel(args), .. } => match build_root() {
                 Ok(root) => build_kernel::main(args, &root),
                 Err(error) => { eprintln!("build kernel: {error}"); 2 }
             },

@@ -1,9 +1,9 @@
 //! The Unicorn C API (uc_*) and a small engine wrapper, mirroring ipatool
 //! v2.7.0 `internal/sap/unicorn` (MIT). Where the reference loads the library
-//! at run time (purego + dlsym), this crate links the static
-//! `libunicorn.a` at build time (build.rs), built from pinned Unicorn 2.1.4
-//! with ipatool's iOS patch by `scripts/sapd/build.sh` — the same library the
-//! reference builds, exported the same way.
+//! at run time (purego + dlsym), this crate links Unicorn at build time
+//! (build.rs): the verified host dylib or the iOS static `libunicorn.a`, from
+//! pinned Unicorn 2.1.4 with ipatool's iOS patch where applicable. The guest
+//! build prepares it; the exported C API is the same as the reference's.
 
 use std::os::raw::{c_char, c_int, c_void};
 use anyhow::bail;

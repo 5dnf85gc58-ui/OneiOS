@@ -28,7 +28,22 @@ const DYNAMIC: &[&str] = &[
     "encctl",
 ];
 const USAGE: &str =
-    "usage: oneios-tool build runtime [--with-gunyah] STAGE | gunyah [OUT] | --test";
+    "usage: oneios-tool build runtime [--with-gunyah] STAGE | display OUT | gunyah [OUT] | --test";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Component {
+    All,
+    Display,
+    Gunyah,
+}
+
+fn jobs() -> usize {
+    if oneios_common::job::jobs_given() {
+        oneios_common::job::jobs()
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+}
 
 fn setting(name: &str) -> Option<OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
@@ -105,7 +120,13 @@ impl Build {
         command
     }
 
-    fn cargo(&self, target_dir: &Path, static_link: bool, args: &[&str]) -> io::Result<()> {
+    fn cargo(
+        &self,
+        target_dir: &Path,
+        jobs: usize,
+        static_link: bool,
+        args: &[&str],
+    ) -> io::Result<()> {
         let mut command = self.command("cargo");
         command.env("CARGO_TARGET_DIR", target_dir).args([
             "build",
@@ -114,6 +135,7 @@ impl Build {
             "--target",
             TARGET,
         ]);
+        command.arg("--jobs").arg(jobs.to_string());
         if static_link {
             command.args([
                 "--config",
@@ -121,6 +143,86 @@ impl Build {
             ]);
         }
         checked(command.args(args))
+    }
+
+    fn display_library(&self, target: &Path, jobs: usize) -> io::Result<()> {
+        checked(self.command("cargo").env("CARGO_TARGET_DIR", target).args([
+            "rustc",
+            "--release",
+            "--locked",
+            "--target",
+            TARGET,
+            "--jobs",
+            &jobs.to_string(),
+            "-p",
+            "oneios-display",
+            "--lib",
+            "--features",
+            "jni",
+            "--crate-type",
+            "cdylib",
+            "--",
+            "-C",
+            "link-arg=-Wl,-z,defs",
+            "-C",
+            "link-arg=-Wl,-soname,liboneios-display.so",
+        ]))
+    }
+
+    fn display_dex(&self, work: &Path) -> io::Result<()> {
+        let sdk = ["ANDROID_SDK_ROOT", "ANDROID_HOME"]
+            .into_iter()
+            .find_map(setting)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.ndk.join("../.."));
+        let sdk = std::path::absolute(sdk)?;
+        let d8 = fs::read_dir(sdk.join("build-tools"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("d8"))
+            .filter(|path| executable(path))
+            .max()
+            .or_else(|| {
+                env::split_paths(&self.path)
+                    .map(|p| p.join("d8"))
+                    .find(|p| executable(p))
+            })
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "no d8 (Android SDK build-tools) under {}",
+                    sdk.display()
+                ))
+            })?;
+        let classes = work.join("classes");
+        let dex = work.join("dex");
+        fs::create_dir_all(&classes)?;
+        fs::create_dir_all(&dex)?;
+        // No android.jar: the Java class reaches Android through reflection.
+        let javac = setting("JDK")
+            .map(|jdk| std::path::absolute(jdk).map(|jdk| jdk.join("bin/javac")))
+            .transpose()?
+            .unwrap_or_else(|| PathBuf::from("javac"));
+        checked(
+            self.command(javac)
+                .args(["--release", "11", "-Xlint:all", "-Werror", "-d"])
+                .arg(&classes)
+                .arg(self.runtime.join("display/java/OneiOSDisplay.java")),
+        )?;
+        let mut d8 = self.command(d8);
+        if let Some(jdk) = setting("JDK") {
+            let jdk = std::path::absolute(jdk)?;
+            let path = env::join_paths(
+                std::iter::once(jdk.join("bin")).chain(env::split_paths(&self.path)),
+            )
+            .map_err(io::Error::other)?;
+            d8.env("JAVA_HOME", jdk).env("PATH", path);
+        }
+        checked(
+            d8.args(["--release", "--min-api", "30", "--output"])
+                .arg(dex)
+                .arg(classes.join("OneiOSDisplay.class")),
+        )
     }
 
     fn strip(&self, src: &Path, dest: &Path) -> io::Result<()> {
@@ -146,7 +248,13 @@ fn mode(path: &Path, bits: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(bits))
 }
 
-fn runtime(stage: &Path, only_gunyah: bool, require_gunyah: bool) -> io::Result<()> {
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
+    oneios_common::job::step("Android runtime");
     let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
     let stage = std::path::absolute(stage)?;
     let runtime = root.join("runtime");
@@ -176,10 +284,7 @@ fn runtime(stage: &Path, only_gunyah: bool, require_gunyah: bool) -> io::Result<
     };
     let tools = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
     let clang = tools.join("aarch64-linux-android30-clang");
-    if !clang
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    {
+    if !executable(&clang) {
         return Err(io::Error::other(format!(
             "no NDK compiler at {}",
             clang.display()
@@ -196,7 +301,7 @@ fn runtime(stage: &Path, only_gunyah: bool, require_gunyah: bool) -> io::Result<
             gunyah.display()
         )));
     }
-    let virgl = if only_gunyah {
+    let virgl = if component != Component::All {
         None
     } else {
         let dir = std::path::absolute(
@@ -224,81 +329,135 @@ fn runtime(stage: &Path, only_gunyah: bool, require_gunyah: bool) -> io::Result<
         virgl,
     };
     let target = build.runtime.join("target");
-    let static_dir = target.join("android-static");
-    let dynamic_dir = target.join("android");
+    let (static_dir, dynamic_dir) = if component == Component::Display {
+        let dynamic_dir = setting("CARGO_TARGET_DIR")
+            .map(|dir| build.runtime.join(dir))
+            .unwrap_or_else(|| target.join("display"));
+        let mut static_dir = dynamic_dir.clone().into_os_string();
+        static_dir.push("-static");
+        (PathBuf::from(static_dir), dynamic_dir)
+    } else {
+        (target.join("android-static"), target.join("android"))
+    };
+    let gunyah = component != Component::Display && (require_gunyah || gunyah.is_file());
+    let display = (component != Component::Gunyah)
+        .then(|| Scratch::new(&dynamic_dir))
+        .transpose()?;
+    let compile_static = |jobs| {
+        if component == Component::All {
+            build.cargo(&static_dir, jobs, true, &["-p", "xnuhost", "--bins"])?;
+            let mut args = vec!["-p", "onebridges"];
+            for name in &STATIC[2..] {
+                args.extend(["--bin", name]);
+            }
+            build.cargo(&static_dir, jobs, true, &args)?;
+        }
+        if gunyah {
+            build.cargo(
+                &static_dir,
+                jobs,
+                true,
+                &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"],
+            )?;
+        }
+        if display.is_some() {
+            build.cargo(&static_dir, jobs, true, &["-p", "oneios-display", "--bins"])?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    let compile_dynamic = |jobs| {
+        if component == Component::All {
+            build.cargo(
+                &dynamic_dir,
+                jobs,
+                false,
+                &["-p", "onebridges", "--bin", "oneios-audio"],
+            )?;
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "onecamera", "--bins"])?;
+            build.cargo(&dynamic_dir, jobs, false, &["-p", "oneencoder", "--bins"])?;
+        }
+        build.display_library(&dynamic_dir, jobs)
+    };
+    let jobs = jobs();
+    if let Some(display) = &display {
+        if jobs == 1 {
+            compile_static(1)?;
+            compile_dynamic(1)?;
+            build.display_dex(&display.0)?;
+        } else {
+            // Separate Cargo output trees keep static and dynamic compiles off each other's lock.
+            // Leave a slot for javac and d8 when three or more workers are available.
+            let rust_jobs = if jobs > 2 { jobs - 1 } else { jobs };
+            let dynamic_jobs = rust_jobs / 2;
+            std::thread::scope(|scope| {
+                let static_build = scope.spawn(|| compile_static(rust_jobs - dynamic_jobs));
+                let dex = (jobs > 2).then(|| scope.spawn(|| build.display_dex(&display.0)));
+                let dynamic_result = compile_dynamic(dynamic_jobs);
+                let static_result = static_build
+                    .join()
+                    .map_err(|_| io::Error::other("static build worker panicked"))?;
+                let dex_result = match dex {
+                    Some(dex) => dex
+                        .join()
+                        .map_err(|_| io::Error::other("display Dex worker panicked"))?,
+                    None if static_result.is_ok() && dynamic_result.is_ok() => {
+                        build.display_dex(&display.0)
+                    }
+                    None => Ok(()),
+                };
+                static_result.and(dynamic_result).and(dex_result)
+            })?;
+        }
+    } else {
+        compile_static(jobs)?;
+    }
+
     fs::create_dir_all(stage.join("bin"))?;
-
-    if !only_gunyah {
-        fs::create_dir_all(stage.join("lib"))?;
-        build.cargo(&static_dir, true, &["-p", "xnuhost", "--bins"])?;
-        build.cargo(
-            &static_dir,
-            true,
-            &[
-                "-p",
-                "onebridges",
-                "--bin",
-                "bridgectl",
-                "--bin",
-                "wifictl",
-                "--bin",
-                "brightctl",
-                "--bin",
-                "batteryctl",
-                "--bin",
-                "thermalctl",
-                "--bin",
-                "sensorctl",
-            ],
-        )?;
+    if component == Component::All {
         build.stage(&static_dir, &stage, STATIC)?;
-    }
-    if require_gunyah || gunyah.is_file() {
-        build.cargo(
-            &static_dir,
-            true,
-            &["-p", "oneios-gunyah", "--bin", "oneios-gunyah"],
-        )?;
-        build.stage(&static_dir, &stage, &["oneios-gunyah"])?;
-    }
-    if !only_gunyah {
-        build.cargo(
-            &dynamic_dir,
-            false,
-            &["-p", "onebridges", "--bin", "oneios-audio"],
-        )?;
-        build.cargo(&dynamic_dir, false, &["-p", "onecamera", "--bins"])?;
-        build.cargo(&dynamic_dir, false, &["-p", "oneencoder", "--bins"])?;
         build.stage(&dynamic_dir, &stage, DYNAMIC)?;
-
         let net = stage.join("bin/oneios-net.sh");
         fs::copy(build.runtime.join("bridges/net/oneios-net.sh"), &net)?;
         mode(&net, 0o755)?;
-
-        let display = Scratch::new(&target)?;
-        checked(
-            build
-                .command(build.runtime.join("display/build-android.sh"))
-                .env("CARGO_TARGET_DIR", &dynamic_dir)
-                .arg(&display.0),
-        )?;
-        for name in ["oneios-display", "displayctl", "liboneios-display.so"] {
-            build.strip(
-                &display.0.join("bin").join(name),
-                &stage.join("bin").join(name),
-            )?;
+    }
+    if gunyah {
+        build.stage(&static_dir, &stage, &["oneios-gunyah"])?;
+    }
+    if let Some(display) = &display {
+        fs::create_dir_all(stage.join("lib"))?;
+        let static_release = static_dir.join(TARGET).join("release");
+        let dynamic_release = dynamic_dir.join(TARGET).join("release");
+        for (source, dest) in [
+            (static_release.join("oneios-display"), "oneios-display"),
+            (static_release.join("displayctl"), "displayctl"),
+            (
+                dynamic_release.join("liboneios_display.so"),
+                "liboneios-display.so",
+            ),
+        ] {
+            let dest = stage.join("bin").join(dest);
+            if component == Component::Display {
+                fs::copy(source, &dest)?;
+                mode(&dest, 0o755)?;
+            } else {
+                build.strip(&source, &dest)?;
+            }
         }
         let dex = stage.join("lib/oneios-display.dex");
-        fs::copy(display.0.join("lib/oneios-display.dex"), &dex)?;
+        fs::copy(display.0.join("dex/classes.dex"), &dex)?;
         mode(&dex, 0o644)?;
     }
 
-    let output = stage.join(if only_gunyah {
-        "bin/oneios-gunyah"
-    } else {
-        "bin/xnuhost"
+    let output = stage.join(match component {
+        Component::Gunyah => "bin/oneios-gunyah",
+        Component::Display => "bin/oneios-display",
+        Component::All => "bin/xnuhost",
     });
-    let check = if only_gunyah { &output } else { &stage };
+    let check = if component == Component::Gunyah {
+        &output
+    } else {
+        &stage
+    };
     checked(
         build
             .command(build.runtime.join("package/elf-check.sh"))
@@ -353,10 +512,11 @@ pub fn run(args: &[String]) -> i32 {
                         .map(|root| root.join("out/gunyah"))
                         .map_err(io::Error::other)
                 });
-            path.and_then(|path| runtime(&path, true, true))
+            path.and_then(|path| runtime(&path, Component::Gunyah, true))
         }
-        ["gunyah", stage] => runtime(Path::new(stage), true, true),
-        [stage] if !stage.is_empty() => runtime(Path::new(stage), false, with_gunyah),
+        ["gunyah", stage] => runtime(Path::new(stage), Component::Gunyah, true),
+        ["display", stage] if !with_gunyah => runtime(Path::new(stage), Component::Display, false),
+        [stage] if !stage.is_empty() => runtime(Path::new(stage), Component::All, with_gunyah),
         _ => {
             eprintln!("{USAGE}");
             return 2;

@@ -1948,7 +1948,7 @@ impl Config {
         self.finish_ram(&image, &device, can_lock)
     }
 
-    /// The image set's volumes (scripts/image/build.sh): read-only APFS containers, in this order; the Data store; the
+    /// The image set's volumes (oneios-tool build image): read-only APFS containers, in this order; the Data store; the
     /// Data seed.
     fn image_disks(&mut self) -> Result<(), ConfigError> {
         for name in ["os.img", "systemos.img", "app.img"] {

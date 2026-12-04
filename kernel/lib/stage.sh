@@ -5,7 +5,7 @@
 UNIXNU=$ROOT/external/Droid-VM-UniXNU
 DEVICE=$ROOT/kernel/device
 # ONEIOS_OS_PROFILE: the OS profile (kernel/unixnu/profiles/os/NAME) to build for: ios-27.0.1-24A446 (the default) or
-# ios-27.2.1-24B156. kernel/build-hosted.sh writes it into its device copy's board.toml (os_profile), which UniXNU's
+# ios-27.2.1-24B156. oneios-kernel::hosted_build writes it into its device copy's board.toml (os_profile), which UniXNU's
 # driver and the board archives read (`oneios-tool kernel gen`: the build, the name's last part, picks the original
 # classes' records <Class>-<build>-v54.json). build-linux.sh and build-macos.sh (the VM kernel) build the default only.
 OS_PROFILE=${ONEIOS_OS_PROFILE:-ios-27.0.1-24A446}

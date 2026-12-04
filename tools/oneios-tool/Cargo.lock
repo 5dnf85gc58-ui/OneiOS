@@ -1373,6 +1373,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "hmac",
  "indexmap",
  "libc",
  "lzma-rs",
@@ -1380,8 +1381,10 @@ dependencies = [
  "object",
  "oneios-common",
  "oneios-prelink",
+ "rayon",
  "regex",
  "roxmltree",
+ "sha1",
  "sha2 0.10.9",
  "siphasher",
  "toml",
@@ -1475,6 +1478,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "oneios-common",
+ "oneios-ios",
  "oneios-tweaks",
 ]
 

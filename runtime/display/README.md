@@ -17,20 +17,20 @@ from C on 2026-11-23 (every log line, default and protocol layout). **The Rust h
 phone result below is of the C helper.
 
 ```sh
-runtime/display/build-android.sh OUT   # OUT/bin/{oneios-display,displayctl,liboneios-display.so}, OUT/lib/oneios-display.dex
+oneios-tool build runtime display OUT # OUT/bin/{oneios-display,displayctl,liboneios-display.so}, OUT/lib/oneios-display.dex
 runtime/package/elf-check.sh OUT       # the .so: NEEDED libandroid, libnativewindow, libdl, libm, libc; 0 failures
 cd runtime && cargo test -p oneios-display   # host: the socket protocol, the fit, the damage rectangles, the copy,
                                              # displayctl, and the choice of the panel's native mode (TestModes.java)
 ```
 
-`runtime/build.sh STAGE` runs `build-android.sh` and strips the four files into the stage. Needs NDK 28.2, rustup's
+`oneios-tool build runtime STAGE` builds the same display artifacts and strips the three ELF files into the stage. Needs NDK 28.2, rustup's
 `aarch64-linux-android` target, a JDK (`javac`) and `d8` from the Android SDK's build-tools (`ANDROID_SDK_ROOT`,
 `ANDROID_HOME`, or the SDK the NDK is in). No `android.jar`: the Java source reaches the framework by reflection only.
-`build-android.sh` links the library with `cargo rustc --release --target aarch64-linux-android -p oneios-display
+The Rust builder links the library with `cargo rustc --release --target aarch64-linux-android -p oneios-display
 --lib --features jni --crate-type cdylib -- -C link-arg=-Wl,-z,defs -C link-arg=-Wl,-soname,liboneios-display.so`
 (`-z defs`: a symbol that none of its libraries has fails the link; the dataspace calls are libnativewindow's),
 builds the two programs with `+crt-static` in a target dir of their own (`$CARGO_TARGET_DIR-static`, default
-`runtime/target/display-static`), and the dex with javac and d8 (min API 30). `runtime/build.sh` then checks the
+`runtime/target/display-static` for a display-only build), and the dex with javac and d8 (min API 30). The builder then checks the
 library's NEEDED libraries and undefined symbols against the NDK's API 30 stubs (`runtime/package/elf-check.sh`;
 `docs/building.md` section 4).
 
@@ -273,7 +273,7 @@ flush (erased + drawn square together), not two per-rectangle flushes. `src/fram
 allocation-free frame-timing statistics module with a host unit test; helper-side log wiring is still open.
 
 ```sh
-runtime/display/build-android.sh out/display
+oneios-tool build runtime display out/display
 adb shell 'mkdir -p /data/local/tmp/oneios-display-test'
 adb push out/display/bin/oneios-display out/display/bin/liboneios-display.so \
          out/display/lib/oneios-display.dex out/display/bin/displayctl \

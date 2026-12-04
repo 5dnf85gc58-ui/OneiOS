@@ -53,11 +53,12 @@ pub fn status(adb: &Adb) -> Result<()> {
         Some((code, name)) => println!("app: {APP_ID} {name} (versionCode {code})"),
         None => println!("app: {APP_ID} is not installed"),
     }
+    // The session pid file survives a successful return; do not fall back to it for a live-process report.
     let probe = adb.root(&format!(
         "printf '@@STANDALONE %s\\n' \"$(getprop ro.oneios.treble.standalone 2>/dev/null)\"; \
          printf '@@SLOT %s\\n' \"$(getprop ro.boot.slot_suffix 2>/dev/null)\"; \
          printf '@@ROOTSH %s\\n' \"$(if [ -f {ROOT_SH} ]; then echo 1; else echo 0; fi)\"; \
-         printf '@@XPID %s\\n' \"$(pidof xnuhost 2>/dev/null || cat {STAGE}/session/xnuhost.pid 2>/dev/null)\"; \
+         printf '@@XPID %s\\n' \"$(pidof xnuhost 2>/dev/null)\"; \
          printf '@@SLOG %s\\n' \"$(stat -c '%s %Y' {STAGE}/session/xnuhost.log 2>/dev/null || true)\"; \
          printf '@@TLOG %s\\n' \"$(stat -c '%s %Y' {STAGE}/logs/xnuhost.log 2>/dev/null || true)\"; \
          printf '@@TINIT %s\\n' \"$(stat -c '%s %Y' {STAGE}/logs/treble-init.log 2>/dev/null || true)\"\n"
@@ -575,7 +576,10 @@ pub fn is_session_config(rel: &str) -> bool {
 /// base set directly under `overlay/userland/` (owner-trust.json, boot-contract.json, ...) are not "new": they
 /// must already be staged, as the test below asserts.
 pub fn is_overlay_maybe_new(rel: &str) -> bool {
-    rel == "overlay/userland/corefp" || rel.starts_with("overlay/userland/corefp/")
+    let Some((area, _)) = rel.strip_prefix("overlay/userland/").and_then(|rest| rest.split_once('/')) else {
+        return false;
+    };
+    matches!(area, "corefp" | "sapd" | "bin" | "addons" | "services.d" | "enabled")
 }
 
 /// The separate user/session config file in the phone's stage, outside `image/` and `manifest.json`
@@ -625,13 +629,9 @@ pub fn image_check(adb: &Adb) -> Result<usize> {
 /// edit switches again (issue #109). Image-root `xnuhost.conf` is never added.
 pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64, &str)]) -> Vec<String> {
     let mut changed = Vec::new();
-    let mut seen_overlay_conf = false;
     if let Some(json::Value::List(files)) = manifest.get_mut("files") {
         for f in files.iter_mut() {
             let Some(path) = f.get("path").and_then(|p| p.as_str()).map(str::to_string) else { continue };
-            if path == "overlay/userland/xnuhost.conf" {
-                seen_overlay_conf = true;
-            }
             let Some((_, size, sha)) = updates.iter().find(|(p, _, _)| *p == path) else { continue };
             if path == "xnuhost.conf" {
                 continue;
@@ -642,18 +642,20 @@ pub fn apply_manifest_updates(manifest: &mut json::Value, updates: &[(&str, u64,
             f.set("sha256", json::Value::str(*sha));
             f.set("size", json::Value::Int(*size as i128));
         }
-        if !seen_overlay_conf {
-            if let Some((_, size, sha)) = updates.iter().find(|(p, _, _)| *p == "overlay/userland/xnuhost.conf") {
-                let mut entry = json::Value::dict();
-                entry.set("path", "overlay/userland/xnuhost.conf");
-                entry.set("size", json::Value::Int(*size as i128));
-                entry.set("sha256", json::Value::str(*sha));
-                entry.set("role", "overlay");
-                files.push(entry);
-                files.sort_by(|a, b| a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str)));
-                changed.push(format!("overlay/userland/xnuhost.conf {} ({size} bytes)", &sha[..16.min(sha.len())]));
+        let existing: std::collections::BTreeSet<String> = files.iter().filter_map(|f| f.get("path").and_then(|p| p.as_str()).map(str::to_string)).collect();
+        for (path, size, sha) in updates {
+            if existing.contains(*path) || *path == "xnuhost.conf" || (*path != "overlay/userland/xnuhost.conf" && !is_overlay_maybe_new(path)) {
+                continue;
             }
+            let mut entry = json::Value::dict();
+            entry.set("path", *path);
+            entry.set("size", json::Value::Int(*size as i128));
+            entry.set("sha256", json::Value::str(*sha));
+            entry.set("role", "overlay");
+            files.push(entry);
+            changed.push(format!("{path} {} ({size} bytes)", &sha[..16.min(sha.len())]));
         }
+        files.sort_by(|a, b| a.get("path").and_then(json::Value::as_str).cmp(&b.get("path").and_then(json::Value::as_str)));
     }
     changed
 }
@@ -667,7 +669,7 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
         bail!("{dir} has no file of the image set (kernel.kc, kernel.kc.hashes, ... at their paths)");
     }
     let listed: Vec<String> = manifest_entries(&manifest)?.into_iter().map(|e| e.0).collect();
-    if let Some(p) = local.iter().find(|p| !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p)) {
+    if let Some(p) = local.iter().find(|p| !listed.contains(p) && !SIDECARS.contains(&p.as_str()) && !is_session_config(p) && !is_overlay_maybe_new(p)) {
         bail!("{p} is not a file of the phone's image set (its manifest.json does not list it)");
     }
     let problems = manifest_problems(&manifest, &sums, &local)?;
@@ -1000,6 +1002,25 @@ mod addon_tests {
     }
 
     #[test]
+    fn optional_overlay_components_may_be_new() {
+        use super::is_overlay_maybe_new;
+        for path in [
+            "overlay/userland/corefp/STAGED.txt",
+            "overlay/userland/sapd/oneios/sapd/sapd-ios",
+            "overlay/userland/bin/oneios-seed",
+            "overlay/userland/bin/oneios-init",
+            "overlay/userland/addons/Extensions/NativeAdrenoMetal",
+            "overlay/userland/services.d/sapd.conf",
+            "overlay/userland/enabled/sapd",
+        ] {
+            assert!(is_overlay_maybe_new(path), "{path}");
+        }
+        for path in ["overlay/userland/owner-trust.json", "overlay/userland/extra.txt", "overlay/other/file"] {
+            assert!(!is_overlay_maybe_new(path), "{path}");
+        }
+    }
+
+    #[test]
     fn the_first_import_of_an_image_set() {
         use sha2::{Digest, Sha256};
         let dir = std::env::temp_dir().join(format!("oneios-phone-import-{}", std::process::id()));
@@ -1122,5 +1143,16 @@ mod addon_tests {
         assert_eq!(conf_entry.get("role").and_then(json::Value::as_str), Some("overlay"));
         assert_eq!(conf_entry.get("size").and_then(json::Value::as_u64), Some(12));
         assert_eq!(conf_entry.get("sha256").and_then(json::Value::as_str), Some(conf_sha.as_str()));
+
+        let mut helpers = json::parse("{\"files\":[]}").unwrap();
+        let changed = super::apply_manifest_updates(
+            &mut helpers,
+            &[("overlay/userland/bin/oneios-seed", 69_728, &conf_sha), ("overlay/userland/extra.txt", 1, &conf_sha)],
+        );
+        assert_eq!(changed.len(), 1);
+        let files = helpers.get("files").unwrap().as_list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].get("path").and_then(json::Value::as_str), Some("overlay/userland/bin/oneios-seed"));
+        assert_eq!(files[0].get("role").and_then(json::Value::as_str), Some("overlay"));
     }
 }

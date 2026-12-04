@@ -248,7 +248,7 @@ formats) fails 41 of 49, the three devices with their bases none.
 | `oneios_camera_scale.c` | plain C: the kernel's NV12 frame scaled into `420f`/`420v`, `x420`/`x422` (10-bit video range), `xf20`/`xf22` (10-bit full range) or `BGRA` buffers using 1:1 `memcpy` fast paths, stack LUTs, exact zero-division DDA stepping and 16.16 fixed-point YUV->BGRA |
 | `OneiOSCamera.c`, `.h` | the log (`ONEIOS CAMERA: ios: <process>[pid]: ...` to the unified log, `/dev/console` and `/private/var/oneios/log/camera.log`, each where the sandbox lets it), the off switch, a line when it is loaded |
 | `oneios_camera_reader.c`, `.h` | the kernel's frames and torch control: AppleH9CamIn's user client (`-DONEIOS_CAMERA_IOKIT`, the iOS build) or `/dev/oneios-camera`; sends `ONEIOS_CAMERA_SENSOR`, `ONEIOS_CAMERA_FORMAT`, and `ONEIOS_CAMERA_TORCH`; checks each header; copies the NV12 planes |
-| `build.sh` | `out/userland/camera/H9ISP.mediacapture` and `cdhashes.txt` (links `IOSurface` alongside `CoreFoundation`, `CoreMedia`, `CoreVideo`, `IOKit`) |
+| `build.sh` | Compatibility launcher for `oneios-tool build guest camera`; Rust owns the parallel compile, sign, checks and addon |
 | `tests/host.sh` | CI: the reader against stand-ins (28 checks including `ONEIOS_CAMERA_TORCH`, honoring `TMPDIR`), the formats, scalers and pool lifecycle (`tests/test_formats.c`, 126 checks: V54's named formats and companions, front device info bases, white balance gain, `420f`/`420v`/`x420`/`x422`/`xf20`/`xf22`/`BGRA` 1:1 and DDA scaling, invalid input guards, `IOSurfaceIsInUse` skipping, non-eviction of in-use held buffers, and monotonic PTS), then `host-mac.sh` |
 | `tests/host-mac.sh`, `test_device_mac.m` | on a Mac, our create function under macOS 27's own CMCapture: the device is of `FigCaptureDeviceGetClassID`'s class; the stream answers (port, formats from a stand-in plist, pixel size, clock, supported properties); **macOS's `BWFigCaptureDeviceVendor` makes a `BWFigCaptureDevice` over ours with our function**; a frame from a stand-in node reaches the PrimaryScaler's handler, scaled into the test's pool (35 checks; since 2026-11-23 also a `deviceInfoBase` stand-in, an FES companion and `WhiteBalanceGain`, 40 checks: written on Linux, **not run**, it needs the Mac) |
 
@@ -261,9 +261,11 @@ plug-in, is the next step.
 ## Getting it to the phone
 
 ```sh
-userland/camera/build.sh          # -> out/userland/camera/H9ISP.mediacapture, cdhashes.txt
+oneios-tool build guest camera --camera-out out/userland/camera
+# -> out/userland/camera/H9ISP.mediacapture, cdhashes.txt, H9ISP.gpuaddon{,.cdhashes}
 # (the target: env.sh's IOS_TARGET, arm64e iOS 27 by default; IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 for a 16.5
 # guest, its signature then checked as arm64; the 16.5 CMCapture ABI is not proven)
+# JOBS=N or oneios-tool --jobs N bounds object compilation. userland/camera/build.sh is a compatibility launcher.
 # then the image build (docs/building.md section 1): the image hook takes out/userland/camera (ONEIOS_CAMERA_PLUGIN=DIR for another)
 ```
 

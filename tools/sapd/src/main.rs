@@ -12,8 +12,8 @@
 //!                          missing)
 //!   sapd --help
 //!
-//! Build: scripts/sapd/build.sh (host and aarch64-apple-ios). No Python, no
-//! Apple code in the tree: the four files and Unicorn live in git-ignored out/.
+//! Build: oneios-tool build guest sapd (host and aarch64-apple-ios). No Python,
+//! no Apple code in the tree: the four files and Unicorn live in git-ignored out/.
 
 use std::path::{Path, PathBuf};
 

@@ -30,7 +30,7 @@ use crate::logs::{
     pull_remote_log_to_session, save_entries_snapshot,
 };
 use crate::paths::RepoPaths;
-use crate::runner::{CancelHandle, CommandSpec, StreamEvent, run_capture, spawn_streaming};
+use crate::runner::{BuildProgress, CancelHandle, CommandSpec, StreamEvent, run_capture, spawn_streaming};
 
 /// The live log buffer's cap, and how many of its oldest lines go at once when it is full.
 pub const MAX_LIVE_LINES: usize = 30_000;
@@ -97,6 +97,7 @@ impl RunStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuildTarget {
+    CompleteBuild,
     OneiosTool,
     Runtime,
     HostedKernel,
@@ -125,6 +126,8 @@ pub struct Console {
     pub lines: Vec<(u64, bool, String)>,
     pub next_no: u64,
     pub status: RunStatus,
+    pub progress: Option<BuildProgress>,
+    pub progress_lanes: std::collections::BTreeMap<String, BuildProgress>,
     pub cancel: Option<CancelHandle>,
     /// Which run the lines belong to: a stale run's late lines are dropped.
     pub run: u64,
@@ -140,6 +143,8 @@ impl Default for Console {
             lines: Vec::new(),
             next_no: 1,
             status: RunStatus::Idle,
+            progress: None,
+            progress_lanes: std::collections::BTreeMap::new(),
             cancel: None,
             run: 0,
             version: 0,
@@ -158,6 +163,8 @@ impl Console {
         self.next_no = 1;
         self.version += 1;
         self.status = RunStatus::Running;
+        self.progress = None;
+        self.progress_lanes.clear();
         self.cancel = Some(handle);
         self.run += 1;
         self.run
@@ -287,9 +294,9 @@ impl Default for Inputs {
             export_img: edit("out/treble/oneios-gsi.img"),
             build_stage: edit("out/stage/runtime"),
             hosted_out: edit("gui-hosted"),
-            prelink_kernel: edit("out/kernel/current-hosted-gui-hosted/xnu.macho"),
-            image_profile: edit("profiles/ios-27.0.1-iPhone18,2.toml"),
-            image_kc: edit("out/kernel/24A446/kernel.kc"),
+            prelink_kernel: edit("out/kernel/current-hosted-gui-hosted-24B156/xnu.macho"),
+            image_profile: edit("profiles/ios-27.2.1-iPhone18,2.toml"),
+            image_kc: edit("out/kernel/24B156-gui-prelink/kernel.kc"),
             log_search: edit(""),
             log_path: edit(""),
             ioslog_target: edit("out/pulled-ioslog"),
@@ -718,7 +725,21 @@ impl Studio {
 
     fn console_event(&mut self, id: ConsoleId, ev: StreamEvent) {
         match ev {
-            StreamEvent::Line { is_stderr, text } => self.console_mut(id).push(is_stderr, text),
+            StreamEvent::Line { is_stderr, text } => {
+                let c = self.console_mut(id);
+                if id == ConsoleId::Build && let Some(progress) = BuildProgress::parse(&text) {
+                    let lane = progress
+                        .phase()
+                        .and_then(|phase| phase.split_once(": ").map(|(lane, _)| lane))
+                        .filter(|lane| !lane.is_empty())
+                        .unwrap_or("build")
+                        .to_owned();
+                    c.progress_lanes.insert(lane, progress.clone());
+                    c.progress = Some(progress);
+                } else {
+                    c.push(is_stderr, text);
+                }
+            }
             StreamEvent::Exited { code, cancelled } => {
                 let c = self.console_mut(id);
                 c.finish(code, cancelled);
@@ -1128,6 +1149,26 @@ mod tests {
         assert!(s.sync_log_view());
         assert!(!s.sync_log_view(), "no change, no rebuild");
         assert_eq!(s.logs.view.indices, vec![0]);
+    }
+
+    #[test]
+    fn build_progress_keeps_each_lane() {
+        let mut s = init();
+        for (_lane, phase) in [("kernel", "kernel: compile"), ("guest", "guest: Metal plugin")] {
+            s.console_event(
+                ConsoleId::Build,
+                StreamEvent::Line {
+                    is_stderr: true,
+                    text: format!(
+                        "@@BUILD_PROGRESS {{\"phase\":\"{phase}\",\"done\":1,\"total\":2,\"unit\":\"objects\",\"rate\":1.0,\"eta_secs\":1,\"elapsed_secs\":1}}"
+                    ),
+                },
+            );
+        }
+        assert_eq!(s.build.progress_lanes.len(), 2);
+        assert!(s.build.progress_lanes.contains_key("kernel"));
+        assert!(s.build.progress_lanes.contains_key("guest"));
+        assert_eq!(s.build.progress.as_ref().unwrap().phase(), Some("guest: Metal plugin"));
     }
 
     #[test]
