@@ -935,6 +935,7 @@ pub const KEYS: &[Key] = &[
     key("camera-vm", Kind::Choice(&["hide", "show"])),
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
+    key("keystore-tee-alias", Kind::Text { max_len: 48 }),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
     key("bluetooth", Kind::Choice(&["auto", "virtual", "hidl", "sim"])),

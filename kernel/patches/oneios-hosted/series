@@ -38,6 +38,7 @@
 # started from the board's late start; owner-dataprotect (a file's protection class kept in an extended attribute) is
 # on by default. Not a security boundary: keystore/README.md.
 # Hosted upgrade queries 34/93 report no stash and no SEP metadata. Unsupported calls log their argument shapes.
+# The hosted archive also includes opt-in Android KeyMint wrapping over bridge channel 7.
 0022-keystore.patch
 # q4a-framebuffer (Q4a): the display. The graphics family is loaded and the framebuffer backend (display/: UniXNU's
 # NativeMobileDisplay under the collection's IOMobileFramebufferLegacy, scanned out through the virtio GPU) is started

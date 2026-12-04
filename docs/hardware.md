@@ -48,6 +48,9 @@ Common pieces:
   `oneios,bridge`, carrying small messages (haptic requests, HCI packets). Guest end `drivers/bridge/OneiOSBridge.c`,
   host end `runtime/bridges/devices/bridge_dev.rs`. Devices that already have a virtio driver in UniXNU-droidvm
   (network, sound) use standard virtio devices instead.
+- **KeyMint wrapping** is an experimental, opt-in use of bridge channel 7. xnuhost starts a private Android
+  Keystore 2 helper for a pre-provisioned alias, and the hosted guest clears key buffers when it regains the
+  virtio slots. Host tests and matching builds only. See [keystore-tee.md](keystore-tee.md).
 - **Tests**: `cd runtime && cargo test -p onebridges` (part of `runtime/tests/host.sh`, which CI runs; the C suite had 198
   checks, and 48 in `brightness/`, 65 in `battery/`, with ASan and UBSan: every one is a Rust test now), the virtio devices driven
   through xnuhost's real transport (`xh_core::virtio`, `runtime/core/src/virtio.rs`) by a guest made of plain memory; the Android

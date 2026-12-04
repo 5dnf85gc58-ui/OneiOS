@@ -2182,8 +2182,17 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 8] =
-        ["host-device", "panel-fallback", "text-fixup", "camera-model", "clusters", "disk", "disk-rw", "data-store"];
+    const LOOSE: [&str; 9] = [
+        "host-device",
+        "panel-fallback",
+        "text-fixup",
+        "camera-model",
+        "clusters",
+        "disk",
+        "disk-rw",
+        "data-store",
+        "keystore-tee-alias",
+    ];
     for k in KEYS {
         let rule = k.rule();
         for v in samples(&rule) {
@@ -2886,4 +2895,39 @@ fn input_script_merged_from_user_config_and_cli_override() {
     assert_eq!(c.input_script, "/cli/set.script");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keystore_tee_opt_in_owns_the_guest_argument() {
+    let dir = testdir("keystore-tee");
+    let image = image_set(&dir, "image");
+    let base = ["--image", &image];
+    let c = run(&base).unwrap();
+    assert!(c.keystore_tee_alias.is_none());
+    assert!(!boot_arg_named(&c.boot_args, "oneios-keystore-tee"));
+
+    let alias = "oneios.wrap.v1.0123456789abcdef0123456789abcdef";
+    let opt = format!("keystore-tee-alias={alias}");
+    let on = ["--image", &image, "--set", "bridges=1", "--set", &opt];
+    let c = run(&on).unwrap();
+    assert_eq!(c.keystore_tee_alias.as_deref(), Some(alias));
+    assert!(words(&c.boot_args).any(|word| word == "oneios-keystore-tee=1"));
+    assert!(!c.switches_line().contains(alias));
+
+    for bad in [
+        "bridges=0",
+        "vm-backend=kvm",
+        "boot-args-add=oneios-keystore-tee=0",
+        "boot-args-add=oneios-bridge=0",
+        "boot-args-add=oneios-keystore=0",
+        "keystore-tee-alias=invalid",
+    ] {
+        assert!(run(&[on.as_slice(), &["--set", bad]].concat()).is_err(), "{bad}");
+    }
+    assert!(run(&[base.as_slice(), &["--boot-args", "-v\toneios-keystore-tee=1"]].concat()).is_err());
+    assert!(!boot_arg_named(
+        &run(&[on.as_slice(), &["--set", "keystore-tee-alias=off"]].concat()).unwrap().boot_args,
+        "oneios-keystore-tee"
+    ));
+    fs::remove_dir_all(dir).unwrap();
 }

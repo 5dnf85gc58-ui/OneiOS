@@ -8,6 +8,7 @@
 mod board;
 mod bridges;
 mod host;
+mod keystore;
 mod memory;
 
 use std::fs::OpenOptions;

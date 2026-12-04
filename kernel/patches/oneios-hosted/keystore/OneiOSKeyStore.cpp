@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OneiOS, hosted kernel: the AppleKeyStore of a guest with no Secure Enclave.
 //
-// THIS IS NOT A SECURITY BOUNDARY. The class keys below are derived from a constant in this file. Anything that can
-// read the Data store can unwrap every key this service wrapped. It exists so that iOS's daemons find the service
-// they expect and the keychain can store items; the Data store's protection is whatever One UI gives the file.
+// The default software path is not a security boundary. Anyone who can read the Data store can unwrap keys that
+// path wrapped. The opt-in Android KeyMint path handles new wraps and still reads pre-existing software wraps.
 //
 // The service and its user client are UniXNU's AppleKeyStoreState (NativeKeyStoreEvents.cpp, BSD-2-Clause-Patent,
 // with dispatch and logging adapted by oneios-tool kernel gen keystore): an IOService of class "AppleKeyStore"
@@ -31,6 +30,13 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+
+#if XNU_HOSTED
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include "../../../../drivers/bridge/oneios_bridge.h"
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void oneios_late_init_keystore(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
@@ -171,6 +177,9 @@ volatile uint32_t gHighSelectorLogged;           // rate-limits selectors >= kSe
 }  // namespace
 
 #include "OneiOSKeyStoreMigration.inc"
+#if XNU_HOSTED
+#include "OneiOSKeyStoreTEE.inc"
+#endif
 
 IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args)
 {
@@ -184,8 +193,18 @@ IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args
 {
     const bool wrap = selector == 10;
     if (oneios_keystore_stage != 3) return kAksError;
+    if (!args) return kIOReturnBadArgument;
     if (args->scalarInputCount != 2 || !args->scalarInput) return kIOReturnBadArgument;
     if (wrap ? (args->scalarOutputCount < 1 || !args->scalarOutput) : args->scalarOutputCount != 0) return kIOReturnBadArgument;
+#if XNU_HOSTED
+    if (gTeeRequested) {
+        const IOByteCount length = args->structureInputDescriptor
+            ? args->structureInputDescriptor->getLength() : args->structureInputSize;
+        // RFC 5649 blobs are always a multiple of eight. Tee errors never retry with the legacy key.
+        if (wrap || length % 8 == 4)
+            return oneios_keystore_tee_wrap(wrap, args, length, (uint32_t)args->scalarInput[1]);
+    }
+#endif
     uint8_t in[kMaxKey + 8], out[kMaxKey + 8];
     uint32_t length = 0, produced = 0;
     if (args->structureInputDescriptor) {
@@ -332,6 +351,13 @@ void oneios_keystore_start(void)
         return;
     }
     oneios_keystore_stage = 2;
+#if XNU_HOSTED
+    if (!teeStart()) {
+        oneios_keystore_stage = 0x83;
+        IOLog("oneios-keystore: unable to initialize the requested KeyMint path\n");
+        return;
+    }
+#endif
     IOService *resources = IOService::getResourceService();
     IOService *service = native_keyevents_allocate();
     if (!service || !resources || !service->init() || !service->attach(resources)) {
@@ -349,6 +375,13 @@ void oneios_keystore_start(void)
         return;
     }
     service->setProperty("OneiOSSoftwareKeyStore", true);
+#if XNU_HOSTED
+    if (gTeeRequested) {
+        service->release();
+        IOLog("oneios-keystore: AppleKeyStore started with KeyMint wrapping requested; software reads legacy keys\n");
+        return;
+    }
+#endif
     service->release();
     IOLog("oneios-keystore: AppleKeyStore started in software: system keybag loaded, no passcode, %u class keys, "
           "wrap and unwrap by AES key wrap. Not a security boundary.\n", kClasses - 1);

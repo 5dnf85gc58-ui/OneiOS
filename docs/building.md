@@ -336,6 +336,8 @@ and why, and the original functions still on the panic stub. Details: [kernel/pr
 
 ## 4. The runtime (xnuhost, helpers, phone tools)
 
+The experimental KeyMint helper has a separate Cargo manifest and build. See [keystore-tee.md](keystore-tee.md) for the build, host checks, and prerequisites for enabling the transport.
+
 The runtime is Rust (branch `rust-runtime`, 2026-11-23): the Cargo workspace `runtime/Cargo.toml`, with the task stub
 and the test kernel as two bare-metal workspaces of their own. [runtime/RUST.md](../runtime/RUST.md) is its guide: the
 crates and their programs, the conventions, how to build and test, and what stays C (the guest headers the kernel

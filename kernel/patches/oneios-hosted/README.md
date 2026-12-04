@@ -550,6 +550,8 @@ The host side of each (`mmio_emulate`, PSCI `CPU_ON` entry, timer, SGIs, the re-
 
 The AppleKeyStore service in software: UniXNU's AppleKeyStoreState with OneiOS's class keys and key wrap. What it
 is, what it answers and why it is **not a security boundary**: [keystore/README.md](keystore/README.md).
+The optional Android KeyMint backend wraps new keys through the host bridge and retains the software path for
+legacy reads. The [build and test notes](../../../docs/keystore-tee.md) cover prerequisites and phone validation.
 
 | Where | What |
 |---|---|

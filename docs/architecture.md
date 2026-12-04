@@ -142,7 +142,8 @@ back. xnuhost's part: [booter.md](booter.md) 2.9d.
 
 - Not a VM by default: on the locked Galaxy S24 Ultra there is no hypervisor and no bootloader unlock (OEM QTVM refuses unsigned images with `VM_AUTH_IMAGE` error 6; `vm-backend=xnuhost` stays the default). Experimental opt-in native-EL1 virtio XNU + Project Treble VM tooling for unlocked Android hosts (`/dev/kvm` primary, `/dev/gunyah` Qualcomm/Samsung workaround) is documented separately in [gunyah.md](gunyah.md) (**host-tested only — not yet booted on a phone**).
 - Not an emulator: no instruction translation (that is the vphone app's QEMU path).
-- Not a secure store: no Secure Enclave, no passcode, no lock. The guest's key store is software with keys anyone can
-  derive (`kernel/patches/oneios-hosted/keystore/README.md`); the Data store is as private as One UI keeps the file.
+- Data protection relies on One UI's protection of the store file. The default software keystore has publicly
+  derivable keys. The optional [KeyMint bridge](keystore-tee.md) lets Android's TEE wrap new keys and preserves
+  software reads of legacy entries. The guest has no Secure Enclave, passcode or lock semantics.
 - Not Apple's kernel binary: XNU is built from Apple's open source; only Apple's kexts and userland are Apple's,
   taken from the owner's own IPSW download and never redistributed.

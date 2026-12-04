@@ -49,6 +49,11 @@ static struct {
     uint8_t *tx_ring, *rx_ring;
     uint8_t (*tx_data)[OB_MAX_MESSAGE], (*rx_data)[OB_MAX_MESSAGE];
     uint16_t tx_head, rx_used;
+#if XNU_HOSTED
+    uint16_t tx_key_used;          // next used-ring entry to examine while a key request is outstanding
+    uint16_t tx_key_length[OB_SLOTS];
+    uint16_t tx_key_slots;         // pending sensitive slots, observed by the bridge worker
+#endif
     bool up, interrupt;
     volatile uint32_t channels;     // from the host's hello
     volatile uint32_t features;     // optional extended HELLO; zero on old hosts
@@ -78,6 +83,37 @@ static void ob_write64(unsigned offset, uint64_t value) {
 }
 static inline void ob_barrier(void) { __asm__ volatile("dmb osh" ::: "memory"); }
 static uint64_t ob_pa(const void *p) { return ob.region_pa + ((vm_offset_t)p - ob.region); }
+
+#if XNU_HOSTED
+static void ob_wipe(uint8_t *buffer, uint32_t length) {
+    volatile uint8_t *bytes = buffer;
+    while (length--) *bytes++ = 0;
+}
+
+// The caller holds ob_tx_lock. Only the used ring gives ownership of a TX buffer back to the guest.
+static void ob_tx_erase_keys(uint16_t used) {
+    uint16_t slots = __atomic_load_n(&ob.tx_key_slots, __ATOMIC_RELAXED);
+    if (!slots) return;
+    ob_barrier();
+    const volatile uint32_t *ring = (const volatile uint32_t *)(ob.tx_ring + 2052);
+    while (ob.tx_key_used != used && slots) {
+        uint32_t id = ring[(ob.tx_key_used++ % OB_SLOTS) * 2];
+        if (id < OB_SLOTS && (slots & (1u << id))) {
+            ob_wipe(ob.tx_data[id], ob.tx_key_length[id]);
+            slots &= (uint16_t)~(1u << id);
+        }
+    }
+    __atomic_store_n(&ob.tx_key_slots, slots, __ATOMIC_RELAXED);
+}
+
+static void ob_tx_check_keys(void) {
+    if (!__atomic_load_n(&ob.tx_key_slots, __ATOMIC_RELAXED)) return;
+    lck_mtx_lock(&ob_tx_lock);
+    const volatile uint16_t *used = (const volatile uint16_t *)(ob.tx_ring + 2048);
+    ob_tx_erase_keys(used[1]);
+    lck_mtx_unlock(&ob_tx_lock);
+}
+#endif
 
 static bool ob_buffers(void) {
     const uint64_t size = 2 * 4096 + 2 * (uint64_t)OB_SLOTS * OB_MAX_MESSAGE;
@@ -154,7 +190,11 @@ int oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uin
     lck_mtx_lock(&ob_tx_lock);
     volatile uint16_t *used = (volatile uint16_t *)(ob.tx_ring + 2048);
     ob_barrier();
-    if ((uint16_t)(ob.tx_head - used[1]) >= OB_SLOTS) {       // the host has not taken the earlier ones
+    const uint16_t taken = used[1];
+#if XNU_HOSTED
+    ob_tx_erase_keys(taken);
+#endif
+    if ((uint16_t)(ob.tx_head - taken) >= OB_SLOTS) {         // the host has not taken the earlier ones
         lck_mtx_unlock(&ob_tx_lock);
         oneios_bridge_counts[2]++;
         return -1;
@@ -164,6 +204,13 @@ int oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uin
     struct ob_header header = {channel, type, length};
     memcpy(buffer, &header, sizeof(header));
     if (length) memcpy(buffer + sizeof(header), payload, length);
+#if XNU_HOSTED
+    if (channel == OB_CH_KEYSTORE) {
+        if (!__atomic_load_n(&ob.tx_key_slots, __ATOMIC_RELAXED)) ob.tx_key_used = taken;
+        ob.tx_key_length[slot] = (uint16_t)(sizeof(header) + length);
+        __atomic_fetch_or(&ob.tx_key_slots, (uint16_t)(1u << slot), __ATOMIC_RELAXED);
+    }
+#endif
     struct ob_desc *descriptors = (struct ob_desc *)ob.tx_ring;
     volatile uint16_t *available = (volatile uint16_t *)(ob.tx_ring + 1024);
     descriptors[slot] = (struct ob_desc){ob_pa(buffer), (uint32_t)sizeof(header) + length, 0, 0};
@@ -172,6 +219,9 @@ int oneios_bridge_send(uint16_t channel, uint16_t type, const void *payload, uin
     available[1] = ++ob.tx_head;
     ob_barrier();
     ob_write32(0x50, OB_QUEUE_TX);
+#if XNU_HOSTED
+    if (channel == OB_CH_KEYSTORE) ob_tx_erase_keys(used[1]);
+#endif
     lck_mtx_unlock(&ob_tx_lock);
     oneios_bridge_counts[0]++;
     return 0;
@@ -188,10 +238,20 @@ bool oneios_bridge_ready(void) { return ob.up && ob.channels != 0; }
 uint32_t oneios_bridge_channels(void) { return ob.channels; }
 uint32_t oneios_bridge_features(void) { return ob.features; }
 
-static void ob_dispatch(const uint8_t *message, uint32_t written) {
+static void ob_dispatch(uint8_t *message, uint32_t written) {
     struct ob_header header;
     if (written < sizeof(header)) return;
     memcpy(&header, message, sizeof(header));
+#if XNU_HOSTED
+    if (header.channel == OB_CH_KEYSTORE) {
+        if (header.length <= written - sizeof(header) && ob.listener[OB_CH_KEYSTORE].fn) {
+            ob.listener[OB_CH_KEYSTORE].fn(ob.listener[OB_CH_KEYSTORE].context, header.type,
+                                         message + sizeof(header), header.length);
+        }
+        ob_wipe(message, written);
+        return;
+    }
+#endif
     if (header.length > written - sizeof(header)) return;
     const uint8_t *payload = message + sizeof(header);
     if (header.channel == OB_CH_CONTROL) {
@@ -268,6 +328,9 @@ static void ob_worker(void *parameter, wait_result_t result) {
     for (;;) {
         const uint64_t seen = __atomic_load_n(&oneios_bridge_counts[3], __ATOMIC_RELAXED);
         ob_rx_poll();
+#if XNU_HOSTED
+        ob_tx_check_keys();
+#endif
         if (!ob.interrupt) { IOSleep(OB_POLL_MS); continue; }
         uint64_t deadline;
         clock_interval_to_deadline(OB_GUARD_MS, NSEC_PER_MSEC, &deadline);

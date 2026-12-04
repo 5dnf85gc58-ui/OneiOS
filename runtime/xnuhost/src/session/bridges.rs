@@ -26,6 +26,7 @@ use xh_core::{loge, logi};
 use xnuloader::machine::{self as xm, Cluster, DeviceKind, Mac, Machine};
 
 use super::board::{add_boot_arg, Slots};
+use super::BootFailed;
 use crate::config::{self as cfg, Bluetooth, CameraVm, Config, CpuPin, Encoder, Haptics, Wifi};
 use crate::{cpu, task};
 
@@ -324,6 +325,7 @@ pub struct Bridges {
     pub brightness: Option<Arc<Bright>>,
     pub battery: Option<Arc<Battery>>,
     pub thermal: Option<Arc<Thermal>>,
+    pub(super) keystore: Option<super::keystore::Keystore>,
     /// the sensor hub's streams (closed first at the stop)
     pub sensors: Option<Arc<Hub>>,
     /// a tap and oneios-net.sh's NAT are up (undone at the stop)
@@ -507,14 +509,15 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
 impl Bridges {
     /// main.c's bridge part of boot(): every bridge the config asks for, its device in the next slot.
     pub fn start(
+        &mut self,
         config: &mut Config,
         machine: &mut Machine,
         slots: &mut Slots,
         pool: MediaPool,
         pen_ic: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) -> Bridges {
-        let mut b = Bridges { runtime: config.runtime.clone(), ..Bridges::default() };
+    ) -> Result<(), BootFailed> {
+        self.runtime.clone_from(&config.runtime);
         // haptic-min-intensity=N (0..1000, default 0): pass to the haptics bridge before opening it (both session and
         // sim paths), without overriding an explicit ONEIOS_HAPTIC_MIN_INTENSITY in the environment.
         if config.haptic_min_intensity != 0
@@ -528,7 +531,7 @@ impl Bridges {
         }
         let encoder_sim = config.encoder == Encoder::Sim;
         if config.bridges {
-            b.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors);
+            self.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors)?;
         }
         // The video encoder with no phone: encoder=sim, or encoder=auto with the bridges off (a PC boot: no MediaCodec
         // there, and the Android helper cannot run). The stand-in encoder runs inside xnuhost behind the same device
@@ -561,11 +564,11 @@ impl Bridges {
         let (bt_sim, haptic_sim) = (config.bluetooth == Bluetooth::Sim, config.haptics == Haptics::Sim);
         if !config.bridges && (bt_sim || haptic_sim) && !slots.full() {
             if haptic_sim {
-                b.haptic = Haptic::open_sim().map(Arc::new);
+                self.haptic = Haptic::open_sim().map(Arc::new);
             }
             let factory: Option<devices::HciFactory> =
                 bt_sim.then(|| Box::new(hci_sim::open_sim) as devices::HciFactory);
-            let bridge = BridgeConfig { haptic: b.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
+            let bridge = BridgeConfig { haptic: self.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
             if bridge_device(slots, bridge) {
                 if bt_sim {
                     bt_sim_on(machine);
@@ -577,7 +580,7 @@ impl Bridges {
                 );
             }
         }
-        b
+        Ok(())
     }
 
     // (one call, from start_bridges above: the parts it starts are its arguments)
@@ -591,7 +594,7 @@ impl Bridges {
         pen_ic: bool,
         encoder_sim: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) {
+    ) -> Result<(), BootFailed> {
         // Bluetooth: the phone's controller through its HAL (hidl), or none (virtual). auto: hidl when the HAL is
         // registered; the HAL itself is opened only when bluetoothd connects.
         let sim = config.bluetooth == Bluetooth::Sim;
@@ -690,8 +693,13 @@ impl Bridges {
             brightness: self.brightness.clone(),
             battery: self.battery.clone(),
             thermal: self.thermal.clone(),
+            keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
         };
         let have_bridge = bridge_device(slots, bridge);
+        if self.keystore.is_some() && !have_bridge {
+            loge!("keystore-tee: cannot attach the opted-in bridge device");
+            return Err(BootFailed);
+        }
         if sim && have_bridge {
             bt_sim_on(machine);
         } else if sim {
@@ -852,6 +860,7 @@ impl Bridges {
                 ),
             }
         }
+        Ok(())
     }
 
     /// The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists.
@@ -960,6 +969,7 @@ impl Bridges {
 
     /// The stop: each bridge closed, the phone's state as it was.
     pub fn close(&mut self) {
+        self.keystore.take();
         // The bridge device holds Arcs of the bridges for the process's life and the exit runs no destructor: what
         // main.c's br_*_close did is done here, explicitly.
         if let Some(s) = self.sensors.take() {

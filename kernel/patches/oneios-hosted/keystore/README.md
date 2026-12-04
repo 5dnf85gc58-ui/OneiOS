@@ -2,11 +2,16 @@
 
 Owner: q5-keystore (job Q5 of the board's queue of 2026-11-11). With `0022-keystore.patch`.
 
-**This is not a security boundary.** The class keys are derived from a constant in `OneiOSKeyStore.cpp`. Whoever
-can read the Data store (`data/data.img`) can unwrap every key this service wrapped, and no file on the Data volume
+**The default software backend is not a security boundary.** Its class keys are derived from a constant in
+`OneiOSKeyStore.cpp`. Whoever can read the Data store (`data/data.img`) can unwrap keys it wrapped, and no file on the Data volume
 is encrypted by the guest. The store is protected by what One UI gives the file (the phone's own file-based
 encryption of `/data`), nothing more. There is no passcode, no lock and no Secure Enclave. It exists so that iOS's
 daemons find the service they expect and the keychain can store items.
+
+`OneiOSKeyStoreTEE.inc` adds opt-in new writes through an Android KeyMint key and can still read legacy software
+wraps. The kernel validates the class and both buffer lengths before each call. An authenticated unwrap error is
+returned to the caller. The guest's Data file protection still comes from One UI. See the
+[KeyMint build and test notes](../../../../docs/keystore-tee.md) for the experimental prerequisites.
 
 ## Why
 

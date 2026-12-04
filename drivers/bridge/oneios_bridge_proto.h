@@ -24,7 +24,21 @@ struct ob_header {
   uint32_t length;                       // payload bytes after the header
 };
 
-enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_COUNT = 7 };
+enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_COUNT = 8 };
+
+// ---- Android KeyMint keystore ---------------------------------------------------------------
+// The payload is the helper's complete seqpacket. Channel availability comes from HELLO.
+enum { OB_KEYSTORE_REQUEST = 1, OB_KEYSTORE_REPLY = 2 };
+enum { OB_KS_WRAP = 1, OB_KS_UNWRAP = 2 };
+enum { OB_KS_OK = 0, OB_KS_INVALID = 1, OB_KS_FAILED = 2 };
+enum { OB_KS_OVERHEAD = 36, OB_KS_MAX_PAYLOAD = 548 };
+struct ob_keystore_header {
+    uint64_t id;
+    uint16_t code;                 // operation in a request, status in a reply
+    uint8_t scope;                 // low five class bits
+    uint8_t reserved;              // zero
+    uint32_t length;
+};
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels }

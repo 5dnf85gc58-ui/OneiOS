@@ -452,8 +452,12 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
     -o "$t/migration" || fail "keystore migration: build"
   "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
+    -o "$t/tee" || fail "keystore TEE: build"
+  "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+  ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
 else
   echo "skipped: keystore migration test (no C++ compiler)"
 fi

@@ -552,6 +552,7 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-joined-scan",
     "encoder-10bit",
     "encoder-warmup",
+    "keystore-tee-alias",
     "display-post",
     "display-present",
     "display-ack",
@@ -797,6 +798,8 @@ pub struct Config {
     /// encoder-10bit (main10), encoder-warmup (1): the video encoder
     pub encoder_10bit: Encoder10,
     pub encoder_warmup: bool,
+    /// Existing Android KeyMint alias for the experimental keystore transport.
+    pub keystore_tee_alias: Option<String>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1137,6 +1140,7 @@ impl Config {
             wifi_joined_scan: WifiJoinedScan::Cache,
             encoder_10bit: Encoder10::Main10,
             encoder_warmup: true,
+            keystore_tee_alias: None,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1381,6 +1385,14 @@ impl Config {
             "wifi-joined-scan" => self.wifi_joined_scan = named(WifiJoinedScan::parse(value))?,
             "encoder-10bit" => self.encoder_10bit = named(Encoder10::parse(value))?,
             "encoder-warmup" => self.encoder_warmup = flag(value)?,
+            "keystore-tee-alias" => {
+                self.keystore_tee_alias = if value == "off" {
+                    None
+                } else {
+                    fmt_ok(onebridges::proto::keystore_alias_valid(value))?;
+                    Some(value.to_owned())
+                };
+            }
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -1746,6 +1758,7 @@ impl Config {
         take!(self, image, "wifi-joined-scan", wifi_joined_scan);
         take!(self, image, "encoder-10bit", encoder_10bit);
         take!(self, image, "encoder-warmup", encoder_warmup);
+        take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
@@ -1890,6 +1903,7 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        self.keystore_boot_arg()?;
         // Xiaomi Mi A3 (Adreno 610 / a6xx_gen1_low) lacks hardware multiview (`has_hw_multiview = false`), so Turnip
         // caps Vulkan apiVersion to 1.0 unless TU_DEBUG includes `noconform`, which NativeAdrenoMetalPlugin reads from
         // `sheng-tu-debug=`. On kgsl-svm hosts, also bound `backboardd`'s pooled block size, reserve window, and BO
@@ -2326,6 +2340,30 @@ impl Config {
                     || one.one.iter().zip(over.one.iter()).any(|(a, b)| *a != Backend::Unset && *b != Backend::Unset)
             }
         }
+    }
+
+    fn keystore_boot_arg(&mut self) -> Result<(), ConfigError> {
+        const ARG: &str = "oneios-keystore-tee";
+        if self.boot_args.split_ascii_whitespace().any(|word| boot_arg_named(word, ARG)) {
+            return Err(ConfigError::new("oneios-keystore-tee is managed by keystore-tee-alias"));
+        }
+        if self.keystore_tee_alias.is_some() {
+            if !self.bridges || self.vm_backend != VmBackend::Xnuhost {
+                return Err(ConfigError::new("keystore-tee-alias requires bridges=1 and vm-backend=xnuhost"));
+            }
+            if self.boot_args.split_ascii_whitespace().any(|word| {
+                (boot_arg_named(word, "oneios-bridge") && word != "oneios-bridge=1")
+                    || (boot_arg_named(word, "oneios-keystore") && word != "oneios-keystore=1")
+            }) {
+                return Err(ConfigError::new("keystore-tee-alias requires the guest bridge and keystore services"));
+            }
+            if self.boot_args.contains('\0')
+                || append_arg(&mut self.boot_args, BOOT_ARGS_SIZE, "oneios-keystore-tee=1").is_err()
+            {
+                return Err(ConfigError::new("cannot add oneios-keystore-tee=1 to boot arguments"));
+            }
+        }
+        Ok(())
     }
 
     // ---- the display's mode (docs/booter.md 2.8) --------------------------------------------------------------------

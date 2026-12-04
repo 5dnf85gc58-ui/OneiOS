@@ -8,7 +8,7 @@ use xnuhost_abi::{XH_FEATURE_PAC, XH_FEATURE_TASKS};
 use xnuloader::machine::{self as xm, ChipId, DeviceKind, Machine};
 use xnuloader::{BootRequest, Kernel, Node};
 
-use super::bridges::Bridges;
+use super::keystore::Keystore;
 use super::memory::MemoryWatch;
 use super::{read_file, BootFailed, Session};
 use crate::blk::Blk;
@@ -423,6 +423,17 @@ impl Session {
                 }
             }
         }
+        if let Some(alias) = &config.keystore_tee_alias {
+            // An older guest would ignore the boot argument and continue performing software wraps.
+            if xnuloader::macho::symbol(&image, kernel.kernel_header, "_oneios_keystore_tee_wrap").is_none() {
+                loge!("keystore-tee: kernel collection lacks the experimental guest keystore symbol");
+                return Err(BootFailed);
+            }
+            self.bridges.keystore = Some(Keystore::start(&config.runtime, alias).map_err(|e| {
+                loge!("keystore-tee: cannot start the helper ({})", e);
+                BootFailed
+            })?);
+        }
         // A writable disk's flush on a thread of its own when the guest's driver takes it (virtio_blk.rs).
         logi!(
             "disk: a flush of a writable disk runs {} (blk-late-flush={})",
@@ -812,14 +823,14 @@ impl Session {
         machine.chip_id = chip_id(&config.data);
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
-        self.bridges = Bridges::start(
+        self.bridges.start(
             config,
             &mut machine,
             &mut slots,
             super::bridges::MediaPool { pa: media_pool_pa, bytes: media_bytes },
             self.pen_ic,
             self.sensors.clone().map(|hub| (hub, motion_dev)),
-        );
+        )?;
 
         // clusters=EEPPPPPP: the cluster types by hand (a bench run with no host topology to plan from).
         for (i, c) in config.clusters.bytes().take(config.ncpu as usize).enumerate() {

@@ -759,3 +759,41 @@ fn snd_device() {
     assert!(null.probe_latency(10) == Err(libc::ENOTSUP) && sound.probe_latency(10) == Err(libc::ENOTSUP));
     null.told(480);
 }
+
+#[test]
+fn bridge_advertises_only_a_ready_keystore_and_returns_framing_errors() {
+    use crate::keystore::Link;
+    use std::io::IoSlice;
+    use std::os::fd::AsFd;
+    use xh_core::fd;
+
+    let _env = env_lock();
+    let (host, helper) = fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+    fd::send_with_fds(helper.as_fd(), &[IoSlice::new(KEYSTORE_READY)], &[], libc::MSG_NOSIGNAL).unwrap();
+    let link = Link::connect(host, Duration::from_secs(1)).unwrap();
+    let dev =
+        bridge_dev::create(0, 40, BridgeConfig { keystore: Some(link.endpoint()), ..BridgeConfig::default() }).unwrap();
+    let mut guest = Guest::up(dev, 2, 0);
+    let hello = ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes();
+
+    guest.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(16));
+    let hello_reply = ObCtlHello::read_from(&guest.body(1, ObCtlHello::SIZE));
+    assert_eq!(hello_reply.channels, 1 | (1 << OB_CH_KEYSTORE));
+
+    let bad_wrap = KeystoreHeader { id: 17, code: 1, scope: 6, ..Default::default() }.to_bytes();
+    guest.post1(OB_QUEUE_RX, 2, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_KEYSTORE, OB_KEYSTORE_REQUEST, &bad_wrap);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(24));
+    let header = guest.header(2);
+    assert_eq!((header.channel, header.kind), (OB_CH_KEYSTORE, OB_KEYSTORE_REPLY));
+    let reply = KeystoreHeader::read_from(&guest.body(2, KeystoreHeader::SIZE));
+    assert_eq!((reply.id, reply.code, reply.scope), (17, KEYSTORE_INVALID, 6));
+
+    drop(link);
+    guest.post1(OB_QUEUE_RX, 3, OB_MAX_MESSAGE, true);
+    guest.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &hello);
+    assert_eq!(guest.reap(OB_QUEUE_RX), Some(16));
+    assert_eq!(ObCtlHello::read_from(&guest.body(3, ObCtlHello::SIZE)).channels, 1);
+}
