@@ -2982,11 +2982,9 @@ measured to get there:
 
 `oneios-tool cycle [options]`: one test cycle on the phone, eight steps in this order: `build`, `tests`, `stage`,
 `switch`, `watch`, `hold`, `return`, `collect`. `docs/building.md` section 6 has the table of what each does.
-**Not run on the phone, and not with the real build scripts**: tested with a stand-in checkout whose
-`kernel/build-hosted.sh`, `kernel/prelink/build.sh`, `runtime/package.sh` and
-`runtime/host-tests.sh` are stand-ins, and the stand-in phone. The stub check is the real one (`prelink stubs-check` of
-the same binary, since 2026-11-13), on a made-up collection of `oneios-tool debug stub-kc` (666 good stubs, or 660 good
-and 6 bad); the test before and after that change: 95 checks, the same lines.
+Host-tested with a stand-in checkout and phone (`tools/oneios-tool/tests/cycle/run.sh`). The suite supplies
+stand-in outputs for the Rust kernel and runtime package builders and runs the real `prelink stubs-check`
+against a synthetic collection. The Rust build cycle still needs a phone run.
 
 ```sh
 oneios-tool cycle --dry-run [...]                 # what each step would do; nothing is started, no adb call
@@ -2996,6 +2994,8 @@ oneios-tool cycle --only return,collect --name NAME
 ```
 
 - `--only A,B` / `--skip A,B` choose the steps; a word that is no step is refused.
+- With `--kernel-out NAME`, compile the 24B156 hosted kernel with `build kernel --reference --no-prelink`.
+  The prelink step checks and stages the collection from `out/kernel/24B156-NAME/kernel.kc`.
 - The checkout is `ONEIOS_ROOT`, else the folder at or above the current one with `scripts/bg.sh` and
   `oneos/interface.md`. Long builds are `scripts/bg.sh cycle-NAME ...` (tmux); the cycle waits for
   `logs/cycle-NAME.exit` and stops on anything but 0, with the log's last lines. Ctrl-C while it waits ends the
