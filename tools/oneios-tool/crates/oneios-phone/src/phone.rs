@@ -681,12 +681,88 @@ pub fn manifest_for(adb: &Adb, dir: &str) -> Result<(String, Vec<String>)> {
         if SIDECARS.contains(&path.as_str()) || path == "xnuhost.conf" {
             continue;
         }
-        let bytes = fs::read(format!("{dir}/{path}")).with_context(|| format!("{dir}/{path}"))?;
-        loaded.push((path.clone(), bytes.len() as u64, sha256_of(&bytes)));
+        let (bytes, sha) = hash_file(&format!("{dir}/{path}"))?;
+        loaded.push((path.clone(), bytes, sha));
     }
     let refs: Vec<(&str, u64, &str)> = loaded.iter().map(|(p, sz, sha)| (p.as_str(), *sz, sha.as_str())).collect();
     let changed = apply_manifest_updates(&mut manifest, &refs);
+    // The OS the staged files belong to: DIR's own manifest names it, and it is trusted only when every one of
+    // DIR's files it lists has on disk the SHA-256 it records, and one of them is an OS image. Then each staged
+    // file takes the set's whole entry, not only its size and hash: an OS image's entry names its APFS volumes,
+    // and xnuhost tells the kernel which one to mount as root by that UUID (a 27.2.1 os.img with the 27.0.1
+    // entry's volumes left the guest waiting for a disk that was not there, S24 Ultra, 2026-12-04 08:00).
+    if let Some(own) = os_of_dir(dir, &refs) {
+        adopt_entries(&mut manifest, &own, &refs);
+        for key in OS_FIELDS {
+            if let Some(value) = own.get(key) {
+                manifest.set(key, value.clone());
+            }
+        }
+    }
     Ok((json::dumps(&manifest, Some(2), false) + "\n", changed))
+}
+
+/// Every entry of the phone's manifest whose path is among `staged` becomes the set's own entry for it
+/// (`own` lists it with the SHA-256 that is on disk); an entry the set does not list is left as it is.
+fn adopt_entries(manifest: &mut json::Value, own: &json::Value, staged: &[(&str, u64, &str)]) {
+    let Some(json::Value::List(entries)) = manifest.get_mut("files") else {
+        return;
+    };
+    let listed: Vec<json::Value> = own.get("files").and_then(json::Value::as_list).map(|l| l.to_vec()).unwrap_or_default();
+    for entry in entries.iter_mut() {
+        let Some(path) = entry.get("path").and_then(json::Value::as_str) else {
+            continue;
+        };
+        if staged.iter().any(|(p, _, _)| *p == path) {
+            if let Some(replacement) = listed.iter().find(|e| e.get("path").and_then(json::Value::as_str) == Some(path)) {
+                *entry = replacement.clone();
+            }
+        }
+    }
+}
+
+/// The fields of manifest.json that name the set's OS.
+const OS_FIELDS: [&str; 4] = ["os", "version", "build", "device"];
+
+/// A file's size and SHA-256, read in 4 MiB blocks: the OS images are 10 GiB and more (the S24 Ultra's staging
+/// of iOS 27.2.1, 2026-12-04), and are not held in memory.
+fn hash_file(path: &str) -> Result<(u64, String)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| path.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 4 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    Ok((total, digest.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// DIR's manifest.json when it describes DIR's files as they are on disk and at least one of them is an OS image
+/// (`os`, `systemos`, `app`); otherwise None, and the phone's manifest keeps its own OS fields.
+fn os_of_dir(dir: &str, staged: &[(&str, u64, &str)]) -> Option<json::Value> {
+    let text = fs::read_to_string(format!("{dir}/manifest.json")).ok()?;
+    let own = json::parse(&text).ok()?;
+    let files = own.get("files")?.as_list()?;
+    let mut matched_image = false;
+    for (path, _, sha) in staged {
+        let Some(entry) = files.iter().find(|f| f.get("path").and_then(json::Value::as_str) == Some(*path)) else {
+            continue;
+        };
+        if entry.get("sha256").and_then(json::Value::as_str) != Some(*sha) {
+            return None;
+        }
+        if entry.get("role").and_then(json::Value::as_str).is_some_and(|r| matches!(r, "os" | "systemos" | "app")) {
+            matched_image = true;
+        }
+    }
+    matched_image.then_some(own)
 }
 
 /// `phone manifest DIR`: write the manifest for DIR's files (to --out, or print it); with `stage`, stage DIR's
@@ -1154,5 +1230,90 @@ mod addon_tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].get("path").and_then(json::Value::as_str), Some("overlay/userland/bin/oneios-seed"));
         assert_eq!(files[0].get("role").and_then(json::Value::as_str), Some("overlay"));
+    }
+
+    /// The S24 Ultra's staging of iOS 27.2.1 (2026-12-04): the phone's manifest took the set's OS only from images
+    /// that are on disk as the set's manifest records them.
+    #[test]
+    fn the_staged_set_names_the_os_only_when_its_images_match() {
+        use oneios_common::json;
+        use super::os_of_dir;
+        let dir = std::env::temp_dir().join(format!("oneios-os-of-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (image, seed, hashes) = (b"an os image".to_vec(), b"a seed".to_vec(), b"the hash list".to_vec());
+        for (name, data) in [("os.img", &image), ("data.seed", &seed), ("os.img.hashes", &hashes)] {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let entry = |path: &str, role: &str, data: &[u8]| {
+            format!(r#"{{"path": "{path}", "size": {}, "sha256": "{}", "role": "{role}"}}"#, data.len(), super::sha256_of(data))
+        };
+        let own = format!(
+            r#"{{"format": 1, "name": "oneios-image", "os": "iOS", "version": "27.2.1", "build": "24B156", "device": "iPhone18,2", "files": [{}, {}, {}]}}"#,
+            entry("os.img", "os", &image),
+            entry("os.img.hashes", "hashes", &hashes),
+            entry("data.seed", "data-seed", &seed)
+        );
+        fn staged(dir: &std::path::Path, names: &[&str]) -> Vec<(String, u64, String)> {
+            names
+                .iter()
+                .map(|n| {
+                    let data = std::fs::read(dir.join(n)).unwrap();
+                    let sha = super::sha256_of(&data);
+                    (n.to_string(), data.len() as u64, sha)
+                })
+                .collect()
+        }
+        fn refs(v: &[(String, u64, String)]) -> Vec<(&str, u64, &str)> {
+            v.iter().map(|(p, s, h)| (p.as_str(), *s, h.as_str())).collect()
+        }
+        let (d, at) = (dir.as_path(), dir.to_str().unwrap());
+        let os = |names: &[&str]| os_of_dir(at, &refs(&staged(d, names)));
+
+        // no manifest of its own: nothing is named
+        assert!(os(&["os.img"]).is_none());
+        std::fs::write(dir.join("manifest.json"), &own).unwrap();
+
+        // the image as the set records it: the set's OS fields
+        let named = os(&["os.img", "os.img.hashes", "data.seed"]).expect("the set's manifest");
+        assert_eq!(named.get("version").and_then(json::Value::as_str), Some("27.2.1"));
+        assert_eq!(named.get("build").and_then(json::Value::as_str), Some("24B156"));
+
+        // only the seed and the hash list (no OS image): the phone's own OS fields stay
+        assert!(os(&["data.seed", "os.img.hashes"]).is_none());
+
+        // an image that differs from what the set's manifest records: nothing is named
+        std::fs::write(dir.join("os.img"), b"another os image").unwrap();
+        assert!(os(&["os.img", "data.seed"]).is_none());
+        // a file the set's manifest does not list beside a matching image still names the set
+        std::fs::write(dir.join("os.img"), &image).unwrap();
+        std::fs::write(dir.join("kernel.kc"), b"kernel").unwrap();
+        assert!(os(&["os.img", "kernel.kc"]).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A replaced file takes the set's whole entry (its APFS volumes with it); a file that is not staged keeps its own.
+    #[test]
+    fn a_staged_image_takes_the_whole_entry_of_its_set() {
+        use super::adopt_entries;
+        use oneios_common::json::{self, Value};
+        let entry = |path: &str, uuid: &str| {
+            let sha = "a".repeat(64);
+            format!(r#"{{"path": "{path}", "size": 10, "sha256": "{sha}", "role": "os", "apfs": {{"volumes": [{{"uuid": "{uuid}"}}]}}}}"#)
+        };
+        let mut phone = json::parse(&format!(r#"{{"files": [{}, {{"path": "data.seed", "sha256": "{}"}}]}}"#, entry("os.img", "OLD-UUID"), "b".repeat(64))).unwrap();
+        let own = json::parse(&format!(r#"{{"files": [{}]}}"#, entry("os.img", "NEW-UUID"))).unwrap();
+
+        adopt_entries(&mut phone, &own, &[("os.img", 10, &"a".repeat(64))]);
+
+        let files = phone.get("files").unwrap().as_list().unwrap();
+        let volumes = files[0].get("apfs").and_then(|v| v.get("volumes")).and_then(Value::as_list).unwrap();
+        assert_eq!(volumes[0].get("uuid").and_then(Value::as_str), Some("NEW-UUID"));
+        assert_eq!(files[1].get("path").and_then(Value::as_str), Some("data.seed"));
+        assert_eq!(files[1].get("sha256").and_then(Value::as_str), Some("b".repeat(64).as_str()));
+        // a file the set does not list is left as it is
+        adopt_entries(&mut phone, &own, &[("data.seed", 2, "bbbb")]);
+        assert_eq!(phone.get("files").unwrap().as_list().unwrap().len(), 2);
+        assert_eq!(phone.get("files").unwrap().as_list().unwrap()[1].get("sha256").and_then(Value::as_str), Some("b".repeat(64).as_str()));
     }
 }

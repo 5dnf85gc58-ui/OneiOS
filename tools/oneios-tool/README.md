@@ -2255,7 +2255,7 @@ oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-
 oneios-tool phone log --list                  # the logs by name (including Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
-oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs
+oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs; when DIR's own manifest.json records DIR's OS images as they are on disk, each staged file takes that manifest's whole entry (an image's APFS volumes with it) and the manifest's os, version, build and device too (files are hashed in blocks: the OS images are 10 GiB and more)
 oneios-tool phone conf show                   # read STAGE/config/xnuhost.conf (outside image/ and manifest.json; read only)
 oneios-tool phone conf push FILE [--force]    # validate and stage FILE as STAGE/config/xnuhost.conf (no manifest update)
 oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf in place (no manifest update)

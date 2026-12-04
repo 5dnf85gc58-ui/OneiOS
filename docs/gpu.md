@@ -1512,6 +1512,20 @@ Boot argument `oneios-gpu-open-answer=0` restores the plain refusal. Every other
 by-design unsupported answer (the plug-in reads its own markers back); the audit lives in
 `kernel/patches/oneios-hosted/gpu/tests/test_open_answer.c` (kernel/tests/host.sh).
 
+**The plug-in and the image must be of one iOS build** (2026-12-04). The S24 Ultra was staged with a kernel collection
+and a Metal plug-in built for iOS 27.2.1 (`24B156`) while its `os.img`, `systemos.img` and `app.img` were still iOS
+27.0.1's (`24A446`: the phone's manifest named them). The plug-in loaded in every process (`code signature` and
+`library validation ... error 0`), the shader-graph compiler's open was answered as above, and the same instant
+`backboardd` took `EXC_BAD_ACCESS` on a read of an unmapped page at the end of the shared cache
+(`sheng-exc: backboardd[64] exception type=0x1 code=0x2 subcode=0x1fe91ebdc`, `far page 0x0`), every life, until
+launchd said `Too many corpses being created`; SpringBoard went with each respawn
+(`out/session-logs/2026-12-04-migration-final/boot-r3`). Every boot in the session logs that mixed builds this way
+crashed at that line, and every one whose plug-in was built for the image's build went on. So `oneios-tool build
+all`'s defaults are one build end to end (`--profile 24B156`: the kernel, the plug-in and the image), and a phone is
+staged with the whole set of that build, not only its kernel: `oneios-tool phone manifest SET --stage` takes the
+images, hash lists and trust caches of `SET` and renames the OS in the phone's manifest (leave the phone's own
+`data.seed` out of the folder: a new seed makes the kernel start the Data store over, docs/releases.md v0.1.31).
+
 **Is CoreAnimation drawing on the GPU?** (`gpu/OneiOSAdreno.cpp`, `report`). `oneios-iouc` cannot say: it prints the first
 call of each class and selector only, stops at 600 lines, and every Turnip op goes through one selector with the op in the
 payload. The tunnel's own counters (`DroidVMVirtioGpu3D.cpp`) are printed instead, every `oneios-gpu-report` seconds
