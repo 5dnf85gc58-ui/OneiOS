@@ -184,7 +184,11 @@ from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `scripts/release/rel
 
 ## Building a package on a Mac
 
-`oneios-tool build package VERSION` runs on a Linux x86_64 PC (as CI does) and on a Mac. Component selection is explicit: `runtime [--with-gunyah] STAGE`, `phone-tool VERSION STAGE`, or `catalogs STAGE` builds just that input; `all VERSION` (or only `VERSION`) assembles the complete package. Independent runtime and phone-tool builds share the available CPUs with bounded job counts. On a Mac it takes the NDK from
+`oneios-tool build package VERSION` runs on a Linux x86_64 PC (as CI does) and on a Mac.
+Component selection is explicit: `runtime [--with-gunyah] STAGE`, `phone-tool VERSION STAGE`, or `catalogs STAGE` builds just that input; `all VERSION` (or only `VERSION`) assembles the complete package.
+Independent runtime and phone-tool builds share the available CPUs with bounded job counts.
+The phone-tool build uses the NDK's `llvm-ar` for its native Android dependencies.
+On a Mac it takes the NDK from
 `$HOME/Library/Android/sdk/ndk/28.2.13676358` (the revision is checked as on Linux) and builds with its
 `darwin-x86_64` tools (the Rust builders select the host toolchain; cargo's linker `runtime/ndk-cc` retains its host fallback). The archive is always written by
 the Rust `oneios-tool package archive` implementation (formerly `pack.py archive`): the same ustar layout, owner 0:0, time `SOURCE_DATE_EPOCH`; for the same files its

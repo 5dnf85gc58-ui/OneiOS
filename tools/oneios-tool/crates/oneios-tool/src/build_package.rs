@@ -374,6 +374,7 @@ fn phone_tool(root: &Path, stage: &Path, version: &str, ndk: &Ndk, workers: usiz
             .env("ONEIOS_VERSION", version)
             .env("SOURCE_DATE_EPOCH", source_epoch(root)?)
             .env("CC_aarch64_linux_android", &clang)
+            .env("AR_aarch64_linux_android", ndk.bin.join("llvm-ar"))
             .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang)
             .args([
                 "build",

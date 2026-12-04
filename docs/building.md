@@ -406,8 +406,8 @@ Several people building at once give each their own `CARGO_TARGET_DIR` (e.g. `ru
 never makes one wait for another.
 
 **`bin/oneios-tool`, the Rust tools for the phone** (2026-11-15). `oneios-tool build package` builds `tools/oneios-tool` for
-`aarch64-linux-android` (`cargo build --release --target aarch64-linux-android -p oneios-tool`, linked by the NDK's
-`aarch64-linux-android30-clang`; needs `rustup target add aarch64-linux-android`), strips it with the NDK's
+`aarch64-linux-android` with Cargo. Install the target with `rustup target add aarch64-linux-android`. The package
+builder uses the NDK's `aarch64-linux-android30-clang` and `llvm-ar` for the build, then strips the binary with
 `llvm-strip --strip-all`, checks that it is a PIE for `/system/bin/linker64` with no `.symtab` and no DWARF section (`.debug_info`, `.debug_line`, ...; Rust's small allocated `.debug_gdb_scripts` stays),
 and puts it in the package as `bin/oneios-tool` (it then goes through the package's elf-check and the Apple-file check
 like every other file) and beside it as `out/release/oneios-tool-VERSION-android-arm64` with its `.sha256` (the same
