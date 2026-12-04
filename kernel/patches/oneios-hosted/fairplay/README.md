@@ -164,11 +164,16 @@ none of which this bridge invents (see "The numbers are provisional").
 ### The per-device identity
 
 - **Device root**: SHA-256 of a label and the Data store's own identity (its APFS volume UUID and seed hash,
-  read from the `oneios,role = "data"` registry entry the booter provides). It is the same on every boot of
+  `oneios,volume-uuid` and `oneios,sha256`, read first from the device-tree plane's `/arm-io/data-store` node
+  xnuhost writes, then from a registered `oneios,role = "data"` service). It is the same on every boot of
   that store and different on another phone with another store — a Data store is per phone, and resetting it
-  changes the identity, like a real device restore. If the store's node is not in the registry at start
-  (defensive), the root falls back to a constant in the file (stable, but the same on every phone) and the
-  start line says which was used.
+  changes the identity, like a real device restore. If neither carries them at start (defensive), the root
+  falls back to a constant in the file (stable, but the same on every phone) and the start line says which was
+  used. **Fixed 2026-12-05:** until then only the registered-service lookup existed; it found none at
+  `oneios_board_late_start` (likely the `/arm-io` nubs are not registered yet then [U]), so the phone boot of 2026-12-04 17:27Z
+  logged `device root constant fallback (the Data store's node was not in the registry)`: every phone had the
+  same root. The proof line after the fix (not booted): `oneios-fairplay: FairPlayIOKit started in software
+  (device root derived from the Data store's identity)` and `OneiOSFairPlayRootStoreKeyed = Yes` in the registry.
 
   In other words, the identity is not held across boots in a file it writes; it is **derived** from the
   per-phone Data store, so the same store re-flows the same identity, and a store cloned to another phone

@@ -663,7 +663,9 @@
 # 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
 # sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
-# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
+# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs. 2026-12-05: the device root is
+# read from the device-tree plane's /arm-io/data-store first (the registered-service lookup alone found nothing at
+# oneios_board_late_start: the boot of 2026-12-04 logged "device root constant fallback"); fairplay/README.md.
 0118-fairplayiokit.patch
 # 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash). Apple's
 # shader-graph compiler in backboardd (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,

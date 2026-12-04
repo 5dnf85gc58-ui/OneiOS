@@ -2866,6 +2866,14 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   `iokit` record's flags), against the kernel headers; **not booted here**: what a staged boot must show is the
   start line, the selector map, `OneiOSFairPlayDeviceId` in the registry, and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang.
+- **The device root, fixed 2026-12-05.** The first phone boot with the bridge (24B156, 2026-12-04 17:27Z) logged
+  `device root constant fallback (the Data store's node was not in the registry)`: `storeRoot` looked only for a
+  *registered* service with `oneios,role = "data"`, which found none at `oneios_board_late_start` (likely
+  because the `/arm-io` nubs are not registered yet then [U]), so every phone had the same root. It now reads `oneios,volume-uuid` and `oneios,sha256` from the
+  device-tree plane's `/arm-io/data-store` (`IORegistryEntry::fromPath(..., gIODTPlane)`, there from `InitIOKit`)
+  first, the service lookup second. `kernel/tests/host.sh` checks the order. Not booted: the proof is the start line
+  `device root derived from the Data store's identity`. (adid's Anisette does not use this service:
+  docs/userland.md 4c.)
 
 ## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
 
