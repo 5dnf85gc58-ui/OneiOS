@@ -37,6 +37,7 @@
 # q5-keystore: the AppleKeyStore service in software (keystore/: UniXNU's AppleKeyStoreState, class keys, key wrap) is
 # started from the board's late start; owner-dataprotect (a file's protection class kept in an extended attribute) is
 # on by default. Not a security boundary: keystore/README.md.
+# Hosted upgrade queries 34/93 report no stash and no SEP metadata. Unsupported calls log their argument shapes.
 0022-keystore.patch
 # q4a-framebuffer (Q4a): the display. The graphics family is loaded and the framebuffer backend (display/: UniXNU's
 # NativeMobileDisplay under the collection's IOMobileFramebufferLegacy, scanned out through the virtio GPU) is started
@@ -697,6 +698,10 @@
 # explicit opt-out. Invalid paths or any failed service write: no service mounts. Metal/camera counting and mounts
 # (0090) are independent; merged addons keep them. oneios-init's uid/mode checks stay. README.md, "0121". Not booted.
 0121-oneios-service-boot-addon.patch
+# 24B156 migration: opt-in oneios-airfair-deadline=1 bounds AirFair's untimed Mach RPCs in the
+# migration wrapper by their complete wire shapes. The real server can answer and the client
+# receives the normal timeout on a stall. No migration result is substituted. README.md, "0122".
+0122-airfair-migration-deadline.patch
 # System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
 # before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
 0123-stage-system-apps-upgrade.patch

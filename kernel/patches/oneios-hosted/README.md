@@ -2986,6 +2986,16 @@ test models both manager-less and existing-manager unions and runs their service
 sapd, other seed binaries remain visible, manager and sapd CDHashes are accepted, and a merged Metal/camera boot is
 unchanged. Not phone-booted here.
 
+## 0122-airfair-migration-deadline.patch (2026-12-04)
+
+On the 24B156 upgrade from 24A446, AirTraffic's last plugin log was the start of the AirFair sync bundle load.
+AirFair's Mach client uses untimed sends and receives. With `oneios-airfair-deadline=1` (default off), the
+hosted kernel bounds those calls in the migration wrapper to 30 seconds per IPC phase, matching the message ID
+and both sizes. A responding server completes the real operation. A stalled call returns the normal timeout.
+The matcher passed host tests. On the 2026-12-04 S24 Ultra upgrade boot, the deadline was applied to
+AirFair MIG 1203, AirTraffic completed in 61 seconds, and iOS completed Data migration in 479 seconds.
+See [the migration note](../../../docs/migration-24b156-2026-12-04.md) for the phone evidence.
+
 ## 0123-stage-system-apps-upgrade.patch (2026-12-04)
 
 In the 24B156 upgrade log, the read-only app view mounted successfully over `/Applications`. Apple's

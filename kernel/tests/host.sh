@@ -447,4 +447,29 @@ awk '
 grep -qF '0120-root-domain-grant.patch' kernel/patches/oneios-hosted/series ||
   fail "0120 must stand in the series"
 ok "0120: the root domain's grant is gated beside the user client class and holds 16-character names"
+if command -v "${CXX:-c++}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
+    -o "$t/migration" || fail "keystore migration: build"
+  "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  rm -rf "$t"
+  ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+else
+  echo "skipped: keystore migration test (no C++ compiler)"
+fi
+# Compile the production RPC classifier out of the hosted patch, as for the other small patch helpers.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  airfair=kernel/patches/oneios-hosted/0122-airfair-migration-deadline.patch
+  awk '/^\+static bool$/ { copy = 1 } copy && /^\+/ { print substr($0, 2) }
+    copy && /^\+}$/ { exit }' "$airfair" > "$t/airfair-deadline.h"
+  grep -q 'oneios-airfair-deadline", false' "$airfair" || fail "AirFair deadline is opt-in"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$t" \
+    kernel/patches/oneios-hosted/tests/test_airfair_deadline.c -o "$t/airfair" || fail "AirFair deadline: build"
+  "$t/airfair" || fail "AirFair deadline: RPC classifier"
+  rm -rf "$t"
+  ok "AirFair migration: AirFair-shaped untimed RPCs and receive retries get the deadline"
+else
+  echo "skipped: AirFair migration RPC test (no C compiler)"
+fi
 echo "all $pass tests passed"

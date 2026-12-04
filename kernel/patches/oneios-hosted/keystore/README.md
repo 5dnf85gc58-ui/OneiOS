@@ -24,8 +24,8 @@ in the prelink.
 
 | Piece | From | What |
 |---|---|---|
-| `AppleKeyStore` (IOService on IOResources) and `AppleKeyStoreUserClient` | UniXNU's **AppleKeyStoreState**, `NativeKeyStoreEvents.cpp`, BSD-2-Clause-Patent, at the kernel base's submodule commit (`external/Droid-VM-UniXNU/drivers/AppleKeyStoreState`, 42ff83e), compiled with two lines added | The matching class MobileKeyBag's event registration looks for, and the answers to libaks's state queries |
-| `OneiOSKeyStore.cpp` | here, after Droid-VM's `package/KeyStoreProbe.cpp` and `KeyStoreWrap.inc` | the start, the class keys, wrap and unwrap, the hooks the component calls, the log lines |
+| `AppleKeyStore` (IOService on IOResources) and `AppleKeyStoreUserClient` | UniXNU's **AppleKeyStoreState**, `NativeKeyStoreEvents.cpp`, BSD-2-Clause-Patent, at the kernel base's submodule commit (`external/Droid-VM-UniXNU/drivers/AppleKeyStoreState`, 42ff83e), compiled with hosted dispatch and logging edits | The matching class MobileKeyBag's event registration looks for, and the answers to libaks's state queries |
+| `OneiOSKeyStore.cpp` | here, after Droid-VM's `package/KeyStoreProbe.cpp` and `KeyStoreWrap.inc` | the start, the class keys, wrap and unwrap, migration replies, and selector logging |
 | `oneios-tool kernel gen keystore` | `tools/oneios-tool/crates/oneios-kernel/src/build_oneios_keystore.rs` (was `build-oneios-keystore.py` here), after `kernel gen aes` | `build/oneios-keystore/liboneioskeystore.a` in the kernel build tree |
 | `0022-keystore.patch` | here | `oneios_keystore_start()` called from `oneios_board_late_start` (`osfmk/arm64/oneios_host.c`); `owner-dataprotect` on by default (`bsd/vfs/kpi_vfs.c`) |
 
@@ -48,13 +48,19 @@ What the guest gets:
   1 to 512 bytes; a wrapped key is the key rounded up to 8 bytes plus 8, the size a real one has (40 bytes for a
   32-byte key). Unwrapping with another class, or changed bytes, fails with `0xe00002bc`. The start runs a test
   (wrap, unwrap, wrong class, changed byte, three lengths) and starts nothing if it fails.
+- **Data migration queries** (24B156). `aks_stash_load` (34) takes two scalars (bag handle and flags) and
+  returns one scalar, zero. Libaks converts that scalar to a boolean for whether a stash was loaded. The
+  hosted system bag is already available and there is no stash. `aks_get_internal_info_for_key` (93) takes
+  one bag-handle scalar and an optional 18-byte key identifier. It returns zero bytes, including when the
+  caller supplies an out-of-line output buffer. The software service has no SEP key metadata.
 - **The Data volume's protection classes** (UniXNU's `owner-dataprotect`, `ipados27-bringup.patch`, already in the
   board series): the Data volume is an unencrypted APFS volume, where APFS keeps no class. The class a caller sets
   on a file or folder is kept in the extended attribute `com.unixnu.dataprotect-class`, and a file without one reads
   as class D. `0022` turns this on without a boot argument (`owner-dataprotect=0` turns it off).
-- Every other selector fails with `0xe00002c7`, as UniXNU's does. Each selector is logged once when first called
-  and once when it first fails, with the calling process (`oneios-keystore: selector N from NAME: 0x...`), so the
-  boot log names what the guest asks for that is not answered.
+- Every other selector fails with `0xe00002c7`, as UniXNU's does. The log records each selector's first success, first error, and first unsupported reply with the
+  calling process (`oneios-keystore: selector N from NAME: 0x...`). The first unsupported reply also logs
+  scalar input count and values, structure input size, scalar output count and structure output size.
+  Selectors 256 and higher share the existing rate limit.
 
 Boot arguments: `oneios-keystore=0` (no service: the old failure), `oneios-aks-sls=N`, `owner-dataprotect=0`. None is
 needed; xnuhost's default boot arguments are unchanged.
@@ -75,7 +81,12 @@ starts none.
 
 ## Tested
 
-On the PC only, 2026-11-11. Nothing here has run on the phone.
+The original bridge was tested on the PC on 2026-11-11. The 2026-12-04 phone baseline shows it starting and
+refusing datamigrator selectors 93 and 34. The added replies pass `kernel/tests/host.sh` on the build laptop
+(scalar and structure arguments, inline and out-of-line empty replies, malformed requests). The changed
+archive and 24B156 kernel built with `HOSTED_OUT=airfix ONEIOS_CRYPTO=original kernel/build-hosted.sh`.
+On the 2026-12-04 S24 Ultra upgrade boot, both replies returned success to datamigrator and iOS
+reported `Keybag loaded successfully`. See the [migration timings and proof lines](../../../../docs/migration-24b156-2026-12-04.md).
 
 - The key wrap, on the host once (not a committed test): `wrapKey` and `unwrapKey` as they are in
   `OneiOSKeyStore.cpp`, compiled against OpenSSL's AES, give the bytes of OpenSSL's `aes-256-wrap-pad` for every
