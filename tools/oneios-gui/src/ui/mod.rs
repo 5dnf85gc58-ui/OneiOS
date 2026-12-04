@@ -281,7 +281,7 @@ impl Default for Inputs {
         Inputs {
             version_code: edit(""),
             stage_runtime: edit("out/stage/runtime"),
-            stage_manifest: edit("out/kernel/24A446"),
+            stage_manifest: edit("out/kernel/24B156"),
             app_apk: edit(""),
             conf_key: edit(""),
             conf_val: edit(""),

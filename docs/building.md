@@ -291,8 +291,10 @@ kernel/publish.sh --hosted release      # the archive for a release and its line
 ```
 
 iOS 27.2.1 (24B156) has its own kernel (the board archives bind each build's original classes: kernel/prelink/README.md
-"Another build"). `ONEIOS_OS_PROFILE` picks the OS profile (default `ios-27.0.1-24A446`), `BUILD` the prelink's
-kernelcache and records:
+"Another build"). `ONEIOS_OS_PROFILE` picks the OS profile (default `ios-27.2.1-24B156` since 2026-12-04: the build
+the S24 Ultra boots; `ios-27.0.1-24A446` for iOS 27.0.1), `BUILD` the prelink's kernelcache and records (default
+`24B156`). The native VM kernel's default (`kernel/lib/stage.sh`, with the committed `kernel/device/board.toml`) stays
+`ios-27.0.1-24A446`.
 
 ```sh
 scripts/bg.sh k272 env HOSTED_OUT=ios272 ONEIOS_OS_PROFILE=ios-27.2.1-24B156 ONEIOS_CRYPTO=original kernel/build-hosted.sh

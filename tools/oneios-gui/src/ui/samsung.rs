@@ -112,7 +112,7 @@ fn staging(s: &Studio, p: &Pal) -> El {
         .flex_wrap()
         .child(labeled(p, "l-vc", "versionCode for Switch (optional)", field(p, "in-vc", &s.inputs.version_code, "e.g. 580", |s: &mut Studio| &mut s.inputs.version_code)))
         .child(labeled(p, "l-rt", "Runtime directory", field(p, "in-rt", &s.inputs.stage_runtime, "out/stage/runtime", |s: &mut Studio| &mut s.inputs.stage_runtime)))
-        .child(labeled(p, "l-mf", "Image files (kernel.kc, ...)", field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24A446", |s: &mut Studio| &mut s.inputs.stage_manifest)));
+        .child(labeled(p, "l-mf", "Image files (kernel.kc, ...)", field(p, "in-mf", &s.inputs.stage_manifest, "out/kernel/24B156", |s: &mut Studio| &mut s.inputs.stage_manifest)));
     let buttons = actions(
         "stage-actions",
         vec![

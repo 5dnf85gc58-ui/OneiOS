@@ -3,7 +3,9 @@
 # `oneios-tool build kernel` calls it directly, without this script. UniXNU's pinned compiler driver remains external.
 #   scripts/bg.sh kernel-hosted env HOSTED_OUT=<name> kernel/build-hosted.sh
 #   XNU_FILESET_REFERENCE=1 ...  also the RELEASE reference -> out/kernel/current-hosted*/reference.macho
-#   ONEIOS_OS_PROFILE=ios-27.2.1-24B156 ...  the kernel for iOS 27.2.1 (default ios-27.0.1-24A446)
+#   ONEIOS_OS_PROFILE=ios-27.0.1-24A446 ...  the kernel for iOS 27.0.1 (default ios-27.2.1-24B156 since 2026-12-04:
+#                                         the phone boots iOS 27.2.1; a kernel or plug-in built for another build on a
+#                                         27.0.1 image crash-looped backboardd)
 #   ONEIOS_CRYPTO=original ...  append original-corecrypto-only.patch and audit that no source corecrypto is linked
 # HOSTED_OUT=NAME selects out/kernel-hosted-NAME, out/hosted-device-NAME and out/kernel/current-hosted-NAME.
 # HOSTED_OUT=lead is the default (suffix-less) lead tree. Output: xnu.macho, xnu.macho.build.json and series.txt;
@@ -30,5 +32,5 @@ REFERENCE=()
 # Its archive order is likewise the old shell list:
 #   for name in storage board aes keystore fairplay net hid audio codec gpu display; do ...; done
 exec "$ONEIOS_TOOL" kernel hosted-build --root "$ROOT" --name "$HOSTED_OUT" \
-  --profile "${ONEIOS_OS_PROFILE:-ios-27.0.1-24A446}" --jobs "$JOBS" \
+  --profile "${ONEIOS_OS_PROFILE:-ios-27.2.1-24B156}" --jobs "$JOBS" \
   --crypto "${ONEIOS_CRYPTO:-source}" --tool "$ONEIOS_TOOL" "${REFERENCE[@]}"

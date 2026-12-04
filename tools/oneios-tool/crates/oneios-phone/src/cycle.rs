@@ -18,8 +18,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const STEPS: [&str; 8] = ["build", "tests", "stage", "switch", "watch", "hold", "return", "collect"];
-/// The iOS build whose kernel collection and image set this is (kernel/prelink/build.sh's BUILD).
-const BUILD: &str = "24A446";
+/// The iOS build whose kernel collection and image set this is (24B156, iOS 27.2.1, since 2026-12-04;
+/// kernel/prelink/build.sh's BUILD).
+const BUILD: &str = "24B156";
 
 #[derive(clap::Args)]
 pub struct Args {
