@@ -711,12 +711,10 @@ impl Bridges {
             topts.cap_off = true;
         }
         topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
-        if THERMAL_CEILING.load(Relaxed) == 0 {
-            if let Ok(text) = std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX") {
-                set_thermal_ceiling(cpu::parse_thermal_ceiling(&text));
-            }
-        }
-        let ceiling = THERMAL_CEILING.load(Relaxed);
+        let ceiling = config.thermal_cap_uclamp_max.unwrap_or_else(|| {
+            std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX").ok().map_or(0, |text| cpu::parse_thermal_ceiling(&text))
+        });
+        set_thermal_ceiling(ceiling);
         if ceiling != 0 && !topts.cap_off {
             logi!(
                 "thermal: the step keeps every core and sets uclamp.max {} on the vCPUs and the iOS threads instead \

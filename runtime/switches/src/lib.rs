@@ -960,6 +960,7 @@ pub const KEYS: &[Key] = &[
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
+    int("thermal-cap-uclamp-max", 0, 1023),
     int("gpu-anim-hold-ms", 0, 10000),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
