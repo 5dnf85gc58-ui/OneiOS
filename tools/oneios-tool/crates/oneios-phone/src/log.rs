@@ -9,14 +9,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-/// The stage's log files (oneos/interface.md section 3, plus Treble standalone logs/), by the name `--file` takes.
-pub const FILES: [(&str, &str, &str); 8] = [
+/// The stage's named log files (oneos/interface.md section 3, the boot-screen renderer, plus Treble standalone logs/).
+pub const FILES: [(&str, &str, &str); 9] = [
     ("xnuhost", "session/xnuhost.log", "this session's log, or the last one's (OneOS: session/xnuhost.log; Treble: logs/xnuhost.log)"),
     ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
     ("switch", "switch.log", "the switch"),
     ("return", "return.log", "the return, with the watcher and the key readers"),
     ("outcome", "return.outcome", "how the last return ended"),
     ("display", "control/display.log", "the display helper's output (OneOS: control/display.log; Treble: logs/display.log)"),
+    ("bootui", "control/bootui/renderer.log", "the OneOS SurfaceControl boot-screen renderer (diagnostic for display=drm takeover)"),
     ("watchdog", "control/watchdog_feeder.log", "the watchdog feeder"),
     ("usb", "control/usb.log", "the session's USB watcher: the gadget and adbd, its repairs"),
 ];

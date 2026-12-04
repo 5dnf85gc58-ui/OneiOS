@@ -105,6 +105,7 @@ volatile uint64_t oneios_speaker_periods, oneios_speaker_late_sum, oneios_speake
     void oneiosSpeakerPeriod(uint64_t deadline, uint64_t done);
     uint32_t oneiosSetVolume(uint64_t value, IORegistryEntry *client);   // OneiOS: the speaker's volume control
     uint32_t oneiosSetMicSources(const uint32_t *ids, uint32_t count, IORegistryEntry *client);   // OneiOS: the Mic's input data sources
+    uint32_t oneiosSetMicVolume(uint64_t value, IORegistryEntry *client);   // OneiOS (fix-mic-volume): the Mic's input volume
     bool oneiosRealtimeSaid = false;
     void oneiosRealtime();                // OneiOS (fix-audio-late): the engine's thread realtime (oneios-audio-rt)
     void oneiosWait(uint64_t deadline);   // OneiOS (fix-audio-late): to the period's deadline, no timer slop
@@ -230,7 +231,7 @@ uint32_t DroidVMAudioDevice::oneiosSetMicSources(const uint32_t *ids, uint32_t c
         oneios_mic_selected[i] = ids[i];
     }
     oneios_mic_selected_count = n;
-    if (OSArray *a = oneiosMicControls()) {
+    if (OSArray *a = oneiosMicAllControls()) {
         setProperty("controls", a);
         if (client) client->setProperty("controls", a);
         a->release();
@@ -253,6 +254,36 @@ uint32_t DroidVMAudioDevice::oneiosSetMicSources(const uint32_t *ids, uint32_t c
               n ? list : "none", n, who, proc_selfpid(), sets);
     }
     return n;
+}
+
+// OneiOS (fix-mic-volume): the Mic's input volume through the HAL's SetControlValue, like the speaker's
+// oneiosSetVolume: the step clamped to 0..128, its gain for the engine, and the whole control list again (on the
+// device and the client: the HAL reads it through both). Applied to the captured periods at oneiosMicGain; the
+// first 16 changes are logged with the caller, then every 64th.
+uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry *client) {
+    const int32_t asked = int32_t(uint32_t(value));
+    const uint32_t v = asked < 0 ? 0 : asked > int32_t(OneiosVolumeSteps) ? OneiosVolumeSteps : uint32_t(asked);
+    const bool changed = v != oneios_mic_volume;
+    oneios_mic_gain = oneios_volume_gain[v];
+    oneios_mic_volume = v;
+    if (OSArray *a = oneiosMicAllControls()) {
+        setProperty("controls", a);
+        if (client) client->setProperty("controls", a);
+        a->release();
+    }
+    if (changed) {
+        const uint32_t n = oneios_mic_volume_sets + 1;   // no read of a volatile assignment (C++20)
+        oneios_mic_volume_sets = n;
+        const uint32_t down = OneiosVolumeSteps - v;   // half dB below 0 dB
+        if (n <= 16 || n % 64 == 0) {
+            char who[24] = "?";
+            proc_selfname(who, sizeof who);
+            IOLog("DroidVMAudio: mic volume %u of %u (%s%u.%u dB, gain %u of 65536), change %u: iOS's input volume, "
+                  "applied here (the host records at full scale)\n", v, (unsigned)OneiosVolumeSteps, v == 0 ? "silent, -" : down ? "-" : "",
+                  down / 2, down % 2 * 5, oneios_mic_gain, n);
+        }
+    }
+    return v;
 }
 // (before anchor 25)
         // OneiOS: the speaker takes a period as it starts (the HAL has written it a safety offset of one period
@@ -387,6 +418,39 @@ enum : uint32_t { OneiosMicSourceID = 2, OneiosMicSources = 4 };
 const uint32_t oneios_mic_source_ids[OneiosMicSources] = { 0x6d633031, 0x6d633032, 0x6d633033, 0x6d633034 };   // 'mc01'..'mc04'
 const char *const oneios_mic_source_names[OneiosMicSources] = { "Bottom", "Front", "Back", "Bottom 2" };
 volatile uint32_t oneios_mic_selected[OneiosMicSources] = { 0x6d633031 }, oneios_mic_selected_count = 1, oneios_mic_source_sets;
+// OneiOS (fix-mic-volume, 2026-12-04): the Mic's input volume, the Speaker's 'levl'/'vlme' control on the input
+// scope. 24A446's PhysicalDevice drops a device whose VolumeControl finds no "hardware volume range"
+// ([inpt/0], VolumeControl.cpp:74/79): the open session of 2026-12-03 (kernel with the 'dsrc' control above)
+// logged "Device Mic does not support hardware volume range property [inpt/0]" and put both of its controls on
+// the delete list, "VirtualAudio_Devices (2)" held the Speaker and the Actuator only, and no client ever ran the
+// Mic's StartIO ("ONEIOS AUDIO: ... mic idle ... 0 captured" for the whole boot). The Speaker needed the same
+// control on the output scope (fix-audio-volume, 2026-11-22). The step iOS sets lands here (SetControlValue,
+// sel 2, control ID 1) and is applied to the captured periods at the engine; the host records at full scale.
+volatile uint32_t oneios_mic_volume = 128, oneios_mic_gain = 65536, oneios_mic_volume_sets;
+OSArray *oneiosMicVolumeControl() {
+    OSDictionary *c = OSDictionary::withCapacity(12), *range = OSDictionary::withCapacity(4);
+    OSArray *list = OSArray::withCapacity(1), *map = OSArray::withCapacity(1);
+    if (c && range && list && map) {
+        setNumber(c, "control ID", OneiosVolumeID);
+        setNumber(c, "base class", 0x6c65766c);   // 'levl'
+        setNumber(c, "class", 0x766c6d65);        // 'vlme'
+        setNumber(c, "scope", 0x696e7074);        // 'inpt'
+        setNumber(c, "element", 0);
+        c->setObject("read only", kOSBooleanFalse);
+        setNumber(c, "value", oneios_mic_volume);
+        setNumber(c, "minimum value", 0);
+        setNumber(c, "maximum value", OneiosVolumeSteps);
+        setNumber(range, "start int value", 0);
+        setNumber(range, "start db value", uint64_t(int64_t(-64) * (int64_t(1) << 32)), 64);
+        setNumber(range, "integer steps", OneiosVolumeSteps);
+        setNumber(range, "db per step", uint64_t(1) << 31, 64);   // 0.5 dB
+        map->setObject(range);
+        c->setObject("range map", map);
+        list->setObject(c);
+    }
+    OSSafeReleaseNULL(c); OSSafeReleaseNULL(range); OSSafeReleaseNULL(map);
+    return list;
+}
 OSArray *oneiosMicControls() {
     OSArray *list = OSArray::withCapacity(1), *items = OSArray::withCapacity(OneiosMicSources), *value = OSArray::withCapacity(OneiosMicSources);
     OSDictionary *c = OSDictionary::withCapacity(12);
@@ -414,15 +478,41 @@ OSArray *oneiosMicControls() {
     OSSafeReleaseNULL(items); OSSafeReleaseNULL(value); OSSafeReleaseNULL(c);
     return list;
 }
+// OneiOS (fix-mic-volume): the Mic's whole control list, defined after oneiosMicControls above (namespace
+// scope, like every other free function here; the members' definitions precede all of their callers):
+// the data sources ('dsrc') the HAL's recording route asks for and the input volume whose range decides
+// whether PhysicalDevice keeps the device at all.
+OSArray *oneiosMicAllControls() {
+    OSArray *list = oneiosMicControls();
+    if (OSArray *v = oneiosMicVolumeControl()) {
+        if (list) list->setObject(v);
+        v->release();
+    }
+    return list;
+}
+// One period of the mic's capture at the input volume's gain, in place (480 multiplies a 5 ms period; unity above).
+void oneiosMicGain(int16_t *s, uint32_t n) {
+    const int32_t g = int32_t(oneios_mic_gain);
+    if (g >= 65536) return;
+    for (uint32_t i = 0; i < n; i++) s[i] = int16_t((int32_t(s[i]) * g) >> 16);
+}
 // (before anchor 34)
-    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc')
-    if (OSArray *a = isInput ? oneiosMicControls() : oneiosControls(speakerEngine())) { e->setProperty("controls", a); a->release(); }
+            const uint32_t captured = droidvm_snd_capture(at, PeriodFrames);
+            oneiosMicGain(at, captured * ch);   // OneiOS (fix-mic-volume): iOS's input volume
+// (before anchor 35)
+    // OneiOS: the speaker's volume; the Mic's input data sources ('dsrc'/'ssrc') and its input volume
+    if (OSArray *a = isInput ? oneiosMicAllControls() : oneiosControls(speakerEngine())) { e->setProperty("controls", a); a->release(); }
 // (before anchor 35)
     case 2: {                                              // SetControlValue: the speaker's volume or Mic's data source (OneiOS)
         if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosMicSourceID) {
             const uint32_t id = uint32_t(a->scalarInput[1]);
             device->oneiosSetMicSources(&id, 1, this);
             if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = id; a->scalarOutputCount = 1; }
+            return kIOReturnSuccess;
+        }
+        if (device->isInput && a->scalarInputCount >= 2 && a->scalarInput[0] == OneiosVolumeID) {
+            const uint32_t v = device->oneiosSetMicVolume(a->scalarInput[1], this);   // OneiOS (fix-mic-volume)
+            if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }
             return kIOReturnSuccess;
         }
         if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) return kIOReturnBadArgument;

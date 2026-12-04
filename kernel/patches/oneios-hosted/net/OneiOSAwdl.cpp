@@ -67,9 +67,11 @@ constexpr uint32_t kRingSize = 64 * 1024;
 constexpr IOOptionBits kSharedOptions =
     static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
 constexpr uint32_t kMaxRequest = 4096;
-// Standard Apple AWDL MTU is 1484 (40 B AWDL data encap + 1484 = 1524 B <= 1600 B OW_AWDL_MAX_FRAME).
+// Our bridge's 40 B AWDL data encap (awdl_wire.c awdl_data_encap: eth frame len + 26 on air) puts an MTU of 1560
+// exactly at the 1600 B OW_AWDL_MAX_FRAME the host advertises in OW_AWDL_CAPS (and up to 1600 B jumbo 0x88b5 in both
+// directions): 1560 instead of Apple's 1484 is ~5% more TCP payload per MSS and fewer AirDrop chunks per file.
 // Fall back to 1420 when talking to an older xnuhost whose OW_AWDL_CAPS.max_frame is 1476.
-constexpr uint32_t kOneiOSAwdlMtuFull = 1484;
+constexpr uint32_t kOneiOSAwdlMtuFull = 1560;
 constexpr uint32_t kOneiOSAwdlMtuFallback = 1420;
 
 IOLock *gLock;     // protects core, facade, event ring, peer state and host bridge state

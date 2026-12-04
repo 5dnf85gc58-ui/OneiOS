@@ -2174,14 +2174,19 @@ mod machine {
         }
         // Its clamp (cpu::release_floor): quantized to 64-unit uclamp buckets and cached per thread so fine-grained
         // cpufreq jitter and freshly cloned default threads (already 0..1024) never issue redundant sched_setattr
-        // syscalls; the vCPU's own thread uses 2 ms downward hysteresis during active execution while idle() still
-        // drops to 0 immediately.
+        // syscalls; the vCPU's own thread uses 2 ms downward hysteresis during active execution while idle() drops to
+        // 0 immediately unless cpu-ui-hold-ms holds the last interactive turn's clamp (fix/120fps-latency).
         let hint = v.cpu.perf_hint.load(Relaxed);
         let class = cpu::hint_class(hint);
         if let Some(uclamp) = cpu::uclamp_hook() {
             let lo = cpu::quantize_uclamp(cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed)));
-            let hi = 1024u32;
             cpu::own_uclamp_active(v, lo, entered);
+            // cpu-ui-hold-ms (fix/120fps-latency): an interactive (realtime/UI) turn latches its clamp as the idle
+            // thread's held clamp and extends the hold (cpu::stamp_ui_turn); idle()'s drop to 0 waits it out.
+            cpu::stamp_ui_turn(v, class, entered, lo);
+            // The ceiling: 1024 (none) unless thermal-cap-uclamp-max's step stands (cpu::THERMAL_UCLAMP_MAX); the cached
+            // pair below carries it, so a step's change reaches each thread at its next release, once.
+            let (lo, hi) = cpu::thread_clamp(lo, cpu::THERMAL_UCLAMP_MAX.load(Relaxed));
             let cached = th.uclamp.load(Relaxed);
             let (need_sys, want) = needs_thread_uclamp_syscall(cached, lo, hi);
             if need_sys {

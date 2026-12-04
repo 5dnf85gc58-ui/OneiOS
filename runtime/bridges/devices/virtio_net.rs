@@ -66,6 +66,10 @@ thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
+    /// The per-frame packet buffer of this backend thread (12-byte virtio_net_hdr + frame), reused: the receive
+    /// path's drain (wifi::wlan's `receive`) walks bursts frame by frame, and a heap allocation per frame showed in
+    /// the 2026-12-04 session's pump (8687 frames/60 s, a malloc and a free among every ~70 us of hostcalls).
+    static PACKET: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The device's state.
@@ -171,16 +175,19 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     if let Some(t0) = started {
         rx.longest_us.fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    let mut packet = vec![0u8; NET_HDR + frame.len()];
-    packet[10] = 1; // num_buffers = 1
-    packet[NET_HDR..].copy_from_slice(frame);
-    let mut done = virtio::write_chain(&iov[..n], 0, &packet);
-    let ok = done == packet.len();
+    let packet_len = NET_HDR + frame.len();
+    let (ok, done) = PACKET.with_borrow_mut(|packet| {
+        packet.clear();
+        packet.resize(packet_len, 0);
+        packet[10] = 1; // num_buffers = 1
+        packet[NET_HDR..].copy_from_slice(frame);
+        let done = virtio::write_chain(&iov[..n], 0, packet);
+        (done == packet_len, done)
+    });
     if ok {
         rx.frames.fetch_add(1, Ordering::Relaxed);
     } else {
         rx.dropped.fetch_add(1, Ordering::Relaxed);
-        done = 0;
     }
     dev.push(0, head, done as u32);
     drop(guard);

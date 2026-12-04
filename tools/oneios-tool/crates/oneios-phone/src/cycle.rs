@@ -18,8 +18,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const STEPS: [&str; 8] = ["build", "tests", "stage", "switch", "watch", "hold", "return", "collect"];
-/// The iOS build whose kernel collection and image set this is (kernel/prelink/build.sh's BUILD).
-const BUILD: &str = "24A446";
+/// The iOS build whose kernel collection and image set this is (24B156, iOS 27.2.1, since 2026-12-04;
+/// kernel/prelink/build.sh's BUILD).
+const BUILD: &str = "24B156";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -35,17 +36,18 @@ pub struct Args {
     /// The session's name: out/session-logs/DATE/NAME (default cycle-HHMMSS)
     #[arg(long)]
     name: Option<String>,
-    /// build: the hosted kernel's tree (HOSTED_OUT; out/kernel/current-hosted-NAME). Without it no kernel is built
+    /// build: output name for the hosted kernel and collection (out/kernel/BUILD-NAME/kernel.kc)
+    /// Without it, use out/kernel/24B156/kernel.kc if present.
     #[arg(long)]
     kernel_out: Option<String>,
-    /// build: make the runtime package of this version (runtime/package.sh VERSION) and stage it
+    /// build: make the runtime package of this version (oneios-tool build package VERSION) and stage it
     #[arg(long)]
     runtime_version: Option<String>,
     /// stage: an unpacked runtime package that is built already
     #[arg(long)]
     runtime: Option<String>,
-    /// stage: files of the image set at their paths (default: kernel.kc, its hash list, manifest.json and
-    /// xnuhost.conf of out/kernel/24A446 and out/image/24A446); iOS plug-ins built elsewhere go here too
+    /// stage: files of the image set at their paths (default: the collection and its hash list)
+    /// iOS plug-ins built elsewhere go here too
     #[arg(long)]
     image: Option<String>,
     /// build: also these parts whatever their state: kernel, prelink, runtime, plugins (macOS), app
@@ -222,9 +224,12 @@ impl Cycle<'_> {
     fn build(&mut self) -> Result<()> {
         let forced = |part: &str| self.a.force.iter().any(|f| f == part);
         let root = self.root.clone();
-        let kc = root.join(format!("out/kernel/{BUILD}/kernel.kc"));
+        let tool = std::env::current_exe().context("this program's path")?.to_string_lossy().into_owned();
+        let kc = self.a.kernel_out.as_ref().map_or_else(|| root.join(format!("out/kernel/{BUILD}/kernel.kc")), |name| {
+            root.join(format!("out/kernel/{BUILD}-{name}/kernel.kc"))
+        });
         // the hosted kernel: when its tree is named and older than the newest patch (or forced)
-        let tree = self.a.kernel_out.as_ref().map(|n| root.join(format!("out/kernel/current-hosted-{n}")));
+        let tree = self.a.kernel_out.as_ref().map(|n| root.join(format!("out/kernel/current-hosted-{n}-{BUILD}")));
         if let (Some(name), Some(tree)) = (&self.a.kernel_out, &tree) {
             let macho = tree.join("xnu.macho");
             let newest = fs::read_dir(root.join("kernel/patches/oneios-hosted")).ok().and_then(|d| d.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max());
@@ -234,7 +239,17 @@ impl Cycle<'_> {
                 _ => false,
             };
             if stale || forced("kernel") {
-                self.job("cycle-kernel", &["env".into(), format!("HOSTED_OUT={name}"), "XNU_FILESET_REFERENCE=1".into(), "kernel/build-hosted.sh".into()])?;
+                self.job("cycle-kernel", &[
+                    tool.clone(),
+                    "build".into(),
+                    "kernel".into(),
+                    "--profile".into(),
+                    BUILD.into(),
+                    "--out".into(),
+                    name.clone(),
+                    "--reference".into(),
+                    "--no-prelink".into(),
+                ])?;
             } else {
                 self.say(&format!("kernel: up to date ({} is newer than every patch)", macho.display()));
             }
@@ -245,14 +260,11 @@ impl Cycle<'_> {
         if let Some(tree) = &tree {
             let macho = tree.join("xnu.macho");
             if newer(&macho, &kc) || forced("prelink") || forced("kernel") || (self.dry && !kc.is_file()) {
-                let mut cmd = vec!["env".to_string(), format!("KERNEL={}", macho.display())];
-                let reference = tree.join("reference.macho");
-                if reference.is_file() || self.dry {
-                    cmd.push(format!("REFERENCE={}", reference.display()));
-                }
-                cmd.push("kernel/prelink/build.sh".into());
+                let name = self.a.kernel_out.as_ref().expect("the tree has its name").clone();
+                let cmd = vec![tool.clone(), "build".into(), "kernel".into(), "--profile".into(), BUILD.into(), "--out".into(), name,
+                    "--kernel".into(), macho.to_string_lossy().into_owned(), "--reference".into()];
                 self.job("cycle-prelink", &cmd)?;
-                self.say("the audit: kernel/prelink/build.sh stops on a failure; then oneios-tool prelink stubs-check (every stub good, or the cycle stops)");
+                self.say("the audit: the Rust prelink stops on a failure; then oneios-tool prelink stubs-check (every stub good, or the cycle stops)");
                 if !self.dry {
                     // this binary's own step (it was kernel/prelink/stubs-check.py)
                     let out = Command::new(std::env::current_exe().context("this program's path")?).args(["prelink", "stubs-check"]).arg(&kc).current_dir(&root).output().context("prelink stubs-check")?;
@@ -265,7 +277,7 @@ impl Cycle<'_> {
                         let first = if first.is_empty() { String::new() } else { format!(" ({})", first.join("; ")) };
                         bail!("the collection's stubs are not all good: {line}{first}");
                     }
-                    self.notes.push(format!("prelink: audit 0 failures (build.sh exit 0), {line}"));
+                    self.notes.push(format!("prelink: audit 0 failures (Rust build exit 0), {line}"));
                 }
             } else {
                 self.say(&format!("prelink: up to date ({} is newer than the kernel)", kc.display()));
@@ -273,7 +285,7 @@ impl Cycle<'_> {
         }
         // the runtime package
         if let Some(version) = &self.a.runtime_version {
-            self.job("cycle-runtime", &["runtime/package.sh".to_string(), version.clone()])?;
+            self.job("cycle-runtime", &[tool.clone(), "build".into(), "package".into(), version.clone()])?;
             let dir = root.join(format!("out/cycle/runtime-{version}"));
             let pack = root.join(format!("out/release/oneios-runtime-{version}-arm64.tar.zst"));
             self.say(&format!("unpack {} into {}", pack.display(), dir.display()));
@@ -320,8 +332,7 @@ impl Cycle<'_> {
         // the iOS plug-ins: Xcode builds them
         if forced("plugins") {
             if cfg!(target_os = "macos") {
-                self.job("cycle-metal", &["userland/metal/build.sh".to_string()])?;
-                self.job("cycle-camera", &["userland/camera/build.sh".to_string()])?;
+                self.job("cycle-guest", &[tool.clone(), "build".into(), "guest".into(), "all".into(), "--out".into(), root.join("out/userland").to_string_lossy().into_owned()])?;
             } else {
                 bail!("the iOS plug-ins build on macOS only: build them there and give their files in --image DIR at their paths in the set");
             }

@@ -7,12 +7,15 @@ use crate::battery::{self, Battery};
 use crate::brightness::{AlsSample, Bright};
 use crate::bt::hci::{self, Hci, HciState, RxFn, StateFn};
 use crate::haptics::Haptic;
+use crate::keystore::Endpoint;
 use crate::proto::*;
 use crate::thermal::{self, Thermal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Instant;
 use xh_core::virtio::{self, Device, Info, Viov, Virtio};
+use zeroize::Zeroizing;
 
 const BACKLOG: usize = 256;
 const BT_ADDRESS: &str = "/mnt/vendor/efs/bluetooth/bt_addr";
@@ -30,6 +33,7 @@ pub struct BridgeConfig {
     pub brightness: Option<Arc<Bright>>,
     pub battery: Option<Arc<Battery>>,
     pub thermal: Option<Arc<Thermal>>,
+    pub keystore: Option<Endpoint>,
 }
 
 /// The device's state.
@@ -38,6 +42,7 @@ pub struct BridgeDevice {
     hci: RefCell<Option<Arc<Hci>>>,
     backlog: RefCell<VecDeque<Vec<u8>>>,
     dropped: Cell<u64>,
+    generation: Cell<u64>,
     me: RefCell<Weak<Virtio<BridgeDevice>>>,
 }
 
@@ -167,7 +172,8 @@ impl BridgeDevice {
             | bit(c.hci_factory.is_some(), OB_CH_HCI)
             | bit(c.brightness.is_some(), OB_CH_BRIGHTNESS)
             | bit(c.battery.is_some(), OB_CH_BATTERY)
-            | bit(c.thermal.is_some(), OB_CH_THERMAL);
+            | bit(c.thermal.is_some(), OB_CH_THERMAL)
+            | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE);
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
             ObCtlHelloExt { version: OB_PROTO_VERSION, channels, features: OB_FEAT_HAPTIC_IMPACT }.to_bytes()
         } else {
@@ -277,6 +283,43 @@ impl BridgeDevice {
         }
     }
 
+    fn keystore(&self, dev: &Virtio<Self>, body: &[u8]) {
+        let Some(endpoint) = &self.config.keystore else { return };
+        let weak = self.me.borrow().clone();
+        let generation = self.generation.get();
+        if let Some(reply) = endpoint.submit(body, move |deadline, reply| {
+            if let Some(dev) = weak.upgrade() {
+                let state = dev.lock();
+                if state.generation.get() == generation && Instant::now() < deadline {
+                    state.keystore_reply(&dev, reply);
+                }
+            }
+        }) {
+            self.keystore_reply(dev, &reply);
+        }
+    }
+
+    /// A key reply goes directly into a posted buffer. With no buffer the guest times out.
+    fn keystore_reply(&self, dev: &Virtio<Self>, reply: &[u8]) {
+        let mut iov = [Viov::EMPTY; 4];
+        let Some((head, count)) = dev.pop(OB_QUEUE_RX, &mut iov) else {
+            self.dropped.set(self.dropped.get() + 1);
+            return;
+        };
+        let iov = &iov[..count];
+        let size = ObHeader::SIZE + reply.len();
+        let capacity: u64 = iov.iter().filter(|part| part.writable()).map(|part| u64::from(part.len())).sum();
+        if capacity < size as u64 {
+            self.dropped.set(self.dropped.get() + 1);
+            dev.push(OB_QUEUE_RX, head, 0);
+            return;
+        }
+        let header = ObHeader { channel: OB_CH_KEYSTORE, kind: OB_KEYSTORE_REPLY, length: reply.len() as u32 };
+        let header_len = virtio::write_chain(iov, 0, &header.to_bytes());
+        let reply_len = virtio::write_chain(iov, header_len, reply);
+        dev.push(OB_QUEUE_RX, head, (header_len + reply_len) as u32);
+    }
+
     fn dispatch(&self, dev: &Virtio<BridgeDevice>, h: &ObHeader, payload: &[u8]) {
         match h.channel {
             OB_CH_CONTROL if h.kind == OB_CTL_HELLO => self.hello(dev),
@@ -327,11 +370,15 @@ impl Device for BridgeDevice {
         let mut message = vec![0u8; size];
         virtio::read_chain(iov, 0, &mut message);
         let Some(header) = ObHeader::parse(&message) else { return Some(0) }; // None would keep the chain
-        let body = &message[ObHeader::SIZE..];
-        if header.length as usize > body.len() {
-            return Some(0);
+        if header.channel == OB_CH_KEYSTORE {
+            let message = Zeroizing::new(message);
+            let body = &message[ObHeader::SIZE..];
+            if header.kind == OB_KEYSTORE_REQUEST && header.length as usize == body.len() {
+                self.keystore(dev, body);
+            }
+        } else if let Some(body) = message[ObHeader::SIZE..].get(..header.length as usize) {
+            self.dispatch(dev, &header, body);
         }
-        self.dispatch(dev, &header, &body[..header.length as usize]);
         Some(0)
     }
 
@@ -341,6 +388,7 @@ impl Device for BridgeDevice {
 
     fn reset(&self, _dev: &Virtio<Self>) {
         self.backlog.borrow_mut().clear();
+        self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(h) = &self.config.haptic {
             h.stop(); // a guest that resets (or panics into a reset) leaves no motor running
         }
@@ -372,6 +420,7 @@ pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<Br
         hci: RefCell::new(None),
         backlog: RefCell::new(VecDeque::new()),
         dropped: Cell::new(0),
+        generation: Cell::new(0),
         me: RefCell::new(Weak::new()),
     };
     let dev = Virtio::create(base, spi, info, device, "oneios-bridge").ok()?;

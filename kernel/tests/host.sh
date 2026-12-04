@@ -105,7 +105,8 @@ grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: OneiOS
 [ "$(grep -n 'native_fairplay_allocate();' "$fairplay" | cut -d: -f1)" -gt "$(grep -n 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" | cut -d: -f1)" ] ||
   fail "0118: the gate must be checked before the service is allocated"
 grep -q '^0118-fairplayiokit\.patch$' kernel/patches/oneios-hosted/series || fail "0118 must be listed in kernel/patches/oneios-hosted/series"
-grep -q 'uint32_t enabled = 0;' "$fairplay" || fail "0118: oneios-fairplay must be off by default"
+grep -q 'uint32_t enabled = 1;' "$fairplay" || fail "0118: oneios-fairplay must be on by default in this branch"
+grep -q 'PE_parse_boot_argn("oneios-fairplay"' "$fairplay" || fail "0118: oneios-fairplay=0 must disable the bridge"
 # The software device-identity surface under the RECOVERED wire shapes (2026-12-03, ABI-fairplayd.md), mirrored
 # in the corefp crate: the selectors it answers (21 the 552-byte in-place workhorse, 22/23 NULL-input/byref-out
 # queries, 26 the 16-byte control op — shapes recovered, semantic assignment ours [U]; 7/8 kept OneiOS numbers),
@@ -122,6 +123,12 @@ grep -q 'kSelKeySeed        = 7' "$fairplay" && grep -q 'kSelVerifyIdentity = 8'
 ! grep -qE 'return[[:space:]]+kIOReturnUnsupported[[:space:]]*;' "$fairplay" ||
   fail "0118: the bridge must never return kIOReturnUnsupported (0xE00002BD is the lockdownd reopen trigger)"
 grep -q 'NOT 0xE00002BD' "$fairplay" || fail "0118: the reopen-doctrine comment must be in the source"
+# The device root (2026-12-05): the device-tree plane's /arm-io/data-store first, then the registered service; the
+# service lookup alone found nothing at oneios_board_late_start (the 2026-12-04 boot's "constant fallback").
+dt_line=$(grep -n 'fromPath("/arm-io/data-store", gIODTPlane)' "$fairplay" | head -1 | cut -d: -f1)
+svc_line=$(grep -n 'IOService::getMatchingServices(match)' "$fairplay" | head -1 | cut -d: -f1)
+[ -n "$dt_line" ] && [ -n "$svc_line" ] && [ "$dt_line" -lt "$svc_line" ] ||
+  fail "0118: storeRoot must read /arm-io/data-store from gIODTPlane before the registered-service lookup"
 # The three entitled user-client spellings (identityd's entitlement list) register as classes sharing the table.
 grep -q 'AvpFairPlayUserClient' "$fairplay" && grep -q 'com_apple_driver_TestIOKitUserClient' "$fairplay" \
   && grep -q 'FAIRPLAY_UC_LEAF' "$fairplay" && grep -q '"IOUserClientClass"' "$fairplay" ||
@@ -150,7 +157,7 @@ grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_ID
 grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
   && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
   fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
-ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, off by default, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
+ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, on by default with an explicit disable, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
 # _usage, _perf_level_usage, _energy_nj). A patch's call of one must mask first: ml_set_interrupts_enabled(FALSE),
 # disable_ints*, hosted_irq_mask() in the 4 lines before it, or "interrupts off" written on the call's line (a caller
@@ -410,5 +417,69 @@ elif [ -n "${cc1:-}" ]; then
   echo "skipped: clang-wrapper PAC flags ($("${CROSS_CLANG:-clang}" --version | head -1) refuses the kernel's flags: $(grep -m1 -i error <<< "$cc1" || head -1 <<< "$cc1"))"
 else
   echo "skipped: clang-wrapper PAC flags (no clang with an arm64e-apple-ios target here)"
+fi
+# 0120 (the MACF audit): the root domain's sandbox grant. The grant 0033 consumes (NativeSandboxGrantProcess) is
+# set beside the user client class line (inside IOPMrootDomain::init, before that function's registerService())
+# and every entry is a process name native_sandbox_grant can match: printable, comma-free and within the 16
+# characters proc_selfname yields (0033 compares each entry by its full length against the caller's name; a
+# longer entry can never match, and a name the registry does not carry silences exactly the open it meant to
+# allow). Found: the 2026-12-04 boot's RootDomainUserClient refusals of the browser (README.md, "0120").
+p0120=kernel/patches/oneios-hosted/0120-root-domain-grant.patch
+grep -qF '+	setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,MobileSafari,com.apple.Safari");' "$p0120" ||
+  fail "0120: the root domain must publish the grant with the audited processes"
+awk '
+    /^index |^--- |^\+\+\+ |^diff --git/ { next }
+    /\+\tsetProperty\("NativeSandboxGrantProcess"/ {
+      add = NR
+      if (match($0, /"[^"]*"\);/)) {
+        list = substr($0, RSTART + 1, RLENGTH - 4)
+        n = split(list, names, ",")
+        if (n < 2) { print FILENAME ": the grant must name the refusers, one name only is not the audit"; bad = 1 }
+        for (i = 1; i <= n; i++)
+          if (names[i] !~ /^[A-Za-z0-9._-]+$/ || length(names[i]) > 16) {
+            print FILENAME ": grant entry \"" names[i] "\" is not a 16-character-bound process name"; bad = 1
+          }
+      }
+    }
+    /^\+#if XNU_HOSTED/ { gate = NR }
+    /^[ \t]*.*[[:space:]]ucClassName = OSSymbol::withCStringNoCopy\("RootDomainUserClient"\)/ { uc = NR }
+    END {
+      if (!add) { print FILENAME ": no grant setProperty in the added lines"; exit 1 }
+      if (!gate || gate > add) { print FILENAME ": the grant is set outside #if XNU_HOSTED"; bad = 1 }
+      if (!uc || uc > add) { print FILENAME ": the grant is not beside the user client class"; bad = 1 }
+      exit bad
+    }
+' "$p0120" || fail "0120: the grant's placement or its names are wrong"
+grep -qF '0120-root-domain-grant.patch' kernel/patches/oneios-hosted/series ||
+  fail "0120 must stand in the series"
+ok "0120: the root domain's grant is gated beside the user client class and holds 16-character names"
+if command -v "${CXX:-c++}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
+    -o "$t/migration" || fail "keystore migration: build"
+  "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
+    -o "$t/tee" || fail "keystore TEE: build"
+  "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
+  rm -rf "$t"
+  ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+  ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
+else
+  echo "skipped: keystore migration test (no C++ compiler)"
+fi
+# Compile the production RPC classifier out of the hosted patch, as for the other small patch helpers.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  airfair=kernel/patches/oneios-hosted/0122-airfair-migration-deadline.patch
+  awk '/^\+static bool$/ { copy = 1 } copy && /^\+/ { print substr($0, 2) }
+    copy && /^\+}$/ { exit }' "$airfair" > "$t/airfair-deadline.h"
+  grep -q 'oneios-airfair-deadline", false' "$airfair" || fail "AirFair deadline is opt-in"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$t" \
+    kernel/patches/oneios-hosted/tests/test_airfair_deadline.c -o "$t/airfair" || fail "AirFair deadline: build"
+  "$t/airfair" || fail "AirFair deadline: RPC classifier"
+  rm -rf "$t"
+  ok "AirFair migration: AirFair-shaped untimed RPCs and receive retries get the deadline"
+else
+  echo "skipped: AirFair migration RPC test (no C compiler)"
 fi
 echo "all $pass tests passed"

@@ -168,6 +168,24 @@ check "phone conf unset: removes one key" 0 "staged [0-9a-f]{64}  config/xnuhost
 check "phone conf clear: removes STAGE/config/xnuhost.conf" 0 "removed config/xnuhost.conf" phone conf clear
 check "image-check after phone conf: still agrees" 0 "image: manifest.json and the 3 files it lists agree" phone image-check
 
+# Both system app requests share one boot argument. The live upgrade had only 19 bytes free.
+PS=$W/phone-system-apps; cp -a "$P" "$PS"; SS=$PS/data/local/tmp/oneios
+psa() { FAKE_PHONE=$PS "$TOOL" phone "$@"; }
+check "system-apps: requires a staged OS image" 1 "no os.img entry" psa system-apps prepare-upgrade
+printf 'stand-in OS\n' > "$SS/image/os.img"
+(cd "$SS/image" && sha256sum os.img >> ../image.sha256)
+"$TOOL" json set "$SS/image/manifest.json" . "{\"format\":1,\"build\":\"24B156\",\"files\":[$(file_entries "$SS/image" data.seed kernel.kc kernel.kc.hashes os.img)]}"
+# Keep a pre-existing cache policy and fill the rest of the 492-byte argument line.
+printf 'pen=off\nboot-args-add=oneios-ls-keep=1 test=%0470d\n' 0 > "$W/system-apps.conf"
+check "system-apps: accept the current session config" 0 "staged" psa conf push "$W/system-apps.conf"
+check "system-apps: queue upgrade preparation" 0 "Upgrade preparation queued for OS [0-9a-f]{12}" psa system-apps prepare-upgrade
+check "system-apps: upgrade fits the available space" 0 "oneios-app-stage=1" psa conf show
+check "system-apps: queue registration rebuild" 0 "Registration rebuild queued for OS [0-9a-f]{12}" psa system-apps restore
+check "system-apps: restore replaced the upgrade request" 0 "oneios-app-stage=2" psa conf show
+check "system-apps: clear its request" 0 "staged" psa system-apps clear
+cmp -s "$W/system-apps.conf" "$SS/config/xnuhost.conf" && ok "system-apps: preserves other settings" || bad "system-apps: changed other settings"
+check "system-apps: clear is repeatable" 0 "No system app request is set" psa system-apps clear
+
 # ---- phone addon (hosted 0090): a boot addon beside the set, its CDHashes in owner-trust.json; on a copy of the phone
 # whose set lists an owner-trust.json, as a real set does
 PA=$W/phone-addon; cp -a "$P" "$PA"; SA=$PA/data/local/tmp/oneios

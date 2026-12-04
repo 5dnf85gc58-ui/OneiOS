@@ -29,7 +29,7 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 | GPU | UniXNU-droidvm's virtio-gpu 3D + NativeAdreno user client (unchanged) | booter's `runtime/xnuhost/src/virtio_gpu.rs` + drm2kgsl | booter's; not owned here (section 2) |
 | Wi-Fi / network | `kernel/patches/oneios-hosted/net`: `IO80211Controller`/`IO80211Interface` under the collection's `IOEthernetController`/`IOEthernetInterface`, a station that asks the host, UniXNU-droidvm's virtio-net transport (section 3) | `runtime/bridges/wifi`: wlan0 is iOS's for the session: frames by AF_PACKET, scans by nl80211, joins by the vendor's supplicant (AIDL V2 over `/dev/binder`); `wifictl`; the old tap/NAT route only with `wifi=tap` | both built; host tested (132 + 35 checks, the binder client on a real binder driver); on the phone beside One UI: the supplicant's service and an nl80211 scan (53 networks) answer our client; **not yet run in a session** (wifid, a join, DHCP) |
 | Bluetooth | `drivers/bluetooth` (port of iOSPlus10's transport) on `drivers/bridge` | `runtime/bridges/bt`: the HAL over `/dev/hwbinder` (HIDL), or over `/dev/binder` when the phone has only the AIDL HAL (the Galaxy A56, 2026-11-24; host-tested, not run on an A56) | both built; on by default in a session since 2026-11-11; the HAL (HIDL 1.1) is found in every session, but until 2026-11-23 bluetoothd never powered on (in a VM it powers on only with transport 10). Fixed 2026-11-23 (section 4, "Bluetooth powers on"): the nub's transport-encoding 10 and `BT_HCI_TRANSPORT=H4:POSIX` in bluetoothd's environment (hosted 0087); host-tested and built, not yet booted |
-| AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`) + `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch` (NECP `SIGNING_IDENTIFIER` outside `APP_ID` with drop-flag `0x08` session retry, from `0150b66424`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, MTU `1484` with `1420` fallback, `OW_AWDL_TX_DONE` completion, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` + `oneios_bt_coex.h` (BLE duplicate-filter bypass on `0xfce2` sub-op `0x1e` cleared on `0x0c03` reset + AWDL-active LE scan window/duty-cycle shaping on `0x200b`/`0x2041`, from `fcb9e9c885`) | `runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `proto.rs`, `wlan.rs`, `devices/virtio_net.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, jumbo 1600 B AWDL MPDUs, `OW_AWDL_TX_DONE` completion, `guest_awdl_mac` echo drop, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-29, not yet booted on phone)**: `0113` applies cleanly to XNU `necp.{h,c}`; C11 AWDL core tests, `onebridges` `awdl`/`proto`/`virtio_net` tests, `oneios-kernel` `net_transport` golden tests, `kernel/tests/host.sh`, and Bluetooth dup-bypass + coex scan-shaping tests all pass; requires kernel rebuild (`0113` + `liboneiosnet.a` + `liboneiosdrivers.a`), runtime rebuild (`xnuhost`), and phone boot to verify live AirDrop with an iPhone (section 4a) |
+| AirDrop | `drivers/net/awdl/` (portable C11 AWDL protocol core, `BSD-2-Clause-Patent`, ported from `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`) + `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch` (NECP `SIGNING_IDENTIFIER` outside `APP_ID` with drop-flag `0x08` session retry, from `0150b66424`) + `kernel/patches/oneios-hosted/net/OneiOSAwdl.{cpp,h}`, `OneiOSAwdlNeighbor.{c,h}` (`awdl0` `ifnet`, `IFEF_AWDL`/`ND6ALT`, MTU `1560` (1600 B on-air encap budget) with `1420` fallback, `OW_AWDL_TX_DONE` completion, `IO80211InterfaceRole="AirLink"`, user-client event ring, `VIRTUAL_IF_CREATE`/`DELETE`/`STATE` on `en0`); `drivers/bluetooth/oneios_bt_h4.c` + `oneios_bt_coex.h` (BLE duplicate-filter bypass on `0xfce2` sub-op `0x1e` cleared on `0x0c03` reset + AWDL-active LE scan window/duty-cycle shaping on `0x200b`/`0x2041`, from `fcb9e9c885`) | `runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `proto.rs`, `wlan.rs`, `devices/virtio_net.rs` (live Wonder 1.5 PASSTHRU vdev bridge `wonder0`/`wondertap0` over `OW_AWDL_*`, jumbo 1600 B AWDL MPDUs, `OW_AWDL_TX_DONE` completion, `guest_awdl_mac` echo drop, lazy open on `OW_AWDL_ENABLE`, guaranteed teardown on disable/exit), `wifictl p2p` and `wifictl wonder` (`oneios-tool phone wifi p2p\|wonder`) | **ported and host-tested (2026-11-29, not yet booted on phone)**: `0113` applies cleanly to XNU `necp.{h,c}`; C11 AWDL core tests, `onebridges` `awdl`/`proto`/`virtio_net` tests, `oneios-kernel` `net_transport` golden tests, `kernel/tests/host.sh`, and Bluetooth dup-bypass + coex scan-shaping tests all pass; requires kernel rebuild (`0113` + `liboneiosnet.a` + `liboneiosdrivers.a`), runtime rebuild (`xnuhost`), and phone boot to verify live AirDrop with an iPhone (section 4a) |
 | Haptics | `drivers/haptics` (port of iOSPlus10's LaurelVibrator and haptic node) and, since 2026-11-12, the Actuator IOAudio2Device of the audio archive (UI and keyboard taps) | `runtime/bridges/haptics`: evdev force feedback | **fully working on the phone (the owner, 2026-11-28, SM-S928B)**: UI, keyboard, Core Haptics and system haptics through the Actuator + hosted 0078/0086 and the evdev force-feedback bridge (section 5) |
 | Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
 | Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) — Samsung-side sensor/CCIs and provider inventory for this device: `docs/s24u-firmware-mining.md` §3 (HP2 on CCI-0, IMX854 shared slot-6 on CCI-2, UniHAL gate `vendor.camera.unihal.enable=true`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
@@ -48,6 +48,9 @@ Common pieces:
   `oneios,bridge`, carrying small messages (haptic requests, HCI packets). Guest end `drivers/bridge/OneiOSBridge.c`,
   host end `runtime/bridges/devices/bridge_dev.rs`. Devices that already have a virtio driver in UniXNU-droidvm
   (network, sound) use standard virtio devices instead.
+- **KeyMint wrapping** is an experimental, opt-in use of bridge channel 7. xnuhost starts a private Android
+  Keystore 2 helper for a pre-provisioned alias, and the hosted guest clears key buffers when it regains the
+  virtio slots. Host tests and matching builds only. See [keystore-tee.md](keystore-tee.md).
 - **Tests**: `cd runtime && cargo test -p onebridges` (part of `runtime/tests/host.sh`, which CI runs; the C suite had 198
   checks, and 48 in `brightness/`, 65 in `battery/`, with ASan and UBSan: every one is a Rust test now), the virtio devices driven
   through xnuhost's real transport (`xh_core::virtio`, `runtime/core/src/virtio.rs`) by a guest made of plain memory; the Android
@@ -443,7 +446,7 @@ networks on 24A446, so its join details are the ones used) and iOSPlus10's 20H39
 | `traffic.rs` | the counts of frames and bytes each way, the drops and why, the waits for the send buffer, and the `wifi: 60 s:` line (section "After the join") |
 | `uplink.rs` | the guest's frames that find the AF_PACKET socket's send buffer full: they wait in order for `POLLOUT`, 20 ms at most (section "The uplink's full send buffer") |
 | `station.rs` | the station the guest's driver talks to: its messages become calls on a radio back end, the radio's reports become messages; while joined, a scan soon after the last one is answered from its networks |
-| `wlan.rs` | the back end on the phone: the AF_PACKET socket (a 4 MiB receive buffer, a 1 MiB send buffer; both doubled by the kernel), nl80211 (low-priority scans while joined), wlan0's settings kept and given back. Three threads: frames, nl80211 events, control. The guest's vCPU only sends a frame or queues a message; netlink, binder and the join's timeouts are the control thread's |
+| `wlan.rs` | the back end on the phone: the AF_PACKET socket (a 4 MiB receive buffer, a 1 MiB send buffer; both doubled by the kernel), nl80211 (low-priority scans while joined), wlan0's settings kept and given back. Three threads: frames, nl80211 events, control. The guest's vCPU only sends a frame or queues a message; netlink, binder and the join's timeouts are the control thread's. The frames thread drains the socket in one wake-up (recv until EAGAIN; 2026-12-04: one recv per poll cycle served bursts a poll-pair per frame), and `virtio_net.rs` reuses one packet buffer per frame instead of allocating one |
 | `sim.rs` | a made-up radio (`wifi=sim`) |
 | `p2p.rs`, `wonder.rs` | what the radio offers for a peer-to-peer link (interface types and combinations, action frames, NAN, vendor commands, every interface), for `wifictl p2p` (section 4a) |
 | `supplicant.rs` | the supplicant's client: the lookup, the interface, the callback object, the join's plan and its outcome |
@@ -1909,7 +1912,7 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
 ```
  iOS 27: sharingd (BLE type 0x05 + HTTPS/Bonjour) <-> wifip2pd (awdl0 ioctls + 64 KiB event ring)
    -> bsd/net/necp.{h,c} (hosted 0113)                SIGNING_IDENTIFIER outside APP_ID + DROP flag 0x08 session retry
-   -> OneiOSAwdl.cpp + OneiOSAwdlNeighbor.c          awdl0 ifnet (IFEF_AWDL/ND6ALT, MTU 1484 / 1420 fallback), AirLink IOService + IOUserClient
+   -> OneiOSAwdl.cpp + OneiOSAwdlNeighbor.c          awdl0 ifnet (IFEF_AWDL/ND6ALT, MTU 1560 / 1420 fallback), AirLink IOService + IOUserClient
    -> drivers/net/awdl/*.c (C11, BSD-2-Clause-Patent) sync, election, channel schedule, A-MSDU/LLC data, D2D services, Apple80211 facade
    -> OneiOSWifi.cpp (en0) + staged DroidVMVirtioNet  capability bit 32, VIRTUAL_IF_CREATE/DELETE/STATE, OW_AWDL_* (jumbo 1638 B 0x88b5)
    -> runtime/bridges/wifi/awdl.rs + wonder.rs        non-blocking poll worker -> Wonder 1.5 (wonder0 / wondertap0 PASSTHRU vdev)
@@ -1946,13 +1949,19 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
   `awdl_services.c`, `awdl_tx.c`, `awdl_radio.c`, `awdl_apple80211.c` compiled into `liboneiosnet.a` by
   `oneios-tool kernel gen net` (`tools/oneios-tool/crates/oneios-kernel/src/build_oneios_net.rs`) with
   `-DONEIOS_AWDL_IOS27=1`. Broadcom-only firmware hooks (`awdl_bcm.*` / `awdl_native_*`) are omitted.
+  - Throughput (2026-12-04, host-tested, not yet booted): `SWITCH_AWDL_DATA_BURST` 4→2 and
+    `SWITCH_AWDL_DATA_HOLD_US` 2 s→4 s — the 2026-12-04 session (`out/session-logs/2026-12-04-owner-new`) flipped
+    "data active"/"data idle" every ~2.2 s mid-transfer (each dip to 2 of 16 AWDL slots deafens for most of a second;
+    peers hit "lost (timeout)"), and with the longer hold every flowing mark refreshes it, so the engaged 4/16-slot
+    sequence survives until 4 s of quiet.
 - **Guest `awdl0` (`kernel/patches/oneios-hosted/net/OneiOSAwdl.{h,cpp}`, `OneiOSAwdlNeighbor.{h,c}`,
   `OneiOSAwdlPresence.h`, `OneiOSAwdlInput.h`)**:
   - `OneiOSWifi.cpp` advertises Apple80211 capability bit 32 (`A80211_CAP_AWDL`) once xnuhost answers `OW_HELLO` with
     `OW_AWDL_CAPS { capable: 1 }`, and handles `VIRTUAL_IF_CREATE` (94), `VIRTUAL_IF_DELETE` (95), and
     `VIRTUAL_IF_STATE` (503) on `en0`. Boot-arg `oneios-awdl=0` disables AWDL and falls back to a down-only `awdl0`.
   - `awdl0` uses `IFEF_AWDL` (`ND6ALT`, peers installed via `ifnet_notice_node_presence` / verified via `nd6_lookup` in
-    `OneiOSAwdlNeighbor.c`), MTU `1484` when `OW_AWDL_CAPS.max_frame >= 1524` (falling back to `1420` against older
+    `OneiOSAwdlNeighbor.c`), MTU `1560` — 40 B `awdl_data_encap` + 1560 = 1600 B, exactly the `OW_AWDL_CAPS.max_frame`
+    the bridge advertises — (falling back to `1420` against older
     xnuhost builds), and registers `OneiOSAwdlInterface` (`IO80211InterfaceRole="AirLink"`) + `OneiOSAwdlUserClient`
     (64 KiB read-only event ring type 1, 4 KiB state page type 2, selectors 0-5 and 7).
   - Hardening (2026-11-29): `oneios_awdl_host_caps` guards `initCoreLocked()` with `gCoreInitialized` so duplicate
@@ -2035,8 +2044,8 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
 - **Phone proof lines (after rebuilding `kernel.kc` with `0113` + `liboneiosnet.a` + `liboneiosdrivers.a` and rebuilding `xnuhost`, then booting on SM-S928B)**:
   - Host (`xnuhost.log`): `awdl: Wonder wiphy ... available for AirDrop/AWDL (channels 6/44/149, max 1600 B)`,
     `awdl: Wonder wonder0 up on 5745 MHz`, `awdl: Wonder wonder0 closed (...)` on disable / return to One UI.
-  - Guest (`xnuhost.log` / `ioslog`): `ONEIOS AWDL: available via Wonder (channels mask 0x7, max frame 1600 B, MTU 1484)`,
-    `ONEIOS AWDL: awdl0 created (..., MTU 1484)`, `ONEIOS AWDL: enabling Wonder on 5745 MHz`,
+  - Guest (`xnuhost.log` / `ioslog`): `ONEIOS AWDL: available via Wonder (channels mask 0x7, max frame 1600 B, MTU 1560)`,
+    `ONEIOS AWDL: awdl0 created (..., MTU 1560)`, `ONEIOS AWDL: enabling Wonder on 5745 MHz`,
     `ONEIOS AWDL: Wonder active on 5745 MHz`, and AirDrop discovery + transfer completing without NECP drops in `ioslog`
     (`sharingd` / `wifip2pd`).
 
@@ -2488,7 +2497,44 @@ turn the display off (backlight to 0 and the framebuffer's power state off; on t
 backlight drivers see that as a brightness of 0 and then a brightness above 0, or a framebuffer power-state change
 (`kernel/patches/oneios-hosted/display/README.md`, the power word).
 
+### Haptics silent again: `owner-hide-vmm` named audiomxd (fix-haptics-hide-vmm, 2026-12-04; xnuhost-enforced, needs a phone boot to see)
+
+**The fault (the open sessions of 2026-12-03/04, runtime 0.1.59-main1722, kernel tagged
+`kernel-...-24B156-7a5d4b40cdfd`):** no vibration from taps, the keyboard, notifications or ringtones, although every
+layer below said "on" (`haptics: on: /dev/input/event6`, the Actuator device published, `/product/haptics
+closed-loop = 1`, audiomxd opening the Actuator's user client twice and mapping its memories). Between the layers:
+the pulled iOS log (`phone pull-log`, the `ioslog-haptics.txt` summary) showed audiomxd's haptic server **never up**
+(`server: up 0`), all 235 Core Haptics engines timing out at their first XPC call (`AVHapticClient.mm:1138 Initial
+XPC call to server timed out`: SpringBoard 138, Spotlight 31, Camera 30, MobileSafari 30, Photos 6; engine `start 0,
+events 0`), UIKit falling back to `_UIFeedbackSystemSoundEngine` (5 asks, 0 through Core Haptics), and — from the
+guest's counters — 0 requests to the motor, 0 Actuator StartIO, and the host bridge at 0 vib + 1 stop in a 5018 s
+boot.
+
+**The cause [F the logs and the phone's conf]:** the phone's mutable `config/xnuhost.conf` carried
+`boot-args-add=... owner-hide-vmm=wifip2pd,cameracaptured,airplayd,audiomxd,mediaremoted,mediaplaybackd ...` since
+the 2026-12-03 hotfix (2026-11-28's fully-working boot had `owner-hide-vmm=cameracaptured` only, 2026-12-02
+`wifip2pd,cameracaptured`). Batch 12 (2026-12-03) had already established the mechanism — audiomxd reads
+`kern.hv_vmm_present`, gets 0 outside a VM, and skips its HapticServerManager/`com.apple.audio.hapticd` startup, so
+every Core Haptics client sits in 1 s synchronous XPC timeouts — but xnuhost only warned ("take it out") and the
+conf still named audiomxd.
+
+**The fix:** `config::boot_args_hide_vmm_take` (runtime/xnuhost/src/config.rs) removes every `audiomxd` entry from
+every `owner-hide-vmm=` word of the composed boot arguments (an emptied list loses its word; other entries and other
+words, including `xowner-hide-vmm=...`, untouched), and `session.rs` takes it out before the boot with one lasting
+notice instead of the warning (`boot arguments: owner-hide-vmm: audiomxd taken out of the list (N entries):
+...`). The phone's conf needs no edit for this to work; trimming its `boot-args-add` as well is tidy but optional.
+`bluetoothd` and `mediaplaybackd` stay advisories (a crash loop and a quality issue, not silence, and both are
+deliberate owner choices).
+
+**Tested:** `cargo test -p xnuhost --lib config::` 35 passed (the add-suite extended with the remover: mid-list,
+doubled entry, emptied list with and without a following word, empty tail, other names kept, non-word
+`xowner-hide-vmm=`). Host-built only — **not booted**. The phone proof of the next boot: the notice line above;
+then `ONEIOS HAPTIC: Actuator: I/O started by audiomxd (start 1)`, `play 1: 20 ms, intensity ...`, the 60 s
+`haptics: +N requests (+N vibrate ...)` with N > 0, and audiomxd's `server: up` in the pulled iOS log with no
+`Initial XPC call to server timed out`. On the phone, a tap buzzes.
+
 ### Core Haptics' server gave up at its start: no preset for "oneios,xnuhost" (fix-hapticd, 2026-11-15)
+
 
 **The fault (phone, main 8644ae9, 2026-11-15):** typing lags in every text field (the Wi-Fi password sheet, Settings'
 search) with Preferences at 102-110 % of a CPU, and no haptic is ever felt (keyboard, system, buttons). iOS's log:
@@ -3230,6 +3276,50 @@ kernel built with it, `runtime/host-tests.sh` (no qemu part) passes (docs/switch
 volume about `-16.x dB` and at half about `-9.0 dB`; iOS's log (`ioslog --proc audiomxd`) `Reconfiguring volume curve
 with dB range {-36, 0}`; by ear the middle of the slider clearly louder than before and the bottom steps still quiet;
 `oneios-audio-curve=0` gives the old `-29.0 dB` at step 70 again.
+
+### The Mic's input volume control (`'vlme'` on `'inpt'`, fix-mic-volume, 2026-12-04; host-tested, needs a phone boot)
+
+**The fault (every archived session: the `Mic` IOAudio2Device is never run):** `ONEIOS AUDIO: ... mic idle ... 0
+captured; virtio-snd ... 0 rx periods, 0 rx empty` from the first report to the last in all of
+`out/session-logs/2026-11-*/2026-12-*` — no client has ever StartIO'd the Mic, so Voice Memos, dictation and calls
+have nothing to record (the helper itself records fine beside One UI; only the iOS route is dark). The pulled iOS log
+of the open 2026-12-03 session (kernel with #93's `'dsrc'` control) shows why the device dies at adoption:
+
+```
+18:35:19.307795  va_devmgr   HALDeviceManager.cpp:283   Handling device state [Added] for Device ID: 37 for UID: Mic
+18:35:19.311108  va_device   Device_HAL_Common.mm:927   Created input stream with ID 38 ... for device ,
+18:35:19.311309  va_rtutil   VolumeControl.cpp:79       Device Mic does not support hardware volume range property [inpt/0]
+18:35:19.311337  va_device   PhysicalDevice.cpp:500     Adding control 114A3C798 to delete list
+18:35:19.311341  va_device   PhysicalDevice.cpp:500     Adding control 11A77EF98 to delete list
+... 18:35:19.297891  va_vaplug  VirtualAudio_Devices (2):  (the Speaker's vdef and the Actuator's vzzz only)
+```
+
+`VolumeControl` reads the input scope's hardware volume range (`[inpt/0]`); a `'dsrc'` selector control does not
+satisfy it, and a physical device whose volume lookup fails has its controls deleted and never yields a routable
+input port — while the Speaker, whose `fix-audio-volume` control carries a range map, sailed through
+(`VolumeControl.cpp:74 Device Speaker, hardware volume range: -36 0 [outp/0]`, then port creation).
+
+**The fix (staged `DroidVMAudio.cpp` again, `staged/audio.rs`):** `oneiosMicVolumeControl()` publishes the Speaker's
+`'levl'`/`'vlme'` control on the input scope (element 0, 0..128 steps, a -64..0 dB range map in 0.5 dB steps,
+`OneiosVolumeID` 1), and `oneiosMicAllControls()` gives the Mic both controls (data sources + volume) — also on the
+re-publishes of `oneiosSetMicSources`/`oneiosSetMicVolume`, which had replaced the list wholesale. The step iOS sets
+lands in `case 2` (`SetControlValue`, control ID 1 on an input device) at the new `oneiosSetMicVolume` (the step
+clamped, the gain from the linear `oneios_volume_gain` table, the list refreshed, logged sparsely like the
+speaker's) and is applied to the captured periods by `oneiosMicGain` in the mic engine's run loop; at step 128 the
+gain is unity, so an iOS that never touches it changes nothing. `VolumeControl`'s read then succeeds (`Device Mic,
+hardware volume range: -64 0 [inpt/0]`), the device keeps its controls, and the next VirtualAudio device list should
+have a third member with the Mic's input stream.
+
+**Lasting lines:** `DroidVMAudio: mic volume N of 128 (-X.Y dB, gain N of 65536), change N: iOS's input volume,
+applied here (the host records at full scale)` (the first 16 changes, then every 64th), and the existing 30 s
+`ONEIOS AUDIO: speaker ..., mic running, ... N captured; virtio-snd ... N rx periods, N rx empty` once iOS actually
+runs the input.
+
+**Tested:** `cargo test -p oneios-kernel` `staged::audio` 4/4 (the staged fragments asserted on the synthetic source:
+the volume control, the all-controls publisher, the setter, the engine's gain call, the `case 2` branch) — **not
+booted**. The phone proof: `VolumeControl.cpp:74` for `[inpt/0]` instead of `:79`, `VirtualAudio_Devices (3)`,
+`mic running` with captured and rx periods climbing while Voice Memos shows a waveform.
+
 
 ### Late periods: the engines realtime in the guest, their wait without timer slop (fix-audio-late, 2026-11-24; built and prelinked, not booted)
 

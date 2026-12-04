@@ -839,62 +839,69 @@ impl Wlan {
         }
     }
 
-    /// One frame of wlan0's for the guest (cut when the kernel coalesced it).
+    /// One frame of wlan0's for the guest (cut when the kernel coalesced it), then a full drain of the socket: the
+    /// 2026-12-04 session peaked at 8687 frames/60 s with one recv per poll cycle — each round trip through poll and
+    /// one MSG_DONTWAIT read costs a syscall pair per frame, and the frames that pile up behind a burst serve with
+    /// added latency. Draining until EAGAIN pumps a burst in one wake-up (each frame still goes to the guest through
+    /// [`Self::deliver`], whose used-ring raise already coalesces while iOS has not read the ISR).
     fn receive(&self, buffer: &mut [u8]) {
-        let got = match recv(self.packet.as_raw_fd(), buffer, libc::MSG_DONTWAIT) {
-            Ok(n) if n >= VNET_HDR + 14 => n,
-            Ok(_) => return,
-            Err(rc) if rc == -libc::EAGAIN || rc == -libc::EINTR => return,
-            Err(rc) => {
-                // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr and the frame is lost:
-                // One UI's 6.1 kernel writes one only for TCP (virtio_net_hdr_from_skb; UDP_L4 came in 6.2), and
-                // GRO is off on wlan0 (no TCP frame came coalesced in the session of 2026-11-23 19:40: `0 cut`), so
-                // these are UDP frames the driver itself joined [I: Qualcomm's FISA, the driver's own UDP
-                // aggregation, which ethtool's GRO switch does not turn off; QUIC]. Counted for the 60 s line.
-                Traffic::add(&self.traffic.rx_errors, 1);
-                self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+        loop {
+            let got = match recv(self.packet.as_raw_fd(), buffer, libc::MSG_DONTWAIT) {
+                Ok(n) if n >= VNET_HDR + 14 => n,
+                Ok(_) => continue,
+                Err(rc) if rc == -libc::EAGAIN || rc == -libc::EINTR => return,
+                Err(rc) => {
+                    // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr and the frame is
+                    // lost: One UI's 6.1 kernel writes one only for TCP (virtio_net_hdr_from_skb; UDP_L4 came in
+                    // 6.2), and GRO is off on wlan0 (no TCP frame came coalesced in the session of 2026-11-23 19:40:
+                    // `0 cut`), so these are UDP frames the driver itself joined [I: Qualcomm's FISA, the driver's
+                    // own UDP aggregation, which ethtool's GRO switch does not turn off; QUIC]. Counted for the 60 s
+                    // line.
+                    Traffic::add(&self.traffic.rx_errors, 1);
+                    self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+                    return;
+                }
+            };
+            let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
+            let frame = &buffer[VNET_HDR..got];
+            if !frames::to_guest(frame, &self.mac) {
                 return;
             }
-        };
-        let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-        let frame = &buffer[VNET_HDR..got];
-        if !frames::to_guest(frame, &self.mac) {
-            return;
-        }
-        self.say_dhcp(frame, false);
-        // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
-        let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
-        let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
-        let (mut taken, mut bytes, mut full) = (0u64, 0u64, 0u64);
-        let mut take = |f: &[u8]| {
-            if self.deliver(f) {
-                taken += 1;
-                bytes += f.len() as u64;
+            self.say_dhcp(frame, false);
+            // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
+            let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+            let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+            let (mut taken, mut bytes, mut full) = (0u64, 0u64, 0u64);
+            let mut take = |f: &[u8]| {
+                if self.deliver(f) {
+                    taken += 1;
+                    bytes += f.len() as u64;
+                } else {
+                    full += 1;
+                }
+            };
+            // A UDP flow the receive path aggregated (UDP_L4: a kernel of 6.2 or later, UDP GRO or the Wi-Fi driver's own
+            // flow aggregation) goes as its datagrams. One UI's 6.1 kernel never hands one up (the EINVAL above).
+            let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
+            let n = if udp {
+                frames::segment_udp(frame, gso_size, &mut take)
             } else {
-                full += 1;
+                let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+                frames::segment(frame, mss, coalesced, &mut take)
+            };
+            let t = &self.traffic;
+            if n == 0 {
+                self.dropped(frame, flags, gso_type, gso_size);
+            } else if n > 1 {
+                Traffic::add(&t.rx_cut, 1);
+                if udp {
+                    Traffic::add(&t.rx_udp_cut, 1);
+                }
             }
-        };
-        // A UDP flow the receive path aggregated (UDP_L4: a kernel of 6.2 or later, UDP GRO or the Wi-Fi driver's own
-        // flow aggregation) goes as its datagrams. One UI's 6.1 kernel never hands one up (the EINVAL above).
-        let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
-        let n = if udp {
-            frames::segment_udp(frame, gso_size, &mut take)
-        } else {
-            let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
-            frames::segment(frame, mss, coalesced, &mut take)
-        };
-        let t = &self.traffic;
-        if n == 0 {
-            self.dropped(frame, flags, gso_type, gso_size);
-        } else if n > 1 {
-            Traffic::add(&t.rx_cut, 1);
-            if udp {
-                Traffic::add(&t.rx_udp_cut, 1);
-            }
+            Traffic::add(&t.rx_frames, taken);
+            Traffic::add(&t.rx_bytes, bytes);
+            Traffic::add(&t.rx_ring_full, full);
         }
-        Traffic::add(&t.rx_frames, taken);
-        Traffic::add(&t.rx_bytes, bytes);
-        Traffic::add(&t.rx_ring_full, full);
     }
 
     /// A frame for iOS that could not be handed on: counted by kind (frames::RxDrop, the `wifi: 60 s:` line), and the

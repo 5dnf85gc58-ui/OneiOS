@@ -550,6 +550,8 @@ The host side of each (`mmio_emulate`, PSCI `CPU_ON` entry, timer, SGIs, the re-
 
 The AppleKeyStore service in software: UniXNU's AppleKeyStoreState with OneiOS's class keys and key wrap. What it
 is, what it answers and why it is **not a security boundary**: [keystore/README.md](keystore/README.md).
+The optional Android KeyMint backend wraps new keys through the host bridge and retains the software path for
+legacy reads. The [build and test notes](../../../docs/keystore-tee.md) cover prerequisites and phone validation.
 
 | Where | What |
 |---|---|
@@ -2846,8 +2848,8 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   fairplayd` lines map the real per-operation numbers (7/8 keep theirs uncontradicted); the tool mirrors the
   table (`tools/oneios-tool/crates/oneios-corefp/src/selectors.rs`) and `kernel/tests/host.sh` checks the two
   agree — and enforces the never-`0xE00002BD` doctrine and the three-leaf registration.
-- **Default off**: `oneios-fairplay=1` starts it (no booted A/B comparison exists yet; an S24 Ultra default is
-  not flipped without one — host.sh enforces the off default).
+- **Default on in this branch**: `oneios-fairplay=0` disables it. Do not publish the default in a tagged release
+  before its S24 Ultra A/B boot; host.sh enforces the branch default and the explicit disable gate.
 - Not a security boundary and **not the real FairPlay**: its purpose is a **working FairPlay channel** (the
   service is present, opens, and answers the software device-identity surface), not content decryption — the
   DRM key/attestation operations (content keys, playback licenses, SE attestation, any purchase bypass) need
@@ -2857,13 +2859,21 @@ the registry (`OneiOSFairPlayDeviceId`, `OneiOSFairPlayDeviceType(Model)` etc.).
   `libAMSKit.so` / `libFPDIFor3P.so` (Apple Music Android) are the staged audit artifacts of the mapping, not
   the crypto (they name the client-side device-identity interface, not the kernel ABI).
 - Host-tested: `kernel/tests/host.sh` (archive in the build list and defconfig force-loads, the call from
-  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the off default, the
+  `oneios_board_late_start`, the gate before allocation **and before the identity crypto**, the branch default and disable gate, the
   in-series entry, the selector constants, the self-test and the mirrored tool table), `cargo test` of the
   generator wiring and the `corefp boot` selector report, `tools/oneios-tool/tests/corefp/run.sh` (synthetic
   fairplay boot-log checks). The archive itself compiles inside a kernel build (`kernel gen fairplay`, the
   `iokit` record's flags), against the kernel headers; **not booted here**: what a staged boot must show is the
   start line, the selector map, `OneiOSFairPlayDeviceId` in the registry, and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang.
+- **The device root, fixed 2026-12-05.** The first phone boot with the bridge (24B156, 2026-12-04 17:27Z) logged
+  `device root constant fallback (the Data store's node was not in the registry)`: `storeRoot` looked only for a
+  *registered* service with `oneios,role = "data"`, which found none at `oneios_board_late_start` (likely
+  because the `/arm-io` nubs are not registered yet then [U]), so every phone had the same root. It now reads `oneios,volume-uuid` and `oneios,sha256` from the
+  device-tree plane's `/arm-io/data-store` (`IORegistryEntry::fromPath(..., gIODTPlane)`, there from `InitIOKit`)
+  first, the service lookup second. `kernel/tests/host.sh` checks the order. Not booted: the proof is the start line
+  `device root derived from the Data store's identity`. (adid's Anisette does not use this service:
+  docs/userland.md 4c.)
 
 ## 0119-gpu-open-answer-as.patch (2026-12-03, the backboardd crash-loop hotfix)
 
@@ -2903,3 +2913,115 @@ answers, both sides of the range refuse, the coarse stride over all of 32 bits a
 refusal audit of the sbcrash boot stands; the general guarded-hook check covers the new hook. Incremental build
 into the display work's tree: `HOSTED_OUT=s24u-frames120-24a kernel/build-hosted.sh` (joins `sheng-vsync-grid`
 and `display-ack=send` in the same `kernel.kc`).
+
+## 0120-root-domain-grant.patch (fix-120fps-latency, 2026-12-04, the MACF audit of the user-client publishers)
+
+Every service a guest process opens through a user client must either sit where the sandbox's verdict admits the
+caller or publish `NativeSandboxGrantProcess` (0033's grant: a comma list of process names, each held to 16
+characters and compared exactly against `proc_selfname`; a listed open skips `mac_iokit_check_open` both on the
+service and on the user client). `docs/userland.md`, "Sandbox grants for the paravirtualized services", holds the
+audit table. The gap the audit's boot proved: the root domain (`IOPMrootDomain.cpp` sets `RootDomainUserClient`
+beside no grant), whose power-notification open Safari's processes lost —
+
+    IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari
+    IOUC RootDomainUserClient failed MACF in process pid 823, com.apple.Safari   (twice)
+
+(out/session-logs/2026-12-04-owner-new/xnuhost.log 5934.833, 5941.550/555). `IORegisterForSystemPower` refused
+means the browser misses every power and thermal notice the system broadcasts. 0120 sets the grant on the root
+domain beside its user client class: `backboardd,SpringBoard,MobileSafari,com.apple.Safari` (names ≤ 16
+characters; the render server and home screen are admitted by their profiles anyway — with the grant their opens
+skip the sandbox hop — and the browser family is the one the profiles refused). Every other process and every
+other service's open keeps the sandbox's verdict; the property is set before `registerService()`, so every later
+open sees it (remove the property's line to revert).
+
+Tests: `kernel/tests/host.sh` asserts the patch's grant line, its `#if XNU_HOSTED` gate, that the grant stands
+beside the user client class inside the init (the function's `registerService()` follows), and the 16-character
+bound on each granted name; the patch applies to the pristine xnu
+feed at its pin (checked on the build host, xnu-12377.121.6 / ac9718f). The next phone boot must show no
+`IOUC RootDomainUserClient failed MACF` lines. Not yet phone-booted.
+
+## 0121-oneios-service-boot-addon.patch (sapd on an existing Data store, 2026-12-04)
+
+The sapd seed layout is useful only to a new Data store: an older store never sees a newly built `data.seed`'s
+`oneios/services.d/sapd.conf`, `oneios/enabled/sapd`, daemon, assets or inject dylibs. 0121 gives that exact layout a
+narrow boot-addon namespace, without replacing the seed and without editing the sealed OS or launchd cache:
+
+- `oneios/services.d/NAME.conf`, `oneios/enabled/NAME`, regular payload files below `oneios/sapd/`, and exactly
+  `oneios/bin/oneios-init` are the only accepted service paths. Service names and payload components are checked byte
+  by byte; configurations must be non-empty mode 0644, enabled markers empty mode 0644, payload mode 0644 or 0755, and
+  the manager non-empty mode 0755. The tool also requires every manager slice to be a signed arm64e Mach-O and emits
+  its CDHash in `OUTPUT.cdhashes`. Any other `oneios/bin` file, unknown OneiOS path, traversal, absolute path, unsafe
+  mode or duplicate path is refused; the kernel repeats the path/mode/size checks for the whole sidecar before its
+  first write.
+- `native_gpu_addon_install` still writes only below `/private/var/ngpu`. For service files it additionally checks each
+  existing directory with `VNODE_LOOKUP_NOFOLLOW`, before and after creating missing parents, so a symlink or regular
+  file in an old Data store cannot redirect the write. Any service-file write failure suppresses all service mounts.
+- Four independent read-only bindfs unions show `/private/var/ngpu/oneios/{services.d,enabled,bin,sapd}` over exactly
+  `/private/var/oneios/{services.d,enabled,bin,sapd}`. Existing services, enabled markers and other seed binaries remain
+  visible beside the addon's. The bin union is made only when the sidecar carries the manager, so a manager-less addon
+  does not create an empty or duplicate bin mount; with a manager addon there is still exactly one union and the lower
+  store is not overwritten. No union is made over `/System`, `/usr`, launchd, or the whole `/private/var/oneios` root,
+  and `oneios-init` keeps its existing root-ownership and non-group/world-writable configuration checks. After a
+  complete install, enabled markers absent from the current sidecar are pruned only from the addon-owned upper enabled
+  directory; a stale marker therefore cannot re-enable sapd when another service still needs that union. A read,
+  overflow or unlink failure suppresses the mounts instead.
+- The mounts are **on by default when a service addon is present**. `oneios-service-addon=0` is the boot-time opt-out.
+  The addon builder's `--disable-sapd` instead omits only `enabled/sapd`, leaving its payload and configuration
+  available but not started. Metal (`addons/`) and camera (`camera/`) retain 0090's separate successful-file counts and
+  mount decisions, so a service-only or merged addon cannot displace either.
+
+Build and stage the migration (the second command also merges every Mach-O CDHash into owner-trust.json through the
+existing trust path):
+
+```sh
+oneios-tool image sapd-patch --sapd-dir out/sapd --no-launchd --addon out/sapd-service.gpuaddon
+oneios-tool phone addon out/sapd-service.gpuaddon
+```
+
+The addon command discovers `out/userland/helpers/oneios-init` by default. `--service-manager FILE` selects another
+build; `--no-service-manager` is the explicit choice for a Data store that already has the manager. A missing default
+is a clear error rather than an addon that can never start sapd. `--merge EXISTING.gpuaddon` keeps all non-sapd files
+of an existing sidecar while replacing prior sapd entries and, when supplied, its previous manager; with
+`--no-service-manager`, an existing addon manager is kept. The lower-level `oneios-tool ios addon OUT --service-tree
+TREE [--metal BUNDLE] [--camera DIR] [--merge OLD]` composes the same service namespace with the existing Metal/camera
+builder. No phone staging was run for this patch.
+
+Host coverage: `oneios-ios` tests NGPUADD2 round trips, duplicate and malformed records, truncated/trailing bytes,
+service names, refusal of arbitrary bin files, manager architecture/mode/signature validation and CDHash emission, and
+merge preservation; `oneios-sapd` tests manager-less migration, manager trust, default discovery and clear refusal of
+a missing manager, default enablement, `--disable-sapd`, and replacement/preservation during merges. The userland host
+test models both manager-less and existing-manager unions and runs their services beside the seed's.
+`kernel/tests/host.sh` checks the series and hosted-patch invariants. A phone boot still has to prove all four
+`oneios-service-addon:` mounts reach stage 5 status 0, the addon manager starts both the seed's existing services and
+sapd, other seed binaries remain visible, manager and sapd CDHashes are accepted, and a merged Metal/camera boot is
+unchanged. Not phone-booted here.
+
+## 0122-airfair-migration-deadline.patch (2026-12-04)
+
+On the 24B156 upgrade from 24A446, AirTraffic's last plugin log was the start of the AirFair sync bundle load.
+AirFair's Mach client uses untimed sends and receives. With `oneios-airfair-deadline=1` (default off), the
+hosted kernel bounds those calls in the migration wrapper to 30 seconds per IPC phase, matching the message ID
+and both sizes. A responding server completes the real operation. A stalled call returns the normal timeout.
+The matcher passed host tests. On the 2026-12-04 S24 Ultra upgrade boot, the deadline was applied to
+AirFair MIG 1203, AirTraffic completed in 61 seconds, and iOS completed Data migration in 479 seconds.
+See [the migration note](../../../docs/migration-24b156-2026-12-04.md) for the phone evidence.
+
+## 0123-stage-system-apps-upgrade.patch (2026-12-04)
+
+In the 24B156 upgrade log, the read-only app view mounted successfully over `/Applications`. Apple's
+System App Migrator still reported missing staged bundles for Safari, Camera, and App Store and created
+demoted placeholders. It needs a writable copy on Data before launchd. With `oneios-app-stage=1`, the
+kernel copies the stock apps from the OS booted in this session and publishes the tree at
+`/private/var/staged_system_apps` after the copy succeeds. An interrupted copy stays in a private directory
+scoped to the OS version. If Apple's destination already exists, the kernel leaves it in place.
+
+`oneios-app-stage=2` removes the per-user and system-content LaunchServices database caches after verifying
+that the stock app view mounted. On the next boot LaunchServices can register the visible bundles again.
+This action changes only those caches. See [the phone workflow](../../../docs/building.md#system-apps-after-an-ios-upgrade)
+for the CLI, desktop GUI, and phone verification.
+
+The hosted 24B156 kernel compiled, linked, and prelinked. The three CLI actions passed nine stand-in
+checks and the desktop GUI passed `cargo check --locked`. On the S24 Ultra, the existing 24B156 Data
+store booted with mode 2, logged `registration rebuild removed 2 LaunchServices caches`, and iOS
+reported successful registration for Safari, Camera, and App Store. Upgrade preparation on a
+pre-upgrade Data store and launching the restored apps still need verification.

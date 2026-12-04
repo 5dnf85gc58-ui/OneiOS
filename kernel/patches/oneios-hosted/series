@@ -37,6 +37,8 @@
 # q5-keystore: the AppleKeyStore service in software (keystore/: UniXNU's AppleKeyStoreState, class keys, key wrap) is
 # started from the board's late start; owner-dataprotect (a file's protection class kept in an extended attribute) is
 # on by default. Not a security boundary: keystore/README.md.
+# Hosted upgrade queries 34/93 report no stash and no SEP metadata. Unsupported calls log their argument shapes.
+# The hosted archive also includes opt-in Android KeyMint wrapping over bridge channel 7.
 0022-keystore.patch
 # q4a-framebuffer (Q4a): the display. The graphics family is loaded and the framebuffer backend (display/: UniXNU's
 # NativeMobileDisplay under the collection's IOMobileFramebufferLegacy, scanned out through the virtio GPU) is started
@@ -648,8 +650,8 @@
 # MallocAllowInternalSecurity=1, MallocDeferredReclaim=1 at exec for exact basename matches so libmalloc xzone batches
 # frees in the vm_reclaim ring instead of issuing ~58k madvise syscalls/30 s. Default off. README.md, "0117".
 0117-malloc-deferred-reclaim.patch
-# 0118 (2026-12-03): the opt-in FairPlayIOKit bridge (oneios-fairplay=1, default off — no booted A/B comparison
-# exists yet: an S24 Ultra default is not flipped). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
+# 0118 (2026-12-03): the FairPlayIOKit bridge, on by default in this branch (oneios-fairplay=0 disables;
+# no tagged release before its S24 Ultra A/B boot). The real kext is FORCE_OUT (obfuscated), so fairplayd found no
 # service and droidvm saw it hang lockdownd and the apps behind it. kernel/patches/oneios-hosted/fairplay's
 # software IOService (class FairPlayIOKit, a user client answering and logging every IOConnectCallStructMethod
 # selector) makes the channel complete instead of hanging; under the RECOVERED wire shapes of fairplayd.H2
@@ -661,7 +663,9 @@
 # 0xE00002BD (the lockdownd reopen trigger); the three entitled user-client spellings register as classes
 # sharing the table; the stager is oneios-tool image fairplay-patch / build.sh --patch-fairplay, the evidence
 # oneios-tool corefp boot LOG. Not a security boundary, not the real FairPlay. README.md, "0118"; the
-# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs.
+# mirrored selector table is tools/oneios-tool/crates/oneios-corefp/src/selectors.rs. 2026-12-05: the device root is
+# read from the device-tree plane's /arm-io/data-store first (the registered-service lookup alone found nothing at
+# oneios_board_late_start: the boot of 2026-12-04 logged "device root constant fallback"); fairplay/README.md.
 0118-fairplayiokit.patch
 # 0119 (2026-12-03): the hotfix for the backboardd crash loop (out/session-logs/2026-12-03-sbcrash). Apple's
 # shader-graph compiler in backboardd (DG::GenerateFunctionDigraph, E5DB::GetE5FunctionInformation,
@@ -677,3 +681,30 @@
 # reach the hook (the audit and the whole-0x4147 sweep: kernel/tests/host.sh, gpu/tests/test_open_answer.c).
 # README.md, "0119"; the line's shape in docs/gpu.md, "The Metal discovery".
 0119-gpu-open-answer-as.patch
+# root domain: the IOPMrootDomain service now publishes the sandbox grant (NativeSandboxGrantProcess) beside its
+# user client class, so the granted processes' IORegisterForSystemPower opens are decided by the grant (0033) and
+# not refused by profiles that name no RootDomainUserClient: the 2026-12-04 boot's browser opens were refused
+# ("IOUC RootDomainUserClient failed MACF in process pid 803, MobileSafari", twice "pid 823, com.apple.Safari"),
+# losing Safari's power and thermal notices. The grant names backboardd, SpringBoard, MobileSafari and
+# com.apple.Safari (each within the 16-character name native_sandbox_grant matches); every other process keeps the
+# sandbox's verdict. docs/userland.md, "Sandbox grants for the paravirtualized services"; host-checked by
+# kernel/tests/host.sh (0120's grant line, XNU_HOSTED gate and 16-character names).
+0120-root-domain-grant.patch
+# sapd existing-Data migration (2026-12-04): an NGPUADD2 addon may carry oneios/services.d/NAME.conf,
+# oneios/enabled/NAME, oneios/sapd/** and exactly oneios/bin/oneios-init (oneios-tool image sapd-patch --addon, or
+# ios addon --service-tree). The tool requires the manager to be mode 0755 and a signed arm64e Mach-O, and emits its
+# CDHash with the addon trust. The installer validates every service path and mode before any write and never traverses
+# an existing symlink below its two OneiOS roots. 0121 then shows only services.d, enabled, sapd and bin from
+# /private/var/ngpu/oneios over their counterparts in /private/var/oneios as read-only unions: an old Data store gains
+# both oneios-init and its sapd service without replacing data.seed or writing Apple's OS/launchd cache, while other
+# seed binaries stay visible beside the addon manager. Present addons mount by default; oneios-service-addon=0 is the
+# explicit opt-out. Invalid paths or any failed service write: no service mounts. Metal/camera counting and mounts
+# (0090) are independent; merged addons keep them. oneios-init's uid/mode checks stay. README.md, "0121". Not booted.
+0121-oneios-service-boot-addon.patch
+# 24B156 migration: opt-in oneios-airfair-deadline=1 bounds AirFair's untimed Mach RPCs in the
+# migration wrapper by their complete wire shapes. The real server can answer and the client
+# receives the normal timeout on a stall. No migration result is substituted. README.md, "0122".
+0122-airfair-migration-deadline.patch
+# System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
+# before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
+0123-stage-system-apps-upgrade.patch

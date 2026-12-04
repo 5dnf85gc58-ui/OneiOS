@@ -3,6 +3,7 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use xh_core::{loge, logi};
 use xnuloader::machine::{self as xm, Cluster, DeviceKind, Mac, Machine};
 
 use super::board::{add_boot_arg, Slots};
+use super::BootFailed;
 use crate::config::{self as cfg, Bluetooth, CameraVm, Config, CpuPin, Encoder, Haptics, Wifi};
 use crate::{cpu, task};
 
@@ -107,12 +109,47 @@ fn cpufreq_apply(vcpu: usize, util: u32) {
     }
 }
 
+/// thermal-cap-uclamp-max (0: off, the default): the thermal step's uclamp.max ceiling in place of fewer cores
+/// ([`set_thermal_ceiling`]; `cpu::THERMAL_UCLAMP_MAX` says why).
+static THERMAL_CEILING: AtomicU32 = AtomicU32::new(0);
+
+/// Sets thermal-cap-uclamp-max's ceiling (1..=1023; 0 off) before the thermal bridge opens: the config key's value, or
+/// else `ONEIOS_THERMAL_CAP_UCLAMP_MAX` from xnuhost's environment.
+pub fn set_thermal_ceiling(ceiling: u32) {
+    THERMAL_CEILING.store(if ceiling < 1024 { ceiling } else { 0 }, Relaxed);
+}
+
 /// The thermal bridge's step (cap_for): the vCPUs and the iOS threads they run keep to fewer, slower cores while the
-/// phone is hot. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
+/// phone is hot; with thermal-cap-uclamp-max, all their cores at a uclamp.max instead. Affinities of xnuhost's own threads and its tasks' only: they end with the session, nothing outside
 /// the process is written, so a SIGKILL leaves nothing to restore.
 fn thermal_step(state: &thermal::State) {
     let Some(p) = PLACEMENT.get() else { return };
     let Some(host) = &p.host else { return };
+    if let Some(hi) = cpu::thermal_ceiling(state.cap, THERMAL_CEILING.load(Relaxed)) {
+        // thermal-cap-uclamp-max (opt-in): every vCPU keeps its cores (the plan is not narrowed, no thread is moved);
+        // the step is a uclamp.max on the vCPU threads now (UTIL_CLAMP_MAX alone: own_uclamp's UTIL_CLAMP_MIN keeps
+        // it) and on each iOS thread at its next release (cpu::THERMAL_UCLAMP_MAX, task.rs thread_run). Linux's
+        // governor then clocks the cores lower for xnuhost's work; nothing outside the process is written, and the
+        // clamps end with the threads.
+        cpu::THERMAL_UCLAMP_MAX.store(hi, Relaxed);
+        let mut set = 0;
+        for i in 0..p.plan.nvcpu() {
+            let tid = vcpu_tid(i);
+            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MAX
+            if tid > 0 && task::sched_setattr_uclamp(tid, 0x18 | 0x40, 0, hi) == 0 {
+                set += 1;
+            }
+        }
+        logi!(
+            "thermal: step {} ({}): every vCPU keeps its host CPUs; uclamp.max {} on {} vCPU threads and on the iOS \
+             threads at their next release (thermal-cap-uclamp-max)",
+            state.cap,
+            thermal::level_name(state.level),
+            hi,
+            set
+        );
+        return;
+    }
     p.plan.cap(&p.base, host, state.cap);
     task::PLACE_EPOCH.fetch_add(1, AcqRel);
     for i in 0..p.plan.nvcpu() {
@@ -324,6 +361,7 @@ pub struct Bridges {
     pub brightness: Option<Arc<Bright>>,
     pub battery: Option<Arc<Battery>>,
     pub thermal: Option<Arc<Thermal>>,
+    pub(super) keystore: Option<super::keystore::Keystore>,
     /// the sensor hub's streams (closed first at the stop)
     pub sensors: Option<Arc<Hub>>,
     /// a tap and oneios-net.sh's NAT are up (undone at the stop)
@@ -507,14 +545,15 @@ fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen
 impl Bridges {
     /// main.c's bridge part of boot(): every bridge the config asks for, its device in the next slot.
     pub fn start(
+        &mut self,
         config: &mut Config,
         machine: &mut Machine,
         slots: &mut Slots,
         pool: MediaPool,
         pen_ic: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) -> Bridges {
-        let mut b = Bridges { runtime: config.runtime.clone(), ..Bridges::default() };
+    ) -> Result<(), BootFailed> {
+        self.runtime.clone_from(&config.runtime);
         // haptic-min-intensity=N (0..1000, default 0): pass to the haptics bridge before opening it (both session and
         // sim paths), without overriding an explicit ONEIOS_HAPTIC_MIN_INTENSITY in the environment.
         if config.haptic_min_intensity != 0
@@ -528,7 +567,7 @@ impl Bridges {
         }
         let encoder_sim = config.encoder == Encoder::Sim;
         if config.bridges {
-            b.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors);
+            self.start_session_bridges(config, machine, slots, pool, pen_ic, encoder_sim, sensors)?;
         }
         // The video encoder with no phone: encoder=sim, or encoder=auto with the bridges off (a PC boot: no MediaCodec
         // there, and the Android helper cannot run). The stand-in encoder runs inside xnuhost behind the same device
@@ -561,11 +600,11 @@ impl Bridges {
         let (bt_sim, haptic_sim) = (config.bluetooth == Bluetooth::Sim, config.haptics == Haptics::Sim);
         if !config.bridges && (bt_sim || haptic_sim) && !slots.full() {
             if haptic_sim {
-                b.haptic = Haptic::open_sim().map(Arc::new);
+                self.haptic = Haptic::open_sim().map(Arc::new);
             }
             let factory: Option<devices::HciFactory> =
                 bt_sim.then(|| Box::new(hci_sim::open_sim) as devices::HciFactory);
-            let bridge = BridgeConfig { haptic: b.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
+            let bridge = BridgeConfig { haptic: self.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
             if bridge_device(slots, bridge) {
                 if bt_sim {
                     bt_sim_on(machine);
@@ -577,7 +616,7 @@ impl Bridges {
                 );
             }
         }
-        b
+        Ok(())
     }
 
     // (one call, from start_bridges above: the parts it starts are its arguments)
@@ -591,7 +630,7 @@ impl Bridges {
         pen_ic: bool,
         encoder_sim: bool,
         sensors: Option<(Arc<Hub>, Option<crate::virtio_input::InputDev>)>,
-    ) {
+    ) -> Result<(), BootFailed> {
         // Bluetooth: the phone's controller through its HAL (hidl), or none (virtual). auto: hidl when the HAL is
         // registered; the HAL itself is opened only when bluetoothd connects.
         let sim = config.bluetooth == Bluetooth::Sim;
@@ -672,6 +711,17 @@ impl Bridges {
             topts.cap_off = true;
         }
         topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        let ceiling = config.thermal_cap_uclamp_max.unwrap_or_else(|| {
+            std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX").ok().map_or(0, |text| cpu::parse_thermal_ceiling(&text))
+        });
+        set_thermal_ceiling(ceiling);
+        if ceiling != 0 && !topts.cap_off {
+            logi!(
+                "thermal: the step keeps every core and sets uclamp.max {} on the vCPUs and the iOS threads instead \
+                 (thermal-cap-uclamp-max)",
+                ceiling
+            );
+        }
         self.thermal = Thermal::open(&topts).map(Arc::new);
         if let Some(t) = &self.thermal {
             t.on_cap(Some(Arc::new(thermal_step)));
@@ -690,8 +740,13 @@ impl Bridges {
             brightness: self.brightness.clone(),
             battery: self.battery.clone(),
             thermal: self.thermal.clone(),
+            keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
         };
         let have_bridge = bridge_device(slots, bridge);
+        if self.keystore.is_some() && !have_bridge {
+            loge!("keystore-tee: cannot attach the opted-in bridge device");
+            return Err(BootFailed);
+        }
         if sim && have_bridge {
             bt_sim_on(machine);
         } else if sim {
@@ -852,6 +907,7 @@ impl Bridges {
                 ),
             }
         }
+        Ok(())
     }
 
     /// The cameras iOS is told about (the loader's /arm-io/isp and /product/camera): the roles the helper lists.
@@ -960,6 +1016,7 @@ impl Bridges {
 
     /// The stop: each bridge closed, the phone's state as it was.
     pub fn close(&mut self) {
+        self.keystore.take();
         // The bridge device holds Arcs of the bridges for the process's life and the exit runs no destructor: what
         // main.c's br_*_close did is done here, explicitly.
         if let Some(s) = self.sensors.take() {

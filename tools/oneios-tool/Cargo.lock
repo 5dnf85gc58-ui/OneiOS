@@ -1306,9 +1306,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "oneios-common",
+ "oneios-corefp",
  "oneios-image",
  "oneios-ios",
  "oneios-prelink",
+ "oneios-sapd",
  "oneios-testkit",
  "oneios-tweaks",
  "rayon",
@@ -1371,6 +1373,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "hmac",
  "indexmap",
  "libc",
  "lzma-rs",
@@ -1378,8 +1381,10 @@ dependencies = [
  "object",
  "oneios-common",
  "oneios-prelink",
+ "rayon",
  "regex",
  "roxmltree",
+ "sha1",
  "sha2 0.10.9",
  "siphasher",
  "toml",
@@ -1442,6 +1447,7 @@ dependencies = [
  "oneios-conf",
  "oneios-ioslog",
  "oneios-log",
+ "oneios-switches",
  "regex",
  "serde_json",
  "sha2 0.10.9",
@@ -1473,6 +1479,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "oneios-common",
+ "oneios-ios",
  "oneios-tweaks",
 ]
 

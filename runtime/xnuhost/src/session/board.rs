@@ -8,7 +8,7 @@ use xnuhost_abi::{XH_FEATURE_PAC, XH_FEATURE_TASKS};
 use xnuloader::machine::{self as xm, ChipId, DeviceKind, Machine};
 use xnuloader::{BootRequest, Kernel, Node};
 
-use super::bridges::Bridges;
+use super::keystore::Keystore;
 use super::memory::MemoryWatch;
 use super::{read_file, BootFailed, Session};
 use crate::blk::Blk;
@@ -423,6 +423,17 @@ impl Session {
                 }
             }
         }
+        if let Some(alias) = &config.keystore_tee_alias {
+            // An older guest would ignore the boot argument and continue performing software wraps.
+            if xnuloader::macho::symbol(&image, kernel.kernel_header, "_oneios_keystore_tee_wrap").is_none() {
+                loge!("keystore-tee: kernel collection lacks the experimental guest keystore symbol");
+                return Err(BootFailed);
+            }
+            self.bridges.keystore = Some(Keystore::start(&config.runtime, alias).map_err(|e| {
+                loge!("keystore-tee: cannot start the helper ({})", e);
+                BootFailed
+            })?);
+        }
         // A writable disk's flush on a thread of its own when the guest's driver takes it (virtio_blk.rs).
         logi!(
             "disk: a flush of a writable disk runs {} (blk-late-flush={})",
@@ -809,17 +820,21 @@ impl Session {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
         }
-        machine.chip_id = chip_id(&config.data);
+        // identity-ecid= (the device-identity profile) instead of the ID kept with the Data store; the file is left as is.
+        machine.chip_id = match config.identity_ecid {
+            Some(unique) => Some(ChipId { unique, chip: 0x8150 }),
+            None => chip_id(&config.data),
+        };
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
-        self.bridges = Bridges::start(
+        self.bridges.start(
             config,
             &mut machine,
             &mut slots,
             super::bridges::MediaPool { pa: media_pool_pa, bytes: media_bytes },
             self.pen_ic,
             self.sensors.clone().map(|hub| (hub, motion_dev)),
-        );
+        )?;
 
         // clusters=EEPPPPPP: the cluster types by hand (a bench run with no host topology to plan from).
         for (i, c) in config.clusters.bytes().take(config.ncpu as usize).enumerate() {
@@ -851,6 +866,17 @@ impl Session {
                 config::IOS16_SERIAL
             );
         }
+        // The device-identity profile (identity-*; docs/userland.md "The device identity"): what the session config gives,
+        // nothing when unset (the tree as before). The serial overrides the iOS 16 one. One line that stays on, the
+        // values masked to their last four characters (an IMEI is the owner's phone's).
+        let identity = config.identity_line(machine.chip_id);
+        if let Some(s) = &config.identity_serial {
+            machine.serial_number = Some(s.clone());
+        }
+        machine.mlb_serial_number = config.identity_mlb.clone();
+        machine.imei = config.identity_imei.clone();
+        machine.udid_version = config.identity_udid_version;
+        logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

@@ -8,7 +8,7 @@ became a Rust module of the same name (`src/<name>.c` -> `src/<name>.rs`; `main.
 `src/session/{board,bridges,host,memory}.rs`, `return.c` -> `src/ret.rs`, `arch_aarch64.S` -> `src/arch.rs`'s
 `global_asm!` thunks; xnuhost's `log.c`, `virtio.c`, `mmio.c` and `insn.c` -> the shared crate `xh-core`,
 `runtime/core/src/`), with the same settings, log lines and exit codes ([runtime/RUST.md](../runtime/RUST.md) has the
-crate map and the rules). The task stub is `runtime/xnuhost/stub` (no_std, `aarch64-unknown-none`, `stub/build.sh`),
+crate map and the rules). The task stub is `runtime/xnuhost/stub` (no_std, `aarch64-unknown-none`),
 the test kernel `runtime/xnuhost/testkernel` (`testkernel/build.sh`), the loader's tools the bins `xnuloader-inspect`
 and `mkkernel`. What stays C: the guest-facing headers the kernel's C includes,
 `runtime/xnuhost/include/xnuhost/{hostcall,pixels,free_report,free_report_runs}.h`, each mirrored in Rust
@@ -45,8 +45,8 @@ runtime/xnuhost/check-arm64.sh bench|parallel|rpc|ab   # the trap path's costs, 
 
 Both build hosts work: a Linux x86_64 PC and a Mac (`runtime/ndk-cc`, cargo's linker, finds the NDK's `linux-x86_64`
 or `darwin-x86_64` tools). The host unit tests are Linux tests. On a target that can run the kernel (AArch64 Linux or
-Android) `build.rs` sets `cfg(xh_machine)` and the real vCPUs, thunks and task layer are built (and the stub, by
-`stub/build.sh`, embedded by `arch.rs`); elsewhere, and in the unit tests, `cpu.rs` and `task.rs` build their
+Android) `build.rs` sets `cfg(xh_machine)` and builds the stub that `arch.rs` embeds. The real vCPUs, thunks and
+task layer are built on that target. Elsewhere, and in the unit tests, `cpu.rs` and `task.rs` build their
 stand-ins ([building.md](building.md) section 4).
 
 Command line (the first line is what the OneOS fork runs, `oneos/interface.md` section 4):
@@ -116,6 +116,8 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set camera-vm=hide\|show` (`camera-vm=`, also in `xnuhost.conf`; 2026-11-23) | `hide` | `hide`: when the camera helper lists a camera, xnuhost adds `cameracaptured` to the first `owner-hide-vmm=` word of the boot arguments (or makes the word), so the kernel answers `kern.hv_vmm_present` 0 to cameracaptured alone: 24A446's CMCapture drops every back stream in a VM ([hardware.md](hardware.md) 7). One line: `camera: cameracaptured is not told of the VM (owner-hide-vmm gets it\|has it): ...`; an error line when the boot arguments or the kernel's 127 characters for the list have no room. `show`: cameracaptured sees the VM (the back cameras dropped), as before 2026-11-23 |
 | `--set camera-model=NAME` (`camera-model=`, also in `xnuhost.conf`; 2026-11-23) | `OneiOSAP` | `/product unique-model` when the camera helper lists a camera (MobileGestalt's `HWModelDescriptionForCamera`; CMCapture's per-model folder is NAME less "AP"). 3-15 letters and digits ending in "AP", else refused. `OneiOSAP` is in no table of AVFCapture's AVGestalt, so VirtualAudio starts, and hosted 0088 shows `CMCapture.framework/OneiOS` as a link to the sealed `V54`; `V54AP` (the iPhone's, the name from 2026-11-22) makes VirtualAudio's webcam subport stop all audio, for an A/B boot only ([hardware.md](hardware.md) 7, "The model name stopped all audio"). A change makes MobileGestalt's cache again once (the identity, hosted 0084). One line: `camera: unique-model NAME (camera-model=): ...` |
 | `--set haptics-native-impacts=0\|1` (`haptics-native-impacts=`, also in `xnuhost.conf`) | unset | iOS's short taps as the vibrator HAL's own presets (TICK, CLICK, HEAVY_CLICK) instead of 20 ms motor starts, both halves with one setting: 1 asks the haptics bridge for them and adds `oneios_native_impacts=1` after the boot arguments (kept whole); refused (exit 2) without `hw-backend-haptics=treble`, with `hw-backend-fallback=1`, with `haptics=off\|sim` or the bridges off, or when the boot arguments say `oneios_native_impacts=` otherwise. 0: off, whatever the environment says. Unset: `ONEIOS_HAPTIC_NATIVE_IMPACTS=1` in xnuhost's environment decides, as before (the OneOS fork passes none). [hardware.md](hardware.md) 5, "Native impacts". Default off on every phone; host-tested only |
+| `--set keystore-tee-alias=ALIAS` (also in `xnuhost.conf`) | `off` | Experimental hosted KeyMint wrapping. Requires `bridges=1`, `vm-backend=xnuhost`, a kernel collection with the hosted KeyMint path and an already-provisioned alias. xnuhost supplies the guest boot argument and requires helper readiness before opening writable Data. Use a disposable test store. See [keystore-tee.md](keystore-tee.md) for build and validation status. |
+| `--set identity-serial=S`, `identity-mlb=M`, `identity-imei=N`, `identity-ecid=HEX`, `identity-udid-version=2` (also in `xnuhost.conf`; the session config via `oneios-tool phone identity`; 2026-12-05) | unset (`off`) | the device-identity profile ([userland.md](userland.md) 4c; rules in `runtime/switches/src/identity.rs`): the root's `serial-number` (8-20 A-Z 0-9, NUL-padded to 32 bytes, replaces the iOS 16 one) and `mlb-serial-number` (12-20), `/baseband device-imei` (15 digits, Luhn-checked; the node has nothing else), `/chosen unique-chip-id` instead of `DATA/unique-chip-id` (the file stays), `/product udid-version` (MobileGestalt's UDID `00008150-ECID`). Unset: the tree as before. A bad value in the session config is a warning and left out. Line each boot: `identity: profile serial ******XXXX, mlb ..., imei ..., ecid ..., udid-version ...` (masked to the last four characters) |
 | `--host-device auto\|none\|NAME` (`host-device=`, also in `xnuhost.conf`) | `auto` | the host phone ([hardware.md](hardware.md) 7h): `auto` reads `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer` (fallbacks: `/sys/devices/soc0/machine`, `/proc/device-tree/compatible`) and takes the matching entry of `runtime/bridges/hw/host_device.rs` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s26-exynos`, `galaxy-a56`, `xiaomi-mi-a3`, `galaxy-s23`); `none`: no entry; a name forces that entry; another name is refused (exit 2). The entry's defaults go under the command line and the image set. One line at the start: `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...` (or `host: unknown phone (read: ...): today's defaults`) |
 | `--host-props FILE`, `--host-root DIR` (`host-props=`, `host-root=`) | the property area, `/` | a getprop dump read instead of the property area (`[key]: [value]` or `key=value` lines; an unreadable file is refused), and a folder for `/` of the sysfs and proc fallbacks: host tests, or a PC replaying a phone's `adb shell getprop` |
 | `--set session-mode=hosted\|takeover` (`session-mode=`, also in `xnuhost.conf`; 2026-11-23) | `hosted` | `takeover`: the opt-in Android takeover (section 2.9d): only with `mode=takeover`, `input=1` and a host-table row that allows it (the S24 Ultra, the S26 Ultra), else exit 2; it grabs the native touchscreen alone (`touch-exclusive` on unless given), the side keys read and never grabbed. `hosted`: the session as before, byte for byte |
@@ -127,6 +129,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set corner-radius=N`, `artwork-subtype=N` (also in `xnuhost.conf`) | `0`, `0` | `/product display-corner-radius` in points (0..200; 0 writes nothing; 34 on `galaxy-s25`) and `/product artwork-device-subtype` (0..10000; 0 picks 2340 on 1080x2340 panels, else 2868; ported from `NoNameBuilder/OneiOS` `120df342`, `2a021be7`) |
 | `--set thermal-cap=0\|1` (also in `xnuhost.conf`) | `1` | 1: narrow vCPUs at critical cell temperature (default on `main`, S24 Ultra unchanged); 0: keep every core while still reporting thermal levels to iOS (`NoNameBuilder/OneiOS` `23cb7469`) |
 | `--set thermal-cap-dwell-ms=MILLISECONDS` (`thermal-cap-dwell-ms=`, also in `xnuhost.conf`; also `ONEIOS_THERMAL_CAP_DWELL_MS`; 2026-12-03) | `0` (off) | once the thermal step stands, a lower one applies only after this long (0 to 600000; a raise applies at once; runtime/bridges/thermal `dwell_cap`); the levels iOS sees are unchanged. Stops the S24 Ultra's ride of its 48-50 C case threshold under a load that does not end: the step in at 50.0 C, out under 48.0 C, the workload crowded back in 30-60 s (2026-12-03 sessions: 15 in, 12 out, periods of 60-90 s, each toggle re-placing every vCPU). 120000-180000 (4-6 polls) is the starting point for an A/B; the open line says `the cap's dwell N ms` when set |
+| `thermal-cap-uclamp-max=N` in `xnuhost.conf` or with `--set` (environment fallback: `ONEIOS_THERMAL_CAP_UCLAMP_MAX`) | unset (0: the cores step) | 1..1023: the thermal step keeps every vCPU on its cores and sets uclamp.max N on the vCPU threads and the iOS threads instead of narrowing them to `0x63` (section 2.5a: the cores step all but stopped iOS for each 30 s step on 2026-12-05). Not booted; an A/B decides it |
 | `--set gpu-anim-hold-ms=MILLISECONDS` (`gpu-anim-hold-ms=`, also in `xnuhost.conf`; also `ONEIOS_GPU_ANIM_HOLD_MS`; 2026-12-03) | `0` (off) | opt-in animation-window GPU residency floor (`0..=10000`; `docs/gpu.md`, `gpu3d_kgsl/policy.rs`): holds `Level::Top` and the 120 Hz `8333 us` budget across touch gestures and foreground app launches (`Class::Front`) so launch-fault stalls (`interval_us > 35 ms`) past the 500 ms touch hold do not relax the budget to `16667 us` and step `Top -> Mid -> Governor` mid-animation (`addon24446`: `up +87/down +85`, `over budget +257`). `1500` ms is the starting point for an A/B; the startup `gpu: level:` line adds `anim hold N ms (gpu-anim-hold-ms)` when set |
 | `--set non-pac-emu=auto\|0\|1` (`non-pac-emu=`, also in `xnuhost.conf`) | `auto` | ARMv8.0 software `SIGILL` emulation (`runtime/xnuhost/src/arm64_emu.rs`) for ARMv8.3 PAC (software-no-PAC mode), ARMv8.1 LSE atomics (`CAS`/`CASP`/`SWP`/`LDADD`..`LDUMIN`), ARMv8.3 RCpc `LDAPR`, scalar FP16 + `FJCVTZS` in the task stub (`stub/src/fp16.rs`), and A13-class ISA fallbacks (`arm64_emu_a13.rs`: `FCMA`, `FHM`, `DotProd`, `RDM`, `SHA3`, `AdvSIMD FP16`, `RCpc2`, `DIT`/`SB`) in kernel (`sysreg.rs`) and user (`task.rs`) traps. `auto`: active only when the host lacks hardware PAC (`XH_FEATURE_PAC == 0`, e.g. SM6125; inactive with zero overhead on Galaxy S24 Ultra). `1`: force software emulation and allow `arm64e` kernels on non-PAC hosts (otherwise unlowered `arm64e` kernels are refused on non-PAC hosts). `0`: disabled even on non-PAC hosts. Logs `non-pac-emu: on (...)` at boot when active and periodic/stop `non-pac-emu:` trap counts when any trap was emulated. The 60 s line also carries `+N stub-fast (+P pac, +L lse, +R rcpc, +F fp16; sample pc .. insn ..; by last pc +A fips, +B dsc, +C exec header, +D other)`, the traps the task stub's `SIGILL` handler answered itself (banked from exited threads too; the sample is the `pc`/word of the thread with the most traps that minute; `by last pc` splits the live threads' traps of the minute by where each thread last trapped: libcorecrypto's FIPS `__TEXT`, the shared cache, a standalone image's exec-hashed header range, anything else, `arm64_emu::stub_pc_region`), and `+D dsc-header pages lowered`, the dyld shared-cache dylib page 0s (`MH_DYLIB` + `MH_DYLIB_IN_CACHE`) whose code past `32 + sizeofcmds` was lowered while the header and load commands stay byte for byte (`insn::dsc_dylib_header_end_word`; table edits below that word refuse the whole page). Standalone Mach-O header pages and FIPS dylibs are still kept (2026-12-01, host-tested only: [laurel-sprout.md](laurel-sprout.md) 7). A standalone image keeps Apple's words only in the bytes exec hashes again, `round_page(32 + sizeofcmds)` in 4 KiB kernel pages (`insn::macho_signed_header_bytes`); until 2026-12-01 it was rounded to 16 KiB and pages 1..3 of most executables' `__text` trapped (laurel-sprout.md 7, host-tested only) |
 | `--set a64-table=PATH` (`a64-table=`, also in `xnuhost.conf`) | `""` (auto-discover) | Precomputed `A64T` v1 runtime page-patch sidecar (`oneios-tool a64 lower --runtime-table FILE`, loaded read-only via `mmap` in `arm64_emu_table.rs`): lowers userland LSE/FP16/bucket-race sites and populates zero-slack trampoline pages in RAM at `user_text_fixup`/`on_user_task_map` without modifying sealed APFS images or weakening AMFI. When empty and `non-pac-emu` is active, auto-discovers `<stage>/config/a64-patch-table.bin` then `<image>/a64-patch-table.bin`. Ignored when `non-pac-emu` is inactive |
@@ -326,8 +329,11 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   `IOS16_PRODUCT_ID` (the iPhone X's `/product product-id`, MobileGestalt 16.5's product key) and
   `Machine::serial_number` to `IOS16_SERIAL` (`ONEIOS16A56`, made up). The loader writes `/product product-id` and
   `product-description` (= `product-name`, "OneiOS guest") only without an identity tree, and the root's
-  `serial-number` as 32 bytes in the layout XNU's IODTPlatformExpert turns into `IOPlatformSerialNumber` (bytes
-  13..21, then 0..3: `machine::serial_number_property`, which refuses anything but 11 characters of A-Z and 0-9).
+  `serial-number` as the text NUL-padded to 32 bytes (Apple's `syscfg/SrNm/0x20`), which ARM XNU's
+  `IOPlatformExpertDevice::configureDefaults` (`pe_init.c` -> `ConfigureIOKit`) publishes as `IOPlatformSerialNumber`
+  (`machine::serial_number_property`: 8 to 20 characters of A-Z and 0-9; until 2026-12-05 the Mac's
+  `IODTPlatformExpert` layout, bytes 13..21 then 0..3, which ARM read as the last three characters only). An
+  `identity-serial=` (below) replaces `IOS16_SERIAL`.
   Line: `ios16: /product product-id fd079b29... (the iPhone X's, MobileGestalt's product), serial-number ONEIOS16A56`.
   And it appends `config::ios16_fixups` to `/chosen text-fixups` (after the image's own): `+[CIContext
   internalGLContextWithOptions:]` answers no context (docs/gpu.md, "iOS 16.5 without a Metal device"); line `ios16: 1
@@ -337,6 +343,15 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   fixup is left out, because the bundle answers CoreImage's EAGLContext. Line: `ios16: CoreImage's GL fallback fixup
   left out: oneios-gpu-amd-gl=1, OneiOSRadeonGL answers its EAGLContext`.
   Any other build: nothing, and the tree is byte for byte as before. No image remake: the runtime alone.
+- The device-identity profile (2026-12-05, docs/userland.md 4c): `identity-serial=`, `identity-mlb=`, `identity-imei=`,
+  `identity-ecid=`, `identity-udid-version=` (session config; `oneios-tool phone identity`). xnuhost (`session/board.rs`)
+  gives the loader `Machine::serial_number` (replacing `IOS16_SERIAL`), `mlb_serial_number` (root `mlb-serial-number`,
+  `machine::mlb_property`), `imei` (`/baseband device-imei` alone, `machine::imei_property`), `udid_version`
+  (`/product udid-version`, in both `/product` branches) and, with `identity-ecid=`, `chip_id` instead of
+  `DATA/unique-chip-id`. Each unset: the tree as before; `machine::identity_hash` takes `/baseband` only when it is
+  there, so an S24 Ultra tree without the profile keeps its `oneios-identity`. Line: `identity: profile serial ...`
+  (masked, `Config::identity_line`). Tests: `machine_identity_profile` (loader), `identity_profile_from_the_session_config`
+  (xnuhost config), `runtime/switches` `identity` unit tests.
 
 The difference from a firmware loader is one parameter: `virt_base`. DarwinBoot passes the kernel's link
 base and the kernel maps itself there. xnuhost passes the address where the window **already is**, a
@@ -1015,6 +1030,30 @@ Since 2026-11-13 a step keeps the CPUs it adds of the other kind (step 2: the P 
 before, `0x60`), and cpu-pin pins a vCPU to one core only while each vCPU of its kind has a core of the step's mask to
 itself, else the vCPUs share the whole mask (before, six P vCPUs went three to a core at step 2: the phone's hang of
 2026-11-13 ran there; `runtime/bridges/thermal/README.md`, "Fixed 2026-11-13").
+
+**The step still stops the guest (2026-12-05 session, 22:57-00:15 IST), and the opt-in clock step.** With the step's
+mask shared (eight vCPUs and the iOS threads they run on `0x63`), each of the six 30 s steps of the last 13 minutes
+all but stopped iOS: the four cores ran 100 % busy at their top clocks (`thermal: 30 s clocks: policy0 ... busy 100%,
+policy5 ... busy 100%`), yet `perf: 30.1 s: ... task traps` fell from 35,000-47,000/s to 5,500-15,800/s and each vCPU
+spent 86-95 % of its wall time in XNU, 3-8 % in an iOS thread's turn and 51-59 % waiting for a host CPU (`perf: cpu2:
+... 86% kernel, 6% an iOS thread's turn ... waited for a host CPU 51%`): vCPUs spinning in the kernel on locks and IPI
+answers of vCPUs the host had preempted. iOS's 10 s `oneios-cpu-sys` lines came 17-25 s apart, a swap took 4.3 s
+(`oneios-display-report: W44944 ... offer=2207ms done=4315ms`), Safari's video `dfrm to Demt ... max 1478575 us`,
+112 touch reports dropped. Set `thermal-cap-uclamp-max=N` (1..1023) in the session config, or use
+`ONEIOS_THERMAL_CAP_UCLAMP_MAX` if the key is omitted. An explicit 0 selects the original cores step.
+A nonzero value
+makes the step a clock one instead: every vCPU keeps its cores and its pin, and while the step stands the vCPU
+threads get uclamp.max N at once (`sched_setattr` UTIL_CLAMP_MAX alone, so the cpufreq device's UTIL_CLAMP_MIN keeps
+it) and every iOS thread at its next release (`cpu::THERMAL_UCLAMP_MAX`, the min/max pair `thread_run` already sets;
+min never above max, `cpu::thread_clamp`); step 0 gives them 1024 again. Linux's governor then clocks the cores lower
+for xnuhost's work. Lines: `thermal: the step keeps every core and sets uclamp.max N ...` at the start and
+`thermal: step 2 (sleeping): every vCPU keeps its host CPUs; uclamp.max N on 8 vCPU threads ...` at each step.
+Tests: `cargo test -p xnuhost --lib cpu::tests::thermal_ceiling_and_thread_clamp`. Not run on the phone: whether
+WALT honours uclamp.max enough to cool the case like the cores step is for an A/B (448 the first value to try; the
+proof: `thermal: 30 s clocks` means under the top while the step stands, `perf: 30.1 s` task traps near their usual
+35,000/s, `oneios-cpu-sys` lines 10 s apart, and how long the case takes to fall under 48 C against the cores step's
+30 s).
+
 The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`). Detail:
 `runtime/bridges/thermal/README.md`.
 
@@ -1023,7 +1062,7 @@ The same reading goes to the guest on the bridge's channel 6 (`drivers/thermal`)
 - **Factory.** Forked from xnuhost before it has threads or the RAM mapped; it never execs, and neither do
   the tasks it forks. So xnuhost and every task hold the **same PAC keys**, which is what arm64e's shared
   cache needs (a pointer the kernel signs authenticates in any task). `--selftest` checks it on the host.
-- **Stub** (`runtime/xnuhost/stub/src/main.rs`, a no_std crate for `aarch64-unknown-none`; `stub/build.sh` links it at 0 with `stub.ld` into a 3.4 KB position-independent blob with no data, no relocations, no panic path and no libc, which `src/arch.rs` embeds; `stub/stub.c` until 2026-11-23). In a new task it
+- **Stub** (`runtime/xnuhost/stub/src/main.rs`, a no_std crate for `aarch64-unknown-none`; xnuhost's Cargo build script links it at 0 with `stub.ld` into a position-independent blob with no data, no relocations, no panic path and no libc, which `src/arch.rs` embeds; `stub/stub.c` until 2026-11-23). In a new task it
   unmaps the whole address space but its region, installs the handlers and the seccomp filter, optionally
   drops to another uid, and becomes the service thread.
 - **System calls.** The filter returns `SECCOMP_RET_TRAP` for every system call whose instruction pointer is
@@ -2470,7 +2509,9 @@ its file is never opened), and `usb-log`'s default and range. **Not run on the p
 
 **The switches line (2026-11-23).** Right after `versions:` xnuhost writes `switches: KEY=VALUE ... (docs/switches.md);
 all at their defaults` (or `not at the default: KEY ...`): every switch of [switches.md](switches.md) as this session
-runs it, the kernel ones as the boot-args name them. Test: `config::tests::the_switches`.
+runs it, the kernel ones as the boot-args name them. The logger caps the line at 1023 bytes.
+`cpu-ui-hold-ms` and `frame-gap-probe` are near the beginning so a phone A/B can verify both
+effective settings. Tests include `config::tests::the_switches` and `separate_user_config_precedence_and_fallback`.
 
 The goal: any boot problem can be traced from one session's `xnuhost.log`. Each part of the boot and the session
 writes a cheap lasting line that says its state: once per event, or a count every 10-60 s that is printed only when

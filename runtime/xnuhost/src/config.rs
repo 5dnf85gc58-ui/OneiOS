@@ -552,6 +552,12 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-joined-scan",
     "encoder-10bit",
     "encoder-warmup",
+    "keystore-tee-alias",
+    "identity-serial",
+    "identity-mlb",
+    "identity-imei",
+    "identity-ecid",
+    "identity-udid-version",
     "display-post",
     "display-present",
     "display-ack",
@@ -563,6 +569,8 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
     "gpu-anim-hold-ms",
+    "cpu-ui-hold-ms",
+    "frame-gap-probe",
     "stop-loop",
     "uclamp-rule",
     "task-trim",
@@ -571,6 +579,7 @@ const GIVEN_KEYS: &[&str] = &[
     "non-pac-emu",
     "a64-table",
     "thermal-cap",
+    "thermal-cap-uclamp-max",
     "ram-tasks-awake",
     "ram-task-idle-cost",
 ];
@@ -795,6 +804,20 @@ pub struct Config {
     /// encoder-10bit (main10), encoder-warmup (1): the video encoder
     pub encoder_10bit: Encoder10,
     pub encoder_warmup: bool,
+    /// Existing Android KeyMint alias for the experimental keystore transport.
+    pub keystore_tee_alias: Option<String>,
+    /// The device-identity profile (docs/userland.md "The device identity", oneios_switches::identity; the session
+    /// config via `oneios-tool phone identity`). Each None (unset or "off"): no property, the tree as before.
+    /// identity-serial: the root's serial-number (MobileGestalt's SerialNumber, IOPlatformSerialNumber)
+    pub identity_serial: Option<String>,
+    /// identity-mlb: the root's mlb-serial-number (MobileGestalt's MLBSerialNumber)
+    pub identity_mlb: Option<String>,
+    /// identity-imei: /baseband device-imei (libMobileGestalt reads IODeviceTree:/baseband device-imei)
+    pub identity_imei: Option<String>,
+    /// identity-ecid: /chosen unique-chip-id instead of the one kept with the Data store (DATA/unique-chip-id)
+    pub identity_ecid: Option<u64>,
+    /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
+    pub identity_udid_version: Option<u32>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -831,6 +854,12 @@ pub struct Config {
     /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
     /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
     pub gpu_anim_hold_ms: u32,
+    /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
+    /// at idle entry under uclamp-rule=work.
+    pub cpu_ui_hold_ms: u32,
+    /// frame-gap-probe (0, off): reports aggregate vCPU activity between consecutive flushes.
+    /// Reads each started vCPU's schedstat at every flush when enabled.
+    pub frame_gap_probe: bool,
     /// stop-loop (wait): for the fork's stop loop; xnuhost checks it and names it in the switches line
     pub stop_loop: StopLoop,
     /// uclamp-rule (work): who sets the vCPU threads' clamps and where drm2kgsl's boost goes
@@ -855,6 +884,8 @@ pub struct Config {
     /// (2026-12-03: 15 in and 12 out across four sessions), each toggle re-placing every vCPU. A dwell of a few
     /// times the poll keeps the step until the case has settled; opt-in until a phone boot compares the rides.
     pub thermal_cap_dwell_ms: u32,
+    /// Thermal-step uclamp.max. An explicit 0 selects affinity narrowing; None uses the environment fallback.
+    pub thermal_cap_uclamp_max: Option<u32>,
     pub selftest: bool,
     /// runtime/bridges devices (network, sound, haptics, Bluetooth, CPU placement); by mode unless given
     pub bridges: bool,
@@ -910,6 +941,7 @@ fn bad_setting_message(prefix: &str, key: &str) -> String {
     }
 }
 
+use oneios_switches::identity;
 /// What the OneOS switch may stop in session-mode=takeover (takeover-stops=): One UI's zygote's restart list, which
 /// every return restarts already, less what a bridge uses (docs/plan-ios-first-session.md 4, stage 2b). The first six
 /// are the switch's default; netd and media only when named (a Wi-Fi join and an encode without them are not yet
@@ -930,6 +962,44 @@ fn takeover_stops_ok(value: &str) -> bool {
 /// the kernel, hosted 0088, makes a link of that name), so nothing else reaches the device tree or a path.
 fn camera_model_ok(value: &str) -> bool {
     (3..=15).contains(&value.len()) && value.ends_with("AP") && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The device-identity profile's text keys (identity-serial, identity-mlb, identity-imei): "off" is unset (None, no
+/// property); anything else must pass `ok` (oneios_switches::identity), so nothing else reaches the device tree.
+fn identity_text(value: &str, ok: fn(&str) -> bool) -> Result<Option<String>, BadSetting> {
+    if value == "off" {
+        Ok(None)
+    } else if ok(value) {
+        Ok(Some(value.to_owned()))
+    } else {
+        Err(BadSetting)
+    }
+}
+
+impl Config {
+    /// The `identity:` line of the device-identity profile (one line each boot, kept on): what the device tree gets,
+    /// the values masked to their last four characters (an IMEI is the owner's phone's). `chip` is the boot's
+    /// /chosen unique-chip-id (identity-ecid= or the one kept with the Data store).
+    pub fn identity_line(&self, chip: Option<xnuloader::machine::ChipId>) -> String {
+        use identity::{masked, udid_v2};
+        let text = |v: &Option<String>| v.as_deref().map_or("unset".to_owned(), masked);
+        let ecid = match (self.identity_ecid, chip) {
+            (Some(_), _) => "identity-ecid",
+            (None, Some(_)) => "kept with the Data store",
+            (None, None) => "none",
+        };
+        let udid = match (self.identity_udid_version, chip) {
+            (Some(2), Some(c)) => format!("2 (UDID {})", masked(&udid_v2(c.chip, c.unique))),
+            (Some(v), _) => v.to_string(),
+            (None, _) => "unset (MobileGestalt's own)".to_owned(),
+        };
+        format!(
+            "identity: profile serial {}, mlb {}, imei {}, ecid {ecid}, udid-version {udid}",
+            text(&self.identity_serial),
+            text(&self.identity_mlb),
+            text(&self.identity_imei)
+        )
+    }
 }
 
 /// One of a setting's names.
@@ -1129,6 +1199,12 @@ impl Config {
             wifi_joined_scan: WifiJoinedScan::Cache,
             encoder_10bit: Encoder10::Main10,
             encoder_warmup: true,
+            keystore_tee_alias: None,
+            identity_serial: None,
+            identity_mlb: None,
+            identity_imei: None,
+            identity_ecid: None,
+            identity_udid_version: None,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1140,6 +1216,8 @@ impl Config {
             gpu_kgsl_ui_rb: false,
             gpu_off_level: true,
             gpu_anim_hold_ms: 0,
+            cpu_ui_hold_ms: 0,
+            frame_gap_probe: false,
             stop_loop: StopLoop::Wait,
             uclamp_rule: UclampRule::Work,
             task_trim: true,
@@ -1149,6 +1227,7 @@ impl Config {
             a64_table: String::new(),
             thermal_cap: true,
             thermal_cap_dwell_ms: 0,
+            thermal_cap_uclamp_max: None,
             selftest: false,
             bridges: true,
             clusters: String::new(),
@@ -1371,6 +1450,24 @@ impl Config {
             "wifi-joined-scan" => self.wifi_joined_scan = named(WifiJoinedScan::parse(value))?,
             "encoder-10bit" => self.encoder_10bit = named(Encoder10::parse(value))?,
             "encoder-warmup" => self.encoder_warmup = flag(value)?,
+            "keystore-tee-alias" => {
+                self.keystore_tee_alias = if value == "off" {
+                    None
+                } else {
+                    fmt_ok(onebridges::proto::keystore_alias_valid(value))?;
+                    Some(value.to_owned())
+                };
+            }
+            "identity-serial" => self.identity_serial = identity_text(value, identity::serial_ok)?,
+            "identity-mlb" => self.identity_mlb = identity_text(value, identity::mlb_ok)?,
+            "identity-imei" => self.identity_imei = identity_text(value, identity::imei_ok)?,
+            "identity-ecid" => {
+                self.identity_ecid = if value == "off" { None } else { Some(named(identity::parse_ecid(value))?) };
+            }
+            "identity-udid-version" => {
+                self.identity_udid_version =
+                    if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
+            }
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -1400,6 +1497,8 @@ impl Config {
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
             "gpu-off-level" => self.gpu_off_level = flag(value)?,
             "gpu-anim-hold-ms" => self.gpu_anim_hold_ms = number(value, 0, 10_000)?,
+            "cpu-ui-hold-ms" => self.cpu_ui_hold_ms = number(value, 0, 10_000)?,
+            "frame-gap-probe" => self.frame_gap_probe = flag(value)?,
             "stop-loop" => self.stop_loop = named(StopLoop::parse(value))?,
             "uclamp-rule" => self.uclamp_rule = named(UclampRule::parse(value))?,
             "task-trim" => self.task_trim = flag(value)?,
@@ -1409,6 +1508,7 @@ impl Config {
             "a64-table" => self.a64_table = text(value, 512)?,
             "thermal-cap" => self.thermal_cap = flag(value)?,
             "thermal-cap-dwell-ms" => self.thermal_cap_dwell_ms = number(value, 0, 600_000)?,
+            "thermal-cap-uclamp-max" => self.thermal_cap_uclamp_max = Some(number(value, 0, 1023)?),
             "ram-tasks-awake" => self.ram_tasks_awake = number(value, 0, 4096)?,
             "ram-task-idle-cost" => self.ram_task_idle_cost = size_below_tib(value)?,
             // hw-backend, hw-backend-<bridge>, hw-backend-fallback (onebridges::hw)
@@ -1650,6 +1750,12 @@ impl Config {
         take!(self, image, "encoder", encoder);
         take!(self, image, "camera-vm", camera_vm);
         take!(self, image, "camera-model", camera_model);
+        // The device-identity profile (identity-*): the session config (`oneios-tool phone identity`) sets it.
+        take!(self, image, "identity-serial", identity_serial);
+        take!(self, image, "identity-mlb", identity_mlb);
+        take!(self, image, "identity-imei", identity_imei);
+        take!(self, image, "identity-ecid", identity_ecid);
+        take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "takeover-stops", takeover_stops);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
@@ -1734,6 +1840,7 @@ impl Config {
         take!(self, image, "wifi-joined-scan", wifi_joined_scan);
         take!(self, image, "encoder-10bit", encoder_10bit);
         take!(self, image, "encoder-warmup", encoder_warmup);
+        take!(self, image, "keystore-tee-alias", keystore_tee_alias);
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
@@ -1745,6 +1852,8 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        take!(self, image, "cpu-ui-hold-ms", cpu_ui_hold_ms);
+        take!(self, image, "frame-gap-probe", frame_gap_probe);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
@@ -1757,6 +1866,7 @@ impl Config {
             self.thermal_cap = device.thermal_cap;
         }
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
+        take!(self, image, "thermal-cap-uclamp-max", thermal_cap_uclamp_max);
         take!(self, image, "cpu-pin", cpu_pin);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -1876,6 +1986,7 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        self.keystore_boot_arg()?;
         // Xiaomi Mi A3 (Adreno 610 / a6xx_gen1_low) lacks hardware multiview (`has_hw_multiview = false`), so Turnip
         // caps Vulkan apiVersion to 1.0 unless TU_DEBUG includes `noconform`, which NativeAdrenoMetalPlugin reads from
         // `sheng-tu-debug=`. On kgsl-svm hosts, also bound `backboardd`'s pooled block size, reserve window, and BO
@@ -1933,7 +2044,7 @@ impl Config {
         self.finish_ram(&image, &device, can_lock)
     }
 
-    /// The image set's volumes (scripts/image/build.sh): read-only APFS containers, in this order; the Data store; the
+    /// The image set's volumes (oneios-tool build image): read-only APFS containers, in this order; the Data store; the
     /// Data seed.
     fn image_disks(&mut self) -> Result<(), ConfigError> {
         for name in ["os.img", "systemos.img", "app.img"] {
@@ -2314,6 +2425,30 @@ impl Config {
         }
     }
 
+    fn keystore_boot_arg(&mut self) -> Result<(), ConfigError> {
+        const ARG: &str = "oneios-keystore-tee";
+        if self.boot_args.split_ascii_whitespace().any(|word| boot_arg_named(word, ARG)) {
+            return Err(ConfigError::new("oneios-keystore-tee is managed by keystore-tee-alias"));
+        }
+        if self.keystore_tee_alias.is_some() {
+            if !self.bridges || self.vm_backend != VmBackend::Xnuhost {
+                return Err(ConfigError::new("keystore-tee-alias requires bridges=1 and vm-backend=xnuhost"));
+            }
+            if self.boot_args.split_ascii_whitespace().any(|word| {
+                (boot_arg_named(word, "oneios-bridge") && word != "oneios-bridge=1")
+                    || (boot_arg_named(word, "oneios-keystore") && word != "oneios-keystore=1")
+            }) {
+                return Err(ConfigError::new("keystore-tee-alias requires the guest bridge and keystore services"));
+            }
+            if self.boot_args.contains('\0')
+                || append_arg(&mut self.boot_args, BOOT_ARGS_SIZE, "oneios-keystore-tee=1").is_err()
+            {
+                return Err(ConfigError::new("cannot add oneios-keystore-tee=1 to boot arguments"));
+            }
+        }
+        Ok(())
+    }
+
     // ---- the display's mode (docs/booter.md 2.8) --------------------------------------------------------------------
 
     /// xh_panel_fallback: the mode assumed where the panel cannot be read: panel-fallback= where set, else 1440x3120 at
@@ -2538,6 +2673,51 @@ pub fn boot_args_hide_vmm_add(args: &mut String, size: usize, name: &str) -> Res
     let add = if list == 0 { name.to_owned() } else { format!(",{name}") };
     args.insert_str(start + list, &add);
     Ok(true)
+}
+
+/// xh_boot_args_hide_vmm_take: removes every `name` entry from the boot arguments' owner-hide-vmm= lists (all such
+/// words; the kernel's PE_parse_boot_arg_str reads the first). Returns how many entries were taken out; a list that
+/// empties loses its word (and one separating space), so `owner-hide-vmm=audiomxd wdt=-1` becomes `wdt=-1`.
+/// Used for audiomxd, which must never be hidden: it publishes com.apple.audio.hapticd (Core Haptics' server) and
+/// skips its HapticServerManager start when kern.hv_vmm_present reads 0, so every Core Haptics client times out and
+/// no vibration reaches the actuator (Batch 12, SM-S928B 2026-12-03; docs/hardware.md 5).
+pub fn boot_args_hide_vmm_take(args: &mut String, name: &str) -> usize {
+    const KEY: &str = "owner-hide-vmm=";
+    // Collect (replacement, span) per owner-hide-vmm word first, then apply back to front, so earlier spans hold.
+    let mut edits: Vec<(String, std::ops::Range<usize>, usize)> = Vec::new(); // text, byte span in `args`, entries taken
+    for (at, _) in args.match_indices(KEY) {
+        if at != 0 && args.as_bytes()[at - 1] != b' ' {
+            continue;
+        }
+        let start = at + KEY.len();
+        let end = args[start..].find(' ').map(|o| start + o).unwrap_or(args.len());
+        let list = &args[start..end];
+        let mut taken = 0usize;
+        let kept: Vec<&str> = list
+            .split(',')
+            .filter(|entry| {
+                let hit = *entry == name;
+                taken += usize::from(hit);
+                !hit
+            })
+            .collect();
+        let (replacement, eaten) = if kept.is_empty() {
+            // the word disappears wholly (and one separating space behind it, when there is one)
+            (String::new(), end + usize::from(end < args.len() && args.as_bytes()[end] == b' '))
+        } else {
+            (format!("{KEY}{}", kept.join(",")), end)
+        };
+        edits.push((replacement, at..eaten, taken));
+    }
+    let mut removed = 0usize;
+    for (text, span, taken) in edits.iter().rev() {
+        if *taken == 0 {
+            continue;
+        }
+        args.replace_range(span.clone(), text);
+        removed += taken;
+    }
+    removed
 }
 
 /// xh_boot_args_bt_transport: the transport the boot arguments' bt-transport-override gives 24A446's bluetoothd, read
@@ -2950,6 +3130,8 @@ impl Config {
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
+            "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
+            "frame-gap-probe" => on(self.frame_gap_probe),
             "vm-backend" => self.vm_backend.as_str().to_string(),
             "gunyah-mem-mib" => self.gunyah_mem_mib.to_string(),
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),

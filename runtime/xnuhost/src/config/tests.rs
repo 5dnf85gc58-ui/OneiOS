@@ -1012,6 +1012,28 @@ fn boot_argument_helpers() {
     assert!(boot_args_hides_vmm_from(&safe, "airplayd"));
     assert!(!boot_args_hides_vmm_from(&safe, "audiomxd"));
     assert!(boot_args_hides_vmm_from("owner-hide-vmm=wifip2pd,audiomxd,airplayd", "audiomxd"));
+    // boot_args_hide_vmm_take: audiomxd leaves every list; entries of other names and neighbouring words stay.
+    let mut t = String::from("-v owner-hide-vmm=wifip2pd,cameracaptured,audiomxd,airplayd wdt=-1");
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "-v owner-hide-vmm=wifip2pd,cameracaptured,airplayd wdt=-1");
+    let mut t = String::from("owner-hide-vmm=audiomxd,mediaremoted,audiomxd oneios-pen=1"); // both entries, one word
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 2);
+    assert_eq!(t, "owner-hide-vmm=mediaremoted oneios-pen=1");
+    let mut t = String::from("owner-hide-vmm=audiomxd wdt=-1"); // the list empties: the word goes, one space with it
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "wdt=-1");
+    let mut t = String::from("owner-hide-vmm=audiomxd"); // the whole tail
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "");
+    let mut t = String::from("-v owner-hide-vmm=audiomxd,wdt=-1 owner-hide-vmm=airplayd"); // both words read... the kernel's first
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "wdt=-1"), 1);
+    assert_eq!(t, "-v owner-hide-vmm=audiomxd owner-hide-vmm=airplayd");
+    let mut t = String::from("-v wdt=-1"); // absent: nothing changes
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 0);
+    assert_eq!(t, "-v wdt=-1");
+    let mut t = String::from("xowner-hide-vmm=audiomxd owner-hide-vmm=bluetoothd,audiomxd"); // only a word-standing list
+    assert_eq!(boot_args_hide_vmm_take(&mut t, "audiomxd"), 1);
+    assert_eq!(t, "xowner-hide-vmm=audiomxd owner-hide-vmm=bluetoothd");
     // camera-vm=: hide by default, show; nothing else
     let mut c = Config::new();
     assert_eq!(c.camera_vm, CameraVm::Hide);
@@ -1130,6 +1152,14 @@ fn display_mode() {
     assert!(r.set("gpu-anim-hold-ms", "0").is_ok() && r.gpu_anim_hold_ms == 0);
     assert!(r.set("gpu-anim-hold-ms", "10001").is_err());
     assert!(r.set("gpu-anim-hold-ms", "-1").is_err());
+    assert_eq!(c.cpu_ui_hold_ms, 0, "cpu-ui-hold-ms defaults to 0 (S24 Ultra unchanged, fix/120fps-latency)");
+    assert!(r.set("cpu-ui-hold-ms", "150").is_ok() && r.cpu_ui_hold_ms == 150);
+    assert!(r.set("cpu-ui-hold-ms", "0").is_ok() && r.cpu_ui_hold_ms == 0);
+    assert!(r.set("cpu-ui-hold-ms", "10001").is_err());
+    assert!(!c.frame_gap_probe, "frame-gap-probe defaults off");
+    assert!(r.set("frame-gap-probe", "1").is_ok() && r.frame_gap_probe);
+    assert!(r.set("frame-gap-probe", "0").is_ok() && !r.frame_gap_probe);
+    assert!(r.set("frame-gap-probe", "sometimes").is_err());
     assert_eq!(c.display_mode(None), pm(1440, 3120, 120)); // nothing readable: the S24 Ultra's
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 144))), pm(1260, 2800, 144)); // another panel: its own
     assert_eq!(c.display_mode(Some(&pm(1260, 2800, 0))).hz, 120); // a mode without a rate
@@ -2152,8 +2182,23 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 8] =
-        ["host-device", "panel-fallback", "text-fixup", "camera-model", "clusters", "disk", "disk-rw", "data-store"];
+    const LOOSE: [&str; 14] = [
+        "host-device",
+        "panel-fallback",
+        "text-fixup",
+        "camera-model",
+        "clusters",
+        "disk",
+        "disk-rw",
+        "data-store",
+        "keystore-tee-alias",
+        // the device-identity profile: its own rules (oneios_switches::identity), not only a length
+        "identity-serial",
+        "identity-mlb",
+        "identity-imei",
+        "identity-ecid",
+        "identity-udid-version",
+    ];
     for k in KEYS {
         let rule = k.rule();
         for v in samples(&rule) {
@@ -2299,15 +2344,24 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Off);
     assert!(c.conf_warnings.is_empty());
+    assert_eq!(c.thermal_cap_uclamp_max, None);
 
     // Separate `<stage>/config/xnuhost.conf` overrides BOTH `image/xnuhost.conf` and `overlay/userland/xnuhost.conf`,
     // while keeping untouched keys (like `scale=3`) from image defaults.
-    write(&user_conf, "pen=off\nencoder=auto\ngpu-down=bottom\n");
+    write(
+        &user_conf,
+        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\nthermal-cap-uclamp-max=448\n",
+    );
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
     assert_eq!(c.pen, Pen::Off);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.gpu_down, GpuDown::Bottom);
+    assert_eq!(c.cpu_ui_hold_ms, 250);
+    assert!(c.frame_gap_probe);
+    assert_eq!(c.thermal_cap_uclamp_max, Some(448));
+    let switches = c.switches_line();
+    assert!(switches[..switches.len().min(xh_core::log::LINE_MAX)].contains("cpu-ui-hold-ms=250 frame-gap-probe=1"));
 
     // CLI `--set` still wins over `<stage>/config/xnuhost.conf`.
     let c = run(&[
@@ -2321,11 +2375,20 @@ fn separate_user_config_precedence_and_fallback() {
         "pen=auto",
         "--set",
         "gpu-down=governor",
+        "--set",
+        "cpu-ui-hold-ms=0",
+        "--set",
+        "frame-gap-probe=0",
+        "--set",
+        "thermal-cap-uclamp-max=0",
     ])
     .unwrap();
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.gpu_down, GpuDown::Governor);
+    assert_eq!(c.cpu_ui_hold_ms, 0);
+    assert!(!c.frame_gap_probe);
+    assert_eq!(c.thermal_cap_uclamp_max, Some(0));
 
     // `ONEIOS_CONFIG` environment variable overrides `<stage>/config/xnuhost.conf`, and CLI wins over `ONEIOS_CONFIG`.
     let env_conf = dir.join("env.conf");
@@ -2845,5 +2908,94 @@ fn input_script_merged_from_user_config_and_cli_override() {
     .unwrap();
     assert_eq!(c.input_script, "/cli/set.script");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keystore_tee_opt_in_owns_the_guest_argument() {
+    let dir = testdir("keystore-tee");
+    let image = image_set(&dir, "image");
+    let base = ["--image", &image];
+    let c = run(&base).unwrap();
+    assert!(c.keystore_tee_alias.is_none());
+    assert!(!boot_arg_named(&c.boot_args, "oneios-keystore-tee"));
+
+    let alias = "oneios.wrap.v1.0123456789abcdef0123456789abcdef";
+    let opt = format!("keystore-tee-alias={alias}");
+    let on = ["--image", &image, "--set", "bridges=1", "--set", &opt];
+    let c = run(&on).unwrap();
+    assert_eq!(c.keystore_tee_alias.as_deref(), Some(alias));
+    assert!(words(&c.boot_args).any(|word| word == "oneios-keystore-tee=1"));
+    assert!(!c.switches_line().contains(alias));
+
+    for bad in [
+        "bridges=0",
+        "vm-backend=kvm",
+        "boot-args-add=oneios-keystore-tee=0",
+        "boot-args-add=oneios-bridge=0",
+        "boot-args-add=oneios-keystore=0",
+        "keystore-tee-alias=invalid",
+    ] {
+        assert!(run(&[on.as_slice(), &["--set", bad]].concat()).is_err(), "{bad}");
+    }
+    assert!(run(&[base.as_slice(), &["--boot-args", "-v\toneios-keystore-tee=1"]].concat()).is_err());
+    assert!(!boot_arg_named(
+        &run(&[on.as_slice(), &["--set", "keystore-tee-alias=off"]].concat()).unwrap().boot_args,
+        "oneios-keystore-tee"
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn identity_profile_from_the_session_config() {
+    let dir = testdir("identity-profile");
+    let image = image_set(&dir, "image");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    let base = ["--image", image.as_str(), "--data", data.to_str().unwrap(), "--ram", "4G"];
+    // Unset (the default): nothing, so the device tree is the one of before.
+    let c = run(&base).unwrap();
+    assert!(c.identity_serial.is_none() && c.identity_mlb.is_none() && c.identity_imei.is_none());
+    assert!(c.identity_ecid.is_none() && c.identity_udid_version.is_none());
+    // From `<stage>/config/xnuhost.conf` (oneios-tool phone identity writes it there).
+    write(
+        dir.join("config/xnuhost.conf"),
+        "identity-serial=BCDFGH2345\nidentity-mlb=BCDFGHJKLMNPQRSTV\nidentity-imei=352099001761481\n\
+         identity-ecid=0x1A2B3C4D5E6F\nidentity-udid-version=2\n",
+    );
+    let c = run(&base).unwrap();
+    assert_eq!(c.identity_serial.as_deref(), Some("BCDFGH2345"));
+    assert_eq!(c.identity_mlb.as_deref(), Some("BCDFGHJKLMNPQRSTV"));
+    assert_eq!(c.identity_imei.as_deref(), Some("352099001761481"));
+    assert_eq!(c.identity_ecid, Some(0x1a2b_3c4d_5e6f));
+    assert_eq!(c.identity_udid_version, Some(2));
+    assert!(c.conf_warnings.is_empty(), "{:?}", c.conf_warnings);
+    // The command line wins, and off is unset.
+    let c =
+        run(&[&base[..], &["--set", "identity-imei=off", "--set", "identity-serial=ONEIOS16A56"]].concat()).unwrap();
+    assert!(c.identity_imei.is_none());
+    assert_eq!(c.identity_serial.as_deref(), Some("ONEIOS16A56"));
+    // Each rule refuses what the device tree cannot carry, or an IMEI whose check digit is wrong.
+    for bad in [
+        "identity-serial=short",
+        "identity-serial=bcdfgh2345",
+        "identity-serial=BCDF-GH2345",
+        "identity-mlb=BCDFGH2345",
+        "identity-imei=352099001761482",
+        "identity-imei=35209900176148",
+        "identity-ecid=0",
+        "identity-ecid=xyz",
+        "identity-udid-version=1",
+    ] {
+        let (k, v) = bad.split_once('=').unwrap();
+        assert!(Config::default().set(k, v).is_err(), "{bad}");
+    }
+    // The line xnuhost logs masks the values to their last four characters.
+    let c = run(&base).unwrap();
+    let line = c.identity_line(Some(xnuloader::machine::ChipId { unique: 0x1a2b, chip: 0x8150 }));
+    assert!(line.contains("imei ***********1481") && !line.contains("352099"), "{line}");
+    assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
+    assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
     let _ = fs::remove_dir_all(&dir);
 }

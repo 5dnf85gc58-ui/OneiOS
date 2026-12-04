@@ -60,10 +60,11 @@
 // with an Apple-issued key: here that stays refused (0xe00002c7) and logged.
 //
 // Per-device identity. The "device root" is SHA-256 of a label and the Data store's own identity (its APFS
-// volume UUID and seed hash, read from the `oneios,role = "data"` registry entry the booter provides). It is
+// volume UUID and seed hash, read from the device tree plane's /arm-io/data-store node xnuhost writes, else a
+// registered `oneios,role = "data"` service). It is
 // the same on every boot of that store and different on another phone with another store — a Data store is
-// per phone, and resetting it changes the identity, like a device restore on a real phone. If the store's node
-// is not in the registry at start (defensive), the root falls back to a constant in this file (stable, but the
+// per phone, and resetting it changes the identity, like a device restore on a real phone. If neither carries
+// the store's identity at start (defensive), the root falls back to a constant in this file (stable, but the
 // same on every phone) and the start line says so. The identity key is AES-256-CBC of a label+slot under the
 // root, exactly how keystore derives its class keys. Nothing secret ever leaves the service in a way this file
 // can stop (the root and identity key live in kernel memory; the blob returns only the public half and a
@@ -86,10 +87,11 @@
 // Honest limits (keystore/README.md's list, mirrored): no DRM key crypto, no Apple-signed cert, no Secure
 // Enclave, no playback keys.
 //
-// Default off: oneios-fairplay=1 starts it (no booted A/B comparison exists yet; an S24 Ultra default is not
-// flipped). The opt-in kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
-// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build.sh --patch-fairplay;
+// Default on in this branch: oneios-fairplay=0 disables it. Do not publish the default before its S24 A/B boot.
+// The kit is built by `oneios-tool kernel gen fairplay` (the archive of this folder,
+// force-loaded like keystore) and staged by `oneios-tool image fairplay-patch` / build image --patch-fairplay;
 // the boot-log evidence it produces is the `oneios-fairplay: ...` lines and the per-selector accounting.
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -326,11 +328,37 @@ bool deriveKey(const uint8_t root[32], uint8_t slot, const uint8_t *label, size_
     return true;
 }
 
+// The root from one entry's oneios,volume-uuid and oneios,sha256 (both written by xnuhost's imageset.rs on the
+// Data store's node); false when either is missing or empty.
+bool rootFromEntry(IORegistryEntry *entry, uint8_t root[32])
+{
+    OSData *uuid = OSDynamicCast(OSData, entry->getProperty("oneios,volume-uuid"));
+    OSData *sha = OSDynamicCast(OSData, entry->getProperty("oneios,sha256"));
+    if (!uuid || uuid->getLength() == 0 || !sha || sha->getLength() == 0) return false;
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    static const char label[] = "OneiOSFairPlayDeviceRoot";
+    SHA256_Update(&ctx, label, sizeof label - 1);
+    SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
+    SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
+    SHA256_Final(root, &ctx);
+    return true;
+}
+
 // The per-device root from the Data store's own identity (SHA-256 of a label and the store's volume UUID and
-// seed hash), read from the `oneios,role = "data"` registry entry the loader provides; false when the node is
-// not there yet.
+// seed hash), read from the node the loader gives the Data store. First the device-tree plane's
+// /arm-io/data-store (xnuhost's board.rs names it so; the plane holds every node from InitIOKit on), then a
+// registered service whose oneios,role is "data". Until 2026-12-05 only the second, which found none at
+// oneios_board_late_start (likely: the /arm-io nubs are not registered yet then), so the phone boot of
+// 2026-12-04 17:27Z logged "constant fallback (the
+// Data store's node was not in the registry)" and every phone got the same root. False when neither has it.
 bool storeRoot(uint8_t root[32])
 {
+    if (IORegistryEntry *dt = IORegistryEntry::fromPath("/arm-io/data-store", gIODTPlane)) {
+        const bool ok = rootFromEntry(dt, root);
+        dt->release();
+        if (ok) return true;
+    }
     OSString *role = OSString::withCString("data");
     OSDictionary *match = OSDictionary::withCapacity(1);
     const bool made = role && match && match->setObject("oneios,role", role);
@@ -340,16 +368,7 @@ bool storeRoot(uint8_t root[32])
         OSPtr<OSIterator> it = IOService::getMatchingServices(match);
         if (it) {
             while (IOService *svc = OSDynamicCast(IOService, it->getNextObject())) {
-                OSData *uuid = OSDynamicCast(OSData, svc->getProperty("oneios,volume-uuid"));
-                OSData *sha = OSDynamicCast(OSData, svc->getProperty("oneios,sha256"));
-                if (uuid && uuid->getLength() > 0 && sha && sha->getLength() > 0) {
-                    SHA256_CTX ctx;
-                    SHA256_Init(&ctx);
-                    static const char label[] = "OneiOSFairPlayDeviceRoot";
-                    SHA256_Update(&ctx, label, sizeof label - 1);
-                    SHA256_Update(&ctx, uuid->getBytesNoCopy(), uuid->getLength());
-                    SHA256_Update(&ctx, sha->getBytesNoCopy(), sha->getLength());
-                    SHA256_Final(root, &ctx);
+                if (rootFromEntry(svc, root)) {
                     ok = true;
                     break;
                 }
@@ -944,11 +963,11 @@ extern "C" IOService *native_fairplay_allocate(void) { return new FairPlayIOKit;
 void oneios_fairplay_start(void)
 {
     if (oneios_fairplay_stage) return;
-    uint32_t enabled = 0;
+    uint32_t enabled = 1;
     PE_parse_boot_argn("oneios-fairplay", &enabled, sizeof enabled);
     if (!enabled) {
         oneios_fairplay_stage = 0x40;
-        IOLog("oneios-fairplay: off (oneios-fairplay=1 starts it; no booted A/B comparison yet)\n");
+        IOLog("oneios-fairplay: off (oneios-fairplay=0; the branch default is on)\n");
         return;
     }
     const OSSymbol *name = OSSymbol::withCString("FairPlayIOKit");
@@ -1025,5 +1044,5 @@ void oneios_fairplay_start(void)
           "1..20 ours), 26 device type (16-byte frame) — recovered wire shapes, semantic assignment ours [U]; "
           "7 keyseed, 8 verify identity (OneiOS numbers kept, uncontradicted); every other selector is a "
           "logged refusal. Not a security boundary.\n",
-          gDevice.storeKeyed ? "derived from the Data store's identity" : "constant fallback (the Data store's node was not in the registry)");
+          gDevice.storeKeyed ? "derived from the Data store's identity" : "constant fallback (no oneios,volume-uuid and oneios,sha256 on /arm-io/data-store or a data-role service)");
 }
