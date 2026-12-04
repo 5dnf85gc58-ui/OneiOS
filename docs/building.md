@@ -890,6 +890,9 @@ $T phone conf show                 # read STAGE/config/xnuhost.conf (separate fr
 $T phone conf set pen=auto encoder=auto   # edit STAGE/config/xnuhost.conf directly (no manifest update needed)
 $T phone conf push my.conf         # validate and push a local xnuhost.conf to STAGE/config/xnuhost.conf (--force to skip errors)
 $T phone conf unset pen            # remove a setting from STAGE/config/xnuhost.conf (`phone conf clear` removes the file)
+$T phone identity show             # the device-identity profile (docs/userland.md 4c): identity-* keys, the ECID, the UDID, the phone's IMEI (masked)
+$T phone identity generate         # a made-up serial and MLB, identity-udid-version=2, into STAGE/config/xnuhost.conf
+$T phone identity imei --from-phone   # the S24 Ultra's own IMEI (root, Android's phone service; Luhn-checked) as identity-imei=
 $T phone addon out/userland/camera/H9ISP.gpuaddon   # a rebuilt plug-in without a new seed (hosted 0090): the sidecar, its CDHashes in owner-trust.json
 $T phone addon --remove            # the sidecar away again (the kernel's unions go back to the Data seed's folders)
 $T phone switch                    # oneios_root.sh switch <the installed app's versionCode> 1
@@ -1561,7 +1564,9 @@ Apple-file check, manifest and archive) and `debug` (the tests' helpers). `image
 workflow of section 6: status, stage, sums, switch, return, log, the Data store's copy, and in a session the display
 helper's restart, the touch IC's wake and the panel's level; since 2026-11-23 `phone procs`, the process list with CPU
 and RAM; since 2026-11-25 `phone qrtr`, whether the sensor hub answers over QRTR, read only;
-`phone system-apps` prepares upgrade staging or requests a stock-app registration rebuild in section 6), `app` (the fork's app of
+`phone system-apps` prepares upgrade staging or requests a stock-app registration rebuild in section 6; since 2026-12-05
+`phone identity`, the device-identity profile of the session config: show, generate, imei --from-phone, clear,
+docs/userland.md 4c), `app` (the fork's app of
 section 7: version, doctor, build, install, stage-scripts) and `cycle` (one test cycle: build, tests, stage, switch, watch, hold, return, collect). Since 2026-11-21 also
 `image tweaks` (the root tweaks and the image build's userland hook: the port of `userland/roottweak` and
 `userland/image-hook`, `apply`, `hook`, `daemons`, `cdhash`, `boot-check`; compared with the Python by

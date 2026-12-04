@@ -2182,7 +2182,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 9] = [
+    const LOOSE: [&str; 14] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2192,6 +2192,12 @@ fn the_catalog() {
         "disk-rw",
         "data-store",
         "keystore-tee-alias",
+        // the device-identity profile: its own rules (oneios_switches::identity), not only a length
+        "identity-serial",
+        "identity-mlb",
+        "identity-imei",
+        "identity-ecid",
+        "identity-udid-version",
     ];
     for k in KEYS {
         let rule = k.rule();
@@ -2930,4 +2936,58 @@ fn keystore_tee_opt_in_owns_the_guest_argument() {
         "oneios-keystore-tee"
     ));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn identity_profile_from_the_session_config() {
+    let dir = testdir("identity-profile");
+    let image = image_set(&dir, "image");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    let base = ["--image", image.as_str(), "--data", data.to_str().unwrap(), "--ram", "4G"];
+    // Unset (the default): nothing, so the device tree is the one of before.
+    let c = run(&base).unwrap();
+    assert!(c.identity_serial.is_none() && c.identity_mlb.is_none() && c.identity_imei.is_none());
+    assert!(c.identity_ecid.is_none() && c.identity_udid_version.is_none());
+    // From `<stage>/config/xnuhost.conf` (oneios-tool phone identity writes it there).
+    write(
+        dir.join("config/xnuhost.conf"),
+        "identity-serial=BCDFGH2345\nidentity-mlb=BCDFGHJKLMNPQRSTV\nidentity-imei=352099001761481\n\
+         identity-ecid=0x1A2B3C4D5E6F\nidentity-udid-version=2\n",
+    );
+    let c = run(&base).unwrap();
+    assert_eq!(c.identity_serial.as_deref(), Some("BCDFGH2345"));
+    assert_eq!(c.identity_mlb.as_deref(), Some("BCDFGHJKLMNPQRSTV"));
+    assert_eq!(c.identity_imei.as_deref(), Some("352099001761481"));
+    assert_eq!(c.identity_ecid, Some(0x1a2b_3c4d_5e6f));
+    assert_eq!(c.identity_udid_version, Some(2));
+    assert!(c.conf_warnings.is_empty(), "{:?}", c.conf_warnings);
+    // The command line wins, and off is unset.
+    let c =
+        run(&[&base[..], &["--set", "identity-imei=off", "--set", "identity-serial=ONEIOS16A56"]].concat()).unwrap();
+    assert!(c.identity_imei.is_none());
+    assert_eq!(c.identity_serial.as_deref(), Some("ONEIOS16A56"));
+    // Each rule refuses what the device tree cannot carry, or an IMEI whose check digit is wrong.
+    for bad in [
+        "identity-serial=short",
+        "identity-serial=bcdfgh2345",
+        "identity-serial=BCDF-GH2345",
+        "identity-mlb=BCDFGH2345",
+        "identity-imei=352099001761482",
+        "identity-imei=35209900176148",
+        "identity-ecid=0",
+        "identity-ecid=xyz",
+        "identity-udid-version=1",
+    ] {
+        let (k, v) = bad.split_once('=').unwrap();
+        assert!(Config::default().set(k, v).is_err(), "{bad}");
+    }
+    // The line xnuhost logs masks the values to their last four characters.
+    let c = run(&base).unwrap();
+    let line = c.identity_line(Some(xnuloader::machine::ChipId { unique: 0x1a2b, chip: 0x8150 }));
+    assert!(line.contains("imei ***********1481") && !line.contains("352099"), "{line}");
+    assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
+    assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
+    let _ = fs::remove_dir_all(&dir);
 }

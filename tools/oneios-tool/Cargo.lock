@@ -1447,6 +1447,7 @@ dependencies = [
  "oneios-conf",
  "oneios-ioslog",
  "oneios-log",
+ "oneios-switches",
  "regex",
  "serde_json",
  "sha2 0.10.9",

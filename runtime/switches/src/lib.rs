@@ -11,6 +11,8 @@
 //!
 //! A new switch is a row here (and its key in xnuhost's parser, and its row in docs/switches.md), in one commit.
 
+pub mod identity;
+
 /// Where a switch is written: its own `key=value` line of xnuhost.conf, or a word of its `boot-args-add=` line (a
 /// kernel or plug-in switch, read by the guest from the boot arguments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,6 +938,12 @@ pub const KEYS: &[Key] = &[
     key("camera-model", Kind::Text { max_len: 16 }),
     flag("bridges"),
     key("keystore-tee-alias", Kind::Text { max_len: 48 }),
+    // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
+    key("identity-serial", Kind::Text { max_len: 20 }),
+    key("identity-mlb", Kind::Text { max_len: 20 }),
+    key("identity-imei", Kind::Text { max_len: 15 }),
+    key("identity-ecid", Kind::Text { max_len: 18 }),
+    key("identity-udid-version", Kind::Choice(&["off", "2"])),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
     key("bluetooth", Kind::Choice(&["auto", "virtual", "hidl", "sim"])),

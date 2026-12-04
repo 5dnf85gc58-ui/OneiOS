@@ -342,6 +342,82 @@ daemons and delegate signing to sapd, falling back to the phone's own path when 
   "The build"); nothing is booted on a phone yet [F]. Nothing of Apple's is committed (out/ is
   git-ignored).
 
+### 4c. The device identity (`identity-*`, `oneios-tool phone identity`; 2026-12-05)
+
+**Why: App Store and Weather stuck at "loading" (iOS's log of the 24B156 session of 2026-12-04 17:27Z-18:45Z,
+`oneios-tool phone pull-log`).** Every `AMSBagNetworkTask` (bag.itunes.apple.com; Weather, AppStore, WeatherWidget,
+gamed) encodes its request (`Skipping GUID ... bag was not provided`) and never sends it, and Weather's JWT path stops
+at `[com.apple.weather:AuthService] About to request a signature`: both wait for Anisette (akd's one-time-password
+headers), and Anisette provisioning never completes. The chain, with the lines:
+
+| Step | iOS's log | Whose |
+|---|---|---|
+| adid has no provisioning file yet | `adid[228] Error A6: <private>` / `A7: 2` (ENOENT) / `A4: -45052` (275 times) | expected before the first provisioning |
+| so akd provisions | `akd[169] ADIGetIDMSRouting failed! Error: -45059` (170), `Kicking off Anisette provisioning....` (85) | expected |
+| Apple's server answers the start | `Start provisioning response code: 200`, `ADIProvisioningStart succeeded!` (56) | Apple: accepted |
+| the device-local end fails, every time | `ADIProvisioningEnd failed. Error: -43004` (56 of 56; the HTTP answer before it was 200 each time), `Provisioning failed. No Anisette for you today!` (AKAnisetteError -8004) | **ours** (the device side; the exact check behind -43004 is inside CoreADI, unmapped [U]) |
+| each waiting client starts it again | 85 provisionings from 17:28 to 18:40, up to 13 a minute | akd's own retry, made a storm by the failure above |
+| Apple rate-limits the storm | `Start provisioning response code: 503`, `No response body for start provisioning request!` (29, from 17:30:45) | Apple's server decision, a consequence |
+
+What adid reads while provisioning (its MobileGestalt lookups at `A26` / `A27 - 1`): `UniqueChipID`
+(`re6Zb+zwFKJNlkQTUeT+/w`), `UniqueDeviceID` (`nFRqKto/RuQAV1P+0/qkBA`) with `missing value for property udid-version`
+(also MobileGestaltHelper, 23 times), and `SerialNumber` (`VasUgeSzVyHdB27g2XpN0g`). The guest tree had none of an
+iPhone's identity: no root `serial-number` or `mlb-serial-number` (24A446 DeviceTree.v54ap fills both from syscfg),
+no `/product udid-version` (V54's is 2), no `/baseband device-imei`; `/chosen unique-chip-id` was a random 48-bit
+value. Two more things of ours are in the same log and are **not** fixed by this section:
+- **System containers are not mapped into the sandbox**: the kernel logs `Sandbox: no system container path found for
+  ID "com.apple.adid"` (also `com.apple.akd`, `com.apple.appstored`, `com.apple.itunesstored`, `com.apple.apsd`,
+  `com.apple.mobileactivationd`, locationd every 4 min: 51 lines, 26 IDs), adid then logs `Error A14: 2` right after its
+  own `container_system_path_for_identifier`, and akd's sqlite finds no usable temporary folder (`Attempted temporary
+  directory at path '/var/mobile/tmp/' with stat() errno 0 and access errno 1`, then `/var/tmp`, `/usr/tmp` (errno 2)):
+  akd's own `akd` profile has no container `tmp`, and the others are denied. Sandbox.kext gets those paths from
+  containermanagerd's `container_map` syscalls (its strings: `syscall_container_map when setting a container mapping`);
+  why none arrives here is not traced yet. The lasting tool for it is hosted 0034's `oneios-sysfail=1` (a failing
+  `__mac_syscall` of containermanagerd_system shows in its table). This is the leading suspect for -43004 (adid may not
+  be able to keep what `ADIProvisioningEnd` derives) [U].
+- **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
+  root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
+  (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.
+
+**The profile.** Like a Hackintosh's SMBIOS: keys of the session config (`STAGE/config/xnuhost.conf`, docs/booter.md),
+each unset by default (then the tree is byte for byte the one of before, and so is MobileGestalt's cache identity),
+checked by one rule for xnuhost and oneios-tool (`runtime/switches/src/identity.rs`):
+
+| Key | Rule | Where the guest gets it | Who reads it there |
+|---|---|---|---|
+| `identity-serial=` | 8-20 of A-Z 0-9 (the iPhone's is 10 since 2021) | root `serial-number`, NUL-padded to 32 bytes (Apple's `syscfg/SrNm/0x20`) | XNU's `IOPlatformExpertDevice::configureDefaults` -> `IOPlatformSerialNumber` -> MobileGestalt `SerialNumber` (adid, Settings > About) |
+| `identity-mlb=` | 12-20 of A-Z 0-9 (17 on an iPhone) | root `mlb-serial-number`, 32 bytes | libMobileGestalt names `mlb-serial-number` (MLBSerialNumber) |
+| `identity-imei=` | 15 digits, valid Luhn check digit | `/baseband device-imei`, the digits NUL-padded to 32 bytes; the node has nothing else (no compatible: no driver matches) | libMobileGestalt names `IODeviceTree:/baseband` and `device-imei` beside `InternationalMobileEquipmentIdentity` (its strings in 24B156's shared cache); whether it answers the IMEI from there or only from CommCenter is [U] |
+| `identity-ecid=` | hex, not 0 | `/chosen unique-chip-id` instead of the one kept with the Data store (`DATA/unique-chip-id`, which stays) | MobileGestalt `UniqueChipID` (adid), the UDID; the guest's MAC addresses follow it |
+| `identity-udid-version=` | `2` (or `off`) | `/product udid-version` | MobileGestalt `UniqueDeviceID` = `00008150-<ECID in 16 hex>` (adid; the `missing value for property udid-version` line goes away) |
+
+Each value is `off` or unset for "as before". The whole tree changes MobileGestalt's cache identity (`/chosen
+oneios-identity`, hosted 0084 drops the cache once); `/baseband` is hashed only when present. A serial or MLB is
+**never a real device's in this repo**: `phone identity generate` makes them at random on the owner's machine
+(digits and consonants), the IMEI is the owner's phone's own, and the values live only in the phone's session config.
+Whether Apple's servers accept a made-up serial is Apple's decision. Also fixed with it (2026-12-05): the loader wrote
+the serial in the Mac's `IODTPlatformExpert` layout (bytes 13..21 then 0..3); ARM XNU reads the property as a C string
+(`pexpert/arm/pe_init.c` -> `ConfigureIOKit` -> `configureDefaults`), so the iOS 16.5 serial `ONEIOS16A56` showed as
+`A56`. It is the plain NUL-padded text now (not booted on the A56).
+
+**Commands** (tools/oneios-tool/README.md "phone identity"): `oneios-tool phone identity show [--reveal]` (the
+profile, the ECID and the UDID it gives, the phone's own IMEI; masked to the last four characters unless `--reveal`),
+`phone identity generate [--force] [--no-udid]` (serial, MLB, `identity-udid-version=2`), `phone identity imei
+--from-phone` (Android's phone service as root: `service call iphonesubinfo 1`, getDeviceId, Luhn-checked; works
+without a SIM) or `phone identity imei VALUE`, `phone identity clear`. They edit the session config like `phone conf
+set` (no image restage, refused during a session). xnuhost logs one line each boot, masked: `identity: profile serial
+******XXXX, mlb ..., imei ***********XXXX, ecid kept with the Data store, udid-version 2 (UDID ...XXXX)`.
+
+**The proof boot** (not booted yet): `phone identity generate`, `phone identity imei --from-phone`, a switch with the
+kernel of this change (hosted 0118's fairplay fix) and `oneios-sysfail=1` in `boot-args-add`. Lines: xnuhost's
+`identity: profile serial ******...`; iOS's log: no `missing value for property udid-version` from adid; then either
+`ADIProvisioningEnd` without `failed` and `AMSBagNetworkTask ... === Finished ===` / Weather `received response`, or (if
+-43004 stays) the sysfail table's containermanagerd_system row and the `no system container path found` lines, which
+then are the next fix. Host-tested: `cargo test -p oneios-switches -p xnuloader`, `cargo test -p xnuhost --lib config`,
+`cargo test -p oneios-phone --lib identity`; `phone identity show` read the S24 Ultra's IMEI (Luhn-valid) and the
+Data store's ECID on 2026-12-05 (read only).
+
+
 ## 5. iPadOS to iOS: what differs from UniXNU and droidvm
 
 Everything they publish at 27.0.1 is iPad17,3 (J820AP). Checked against the iPhone18,2 device tree of the
@@ -490,8 +566,8 @@ What xnuhost gives a 20F66 image set now (the runtime alone, no image remake; `r
 `/product product-id` = the iPhone X's (`fd079b298144a7deb4d7c87fef3eb474d8f0e7eb`, from `DeviceTree.d22ap` of the
 same restore file, `oneios-tool remotezip get` + `image im4p` + `xnuloader-inspect adt`; entry 36 of the table),
 `/product product-description` = `product-name` = "OneiOS guest" (ours), and the root's `serial-number` for the
-made-up serial `ONEIOS16A56` (never an Apple serial; 11 characters, laid out as XNU's IODTPlatformExpert reads them:
-ArmDTPlatform is one). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
+made-up serial `ONEIOS16A56` (never an Apple serial; since 2026-12-05 the plain text NUL-padded to 32 bytes, as ARM
+XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed `A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
 properties and every per-board table follow what they followed before; whether 16.5 wants D22's there too is open.
 The tree changes, so `/chosen oneios-identity` changes and MobileGestalt's cache is made again once (hosted 0084).
 iOS 27 (any other build): no `product-id`, no `product-description`, no `serial-number`; its tree is the same bytes.

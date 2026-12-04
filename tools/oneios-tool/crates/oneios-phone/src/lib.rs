@@ -11,6 +11,7 @@ pub mod cpu;
 pub mod cycle;
 pub mod devices;
 pub mod hw;
+pub mod identity;
 pub mod host;
 pub mod kb;
 pub mod local;
@@ -188,6 +189,13 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfCommand,
     },
+    /// The device-identity profile of the session config, like a Hackintosh's SMBIOS (docs/userland.md "The device
+    /// identity"): the serial, MLB, IMEI, ECID and udid-version xnuhost puts in the guest's device tree for ADI and
+    /// MobileGestalt. show, generate (a made-up serial and MLB), imei --from-phone (the phone's own), clear
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
     /// Prepare stock system apps for an upgrade or rebuild their registrations after one
     SystemApps {
         #[command(subcommand)]
@@ -292,6 +300,37 @@ pub enum ConfCommand {
         names: Vec<String>,
     },
     /// Remove STAGE/config/xnuhost.conf so image/host defaults apply
+    Clear,
+}
+
+#[derive(clap::Subcommand)]
+pub enum IdentityCommand {
+    /// The identity-* keys of STAGE/config/xnuhost.conf, the ECID and the UDID it gives, and the phone's own IMEI
+    /// (read only; values masked to their last four characters unless --reveal)
+    Show {
+        /// Print the values whole (they stay in this terminal)
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// A made-up serial (10 characters) and MLB (17) from this machine's random source, and identity-udid-version=2,
+    /// into the session config (never a real device's: whether Apple's servers take them is Apple's decision)
+    Generate {
+        /// Replace a serial or MLB the session config has already (iOS then sees another device)
+        #[arg(long)]
+        force: bool,
+        /// Leave identity-udid-version as it is
+        #[arg(long)]
+        no_udid: bool,
+    },
+    /// identity-imei=: the phone's own IMEI (--from-phone: Android's phone service as root, getDeviceId) or VALUE;
+    /// 15 digits with a valid Luhn check digit
+    Imei {
+        #[arg(conflicts_with = "from_phone", required_unless_present = "from_phone")]
+        value: Option<String>,
+        #[arg(long)]
+        from_phone: bool,
+    },
+    /// Remove every identity-* key (the device tree as before the profile)
     Clear,
 }
 
@@ -476,6 +515,12 @@ pub fn main(cli: Cli) -> i32 {
                 phone::conf_edit(&adb, &changes)
             }
             ConfCommand::Clear => phone::conf_clear(&adb),
+        }),
+        Command::Identity { command } => Adb::connect(serial).and_then(|adb| match command {
+            IdentityCommand::Show { reveal } => identity::show(&adb, reveal),
+            IdentityCommand::Generate { force, no_udid } => identity::generate(&adb, force, !no_udid),
+            IdentityCommand::Imei { value, from_phone } => identity::imei(&adb, value.as_deref(), from_phone),
+            IdentityCommand::Clear => identity::clear(&adb),
         }),
         Command::SystemApps { command } => Adb::connect(serial).and_then(|adb| phone::system_apps(&adb, command)),
         Command::Addon { file, cdhashes, remove } => Adb::connect(serial).and_then(|adb| match (remove, file) {

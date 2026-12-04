@@ -553,6 +553,11 @@ const GIVEN_KEYS: &[&str] = &[
     "encoder-10bit",
     "encoder-warmup",
     "keystore-tee-alias",
+    "identity-serial",
+    "identity-mlb",
+    "identity-imei",
+    "identity-ecid",
+    "identity-udid-version",
     "display-post",
     "display-present",
     "display-ack",
@@ -800,6 +805,18 @@ pub struct Config {
     pub encoder_warmup: bool,
     /// Existing Android KeyMint alias for the experimental keystore transport.
     pub keystore_tee_alias: Option<String>,
+    /// The device-identity profile (docs/userland.md "The device identity", oneios_switches::identity; the session
+    /// config via `oneios-tool phone identity`). Each None (unset or "off"): no property, the tree as before.
+    /// identity-serial: the root's serial-number (MobileGestalt's SerialNumber, IOPlatformSerialNumber)
+    pub identity_serial: Option<String>,
+    /// identity-mlb: the root's mlb-serial-number (MobileGestalt's MLBSerialNumber)
+    pub identity_mlb: Option<String>,
+    /// identity-imei: /baseband device-imei (libMobileGestalt reads IODeviceTree:/baseband device-imei)
+    pub identity_imei: Option<String>,
+    /// identity-ecid: /chosen unique-chip-id instead of the one kept with the Data store (DATA/unique-chip-id)
+    pub identity_ecid: Option<u64>,
+    /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
+    pub identity_udid_version: Option<u32>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -921,6 +938,7 @@ fn bad_setting_message(prefix: &str, key: &str) -> String {
     }
 }
 
+use oneios_switches::identity;
 /// What the OneOS switch may stop in session-mode=takeover (takeover-stops=): One UI's zygote's restart list, which
 /// every return restarts already, less what a bridge uses (docs/plan-ios-first-session.md 4, stage 2b). The first six
 /// are the switch's default; netd and media only when named (a Wi-Fi join and an encode without them are not yet
@@ -941,6 +959,44 @@ fn takeover_stops_ok(value: &str) -> bool {
 /// the kernel, hosted 0088, makes a link of that name), so nothing else reaches the device tree or a path.
 fn camera_model_ok(value: &str) -> bool {
     (3..=15).contains(&value.len()) && value.ends_with("AP") && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The device-identity profile's text keys (identity-serial, identity-mlb, identity-imei): "off" is unset (None, no
+/// property); anything else must pass `ok` (oneios_switches::identity), so nothing else reaches the device tree.
+fn identity_text(value: &str, ok: fn(&str) -> bool) -> Result<Option<String>, BadSetting> {
+    if value == "off" {
+        Ok(None)
+    } else if ok(value) {
+        Ok(Some(value.to_owned()))
+    } else {
+        Err(BadSetting)
+    }
+}
+
+impl Config {
+    /// The `identity:` line of the device-identity profile (one line each boot, kept on): what the device tree gets,
+    /// the values masked to their last four characters (an IMEI is the owner's phone's). `chip` is the boot's
+    /// /chosen unique-chip-id (identity-ecid= or the one kept with the Data store).
+    pub fn identity_line(&self, chip: Option<xnuloader::machine::ChipId>) -> String {
+        use identity::{masked, udid_v2};
+        let text = |v: &Option<String>| v.as_deref().map_or("unset".to_owned(), masked);
+        let ecid = match (self.identity_ecid, chip) {
+            (Some(_), _) => "identity-ecid",
+            (None, Some(_)) => "kept with the Data store",
+            (None, None) => "none",
+        };
+        let udid = match (self.identity_udid_version, chip) {
+            (Some(2), Some(c)) => format!("2 (UDID {})", masked(&udid_v2(c.chip, c.unique))),
+            (Some(v), _) => v.to_string(),
+            (None, _) => "unset (MobileGestalt's own)".to_owned(),
+        };
+        format!(
+            "identity: profile serial {}, mlb {}, imei {}, ecid {ecid}, udid-version {udid}",
+            text(&self.identity_serial),
+            text(&self.identity_mlb),
+            text(&self.identity_imei)
+        )
+    }
 }
 
 /// One of a setting's names.
@@ -1141,6 +1197,11 @@ impl Config {
             encoder_10bit: Encoder10::Main10,
             encoder_warmup: true,
             keystore_tee_alias: None,
+            identity_serial: None,
+            identity_mlb: None,
+            identity_imei: None,
+            identity_ecid: None,
+            identity_udid_version: None,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1392,6 +1453,16 @@ impl Config {
                     fmt_ok(onebridges::proto::keystore_alias_valid(value))?;
                     Some(value.to_owned())
                 };
+            }
+            "identity-serial" => self.identity_serial = identity_text(value, identity::serial_ok)?,
+            "identity-mlb" => self.identity_mlb = identity_text(value, identity::mlb_ok)?,
+            "identity-imei" => self.identity_imei = identity_text(value, identity::imei_ok)?,
+            "identity-ecid" => {
+                self.identity_ecid = if value == "off" { None } else { Some(named(identity::parse_ecid(value))?) };
+            }
+            "identity-udid-version" => {
+                self.identity_udid_version =
+                    if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
             }
             "astc" => self.astc = flag(value)?,
             "display-post" => {
@@ -1674,6 +1745,12 @@ impl Config {
         take!(self, image, "encoder", encoder);
         take!(self, image, "camera-vm", camera_vm);
         take!(self, image, "camera-model", camera_model);
+        // The device-identity profile (identity-*): the session config (`oneios-tool phone identity`) sets it.
+        take!(self, image, "identity-serial", identity_serial);
+        take!(self, image, "identity-mlb", identity_mlb);
+        take!(self, image, "identity-imei", identity_imei);
+        take!(self, image, "identity-ecid", identity_ecid);
+        take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "takeover-stops", takeover_stops);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);

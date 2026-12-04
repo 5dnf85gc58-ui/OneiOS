@@ -820,7 +820,11 @@ impl Session {
             machine.gpu_pool_base = phys + window;
             machine.gpu_pool_size = pool_bytes;
         }
-        machine.chip_id = chip_id(&config.data);
+        // identity-ecid= (the device-identity profile) instead of the ID kept with the Data store; the file is left as is.
+        machine.chip_id = match config.identity_ecid {
+            Some(unique) => Some(ChipId { unique, chip: 0x8150 }),
+            None => chip_id(&config.data),
+        };
 
         // The bridges. Each one whose Linux side is missing says so and is left out; nothing else changes.
         self.bridges.start(
@@ -862,6 +866,17 @@ impl Session {
                 config::IOS16_SERIAL
             );
         }
+        // The device-identity profile (identity-*; docs/userland.md "The device identity"): what the session config gives,
+        // nothing when unset (the tree as before). The serial overrides the iOS 16 one. One line that stays on, the
+        // values masked to their last four characters (an IMEI is the owner's phone's).
+        let identity = config.identity_line(machine.chip_id);
+        if let Some(s) = &config.identity_serial {
+            machine.serial_number = Some(s.clone());
+        }
+        machine.mlb_serial_number = config.identity_mlb.clone();
+        machine.imei = config.identity_imei.clone();
+        machine.udid_version = config.identity_udid_version;
+        logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;
         machine.display_scale = config.scale;

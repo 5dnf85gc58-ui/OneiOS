@@ -950,6 +950,11 @@ fn push_user_conf_text(adb: &Adb, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `STAGE/config/xnuhost.conf` as text (None when there is none), for `phone identity` too.
+pub fn read_user_conf(adb: &Adb) -> Result<Option<String>> {
+    read_user_conf_text(adb)
+}
+
 fn read_user_conf_text(adb: &Adb) -> Result<Option<String>> {
     let r = adb.root(&format!("if [ -f {STAGE}/{USER_CONF} ]; then cat {STAGE}/{USER_CONF}; else exit 42; fi\n"))?;
     if r.ok() {
