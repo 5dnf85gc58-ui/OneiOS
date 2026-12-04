@@ -2332,12 +2332,16 @@ fn separate_user_config_precedence_and_fallback() {
 
     // Separate `<stage>/config/xnuhost.conf` overrides BOTH `image/xnuhost.conf` and `overlay/userland/xnuhost.conf`,
     // while keeping untouched keys (like `scale=3`) from image defaults.
-    write(&user_conf, "pen=off\nencoder=auto\ngpu-down=bottom\n");
+    write(&user_conf, "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\n");
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
     assert_eq!(c.pen, Pen::Off);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.gpu_down, GpuDown::Bottom);
+    assert_eq!(c.cpu_ui_hold_ms, 250);
+    assert!(c.frame_gap_probe);
+    let switches = c.switches_line();
+    assert!(switches[..switches.len().min(xh_core::log::LINE_MAX)].contains("cpu-ui-hold-ms=250 frame-gap-probe=1"));
 
     // CLI `--set` still wins over `<stage>/config/xnuhost.conf`.
     let c = run(&[
@@ -2351,11 +2355,17 @@ fn separate_user_config_precedence_and_fallback() {
         "pen=auto",
         "--set",
         "gpu-down=governor",
+        "--set",
+        "cpu-ui-hold-ms=0",
+        "--set",
+        "frame-gap-probe=0",
     ])
     .unwrap();
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.gpu_down, GpuDown::Governor);
+    assert_eq!(c.cpu_ui_hold_ms, 0);
+    assert!(!c.frame_gap_probe);
 
     // `ONEIOS_CONFIG` environment variable overrides `<stage>/config/xnuhost.conf`, and CLI wins over `ONEIOS_CONFIG`.
     let env_conf = dir.join("env.conf");

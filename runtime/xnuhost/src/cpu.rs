@@ -213,10 +213,11 @@ pub struct Vcpu {
     pub ui_until: AtomicU64,
     /// The clamp held over that window ([`stamp_ui_turn`]).
     pub ui_clamp: AtomicU32,
-    /// frame-gap-probe bookkeeping ([`gap_sample`]): the counter at this vCPU's last sample, and its thread's
-    /// schedstat wait ns then. Written only while the probe is on.
-    pub snap_wall: AtomicU64,
-    pub snap_wait: AtomicU64,
+    /// The previous flush's probe sample. Written only while the probe is on.
+    gap_wall: AtomicU64,
+    gap_busy: AtomicU64,
+    gap_idle: AtomicU64,
+    gap_wait_ns: AtomicU64,
     /// b'E' or b'P' as the CPU plan made it (0: no plan), for the perf lines.
     pub kind: AtomicU8,
     pub perf: Perf,
@@ -252,8 +253,10 @@ impl Vcpu {
             own_uclamp_at: AtomicU64::new(0),
             ui_until: AtomicU64::new(0),
             ui_clamp: AtomicU32::new(0),
-            snap_wall: AtomicU64::new(0),
-            snap_wait: AtomicU64::new(0),
+            gap_wall: AtomicU64::new(0),
+            gap_busy: AtomicU64::new(0),
+            gap_idle: AtomicU64::new(0),
+            gap_wait_ns: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             perf: Perf::new(),
         }
@@ -534,13 +537,7 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     v.own_uclamp_at.store(now_ticks, Relaxed);
 }
 
-/// cpu-ui-hold-ms in counter ticks (0: off; fix/120fps-latency, session.rs sets it once at the start). The switch's
-/// how and why: the measured `frame:` line's failing windows have their flush -> next first-submission spans at whole
-/// beats (50.3 ms p50 = six 8.39 ms beats; 2026-12-04's owner boot) while the render+GPU end of the pipe fits the
-/// 8.33 ms beat — the render server loses runs because the beat's first work begins on a cold core: under
-/// uclamp-rule=work every guest idle drops the vCPU thread's clamp to 0 (`idle()`), schedutil falls down its curve
-/// between beats, and CoreAnimation's next commit pays the ramp (plus the ~70 us hosted-path tax per syscall of its
-/// volley). This keeps the clamp of the last interactive turn on the idle thread for the switch's window.
+/// cpu-ui-hold-ms in counter ticks. The session sets this before starting vCPUs.
 pub static UI_HOLD_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// What cpu-ui-hold-ms gives an idle vCPU's thread at `now` (`config.rs`'s switch): the clamp of its last interactive
@@ -565,10 +562,9 @@ pub fn set_ui_hold(ms: u64) {
 /// probe sample spent in an iOS thread's turn (`busy`, all four hint classes summed), asleep in the guest's idle
 /// ([`idle`]), in the host's kernel on its behalf (its traps: hostcalls, faults, signal and timer service; wall -
 /// busy - idle, saturated), and runnable-but-not-running on the host (`wait`, from the thread's schedstat, converted
-/// to counter ticks). All zero for a vCPU that has not started. The frame_path line's flush -> next first-submission
-/// gap attributes itself by the fractions of these four over all started vCPUs' walls: busy beats hint at a CPU-bound
-/// stretch at a fallen clock (the warm-core fix), trap-majority at the hosted-path syscall volley, idle at a missed
-/// or late wake (timers), wait at host runqueue starvation.
+/// to counter ticks). All zero for a vCPU that has not started. Wait is reported separately because it can
+/// overlap any guest state. Turn and idle counters are credited when those spans end, so individual
+/// samples are approximate.
 #[derive(Default, Clone, Copy)]
 pub struct GapPart {
     pub busy: u64,
@@ -593,10 +589,9 @@ const CLASS_OF: [crate::perf::Count; 4] = [
     crate::perf::Count::TicksBg,
 ];
 
-/// One probe sample at `now` (frame_path::flush calls it, opt-in): each started vCPU's counters minus what its
-/// previous sample saw ([`Vcpu::snap_wall`]/[`Vcpu::snap_wait`], both probe bookkeeping), the schedstat wait
-/// converted to counter ticks, `now` remembered. The first sample comes back as zeroes.
-pub fn gap_sample(now: u64) -> GapSample {
+/// Each started vCPU's deltas from the previous flush. The first sample establishes a baseline.
+pub fn gap_sample() -> GapSample {
+    let now = counter();
     let hz = counter_hz().max(1);
     let mut out = GapSample { part: [GapPart::default(); MAX_GAP_PARTS] };
     for (i, v) in vcpus().iter().enumerate().take(MAX_GAP_PARTS) {
@@ -604,19 +599,29 @@ pub fn gap_sample(now: u64) -> GapSample {
             continue;
         }
         let p = &v.perf;
-        let busy = (0..4).map(|c| p.get(CLASS_OF[c])).sum();
+        let busy = CLASS_OF.into_iter().map(|class| p.get(class)).sum();
         let idle = p.get(crate::perf::Count::TicksIdle);
-        let prev = v.snap_wall.swap(now, Relaxed);
-        let wall = now.saturating_sub(prev);
-        if wall == 0 {
-            continue;
-        }
         let wait_ns = crate::perf::thread_wait_ns(v.tid.load(Relaxed));
-        let prev_wait = v.snap_wait.swap(wait_ns, Relaxed);
-        let wait_ticks = wait_ns.saturating_sub(prev_wait) * hz / 1_000_000_000;
-        out.part[i] = GapPart { busy, idle, kernel: wall.saturating_sub(busy).saturating_sub(idle), wait: wait_ticks };
+        out.part[i] = v.gap_delta(now, busy, idle, wait_ns, hz);
     }
     out
+}
+
+impl Vcpu {
+    fn gap_delta(&self, now: u64, busy: u64, idle: u64, wait_ns: u64, hz: u64) -> GapPart {
+        let prev_wall = self.gap_wall.swap(now, Relaxed);
+        let prev_busy = self.gap_busy.swap(busy, Relaxed);
+        let prev_idle = self.gap_idle.swap(idle, Relaxed);
+        let prev_wait = self.gap_wait_ns.swap(wait_ns, Relaxed);
+        if prev_wall == 0 {
+            return GapPart::default();
+        }
+        let wall = now.saturating_sub(prev_wall);
+        let busy = busy.saturating_sub(prev_busy).min(wall);
+        let idle = idle.saturating_sub(prev_idle).min(wall - busy);
+        let wait = wait_ns.saturating_sub(prev_wait).saturating_mul(hz) / 1_000_000_000;
+        GapPart { busy, idle, kernel: wall - busy - idle, wait: wait.min(wall) }
+    }
 }
 
 /// The end of an interactive (realtime/UI) turn at `entered` (task.rs' release, where the hint's class is known):
@@ -1905,6 +1910,19 @@ pub(crate) mod tests {
     }
 
     pub(crate) use super::*;
+
+    #[test]
+    fn gap_delta_uses_consecutive_samples() {
+        let v = Vcpu::new();
+        let hz = 20_000_000;
+        let first = v.gap_delta(1000, 600, 100, 10_000, hz);
+        assert_eq!((first.busy, first.idle, first.kernel, first.wait), (0, 0, 0, 0));
+        let delta = v.gap_delta(1100, 630, 125, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (30, 25, 45, 20));
+        // An idle span crossing the sample boundary can be credited all at once.
+        let delta = v.gap_delta(1200, 640, 300, 11_000, hz);
+        assert_eq!((delta.busy, delta.idle, delta.kernel, delta.wait), (10, 90, 0, 0));
+    }
 
     /// cpu-ui-hold-ms (fix/120fps-latency): a UI turn latches its clamp and extends the hold; idle keeps it while it
     /// lasts and 0 after; default turns extend nothing and cannot hold a 0; the switch off (0 ticks) holds nothing.

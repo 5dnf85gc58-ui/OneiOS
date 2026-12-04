@@ -2470,7 +2470,9 @@ its file is never opened), and `usb-log`'s default and range. **Not run on the p
 
 **The switches line (2026-11-23).** Right after `versions:` xnuhost writes `switches: KEY=VALUE ... (docs/switches.md);
 all at their defaults` (or `not at the default: KEY ...`): every switch of [switches.md](switches.md) as this session
-runs it, the kernel ones as the boot-args name them. Test: `config::tests::the_switches`.
+runs it, the kernel ones as the boot-args name them. The logger caps the line at 1023 bytes.
+`cpu-ui-hold-ms` and `frame-gap-probe` are near the beginning so a phone A/B can verify both
+effective settings. Tests include `config::tests::the_switches` and `separate_user_config_precedence_and_fallback`.
 
 The goal: any boot problem can be traced from one session's `xnuhost.log`. Each part of the boot and the session
 writes a cheap lasting line that says its state: once per event, or a count every 10-60 s that is printed only when

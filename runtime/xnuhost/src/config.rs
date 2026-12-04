@@ -563,6 +563,8 @@ const GIVEN_KEYS: &[&str] = &[
     "gpu-kgsl-ui-rb",
     "gpu-off-level",
     "gpu-anim-hold-ms",
+    "cpu-ui-hold-ms",
+    "frame-gap-probe",
     "stop-loop",
     "uclamp-rule",
     "task-trim",
@@ -831,14 +833,11 @@ pub struct Config {
     /// foreground app launches (`Class::Front`) so app open/close animations do not step down `Top -> Mid -> Governor`
     /// after a launch-fault stall (2026-12-03 FPS-reality audit: `addon24446` logged `up +87/down +85`, `over budget +257`).
     pub gpu_anim_hold_ms: u32,
-    /// cpu-ui-hold-ms (0, off; fix/120fps-latency): ms an idle vCPU's thread keeps the clamp of its last interactive
-    /// (realtime/UI) turn before `idle()` drops it to 0 (uclamp-rule=work's "0 at idle"). Holds the host OPP up across
-    /// the beats between frames so the next beat's first work (CoreAnimation's commit, the render server's volley of
-    /// ~70 us hostcalls) does not start on a cold core racing a schedutil ramp.
+    /// cpu-ui-hold-ms (0, off): keeps the clamp of the last interactive turn for this many milliseconds
+    /// at idle entry under uclamp-rule=work.
     pub cpu_ui_hold_ms: u32,
-    /// frame-gap-probe (0, off): the `frame:` line grows a `frame-gap:` line attributing each flush -> next
-    /// first-submission gap to where the vCPUs' wall went (iOS turns / idle / host trap service / host runqueue wait).
-    /// Opt-in: it reads each started vCPU's schedstat at every flush.
+    /// frame-gap-probe (0, off): reports aggregate vCPU activity between consecutive flushes.
+    /// Reads each started vCPU's schedstat at every flush when enabled.
     pub frame_gap_probe: bool,
     /// stop-loop (wait): for the fork's stop loop; xnuhost checks it and names it in the switches line
     pub stop_loop: StopLoop,

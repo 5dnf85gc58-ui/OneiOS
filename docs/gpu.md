@@ -1042,77 +1042,91 @@ What the A/B measures: the `frame:` line's interval p50 (16.8 -> 8.4 ms is the t
   8-10 to 60 - a mapping for the thermal agent's caps and a ceiling for any future auto-refresh policy (this
   switch keeps 120 fixed and leaves heat to the thermal bridge).
 
-### The 50 ms beat loss between frames: warm cores and the gap probe (fix/120fps-latency, 2026-12-04, host-tested, not booted)
+### S24 Ultra frame pacing during the 24B156 upgrade (2026-12-04)
 
-**Where the beat goes.** The first fully-active full session with all the perf switches engaged
-(`out/session-logs/2026-12-04-owner-new/xnuhost.log`, runtime 0.1.59-main1722, `display-ack=send` +
-`sheng-vsync-grid=1` + `gpu-anim-hold-ms=1500` verified in its own lines; churn decayed, so it is not the excuse) still
-shows failing windows where the `frame:` line decomposes cleanly:
+The SM-S928B capture is `out/session-logs/2026-12-04-airfix/post-upgrade/fps-current.log`. Its
+`versions:` line identifies runtime `0.0.0-dev` (`1e33e8fa99ff` dirty) and kernel.kc
+`f4ad3c260fe0`. The DRM mode is 1440×3120 at 120 Hz with hardware LTPO LFD reporting 10–120 Hz
+(lines 34–37). Timestamps below use the host log clock. Report periods for `frame:`, `display:`,
+`gpu:`, and `thermal:` start independently, so use adjacent rows as corroboration and avoid
+subtracting their counts or percentiles.
 
-```text
-interval 50.3/83.9/242.8; flush -> the next frame's first GPU submission 50.3/67.1/225.2;   <- ~everything
-first submission -> flush 2.6/14.7, of it GPU 1.8/10.5 and retired -> the guest's flush 0.3/0.8;  <- fits 8.33 ms
-the helper's answer 0.1/0.2/0.3
-```
+| Window | Guest flushes/s | Flush interval p50/p95 | Flush to next first GPU submit p50/p95 | GPU fence retirement p50/p95 |
+|---|---:|---:|---:|---:|
+| 70089.853, setup/migration, line 3332 | 119.1 | 8.4/12.6 ms | 6.3/10.5 ms | 2.6/3.1 ms |
+| 70492.158, setup with input, line 7590 | 69.6 | 10.5/50.3 ms | 6.3/50.3 ms | 2.1/6.3 ms |
+| 70585.017, quiet interval between gestures, line 8832 | 19.0 | 50.3/83.9 ms | 50.3/67.1 ms | 2.1/7.3 ms |
+| 70595.087, hot GPU stall, line 8976 | 16.3 | 67.1/117.4 ms | 8.4/67.1 ms | 58.7/117.4 ms |
+| 71053.395, touch-heavy, line 14058 | 79.7 | 10.5/29.4 ms | 6.3/25.2 ms | 5.2/10.5 ms |
+| 71095.915, touch-heavy, line 14722 | 62.6 | 10.5/41.9 ms | 7.3/33.6 ms | 5.2/12.6 ms |
+| 71105.921, touch-heavy, line 14872 | 50.8 | 14.7/50.3 ms | 10.5/50.3 ms | 10.5/16.8 ms |
+| 71614.904, idle, line 20331 | 10.1 | 100.7/134.2 ms | 100.7/117.4 ms | 2.6/11.2 ms |
 
-Render + GPU + helper sit near 3-15 ms (one beat), then the render server's next beat starts 50-67 ms (six to eight
-beats) late. Of the owner's hypotheses the evidence ranks a **cold core at the beat's start** first: with
-`uclamp-rule=work`, every guest `idle()` drops the vCPU thread's uclamp.min to 0 (`perf.rs`'s qos lines show only
-15-18% of each vCPU's wall carrying an iOS turn and 22-31% "waited for a host CPU" even in the healthy windows);
-between the compositor's beats (which are mostly waits on the vsync timer and Mach replies) schedutil sinks down its
-curve, so each beat's first burst - CoreAnimation's commit and its volley of hosted-path syscalls at roughly 70 us
-apiece - begins on a core that must ramp from a low OPP while holding a hard 8.33 ms deadline. Whole-beat losses
-(50.3 ms = 6 × 8.39 ms) rather than stretched compute point at missed or late starts, not slower work: once the
-render server has the core at clock, its work finishes inside a beat. Hypotheses (d)/(e) - guest timer slack, or
-something between the vsync tick and the client notification - are ruled out for these windows by
-`sheng-vsync-grid=1` being active and the helper's answer already at 0.1-0.3 ms; (c)'s futex doorbell path engages
-(the `perf:` line's 45k `KicksDirect` per 30 s) and its cost shows in the trap share, not the 50 ms scale.
+- **Setup/migration.** Guest output ran at 111.7–119.1 fps from the report at 69949.693 through
+  70390.275, before the first recorded gesture at 70441.577. Near the peak, `oneios-cpu:`
+  reported backboardd at 137%, installcoordinationd at 77%, lsd at 48%, and migration at 25%
+  (line 3342). The host used 738% of 800, had 0% guest idle on the sampled vCPUs and substantial
+  host runqueue wait, and logged 98–100% top CPU residency near the peak (lines 3223–3234).
+  The nearby KMS window queued 1,190 frames, replaced 13 before commit and observed 1,177
+  completions with 8.4/10.5 ms p50/p95 inter-retire timing. No copies waited for a buffer and no
+  flip exceeded 50 ms (line 3331). Commit-to-retire p50 was 16.8 ms. The pipelined path can
+  sustain near-120 output with roughly two beats of display latency.
+- **Touch and heat.** The later touch-heavy reports above contain 142, 228 and 331 touch-to-flush
+  samples, with p95 values of 41.9, 50.3 and 50.3 ms. These are delivered input samples and
+  include multiple events per gesture. The broad tail usually opens before the first submission,
+  with an additional sustained GPU cost in the 71105.921 window. The host GPU log shows
+  459 backboardd fences and 322 other fences, all policy samples requesting Top, and no
+  governor misses (lines 14867–14868). Top is a request. These rows do not identify actual GPU
+  clock residency or distinguish GPU execution from queue/fence wait. The helper's answer p95
+  was 0.2 ms in all three touch-heavy reports. Adjacent KMS windows show no buffer waits
+  or flips after 50 ms (lines 14170, 14720, 14870). The slow 70595.087 window follows a
+  quiet window and occurs before the 70603.248 thermal affinity restriction. The GPU retirement
+  spike was already present with Top requested and no governor misses in the adjacent report
+  (line 8986). While the case was in thermal `sleeping`, touch scans still arrived around 8 ms,
+  but guest input buffers backed up and events merged (e.g. lines 9095–9107 and 9212).
+  The P-vCPU mask returned from `0x63` to `0xfc` at 70633.399 (line 9232).
+- **Idle / VRR.** The final no-touch stretch is stable at about 10 guest fps. KMS follows it
+  with about 100 completions per report and zero replacements, buffer waits, or late flips.
+  The 100.7 ms pre-submission median is expected idle cadence, consistent with the panel's
+  available LFD range. Exclude this stretch and other untouched windows from the interaction
+  baseline. The earlier owner capture (`2026-12-04-owner-new/xnuhost.log`) also shows long
+  idle stretches and 50.3 ms pre-submission medians. Those medians alone do not identify a cold
+  core, timer slip, or runqueue delay.
 
-**The fix, `cpu-ui-hold-ms` (opt-in, default 0 = today's behaviour; config/`docs/switches.md`).** After an
-interactive (realtime/UI) turn is released, the vCPU's idle thread keeps that turn's quantized uclamp.min for the
-switch's milliseconds (default- and background-class turns extend neither the window nor the value, so the clamp can
-only ever relax back at the expiry; the switch off drops to 0 at once, exactly as before). Interactive supply comes
-from the released thread's floor (`cpu::release_floor`) already computed at the release, so the hold adds two atomic
-stores per interactive turn and one load per guest idle; a UI thread's own release path is untouched, the switch
-changes no host policy for other processes, and One UI's threads (outside xnuhost's cgroup's own clamps - these are
-per-thread sched_setattrs on xnuhost's own vCPU threads only) are unaffected. Turned on with
-`xnuhost conf set cpu-ui-hold-ms 250` - one beat-short-of-two-guard window that comfortably spans a beat gap; the
-A/B can sweep 100/250/500. Note this holds the *clock request*, not the core awake: idle WFI behaviour, the away
-power story, and the owner's way-back guarantees are untouched (a vCPU thread asleep in a futex is not polled or
-spun anywhere).
+**CPU hold configuration fix.** The saved session file requested `cpu-ui-hold-ms=250` and
+`frame-gap-probe=1`. The staged r3 binary contains both option names, and its SHA-256 matches
+the saved preboot sums. xnuhost parsed both keys but omitted them from `GIVEN_KEYS`; the
+merge from the session file therefore left both at zero. The capture has no `frame-gap:` lines.
+The normal file merge now applies both settings and still gives explicit CLI settings priority.
+Both effective values appear early in the startup `switches:` line. `display-ack=send`,
+`sheng-vsync-grid=1`, and the 1500 ms GPU animation hold already have separate evidence in the
+captured boot (lines 23, 147 and 60).
 
-**The measuring stick, `frame-gap-probe` (opt-in, default 0).** Attributing the gap so the next boot settles the
-argument with numbers instead of rankings: each flush samples every started vCPU's counter deltas over the just-ended
-gap - iOS turns (the four hint classes' ticks), the guest's idle (`TicksIdle`), the host's trap service (wall minus
-turn minus idle: the ~70 us-apiece syscall volley lands here), and runnable-not-running on the host
-(`/proc/<tid>/schedstat` wait, converted to counter ticks) - and the period's `frame-gap:` line tells the gaps by
-dominant attribution (a category owns a gap over a third of all started vCPUs' wall) plus the waited share. Off: one
-relaxed load per flush. Reading it with `cpu-ui-hold-ms=0`: gaps going `idle`- or `trap`-majority with rising
-schedutil exposure confirm the cold-core diagnosis and a positive A/B delta on `flush -> first submission`;
-`wait`-majority points instead at host runqueue placement (the next lever, not pulled here); `busy`-majority would
-say the render server is genuinely CPU-bound and the hold helps only partly.
+The opt-in probe now differences cumulative activity counters and uses the same counter clock
+for wall, busy and idle. It samples flush-to-flush across vCPUs and reports host runqueue wait
+separately. The residual includes work outside guest turns and idle, and the turn and idle
+counters are credited when those spans end. Use these as aggregate context for the independent
+`frame:` pre-submission metric. Each sample reads schedstat per vCPU on the flush path. Use the
+same probe setting on both A/B legs, and check the result once with the probe off if the active
+difference is small.
 
-Host tests: `cpu::tests::ui_hold` (latch/extend/expiry, default and background turns inert, off), `frame_path::tests::
-gap_probe` (attribution by thirds, pauses excluded, per-period reset keeps only the spanning last flush),
-`config::tests::display_mode` extended for both switches' bounds and defaults.
+**Phone A/B for the configuration fix.** On the phone operator's machine, use the current
+24B156 image and a runtime stage rebuilt from this change. After migration and Setup activity
+settle, return to One UI, stage with `oneios-tool phone stage runtime-asis STAGE` and set
+`oneios-tool phone conf set frame-gap-probe 1` and `oneios-tool phone conf set cpu-ui-hold-ms 0`.
+Use `phone switch --version-code N` with the installed app's code. Confirm the two effective
+values in the runtime's `switches:` line, then capture 30 s untouched, 30 s of repeated swipes
+in the same screen, and the same app opens. Save `phone log --save BASELINE` and
+`phone pull-log BASELINE_DIR`. Return to One UI, change only `cpu-ui-hold-ms` to `250` with
+`phone conf set`, and repeat with the same starting thermal state and interaction timing.
+Save separate logs, then unset both experimental keys.
 
-**The coordinator's boot recipe (A/B, phone `R5CX315X6FT`; all `oneios-tool phone …`, read-only here, no switch or
-stage run from this branch):**
-
-1. Baseline re-read (nothing new staged): `oneios-tool phone log --save` an idle then interacted session as-is.
-2. Stage the branch's runtime (`out/stage-120fix`): `oneios-tool phone stage runtime-asis out/stage-120fix`.
-3. Conf: `oneios-tool phone conf set display-ack send`, `… gpu-anim-hold-ms 1500`, then the two new ones
-   `oneios-tool phone conf set cpu-ui-hold-ms 250`, `oneios-tool phone conf set frame-gap-probe 1`; `conf show`
-   verifies all five.
-4. `phone switch`, then ~3 min of interaction including app launches; `phone pull-log out/ab-120fix-hold250/`.
-5. Repeat steps 3-5 with `cpu-ui-hold-ms 0` (probe stays on) for the same interaction script - the A/B half.
-6. Expected in the `hold250` boot's `frame:` lines versus baseline: `flush -> the next frame's first GPU submission`
-   p50 50.3 -> ≤ 8.4 ms and p95 67.1 -> ≤ 16.7 ms in the previously-failing windows (interval p50 follows to
-   ≈ 8.4-16.8 ms, since the first-submission->flush and helper stages are already ≤ 8.33/≤ 0.3 ms); app-launch
-   `touch -> next flush` p95 167 -> ≤ 66 ms; `the helper's answer` unchanged (0.1/0.2/0.3). The `frame-gap:` line
-   should shift from idle/trap-attributed gaps toward fewer gaps overall; if instead `waited for a host CPU` %
-   rises and `flush -> first submission` stays high, the residue is host-placement and the next fix takes the
-   `wait`-majority evidence from the same line.
+Compare active-window guest flushes/s, interval and pre-submission p95, GPU p95 and
+touch-to-next-flush p95. Use KMS completion counts and intervals for presentation, and the
+`perf:` runqueue and `thermal:` rows for placement, clock residency and cap state. A useful
+hold effect improves active pre-submission and touch tails without raising idle cadence or
+causing earlier thermal restriction. The 2D-only host build passed 268 xnuhost library tests,
+including configuration precedence and counter deltas. Phone validation is pending.
 
 
 

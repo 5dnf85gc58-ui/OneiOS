@@ -10,14 +10,10 @@
 //!   3 flushes with no GPU work before them
 //! ```
 //!
-//! `frame-gap-probe` (opt-in, `docs/switches.md`; fix/120fps-latency): the line grows a second one attributing each
-//! flush -> next first-submission gap to where the vCPUs' wall went between the two flushes (cpu.rs' `gap_sample`:
-//! iOS turns, the guest's idle, the host's trap service, the host's runqueue wait; each in counter ticks). A
-//! category's gaps are those where it holds over a third of all started vCPUs' wall; the host's kernel share covers
-//! the trap service of the guest's volley of hostcalls, the idle share a missed or late wake (timers), the wait
-//! share host scheduling, the busy share a CPU-bound stretch on a fallen clock. The waited share sits apart from
-//! the other three (a thread is either running or runnable, and idle is the thread's own sleep). The `frame:` line's
-//! report period applies.
+//! `frame-gap-probe` (opt-in, `docs/switches.md`) bins vCPU wall between consecutive flushes by iOS turns,
+//! guest idle and the remaining time. It also reports vCPU host runqueue wait, which can overlap those
+//! bins. A category is counted when it exceeds a third of aggregate vCPU wall. Compare with the `frame:`
+//! line's pre-submission interval to assess which render stage incurred the delay.
 //!
 //! The events, each from where it happens: a fenced submission of the render server's context and its retirement
 //! (gpu3d_kgsl.rs), the guest's flush of its scanout (virtio_gpu.rs: what its display driver sends once the frame's
@@ -79,7 +75,7 @@ struct State {
     gap_trap: (u64, Hist),
     gap_idle: (u64, Hist),
     gap_wait: (u64, Hist),
-    waited_pct_permille: Hist,
+    waited_pct: Hist,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -128,7 +124,7 @@ impl State {
         self.flush_counts(now);
         let Some(sample) = sample else { return };
         let Some(gap) = now.checked_sub(last) else { return };
-        if gap == 0 || gap >= BURST_US {
+        if last == 0 || gap == 0 || gap >= BURST_US {
             return; // a pause is no frame gap
         }
         let (mut wall, mut busy, mut trap, mut idle, mut wait) = (0u64, 0, 0, 0, 0);
@@ -144,8 +140,8 @@ impl State {
         }
         self.gaps += 1;
         add(&mut self.gap_ms, gap);
-        // The waited share is not part of the partition (a thread is either running or runnable): scaled alone.
-        add(&mut self.waited_pct_permille, wait.saturating_mul(1000) / wall);
+        // Runqueue wait can overlap the guest-state counters, so report it separately.
+        self.waited_pct.add(wait.saturating_mul(100_000_000) / wall);
         // A category owns the gap when it holds over a third of the wall.
         for (share, tally) in [(busy, &mut self.gap_busy), (trap, &mut self.gap_trap)] {
             if share * 3 > wall {
@@ -212,7 +208,7 @@ pub fn touch(scan: u64) {
 
 /// The guest flushed its scanout: a frame.
 pub fn flush(now: u64) {
-    let snap = PROBE.load(Relaxed).then(|| crate::cpu::gap_sample(now));
+    let snap = PROBE.load(Relaxed).then(crate::cpu::gap_sample);
     with(|s| s.flush_and_gap(now, snap));
     report(now);
 }
@@ -270,9 +266,8 @@ fn tally_three(t: &(u64, Hist)) -> String {
 /// holds over a third of all started vCPUs' wall), and the waited share. Only with the probe on and gaps seen.
 fn format_gap_line(s: &State, secs: f64) -> String {
     format!(
-        "frame-gap: {} s: {} gaps (ms p50/p95/max {}) attributed by the vCPUs' wall: iOS turns {}, in the host's \
-         kernel (the trap volley of hostcalls) {}, idle in the guest (a missed or late wake) {}, runnable on the \
-         host (runqueue wait) {}; waited for a host CPU, % of wall ms p50/p95 {}",
+        "frame-gap: {} s: {} gaps (ms p50/p95/max {}) between flushes: iOS turns {}, other vCPU time {}, guest idle {}, \
+         host runqueue wait {}; waited for a host CPU, % of wall p50/p95/max {}",
         secs,
         s.gaps,
         three(&s.gap_ms),
@@ -280,7 +275,7 @@ fn format_gap_line(s: &State, secs: f64) -> String {
         tally_three(&s.gap_trap),
         tally_three(&s.gap_idle),
         tally_three(&s.gap_wait),
-        three(&s.waited_pct_permille)
+        three(&s.waited_pct)
     )
 }
 
@@ -381,7 +376,7 @@ mod tests {
     #[test]
     fn gap_probe() {
         let mut s = State::default();
-        let part = |busy: u64, idle: u64, kernel: u64| crate::cpu::GapPart { busy, idle, kernel, wait: 0 };
+        let part = |busy: u64, idle: u64, kernel: u64, wait: u64| crate::cpu::GapPart { busy, idle, kernel, wait };
         let sample = |a: crate::cpu::GapPart, b: crate::cpu::GapPart| {
             let mut parts = [crate::cpu::GapPart::default(); crate::cpu::MAX_GAP_PARTS];
             parts[0] = a;
@@ -391,14 +386,15 @@ mod tests {
         let t0 = 1_000_000u64;
         s.flush(t0); // the first flush: no gap (nothing before)
                      // a 30 ms gap: vCPU0 busy 30 ms; vCPU1 trap 25 ms + idle 5 ms (wall 60 ms over two vCPUs)
-        s.flush_and_gap(t0 + 30_000, Some(sample(part(30_000, 0, 0), part(0, 5_000, 25_000))));
+        s.flush_and_gap(t0 + 30_000, Some(sample(part(30_000, 0, 0, 30_000), part(0, 5_000, 25_000, 0))));
         // a 20 ms gap: one vCPU, all idle
-        s.flush_and_gap(t0 + 50_000, Some(sample(part(0, 20_000, 0), part(0, 0, 0))));
-        s.flush_and_gap(t0 + 1_050_000, Some(sample(part(50_000, 0, 0), part(0, 0, 0)))); // a pause: no gap
+        s.flush_and_gap(t0 + 50_000, Some(sample(part(0, 20_000, 0, 0), part(0, 0, 0, 0))));
+        s.flush_and_gap(t0 + 1_050_000, Some(sample(part(50_000, 0, 0, 0), part(0, 0, 0, 0)))); // a pause: no gap
         assert_eq!(s.gaps, 2);
         assert_eq!(s.gap_busy.0, 1);
         assert_eq!(s.gap_trap.0, 1);
         assert_eq!(s.gap_idle.0, 1);
+        assert_eq!(s.gap_wait.0, 1);
         assert_eq!(s.gap_ms.n, 2);
         // the reported period carries the gap line; the reset keeps the last flush only
         s.since = t0;
@@ -406,6 +402,7 @@ mod tests {
         let line = gap_line.expect("a gap line with gaps in the period");
         assert!(line.starts_with("frame-gap:"), "{line}");
         assert!(line.contains("2 gaps"), "{line}");
+        assert!(line.ends_with("/50.0"), "{line}");
         // the last flush survives into the new period (the pause's flush updates it)
         assert_eq!(s.last_flush, t0 + 1_050_000);
         assert_eq!(s.gaps, 0);

@@ -270,6 +270,18 @@ pub const SWITCHES: &[Switch] = &[
          render server at the governor's choice (as before).",
     ),
     text(
+        conf("cpu-ui-hold-ms", Kind::Int { min: 0, max: 10000 }, "0", None),
+        "CPU",
+        "Interactive CPU hold",
+        "Milliseconds an idle vCPU keeps the clamp of its last interactive turn. 0 drops the clamp at idle entry.",
+    ),
+    text(
+        conf("frame-gap-probe", BOOL, "0", None),
+        "CPU",
+        "Frame gap accounting",
+        "Report vCPU activity and host runqueue wait between consecutive display flushes.",
+    ),
+    text(
         conf("gpu-blob-entries", Kind::Int { min: 16384, max: 65532 }, "65532", Some("16384")),
         "GPU",
         "GPU blob size limit",
@@ -931,8 +943,6 @@ pub const KEYS: &[Key] = &[
     flag("thermal-cap"),
     int("thermal-cap-dwell-ms", 0, 600000),
     int("gpu-anim-hold-ms", 0, 10000),
-    int("cpu-ui-hold-ms", 0, 10000),
-    flag("frame-gap-probe"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
