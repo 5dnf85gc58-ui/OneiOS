@@ -452,7 +452,10 @@ impl ImageSet {
             }
             let e = Some(entry);
             let mut f = ImageFile {
-                path: j.str(j.get(e, "path"), MANIFEST_PATH_MAX).filter(|p| path_ok(p)).ok_or("manifest.json: a file's path")?,
+                path: j
+                    .str(j.get(e, "path"), MANIFEST_PATH_MAX)
+                    .filter(|p| path_ok(p))
+                    .ok_or("manifest.json: a file's path")?,
                 size: j.u64(j.get(e, "size")).ok_or("manifest.json: a file's size")?,
                 ..ImageFile::default()
             };
@@ -464,7 +467,10 @@ impl ImageSet {
                 f.role = j.str(Some(role), 24).ok_or("manifest.json: a file's role")?;
             }
             if let Some(hashes) = j.get(e, "hashes") {
-                f.hashes = j.str(Some(hashes), MANIFEST_PATH_MAX).filter(|p| path_ok(p)).ok_or("manifest.json: a file's hash list")?;
+                f.hashes = j
+                    .str(Some(hashes), MANIFEST_PATH_MAX)
+                    .filter(|p| path_ok(p))
+                    .ok_or("manifest.json: a file's hash list")?;
             }
             let volume = j.first(j.get(j.get(e, "apfs"), "volumes"));
             if volume.is_some() {
