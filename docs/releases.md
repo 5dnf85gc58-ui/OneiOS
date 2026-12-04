@@ -182,6 +182,10 @@ from `KERNEL_MORE_DIRS` and `METAL_MORE_DIRS` (its header); `scripts/release/rel
 - The kernel has its own identity, the **build id** `xnu-<xnu version>-<profile>-<first 12 hex of the series hash>`
   (`oneios-tool kernel build-record`). The same sources, patches and configuration give the same id on any machine.
 
+For the OneOS APK, the archive-name check permits the hash-pinned `oneos_devpics.tar` PNG and WebP
+illustrations asset at its content-addressed path. Package-set hash checks and content checks
+still apply.
+
 ## Building a package on a Mac
 
 `oneios-tool build package VERSION` runs on a Linux x86_64 PC (as CI does) and on a Mac.
