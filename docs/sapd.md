@@ -75,8 +75,9 @@ is `host,assets`. `build guest all` requires the **complete** kit (`host,ios,ass
 2. **The Rust crate** — `cargo build` for the host and/or `--target aarch64-apple-ios` for the phone; the
    iOS binary is signed with ldid + `tools/sapd/sapd-ent.plist` when ldid is available. The complete
    default kit also requires ldid for its injection libraries and fails clearly when it is absent.
-3. **The Apple assets** — `sapd assets fetch` pulls the four pinned files from Apple's OS X 10.9 update
-   package, verifies them, and caches them under `out/sapd/sapd-home/.../apple-assets-v2`.
+3. **The Apple assets** — `sapd assets fetch` verifies the four pinned files under
+   `out/sapd/sapd-home/.../apple-assets-v2` and reuses a complete, SHA-256-verified cache. It pulls byte ranges
+   from Apple's OS X 10.9 update package only when that cache is absent or invalid, then verifies and installs it.
 4. **The inject dylibs** (`--component inject`, needs the iOS SDK + ldid) — hakios's `inject_mescal.m` +
    `inject_store.c`, fetched from a pinned hakios commit and compiled with the repo's `scripts/ios`
    toolchain into `out/sapd/lib/libhakios-mescal.dylib` / `libhakios-store.dylib`.

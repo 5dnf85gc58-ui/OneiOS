@@ -7,8 +7,8 @@ requests so the catalog can be browsed without an Apple ID.
 Build and everything else: `docs/sapd.md`, `oneios-tool build guest sapd`, `scripts/sapd/host-test.sh`.
 The legacy `scripts/sapd/build.sh` entry point only dispatches to the Rust build.
 
-Subcommands: `sapd serve` (the HTTP service, default), `sapd assets fetch DIR` (build-time pull of the
-four pinned Apple files).
+Subcommands: `sapd serve` (the HTTP service, default), `sapd assets fetch DIR` (verify and reuse a complete
+cache of the four pinned Apple files, downloading only when it is absent or invalid).
 
 **Boundary (docs/sapd.md): it signs, it does not decrypt or bypass.** Apple's servers decide what a
 signature may buy; content/install/streaming stay server-gated.
