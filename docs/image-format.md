@@ -211,7 +211,11 @@ Rules:
   2026-11-30 (issue #109), `image manifest` keeps recording `overlay/userland/xnuhost.conf` in `manifest.json` when
   present on disk so OneOS app `<= 0.5.104` (`oneios_root.sh` `manifest_refile`) can still edit switches without
   refusing the set; `image pack` includes it when present on disk and skips it if removed after manifest creation.
-- A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only.
+- A path is relative, `/`-separated, each segment `[A-Za-z0-9_][A-Za-z0-9._+-]*`. Regular files only. A path is at
+  most 383 bytes and a set lists at most 64 files, as xnuhost reads it (`runtime/xnuhost/src/imageset.rs`). Until
+  2026-12-04 xnuhost took at most 95 bytes: an image whose `overlay/userland/sapd/.../apple-assets-v2/` entries are 98
+  and 99 bytes long verified with `oneios-tool` and then ended the boot with `image set /data/image: manifest.json:
+  a file's path` (S24 Ultra, 07:32); the phone's own check has no such bound.
 - `role` says what the file is for: `os`, `systemos`, `app`, `trust-*`, `roothash-*`, `data-seed`, `kernel`,
   `overlay`, `hashes`. `hashes` on an entry names its chunk hash list, which is itself a listed file.
 - `kernel` is `null` in a set built with `--no-kernel`; the runtime cannot start such a set.

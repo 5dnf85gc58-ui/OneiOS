@@ -228,6 +228,44 @@ fn json_and_paths() {
     for bad in ["", "/a", "a//b", "a/", ".a", "a/../b", "a b", "a/.hidden"] {
         assert!(!path_ok(bad), "{bad:?}");
     }
+    // a deep service-addon cache path (sapd's, 99 bytes: the S24 Ultra's boot of 2026-12-04 refused it at 96)
+    let deep = "overlay/userland/sapd/oneios/sapd/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceCore";
+    assert_eq!(deep.len(), 99);
+    assert!(path_ok(deep));
+    assert!(MANIFEST_PATH_MAX > deep.len());
+}
+
+/// A manifest that lists a deep service-addon cache path loads: the phone's own verifier (oneios-tool) accepted
+/// such a set while xnuhost refused it with "manifest.json: a file's path" (2026-12-04).
+#[test]
+fn a_deep_overlay_path_loads() {
+    let dir = std::env::temp_dir().join(format!("test-imageset-deep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dirs = dir.to_str().unwrap().to_owned();
+    let deep = "overlay/userland/sapd/oneios/sapd/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceCore";
+    let data = b"asset";
+    let manifest = format!(
+        "{{\"format\": 1, \"name\": \"oneios-image\", \"build\": \"24B156\", \"files\": [{{\"path\": \"kernel.kc\", \"size\": 3, \"sha256\": \"{}\"}}, {{\"path\": \"{deep}\", \"size\": 5, \"sha256\": \"{}\", \"role\": \"overlay\"}}]}}",
+        hex(&sha256(b"kc")),
+        hex(&sha256(data))
+    );
+    fs::write(dir.join("manifest.json"), manifest.as_bytes()).unwrap();
+    let set = ImageSet::load(&dirs).expect("the manifest loads").expect("a manifest.json");
+    assert_eq!(set.files.len(), 2);
+    let f = set.find(deep).expect("the deep path is found");
+    assert_eq!(f.size, 5);
+    assert_eq!(f.role, "overlay");
+    // still bounded: a path past the allowance is refused, and the manifest is not JSON-escaped
+    let too_long = format!("overlay/userland/sapd/oneios/{}", "a".repeat(MANIFEST_PATH_MAX));
+    assert!(path_ok(&too_long));
+    let refused = format!(
+        "{{\"format\": 1, \"name\": \"oneios-image\", \"build\": \"24B156\", \"files\": [{{\"path\": \"{too_long}\", \"size\": 5, \"sha256\": \"{}\"}}]}}",
+        hex(&sha256(data))
+    );
+    fs::write(dir.join("manifest.json"), refused.as_bytes()).unwrap();
+    assert_eq!(ImageSet::load(&dirs), Err("manifest.json: a file's path"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// ONEIOS_IMAGE_SET=DIR: a real set's every hash list opens, the first and last chunk of each image verify, and

@@ -19,6 +19,9 @@ use xnuloader::adt::Node;
 
 /// The files of a manifest xnuhost reads at most.
 pub const MAX_FILES: usize = 64;
+/// A manifest path is bounded, but deep service-addon cache paths are valid too (sapd's are 99 bytes).
+/// The file reader independently enforces its whole-path limit in `slurp`.
+const MANIFEST_PATH_MAX: usize = 384;
 
 /// Why the image set cannot be used (the C's *error texts).
 pub type Error = &'static str;
@@ -449,7 +452,7 @@ impl ImageSet {
             }
             let e = Some(entry);
             let mut f = ImageFile {
-                path: j.str(j.get(e, "path"), 96).filter(|p| path_ok(p)).ok_or("manifest.json: a file's path")?,
+                path: j.str(j.get(e, "path"), MANIFEST_PATH_MAX).filter(|p| path_ok(p)).ok_or("manifest.json: a file's path")?,
                 size: j.u64(j.get(e, "size")).ok_or("manifest.json: a file's size")?,
                 ..ImageFile::default()
             };
@@ -461,7 +464,7 @@ impl ImageSet {
                 f.role = j.str(Some(role), 24).ok_or("manifest.json: a file's role")?;
             }
             if let Some(hashes) = j.get(e, "hashes") {
-                f.hashes = j.str(Some(hashes), 96).filter(|p| path_ok(p)).ok_or("manifest.json: a file's hash list")?;
+                f.hashes = j.str(Some(hashes), MANIFEST_PATH_MAX).filter(|p| path_ok(p)).ok_or("manifest.json: a file's hash list")?;
             }
             let volume = j.first(j.get(j.get(e, "apfs"), "volumes"));
             if volume.is_some() {
@@ -876,7 +879,7 @@ pub fn versions_line(runtime: &str, image: &str, app: Option<&str>) -> String {
         } else {
             j.str(k, 96).and_then(|name| {
                 j.elements(j.get(root, "files"))
-                    .find(|&e| j.str(j.get(Some(e), "path"), 96).as_deref() == Some(name.as_str()))
+                    .find(|&e| j.str(j.get(Some(e), "path"), MANIFEST_PATH_MAX).as_deref() == Some(name.as_str()))
                     .and_then(|e| j.str(j.get(Some(e), "sha256"), 65))
                     .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
                     .map(|s| s[..12].to_string())
