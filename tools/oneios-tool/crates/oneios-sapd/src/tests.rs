@@ -219,3 +219,27 @@ fn seed_tree_disable_removes_only_sapds_marker() {
     assert!(files.iter().all(|(n, _, _)| n != "oneios/enabled/sapd"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The kernel exec-time hook (hosted patch 0124) adds DYLD_INSERT_LIBRARIES for exactly the daemons in
+/// DEFAULT_PROCS, by their executable leaf name. Keep the two lists from drifting: every DEFAULT_PROCS
+/// entry's leaf (the label's last dotted component, e.g. `com.apple.weatherd` -> `weatherd`) must be in
+/// the patch, and the patch must inject the same Mescal dylib path and stay gated/opt-out.
+#[test]
+fn kernel_dyld_inject_patch_covers_every_default_proc() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let patch = root.join("kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch");
+    let text = std::fs::read_to_string(&patch).expect("read 0124-sapd-dyld-inject.patch");
+    for proc in DEFAULT_PROCS {
+        let leaf = proc.rsplit('.').next().unwrap();
+        assert!(
+            text.contains(&format!("\"{leaf}\"")),
+            "patch 0124 is missing the sapd daemon leaf {leaf:?} (from DEFAULT_PROCS entry {proc:?})"
+        );
+    }
+    assert!(
+        text.contains("DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib"),
+        "patch 0124 must inject the Mescal hook dylib the stage installs"
+    );
+    assert!(text.contains("\"oneios-sapd-inject\""), "patch 0124 must keep the opt-out boot-arg");
+    assert!(text.contains("/private/var/oneios/enabled/sapd"), "patch 0124 must gate on the sapd enabled marker");
+}

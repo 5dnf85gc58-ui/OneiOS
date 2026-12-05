@@ -3029,3 +3029,36 @@ checks and the desktop GUI passed `cargo check --locked`. On the S24 Ultra, the 
 store booted with mode 2, logged `registration rebuild removed 2 LaunchServices caches`, and iOS
 reported successful registration for Safari, Camera, and App Store. Upgrade preparation on a
 pre-upgrade Data store and launching the restored apps still need verification.
+
+## 0124-sapd-dyld-inject.patch (sapd Mescal hook on the addon path, 2026-12-05)
+
+The storefront-signing kit (`sapd`, docs/sapd.md) runs on the phone, but nothing called it: on the
+existing-Data addon path (`oneios-tool image sapd-patch --no-launchd --addon`) the step that adds
+`DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib` to the store/AMS/Weather
+daemons is skipped by design, because it would have to rewrite Apple's launchd compiled cache. So the
+2026-12-05 boot had no `hakios:` line and the daemons never reached sapd.
+
+This patch adds the insert at the daemons' own exec, in the kernel, instead of in the launchd cache. In
+`exec_extract_strings` it appends the `DYLD_INSERT_LIBRARIES` env string (inside the env region, before the
+`envv[]` NULL, exactly like the user's own env) for an exec whose executable leaf is one of the fixed sapd
+daemon names — `appstored amsaccountsd accountsd itunesstored itunescloudd jetpackassetd weatherd
+weatherservicesd` (oneios-sapd's `DEFAULT_PROCS`, labels reduced to their binary leaf). Because dyld honours
+an inserted library only for a debuggable (get-task-allow) main executable and these are platform binaries,
+the patch also marks exactly those images `CS_GET_TASK_ALLOW` and clears `CS_RESTRICT` right after their
+signature is validated, so dyld loads the hook. Signature checks are unchanged; this is a deliberate, named
+relaxation for a personal guest, on the same footing as 0032/0047, scoped to the named daemons.
+
+Gate: `oneios_sapd_inject_target()` checks the boot-arg kill-switch `oneios-sapd-inject` (default on,
+`=0` turns the whole hook off) **before** reading any image field, then matches the executable leaf, then —
+only for a match — does a one-time, positively-cached `vnode_lookup` of `/private/var/oneios/enabled/sapd`
+(0121's enabled marker). A negative lookup is never cached, so an early exec before 0121's mount is up cannot
+latch the hook off for the boot. On a store without sapd the marker is absent and the patch is inert; no S24
+Ultra default changes for a non-sapd boot.
+
+Proof line: each gated exec logs `OneiOS sapd-inject: <leaf> gets the Mescal hook via DYLD_INSERT_LIBRARIES`
+to the kernel console (xnuhost.log). Host-tested (`kernel/tests/host.sh`: the hook gates before any field
+read, keeps the opt-out, and its daemon list matches oneios-sapd's `DEFAULT_PROCS`; the patch applies with
+`git apply`). **Not booted.** The phone boot must show the proof line for the daemons, then `hakios:` lines
+from the Mescal hook and `sign(` lines from sapd (docs/sapd.md "Reading sapd's output"); if the env var is
+present but dyld still prunes it for a platform binary despite get-task-allow, the next step is a wider AMFI
+dyld-policy relaxation for the gated set.

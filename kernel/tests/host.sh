@@ -495,4 +495,35 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: AirFair migration RPC test (no C compiler)"
 fi
+
+# 0124: the sapd DYLD-inject hook must be gated (boot-arg kill-switch checked before any image field is read),
+# keep its opt-out, inject the Mescal dylib the stage installs, and gate on 0121's enabled marker.
+p0124=kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch
+grep -qF '0124-sapd-dyld-inject.patch' kernel/patches/oneios-hosted/series ||
+  fail "0124 must stand in the series"
+grep -qF 'TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1)' "$p0124" ||
+  fail "0124 must keep the oneios-sapd-inject opt-out boot-arg (default on)"
+grep -qF 'DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib' "$p0124" ||
+  fail "0124 must inject the Mescal hook dylib the sapd stage installs"
+grep -qF '/private/var/oneios/enabled/sapd' "$p0124" ||
+  fail "0124 must gate on 0121's sapd enabled marker"
+# The boot-arg kill-switch must be tested before the helper reads imgp->ip_strings (the owner's guard rule).
+awk '
+  /^\+.*oneios_sapd_inject_target\(struct image_params \*imgp\)$/ { infn = 1 }
+  infn && /^\+.*if \(oneios_sapd_inject == 0\)/ { gate = NR }
+  infn && /^\+.*imgp->ip_strings/ && !gate { print "0124: imgp field read before the boot-arg gate"; bad = 1 }
+  infn && /oneios_exec_leaf\(imgp\)/ && !gate { print "0124: leaf read before the boot-arg gate"; bad = 1 }
+  infn && /^\+}$/ { infn = 0 }
+  END { if (!gate) { print "0124: no oneios-sapd-inject gate inside the target helper"; bad = 1 } exit bad }
+' "$p0124" || fail "0124: the diagnostic/inject hook must check its boot-arg gate before dereferencing the image"
+# The csflags relaxation must sit inside the gated target check, never unconditionally.
+grep -qF 'imgp->ip_csflags |= CS_GET_TASK_ALLOW;' "$p0124" ||
+  fail "0124 must grant get-task-allow so dyld honours the insert for the platform daemons"
+awk '
+  /^\+.*if \(oneios_sapd_inject_target\(imgp\)\) \{$/ { guarded = NR }
+  /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
+  END { exit bad }
+' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
+ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
+
 echo "all $pass tests passed"

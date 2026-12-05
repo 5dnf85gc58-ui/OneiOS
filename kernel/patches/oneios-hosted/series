@@ -708,3 +708,8 @@
 # System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
 # before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
 0123-stage-system-apps-upgrade.patch
+# sapd Mescal hook load on the addon path (no OS/launchd-cache rewrite): at exec of the store/AMS/Weather daemons,
+# when sapd is installed and enabled (0121's enabled/sapd marker; oneios-sapd-inject=0 is the opt-out), add
+# DYLD_INSERT_LIBRARIES for libhakios-mescal.dylib to the daemon's env and mark it get-task-allow so dyld honours
+# the insert. Gate checked before any image field read. Inert without sapd. README.md, "0124". Not booted.
+0124-sapd-dyld-inject.patch

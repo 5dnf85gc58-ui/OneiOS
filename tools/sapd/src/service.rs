@@ -188,8 +188,32 @@ fn find_header_end(request: &[u8]) -> Option<usize> {
 }
 
 /// The one log line format the boot evidence greps for.
+///
+/// `eprintln!` reaches the service manager's per-service file
+/// (`/private/var/oneios/log/sapd.log`), which no `oneios-tool phone` command can read. On the phone
+/// the line is also mirrored to the kernel console (`/dev/console`), so it surfaces in
+/// `oneios-tool phone log` / `xnuhost.log` as a `guest ...` line (the same path the guest's own serial
+/// output takes). Best-effort: a missing or unwritable console never blocks a sign. The console handle
+/// is opened once and cached. See docs/sapd.md, "Reading sapd's output".
 pub fn log(line: &str) {
     eprintln!("{line}");
+    #[cfg(target_os = "ios")]
+    console_mirror(line);
+}
+
+/// Append one line to the kernel console, best-effort. iOS only; the host build logs to stderr alone.
+#[cfg(target_os = "ios")]
+fn console_mirror(line: &str) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static CONSOLE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let console = CONSOLE.get_or_init(|| OpenOptions::new().write(true).open("/dev/console").ok().map(Mutex::new));
+    if let Some(console) = console {
+        if let Ok(mut file) = console.lock() {
+            let _ = writeln!(file, "{line}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -128,6 +128,34 @@ other seed services remain visible and Apple's launchd cache is untouched. Servi
 (`oneios-service-addon=0` disables them), and `--disable-sapd` stages sapd without its enabled marker. The phone
 boot must prove the mounts, signatures, and listener; this migration was host-tested only.
 
+**Loading the Mescal hook on the addon path (hosted patch 0124).** The addon path never edits Apple's launchd
+cache, so the usual step that adds `DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib`
+to the store/AMS daemons (the `edit_launchd_cache` step, used only with `--os-root`) is deliberately skipped.
+Without it the daemons never load the hook and never call sapd — the 2026-12-05 boot had no `hakios:` line.
+Hosted patch **0124** adds the insert in the kernel instead: at the exec of a daemon whose executable leaf is
+one of the fixed sapd daemon names (oneios-sapd's `DEFAULT_PROCS`: `appstored amsaccountsd accountsd
+itunesstored itunescloudd jetpackassetd weatherd weatherservicesd`), and only when sapd is installed and
+enabled (0121's `/private/var/oneios/enabled/sapd` marker), it appends the `DYLD_INSERT_LIBRARIES` env string
+and marks that image `get-task-allow` (clearing `CS_RESTRICT`) so dyld honours the insert for the platform
+binary. The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out). On a store
+without sapd the marker is absent and the patch is inert — no S24 Ultra default changes for a non-sapd boot.
+Each gated exec logs `OneiOS sapd-inject: <leaf> gets the Mescal hook via DYLD_INSERT_LIBRARIES` to
+xnuhost.log. This is host-tested only (`kernel/tests/host.sh`, the oneios-sapd crate test); the phone boot is
+the proof — see "What a staged boot on the phone must show" below.
+
+### Reading sapd's output
+
+sapd's lines go through one `log()` sink (`tools/sapd/src/service.rs`). `oneios-init` sends a service's
+stdout/stderr to a per-service file (`/private/var/oneios/log/sapd.log`), which no `oneios-tool phone`
+command reads — which is why the 2026-12-05 boot showed sapd only as a CPU line and never its own log. On the
+phone sapd now **also mirrors each line to the kernel console** (`/dev/console`), so it surfaces in
+`oneios-tool phone log` / `xnuhost.log` as a `guest …` line (the same serial path the guest's own kernel
+output takes). It is best-effort — a missing or unwritable console never blocks a sign — and the host build
+logs to stderr alone. So `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready` and `sign(N bytes) -> …`
+are all readable with `oneios-tool phone log --save FILE` without pulling the Data store. The hook's own
+`hakios: mescal: … -> sapd` lines come from inside the Apple daemons and reach iOS's os_log, so they show in
+`oneios-tool phone pull-log` (ioslog.txt).
+
 The inject library is **hakios's own code** (`components/apple-id/src/inject_mescal.m`,
 `inject_store.c`; MIT for hakios's own work — docs/references.md), fetched from a pinned hakios commit and
 built here; it does not embed Apple code (it hooks Apple's ObjC classes at runtime) so it is not
@@ -152,15 +180,21 @@ boot (the Mac drives the phone).
 
 ### What a staged boot on the phone must show
 
-From `phone log --save FILE` (or a pulled ioslog) once the kit is staged and `--patch-sapd` was used:
+From `phone log --save FILE` (xnuhost.log; the `guest …` lines) and `phone pull-log` (iOS os_log) once the
+kit is staged — on the addon path via the `--addon` step, or in a seed via `--patch-sapd`:
 
 ```
-oneios-init: start sapd            (or the sapd service's start line in state/status)
-sapd: listening on 127.0.0.1:8099  right after boot
-sapd: signer ready                 once Wi-Fi is up and the SAP setup handshake has finished
-sign(N bytes) -> signature N bytes one line per signature asked for
-hakios: mescal: … -> sapd …        the inject hook delegating a sign to sapd
+OneiOS sapd-inject: appstored gets the Mescal hook via DYLD_INSERT_LIBRARIES   xnuhost.log, patch 0124, per gated daemon exec
+guest … sapd: listening on 127.0.0.1:8099   xnuhost.log, right after boot (the /dev/console mirror)
+guest … sapd: signer ready                   once Wi-Fi is up and the SAP setup handshake has finished
+guest … sign(N bytes) -> signature N bytes   one line per signature asked for
+hakios: mescal: … -> sapd …                  ioslog.txt (pull-log): the inject hook delegating a sign to sapd
 ```
+
+The `OneiOS sapd-inject:` lines prove the kernel added the insert; the `hakios:` lines prove dyld actually
+loaded the hook into the daemon. If the inject lines appear for the daemons but no `hakios:` line follows,
+dyld pruned `DYLD_INSERT_LIBRARIES` for the platform binary despite `get-task-allow` — the next step is a
+wider AMFI dyld-policy relaxation for the gated set (see `kernel/patches/oneios-hosted/README.md`, 0124).
 
 Before Wi-Fi connects sapd may log `warning: initial signer setup failed (will retry on first request)` —
 normal; the first `/sign` retries setup. After a successful warm-up, requests reuse the same signer held by
