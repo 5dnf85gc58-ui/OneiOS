@@ -2272,6 +2272,7 @@ oneios-tool phone system-apps prepare-upgrade # before switching into an updated
 oneios-tool phone system-apps restore         # rebuild stock-app registrations from the current image on the next boot
 oneios-tool phone system-apps clear           # after returning to One UI: clear the app request from session config
 oneios-tool phone addon FILE [--cdhashes LIST]   # a boot addon (ios addon) as image/kernel.kc.gpuaddon, owner-trust.json plus its CDHashes, a manifest
+oneios-tool phone addon --backup NEW_DIR        # save the verified addon and owner trust in One UI, then restore with phone manifest NEW_DIR --stage
 oneios-tool phone addon --remove              # no boot addon at the next boot (owner-trust.json is left as it is)
 oneios-tool phone switch [--version-code N]   # busybox setsid sh oneios_root.sh switch <the installed app's versionCode> 1
 oneios-tool phone return [--timeout 180] [--note TEXT]   # session/return.request, then waits for "One UI restored"

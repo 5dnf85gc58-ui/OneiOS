@@ -208,7 +208,7 @@ pub enum Command {
     /// next boot (hosted 0031, 0090), no new seed. --remove: no addon at the next boot
     Addon {
         /// The addon (NGPUADD2)
-        #[arg(required_unless_present = "remove")]
+        #[arg(required_unless_present_any = ["remove", "backup"])]
         file: Option<String>,
         /// Its CDHashes, `CDHASH NAME` lines (default: FILE.cdhashes)
         #[arg(long)]
@@ -216,6 +216,9 @@ pub enum Command {
         /// Take the staged addon away (owner-trust.json is left as it is)
         #[arg(long, conflicts_with_all = ["file", "cdhashes"])]
         remove: bool,
+        /// Save the staged addon and owner trust file in a new rollback directory
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["file", "cdhashes", "remove"])]
+        backup: Option<String>,
     },
     /// Copy the Data store (data.img) from the phone in chunks, each checked against the phone's sha256, zero runs
     /// as holes; a copy that stopped goes on where it stopped (OUT.part, OUT.part.progress); no session may be open
@@ -526,10 +529,11 @@ pub fn main(cli: Cli) -> i32 {
             IdentityCommand::Clear => identity::clear(&adb),
         }),
         Command::SystemApps { command } => Adb::connect(serial).and_then(|adb| phone::system_apps(&adb, command)),
-        Command::Addon { file, cdhashes, remove } => Adb::connect(serial).and_then(|adb| match (remove, file) {
-            (true, _) => phone::addon_remove(&adb),
-            (false, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
-            (false, None) => Err(anyhow::anyhow!("phone addon FILE, or phone addon --remove")),
+        Command::Addon { file, cdhashes, remove, backup } => Adb::connect(serial).and_then(|adb| match (remove, backup, file) {
+            (true, _, _) => phone::addon_remove(&adb),
+            (false, Some(dir), _) => phone::addon_backup(&adb, &dir),
+            (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
+            (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
         }),
         Command::PullLog { out_dir, boot, keep } => Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep)),
         Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial).and_then(|adb| {

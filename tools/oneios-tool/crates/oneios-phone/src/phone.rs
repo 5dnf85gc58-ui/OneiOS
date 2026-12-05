@@ -551,7 +551,7 @@ pub fn phone_image_record(adb: &Adb) -> Result<(json::Value, BTreeMap<String, St
 
 /// Read both rollback files and verify their bytes against the staged manifest.
 pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
-    use std::{io, path::Path};
+    use std::path::Path;
 
     adb.need_root()?;
     adb.refuse_in_session()?;
@@ -566,21 +566,8 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
     let files = [kernel?, chunks?];
     let dir = Path::new(dir);
     fs::DirBuilder::new().create(dir).with_context(|| format!("creating new rollback directory {}", dir.display()))?;
-    let save = |(name, hash, size): &(String, String, u64)| -> Result<()> {
-        let path = dir.join(name);
-        let mut file = fs::File::create_new(&path)?;
-        let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/image/{name}")))?;
-        let copied = io::copy(&mut child.stdout.take().expect("piped stdout"), &mut file);
-        if !child.wait()?.success() || copied? != *size {
-            bail!("copying {name} from the phone failed or produced the wrong size");
-        }
-        if hash_file(&path.to_string_lossy())?.1 != *hash {
-            bail!("the copied {name} does not match the staged SHA-256");
-        }
-        Ok(())
-    };
-    for e in files {
-        if let Err(error) = save(e) {
+    for (name, hash, size) in files {
+        if let Err(error) = copy_staged_file(adb, dir, name, *size, hash) {
             for name in ["kernel.kc", "kernel.kc.hashes"] {
                 let _ = fs::remove_file(dir.join(name));
             }
@@ -589,6 +576,20 @@ pub fn pull_kernel(adb: &Adb, dir: &str) -> Result<()> {
         }
     }
     println!("saved verified kernel rollback files to {}", dir.display());
+    Ok(())
+}
+
+/// Copy a fixed image path and check its size and hash before using it for rollback.
+fn copy_staged_file(adb: &Adb, dir: &std::path::Path, name: &str, size: u64, hash: &str) -> Result<()> {
+    use std::io::Read;
+
+    let path = dir.join(name);
+    let mut output = fs::File::create_new(&path)?;
+    let mut child = adb.exec_out(&adb.root_cmd(&format!("cat {STAGE}/image/{name}")))?;
+    let copied = std::io::copy(&mut child.stdout.take().expect("piped stdout").take(size.saturating_add(1)), &mut output);
+    if !child.wait()?.success() || copied? != size || hash_file(&path.to_string_lossy())?.1 != hash {
+        bail!("the copied {name} does not match the staged size and SHA-256");
+    }
     Ok(())
 }
 
@@ -852,6 +853,46 @@ pub fn manifest_cmd(adb: &Adb, dir: &str, out: Option<&str>, stage_too: bool) ->
 /// xnuhost reads `<kernel>.<suffix>` beside the kernel itself (docs/booter.md). Only the boot addon: what it carries
 /// runs only with its CDHashes in owner-trust.json, which the manifest does list.
 pub const SIDECARS: &[&str] = &["kernel.kc.gpuaddon"];
+
+/// Save the exact sidecar and matching owner trust file for `phone manifest DIR --stage`.
+pub fn addon_backup(adb: &Adb, dir: &str) -> Result<()> {
+    use std::path::Path;
+
+    const ADDON: &str = "kernel.kc.gpuaddon";
+    const TRUST: &str = "overlay/userland/owner-trust.json";
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let (manifest, sums) = phone_image_record(adb)?;
+    let entries = manifest_entries(&manifest)?;
+    let (_, trust_hash, trust_size) = entries.iter().find(|(path, hash, size)| {
+        path == TRUST && *size > 0 && sums.get(path) == Some(hash)
+    }).ok_or_else(|| anyhow!("the staged manifest and image.sha256 disagree or omit {TRUST}"))?;
+    let metadata = adb.root_ok(&format!("set -e\ncd {STAGE}/image\nstat -c %s {ADDON}\nsha256sum {ADDON}\n"), "reading the staged addon size and hash")?;
+    let mut fields = metadata.split_whitespace();
+    let size = fields.next().and_then(|value| value.parse::<u64>().ok()).filter(|size| (8..=(64 << 20)).contains(size))
+        .ok_or_else(|| anyhow!("the staged addon is empty or exceeds the sidecar size limit"))?;
+    let hash = fields.next().ok_or_else(|| anyhow!("the staged addon SHA-256 is missing"))?;
+    if entries.iter().any(|(path, expected, len)| path == ADDON && (expected != hash || *len != size))
+        || sums.get(ADDON).is_some_and(|expected| expected != hash)
+    {
+        bail!("the staged addon does not match its recorded size and SHA-256");
+    }
+
+    let dir = Path::new(dir);
+    fs::create_dir(dir).with_context(|| format!("creating new rollback directory {}", dir.display()))?;
+    let result = (|| -> Result<()> {
+        fs::create_dir_all(dir.join("overlay/userland"))?;
+        copy_staged_file(adb, dir, ADDON, size, hash)?;
+        copy_staged_file(adb, dir, TRUST, *trust_size, trust_hash)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(dir);
+    }
+    result?;
+    println!("saved verified addon rollback files to {}", dir.display());
+    Ok(())
+}
 
 /// The CDHashes of a `CDHASH NAME` list (`ios addon`'s OUTPUT.cdhashes; `image tweaks cdhash` lines too).
 pub fn cdhash_list(text: &str) -> Result<Vec<String>> {

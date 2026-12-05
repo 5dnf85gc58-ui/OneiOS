@@ -898,6 +898,7 @@ $T phone identity show             # the device-identity profile (docs/userland.
 $T phone identity generate         # a made-up serial and MLB, identity-udid-version=2, into STAGE/config/xnuhost.conf
 $T phone identity imei --from-phone   # the S24 Ultra's own IMEI (root, Android's phone service; Luhn-checked) as identity-imei=
 $T phone addon out/userland/camera/H9ISP.gpuaddon   # a rebuilt plug-in without a new seed (hosted 0090): the sidecar, its CDHashes in owner-trust.json
+$T phone addon --backup NEW_DIR    # verified addon and owner trust, ready to restore with phone manifest NEW_DIR --stage
 $T phone addon --remove            # the sidecar away again (the kernel's unions go back to the Data seed's folders)
 $T phone switch                    # oneios_root.sh switch <the installed app's versionCode> 1
 $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, the first frame, a panic, as they come
