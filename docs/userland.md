@@ -288,6 +288,20 @@ the App Store app itself; the bridge starts. What still breaks the store browse,
    bag chain may answer once sapd is in, or the account must be seeded — unresolved by evidence here.
 4. storekitd and sapd never appear in the log (sapd: item 2; storekitd: job state not examined).
 
+**S24 Ultra follow-up (2026-12-05).** The 24B156 test boot with kernel collection `29a98642a4d0`
+mounted all four OneiOS service directories, including the manager, and the guest CPU log recorded
+`sapd-ios` running. FairPlayIOKit derived its device root from the existing Data store. The App Store
+still showed loading, and `fairplayd.H2` kept exiting with status 0.
+
+The App Store canceled JetEngine prewarm about 200 ms after sending it. `jetpackassetd` had received
+the call and opened its SQLite cache about 105 seconds later. Its cache schema was already valid. A
+separate App Store HTTPS request received HTTP 200. The GUID warnings came from the request encoder
+running before it had a bag. The log shows no completed prewarm or end-to-end storefront session.
+
+The local `sapd` startup code initialized a separate service object for warm-up and discarded its
+signer. The listener now shares that state and reuses a successful warm-up on the first request.
+The host build and tests passed. App Store browsing and Apple Music remain unverified on the phone.
+
 **How the tooling installs it.** Local materials only, on by default in this branch with explicit opt-outs:
 
 - kernel: build with the fairplay archive (series 0118; or the standalone kernel build that

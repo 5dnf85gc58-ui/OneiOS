@@ -163,8 +163,10 @@ hakios: mescal: … -> sapd …        the inject hook delegating a sign to sapd
 ```
 
 Before Wi-Fi connects sapd may log `warning: initial signer setup failed (will retry on first request)` —
-normal; the first `/sign` rebuilds the signer. The App Store open on Today with its stories and Weather
-showing a forecast are the acceptance proxies.
+normal; the first `/sign` retries setup. After a successful warm-up, requests reuse the same signer held by
+the listener. This avoids a second setup on the first request. The listener binds before starting the
+warm-up so a failed bind does not start a setup exchange. The App Store open on Today with its stories
+and Weather showing a forecast are the acceptance proxies.
 
 ## References
 

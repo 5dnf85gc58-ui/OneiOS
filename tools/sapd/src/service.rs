@@ -13,6 +13,7 @@ use crate::signer::{Config, Signer};
 use anyhow::Context;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
@@ -20,16 +21,16 @@ const MAX_BODY: usize = 1 << 20;
 pub struct Service {
     config: Config,
     home_override: Option<std::path::PathBuf>,
-    signer: std::sync::Mutex<Option<Signer>>,
+    signer: Mutex<Option<Signer>>,
 }
 
 impl Service {
     pub fn new(config: Config, home_override: Option<std::path::PathBuf>) -> Service {
-        Service { config, home_override, signer: std::sync::Mutex::new(None) }
+        Service { config, home_override, signer: Mutex::new(None) }
     }
 
     /// Build the signer if absent (the SAP setup handshake talks to Apple).
-    fn get_signer(&self) -> crate::Result<std::sync::MutexGuard<'_, Option<Signer>>> {
+    fn get_signer(&self) -> crate::Result<MutexGuard<'_, Option<Signer>>> {
         let mut guard = self
             .signer
             .lock()
@@ -69,25 +70,24 @@ impl Service {
 
     /// The warm-up: build the signer once in the background so the first real
     /// request is fast. Failing here is fine — the first `/sign` rebuilds it.
-    pub fn warm(&self) -> std::thread::JoinHandle<()> {
-        let config = self.config.clone();
-        let home = self.home_override.clone();
-        let service = Service::new(config, home);
+    fn warm(service: Arc<Self>) {
         std::thread::spawn(move || match service.get_signer() {
             Ok(_) => log("sapd: signer ready"),
             Err(e) => log(&format!("warning: initial signer setup failed (will retry on first request): {e:#}")),
-        })
+        });
     }
 
     /// Serve until the process is stopped. The listener is bound to the
     /// loopback address; each request is answered on its own connection.
-    pub fn serve(&self) -> crate::Result<()> {
+    pub fn serve(self) -> crate::Result<()> {
         let listener = TcpListener::bind(LISTEN_ADDR).context("bind 127.0.0.1:8099")?;
         log(&format!("sapd: listening on {LISTEN_ADDR}"));
+        let service = Arc::new(self);
+        Self::warm(Arc::clone(&service));
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let _ = self.handle(stream);
+                    let _ = service.handle(stream);
                 }
                 Err(e) => log(&format!("sapd: accept error: {e}")),
             }

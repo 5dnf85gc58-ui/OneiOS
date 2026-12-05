@@ -66,9 +66,6 @@ fn main() {
 fn serve() {
     let home = home_override();
     let service = Service::new(Config::oneios(), home);
-    // Listen first, warm in the background (the phone starts sapd before Wi-Fi
-    // is up; if the warm-up fails, the first /sign rebuilds the signer).
-    service.warm();
     if let Err(e) = service.serve() {
         eprintln!("sapd: {e:#}");
         std::process::exit(1);
