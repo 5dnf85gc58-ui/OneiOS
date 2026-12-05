@@ -89,7 +89,7 @@
 # the class chains adopted: the iPhone's profiles refused iconservicesagent (no icons on the home screen).
 0033-gpu-grant-decides.patch
 # lead, a debugging aid (off without its boot argument): oneios-sysfail=NAME,... prints the file system calls of
-# those processes that fail, with the path and the errno. The guest's user-space log is not on the console.
+# those processes that fail, with the path and errno. It also names failed MAC policy and code-signing selectors.
 # 2026-11-29 (pr/kernel-bootstrap-pmap-runs-diag, from YMGPwcca/OneiOS 3b2406bf/43676bb5): oneios-errno-summary=1
 # (off by default, a TUNABLE checked before anything is read) counts every failed BSD call by pid, call and errno in a
 # fixed 1024-key table and prints "oneios-errno: NAME[pid] bsd N errno E count C" at a key's 64th, 128th, ... (ENOSYS:

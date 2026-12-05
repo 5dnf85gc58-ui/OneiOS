@@ -386,9 +386,18 @@ value. Two more things of ours are in the same log and are **not** fixed by this
   directory at path '/var/mobile/tmp/' with stat() errno 0 and access errno 1`, then `/var/tmp`, `/usr/tmp` (errno 2)):
   akd's own `akd` profile has no container `tmp`, and the others are denied. Sandbox.kext gets those paths from
   containermanagerd's `container_map` syscalls (its strings: `syscall_container_map when setting a container mapping`);
-  why none arrives here is not traced yet. The lasting tool for it is hosted 0034's `oneios-sysfail=1` (a failing
-  `__mac_syscall` of containermanagerd_system shows in its table). This is the leading suspect for -43004 (adid may not
-  be able to keep what `ADIProvisioningEnd` derives) [U].
+  why the mapping is missing remains open. On the 2026-12-05 24B156 S24 Ultra boot, the kernel loaded the Sandbox
+  policy and later logged `oneios-errno: containermanagerd_system[105] bsd 381 errno 45 count 64` and
+  `oneios-errno: containermanagerd_system[105] bsd 170 errno 34 count 64`. XNU's MAC authorization check and policy
+  handler can each return the caller's errno. The logged `ENOTSUP` lacks the policy and selector needed to identify
+  a mapping call. The code-signing blob and identity queries use `ERANGE` to report a short buffer, so the count
+  alone gives no evidence that an entitlement was denied. The same boot logged SQLite's data protection fallback,
+  which does not explain the missing mappings on its own. For the next boot, add
+  `oneios-sysfail=containermanagerd_system,akd,adid` to `boot-args-add`. Hosted 0034 logs
+  `oneios-errno: NAME[pid] __mac_syscall("POLICY", CALL) errno E` and
+  `oneios-errno: NAME[pid] csops_audittoken(ops OP, size BYTES) errno E`. A successful provisioning run should
+  reach `ADIProvisioningEnd` without a failure, and the log should be clear of
+  `Sandbox: no system container path found for ID "com.apple.akd"` after akd starts [U].
 - **FairPlay's device root was the constant fallback** (`oneios-fairplay: FairPlayIOKit started in software (device
   root constant fallback (the Data store's node was not in the registry))`): fixed in hosted 0118's archive
   (kernel/patches/oneios-hosted/fairplay/README.md, "The per-device identity"). adid does not use this service.

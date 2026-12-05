@@ -208,10 +208,14 @@ backtrace).
   (UniXNU's note for the same state is "the Home Screen showed Settings alone"), and whether the assertion goes
   with the apps there. Built; not run.
 - **0034**, a debugging aid, off without its argument: `oneios-sysfail=NAME[,NAME...]` (`*`: every process) prints
-  each file system call of those processes that fails, with the path:
-  `oneios-sysfail: installd[99] mkdir(/private/var/installd/Library) -> errno 13`. `ENOENT` is left out unless
-  `oneios-sysfail-enoent=1`; at most `oneios-sysfail-max` lines (800). The guest's user-space log is not on the
-  console; this is what shows a daemon that cannot make or open what it needs.
+  failed file system, MAC policy and code-signing calls for those processes. A file failure includes the path, as
+  in `oneios-sysfail: installd[99] mkdir(/private/var/installd/Library) -> errno 13`. A failed `__mac_syscall`
+  logs `oneios-errno: NAME[pid] __mac_syscall("POLICY", CALL) errno E` and uses `?` if the bounded policy-name
+  copy fails. A code-signing failure includes the operation and buffer size, as in
+  `oneios-errno: NAME[pid] csops_audittoken(ops OP, size BYTES) errno E`. The size helps identify the first,
+  short-buffer query in a two-call sequence.
+  `ENOENT` is left out unless `oneios-sysfail-enoent=1`. These lines share the `oneios-sysfail-max` budget (800).
+  Argument decoding and the policy-name copy run after the process filter and budget check.
 - **0034, `oneios-errno-summary=1`** (2026-11-29, ported from `YMGPwcca/OneiOS` `3b2406bf`/`43676bb5`; off by default,
   a `TUNABLE` read before anything else in the hook): every BSD call of every process that returns an errno, the ones
   without a path and `ENOSYS` too, counted by pid, call number and errno in a fixed table (1024 keys, 8 probes; no

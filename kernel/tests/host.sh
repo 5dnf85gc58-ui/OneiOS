@@ -268,6 +268,19 @@ grep -qF '+TUNABLE(uint32_t, hosted_cpu_diag, "oneios-cpu-diag", 0);' kernel/pat
 grep -qF '+static TUNABLE(uint32_t, hosted_protect_runs, "oneios-protect-runs", 0);' kernel/patches/oneios-hosted/0080-shared-region-protect.patch ||
   fail "0080: oneios-protect-runs must default to 0 until a phone A/B boot"
 ok "CPU diagnostics: gate before the hooks' arguments, oneios-errno-summary, oneios-cpu-diag and oneios-protect-runs off by default"
+p0034=kernel/patches/oneios-hosted/0034-syscall-failures.patch
+awk '
+  /hosted_sysfail_state == 0 \|\| error <= 0/ { enabled = NR }
+  /hosted_sysfail_lines >= hosted_sysfail_max/ { capped = NR }
+  /if \(!wanted\)/ { matched = NR }
+  /copyinstr\(mac->policy/ { policy = NR }
+  /__mac_syscall\(.*%s.*%d\) errno %d/ { mac_log = NR }
+  /ops = cs->ops;/ { if (!ops) ops = NR }
+  /\(ops %u, size %llu\) errno %d/ { cs_log = NR }
+  END { exit !(enabled && capped > enabled && matched > capped &&
+    policy > matched && mac_log > policy && ops > matched && cs_log > ops) }' "$p0034" ||
+  fail "0034: named MAC and code-signing diagnostics must decode selectors after the gates"
+ok "0034: gated MAC policy and code-signing syscall details"
 # Hosted 0113 (ported from brunostjohn/ios-on-switch-lmao 0150b66424): NECP SIGNING_IDENTIFIER outside APP_ID with
 # session rewind on DROP flag 0x08 (needed for iOS 27 local-network / AirDrop policies).
 p0113=kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch
