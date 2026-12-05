@@ -708,3 +708,6 @@
 # System apps: an explicit upgrade request publishes the complete stock app tree from the booted OS on Data
 # before launchd. A separate recovery request rebuilds LaunchServices caches from the mounted app view.
 0123-stage-system-apps-upgrade.patch
+# Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
+# and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0124".
+0124-reusable-keep-mapped.patch

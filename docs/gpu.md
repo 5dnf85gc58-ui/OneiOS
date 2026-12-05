@@ -2343,3 +2343,10 @@ re-signed by both: the same bytes).
 showed it to iOS (section 5.1), and that patch has compiled but not run. Whether dyld and AMFI of this guest accept the binaries, whether the
 writes above have the effect they have on the iPad, and whether MetalCheck passes are all open.
 
+
+### S25 Ultra display and Adreno 830
+
+With the S25 Ultra profile, the SHM helper can create its AHardwareBuffer child from the Java
+SurfaceControl when the native window cannot create it. The Metal RT addon doubles the non-fiber
+shader private-memory allocation on A8XX when `a8xx-double-pvtmem=1`. These can be tested
+individually using the [S25 Ultra controls](s25.md#driftcore647-performance-backports).

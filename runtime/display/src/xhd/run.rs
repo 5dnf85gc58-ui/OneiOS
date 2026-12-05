@@ -5,7 +5,7 @@
 //! Two threads since 2026-11-24 (fix/frame-path). **The reader** (a thread of its own) takes xnuhost's messages, reads
 //! each direct frame from guest RAM into the snapshot in one pass, and answers `done` at once; xnuhost then answers the
 //! guest's flush, and the guest's display driver posts its next frame only after that answer
-//! (DroidVMVirtioGpuDisplay.cpp, land()). **The poster** (the caller's thread, the one the Java half runs nRun on)
+//! (DroidVMVirtioGpuDisplay.cpp, land()). **The poster** (the caller's thread, the one running the Java native method)
 //! waits for a change, locks a buffer of the layer (ANativeWindow_lock: to the panel's vsync when the queue is full),
 //! fills from the snapshot what that buffer lacks and posts it. Until then both were one loop: a frame that came while
 //! the loop waited for a buffer or filled one was read only after the post, so the answer started late ("from 5.5 ms
@@ -51,7 +51,7 @@ pub trait Layer {
     fn choose(&self, _options: u32) {}
 }
 
-/// How the run loop ended (nRun's answer to the Java half).
+/// How the run loop ended (the native method's answer to the Java half).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Closed = 0,

@@ -1168,6 +1168,8 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   cores it is a wake-up of another CPU (an IPI, the way out of idle) each way. The thermal step's masks still apply: a
   narrowed mask gives the vCPUs of a kind its CPUs in turn. `cpu-pin=0` is the old placement (any core of the kind).
   `cpu-pin=2` also pins with no plan, vCPU *i* on CPU *i* (for `check-arm64.sh bench`).
+  The [S25 Ultra profile](s25.md#driftcore647-performance-backports) can keep per-core pins in core_ctl domains,
+  order the performance vCPUs by core speed and avoid lending Oryon cores as efficiency cores.
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with

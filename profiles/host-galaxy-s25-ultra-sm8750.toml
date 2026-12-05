@@ -25,9 +25,10 @@ kernel = "6.6.127-android15-8, 4 KiB pages, VA 39 bits, PA 48 bits"
 root = "KernelSU LKM loaded by an exploit on a locked bootloader: gone after any reboot (the return's failsafe reboot too)"
 
 [cpu]
+# The S25 Ultra runtime row uses prime-first per-core placement and keeps all Oryon cores as performance vCPUs.
 # Snapdragon 8 Elite: 8x Oryon. [F] bridgectl cpu: cpu0-5 capacity 765 (384000..3532800 kHz, MIDR 0x514f0014),
 # cpu6-7 capacity 1024 (1017600..4473600 kHz, MIDR 0x513f0014); PAC (paca pacg), BTI. The CPU bridge's Oryon rule
-# (runtime/bridges/cpu/topology.rs) plans 6 E + 2 P vCPUs, as on the S26 Ultra.
+# (runtime/bridges/cpu/topology.rs) can lend E cores when cpu-lend-e=1.
 nvcpu_default = 8
 note = "Cache sysfs has level/type but no size (caches print 0; nothing passes them to the guest)."
 
@@ -44,6 +45,7 @@ freq_mhz = "160..832 (msm-adreno-tz)"
 status = "sessions with the 3D GPU in YumikoHayamato/OneiOS (sessions 4-7): stable, GPU time 2.6-4.2 ms a frame"
 
 [display]
+guest_frame = "880x1912@60 (2x; scaled by the SHM display helper)"
 # [F] nt37801 AMOLED, DSI command mode with DSC, card0-DSI-1 1440x3120 at 120/80/60/48/30/24/10 Hz. One UI's
 # "Screen resolution" setting changes what the display helper reports (HD+ 720x1560, WQHD+ 1440x3120): set WQHD+.
 native_resolution = "1440x3120"

@@ -158,6 +158,12 @@ fn cpu() {
     let plan = CpuPlan::make(&t, 1, false).unwrap();
     assert!(plan.n_e == 0 && plan.v[0].kind == P);
 
+    let plan = CpuPlan::make_with(&t, 8, false, true, false).unwrap();
+    assert_eq!((plan.n_e, plan.n_p), (0, 8));
+    let masks: Vec<_> = (0..8).map(|i| plan.pin_mask(&plan, i)).collect();
+    assert_eq!(masks, [0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20]);
+    assert_eq!(plan.v[0].max_khz, 4473600);
+
     // The Galaxy S26 Ultra's SM8850 (docs/s26.md), as YMGPwcca/OneiOS read it on its SM-S948B (port-sm8850-s26): cpu0-5
     // capacity 741, 384000..3628800 kHz; cpu6-7 capacity 1024, 768000..4742400 kHz; every MIDR 0x510f0021 (Qualcomm
     // Oryon). [F] the values; the related_cpus lists [I] (the fork wrote the policy's first CPU only). The same Oryon

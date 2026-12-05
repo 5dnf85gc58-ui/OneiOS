@@ -117,6 +117,11 @@ __attribute__((constructor)) static void rtSwitches() {
     size_t size = sizeof(args) - 1;
     const bool haveArgs = (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0);
     if (haveArgs && bootWord(args, "oneios-dont-care=1")) setenv("METAL2VULKAN_DONT_CARE_STORES", "1", 1);
+    if (haveArgs && bootWord(args, "oneios-a8xx-double-pvtmem=0")) {
+        setenv("TU_A8XX_DOUBLE_PVTMEM", "0", 1);
+    } else if (haveArgs && bootWord(args, "oneios-a8xx-double-pvtmem=1")) {
+        setenv("TU_A8XX_DOUBLE_PVTMEM", "1", 1);
+    }
     // The plug-in sets "high" later in the render server without overwriting: "default" set here first stays.
     if (haveArgs && bootWord(args, "oneios-queue-priority=0")) setenv("METAL2VULKAN_QUEUE_PRIORITY", "default", 1);
     // On 8-bit BGRA displays, default to TU_DEBUG=nocb (no concurrent binning; Turnip's autotuner selects GMEM or

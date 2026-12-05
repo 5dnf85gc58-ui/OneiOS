@@ -1096,6 +1096,9 @@ ro.product.model=...; defaults: ...` (or `host: unknown phone (...)`), and `brid
 whole table; xnuhost's log has the line at its start. On another phone the defaults of its row in
 `runtime/bridges/hw/host_device.rs` apply ([hardware.md](hardware.md) 7h); `--host-device none` (or
 `ONEIOS_HOST_DEVICE=none` for the ctl tools) runs today's defaults, `--host-device NAME` forces a row.
+The `galaxy-s25-ultra` row's tuning keys (frame size, CPU placement, `reusable-keep`, `display-ahb-parent`,
+`a8xx-double-pvtmem`; `oneios_switches::s25_ultra_tuning_key`) apply only on a model match or a forced row: a phone
+matched by its SoC alone (another SM8750) gets neither them nor their names in the `defaults:` list ([s25.md](s25.md)).
 
 **Galaxy S25 probe:** `tools/probe/s25-probe.sh` is a read-only script for the phone (root, One UI running): CPU,
 kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux. `adb push

@@ -219,10 +219,14 @@ so buffers the CPU cannot read lose nothing. Half-float frames keep the window p
 
 The choice: xnuhost's `display-present=ahb` (the default; docs/switches.md) sets bit 1 of the `options` message
 (`OPTION_PRESENT_AHB`), which comes right after the hello; the poster reads it before its first lock. In the helper's
-own environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins (a test by hand). Their child came from the Java half
-(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half from the layer's window (API 29, their
-fallback) because the choice is known only after the hello, at the first post: so OneiOSDisplay.java is unchanged (its
-`finally` removes the layer, which takes the child with it).
+own environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins (a test by hand). The helper first tries
+`ASurfaceControl_createFromWindow` (API 29). With `display-ahb-parent=1` (the S25 Ultra profile's setting),
+a failed window call falls back to creating the child under the original Java layer through
+`ASurfaceControl_fromJava` (API 34, resolved at runtime to keep API 30 linking). The Java layer stays alive until
+the run loop ends. Ship the updated DEX and native library together.
+The SM-S938B fork exercised this path on Android 17 in its sixth session. This backport keeps our per-slot
+ownership rules and still needs a phone run.
+[Fork change](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
 
 The fallback: whatever is missing (the option, an 8-bit frame, `AHardwareBuffer_isSupported`, the child, one of the
 three allocations; later a lock, a post, or an in-flight completion timeout past `IN_FLIGHT_WAIT`), the helper says why

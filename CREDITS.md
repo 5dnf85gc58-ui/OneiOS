@@ -81,6 +81,18 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | `b4619f8b` "buttons: the power key reaches iOS at once (LockKeyDelay 0)" (ported 2026-11-27, not booted) | Publishes `LockKeyDelay = 0` in the buttons event service's `HIDEventServiceProperties` so backboardd's `IOHIDKeyboardFilter` does not hold power key-down for 150 ms (`oneios-hid-lock-key-delay=N` overrides) | `kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp`, `kernel/patches/oneios-hosted/hid/README.md` |
 | `6b1b1976`, `0432e7df` (ported 2026-11-29, PRs #101 & #102, not booted) | Opt-in `ONEIOS_HAPTIC_MIN_INTENSITY` / `haptic-min-intensity` floor (default `0`, off) and lasting 10 s `oneios-disk:` telemetry line from the storage/GPU report thread | `runtime/bridges/haptics/haptic.rs`, `runtime/xnuhost/src/{config.rs,session/bridges.rs}`, `kernel/patches/oneios-hosted/{storage,gpu}/` |
 
+## DriftCore647/OneiOS-S25-Ultra
+
+The Galaxy S25 Ultra (SM-S938B) fork (branch `s25-ultra`). Ported 2026-12-05, host-tested, not booted on a phone at
+the time of the port.
+
+| Fork commit | What it did | Here |
+|---|---|---|
+| `2c07baaf` (display) | `display-present=ahb` child surface under the Java layer's `SurfaceControl` when Android 17 gives no `createFromWindow`; 880x1912 guest frame at 2x and 60 Hz | `display-ahb-parent` (`runtime/display/src/jni.rs`, `OneiOSDisplay.java`, `OPTION_AHB_PARENT`), the frame size in the `galaxy-s25-ultra` row |
+| `2c07baaf` (CPU) | `ONEIOS_CPU_FAST_FIRST`, `ONEIOS_CPU_PIN_CORE_CTL`, `ONEIOS_CPU_ALL_P` | Settings `cpu-fast-first`, `cpu-pin-core-ctl`, `cpu-lend-e` (`runtime/bridges/cpu/topology.rs`, `session/bridges.rs`) |
+| `2c07baaf` (memory) | Hosted 0118: `MADV_FREE_REUSABLE` keeps the host mapping | Hosted `0124-reusable-keep-mapped`, reconciled with our 0116 skip; `reusable-keep` |
+| `2c07baaf` (GPU) | Turnip A8XX double pvtmem (Mesa 791d6d0f) on `624bab3` | `userland/metal/turnip-a830-double-pvtmem.patch` behind `a8xx-double-pvtmem`, on metal2vulkan-rt |
+
 ## Other ports' code taken file by file
 
 ### The sensors and auto-brightness (fix/sensors-als, 2026-11-25; host-tested and built, not booted)

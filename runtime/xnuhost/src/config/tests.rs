@@ -1401,12 +1401,31 @@ fn host_device() {
     assert_eq!(c.encoder, Encoder::Auto);
     assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
     assert!(c.host_line.contains(
-        "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3"
+        "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, width=880, height=1912, scale=2, hz=60, cpu-fast-first=1, cpu-lend-e=0, cpu-pin-core-ctl=1, reusable-keep=1, display-ahb-parent=1, a8xx-double-pvtmem=1, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3"
     ));
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
+    assert_eq!((c.width, c.height, c.scale, c.hz), (880, 1912, 2, 60));
+    assert!(c.cpu_fast_first && !c.cpu_lend_e && c.cpu_pin_core_ctl && c.display_ahb_parent);
+    assert!(c.boot_args.contains("oneios-reusable-keep=1"));
+    assert!(c.boot_args.contains("oneios-a8xx-double-pvtmem=1"));
+    let overridden = rig.finish(Some(&props), None, Some("cpu-fast-first=0")).unwrap();
+    assert!(!overridden.cpu_fast_first && overridden.cpu_pin_core_ctl);
+    let overridden = rig.finish(Some(&props), None, Some("reusable-keep=0")).unwrap();
+    assert!(!overridden.boot_args.contains("oneios-reusable-keep=1"));
+    let optional = rig.finish(None, Some("none"), Some("display-ahb-parent=1")).unwrap();
+    assert!(optional.display_ahb_parent);
+
     let mut c = host_clear(c);
     c.panel_fallback = None;
+    (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
+    c.cpu_fast_first = false;
+    c.cpu_lend_e = true;
+    c.cpu_pin_core_ctl = false;
+    c.reusable_keep = false;
+    c.display_ahb_parent = false;
+    c.a8xx_double_pvtmem = false;
     c.pen = Pen::Off;
+
     c.encoder = Encoder::Off;
     c.boot_args = off.boot_args.clone();
     assert_eq!(c, off);
@@ -1543,7 +1562,14 @@ fn host_device() {
                 "width" => assert_eq!(c.width, want.width),
                 "height" => assert_eq!(c.height, want.height),
                 "scale" => assert_eq!(c.scale, want.scale),
+                "cpu-fast-first" => assert_eq!(c.cpu_fast_first, want.cpu_fast_first),
+                "cpu-lend-e" => assert_eq!(c.cpu_lend_e, want.cpu_lend_e),
+                "cpu-pin-core-ctl" => assert_eq!(c.cpu_pin_core_ctl, want.cpu_pin_core_ctl),
+                "reusable-keep" => assert_eq!(c.reusable_keep, want.reusable_keep),
+                "display-ahb-parent" => assert_eq!(c.display_ahb_parent, want.display_ahb_parent),
+                "a8xx-double-pvtmem" => assert_eq!(c.a8xx_double_pvtmem, want.a8xx_double_pvtmem),
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
+
                 "pen" => assert_eq!(c.pen, want.pen),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
                 "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),

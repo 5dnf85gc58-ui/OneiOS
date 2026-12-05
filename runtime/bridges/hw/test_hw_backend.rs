@@ -78,6 +78,12 @@ fn host_device() {
                     | "ram-tasks-awake"
                     | "ram-task-cost"
                     | "ram-session-reserve"
+                    | "cpu-fast-first"
+                    | "cpu-lend-e"
+                    | "cpu-pin-core-ctl"
+                    | "reusable-keep"
+                    | "display-ahb-parent"
+                    | "a8xx-double-pvtmem"
                     | "sensors-hz"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");

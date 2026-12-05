@@ -1,0 +1,28 @@
+# Adreno 830 wave-private-memory stride workaround (Mesa QCTDD10982019, 791d6d0f).
+# Adapted from DriftCore647/OneiOS-S25-Ultra 2c07baaf, guarded by an explicit device setting.
+# TU_A8XX_DOUBLE_PVTMEM=1 enables on A8XX. Default off. Other chips are unaffected.
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -11,6 +11,7 @@
+ #include "spirv/nir_spirv.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
++#include "util/u_debug.h"
+ #include "vk_nir.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+@@ -2871,6 +2872,13 @@
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      if (per_wave && dev->physical_device->info->chip == A8XX) {
++         /* QCTDD10982019: affected hardware uses a wave128 stride. */
++         static const bool double_size = debug_get_bool_option("TU_A8XX_DOUBLE_PVTMEM", false);
++         if (double_size)
++            pvtmem_bo->per_sp_size *= 2;
++      }
++
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 

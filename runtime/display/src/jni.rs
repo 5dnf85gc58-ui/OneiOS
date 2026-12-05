@@ -12,7 +12,9 @@ use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread::{self, ThreadId};
 
 // ---- JNI's types and the four functions of its table that are called --------------------------------------------
 
@@ -391,6 +393,7 @@ extern "C" {
     fn AHardwareBuffer_unlock(buffer: *mut AHardwareBuffer, fence: *mut i32) -> i32;
     fn AHardwareBuffer_release(buffer: *mut AHardwareBuffer);
     fn ASurfaceControl_createFromWindow(parent: *mut ANativeWindow, name: *const c_char) -> *mut ASurfaceControl;
+    fn ASurfaceControl_create(parent: *mut ASurfaceControl, name: *const c_char) -> *mut ASurfaceControl;
     fn ASurfaceControl_release(sc: *mut ASurfaceControl);
     fn ASurfaceTransaction_create() -> *mut ASurfaceTransaction;
     fn ASurfaceTransaction_delete(t: *mut ASurfaceTransaction);
@@ -451,22 +454,73 @@ extern "C" fn completed(context: *mut c_void, stats: *mut ASurfaceTransactionSta
     (c.done)(fence);
 }
 
+/// A reference acquired from a live Java SurfaceControl on API 34 or later.
+struct ParentSurface(NonNull<ASurfaceControl>);
+
+impl ParentSurface {
+    fn from_java(env: Env, layer: Jobject) -> Option<Self> {
+        if layer.is_null() {
+            return None;
+        }
+        type FromJava = unsafe extern "C" fn(Env, Jobject) -> *mut ASurfaceControl;
+        // SAFETY: libandroid is already linked above. The optional API has this NDK signature. Java supplies
+        // a valid SurfaceControl on this JNI thread and keeps it alive until the run loop returns.
+        unsafe {
+            let lib = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+            if lib.is_null() {
+                return None;
+            }
+            let symbol = libc::dlsym(lib, c"ASurfaceControl_fromJava".as_ptr());
+            let parent = NonNull::new(symbol).and_then(|symbol| {
+                let from_java: FromJava = std::mem::transmute(symbol.as_ptr());
+                NonNull::new(from_java(env, layer)).map(Self)
+            });
+            libc::dlclose(lib);
+            parent
+        }
+    }
+}
+
+impl Drop for ParentSurface {
+    fn drop(&mut self) {
+        // SAFETY: fromJava gave us an owned, non-null reference.
+        unsafe { ASurfaceControl_release(self.0.as_ptr()) };
+    }
+}
+
+struct JavaLayer {
+    env: Env,
+    object: Jobject,
+    thread: ThreadId,
+}
+
+impl JavaLayer {
+    fn native_parent(&self) -> Option<ParentSurface> {
+        // JNI locals and JNIEnv belong to the calling thread. The poster is that thread.
+        if thread::current().id() == self.thread {
+            ParentSurface::from_java(self.env, self.object)
+        } else {
+            None
+        }
+    }
+}
+
 /// xhd::present's NDK half on the layer's window: a child surface of it and three write-only buffers.
 struct Ahb {
     window: *mut ANativeWindow,
+    java_layer: JavaLayer,
     sc: *mut ASurfaceControl,
     buffers: [*mut AHardwareBuffer; xhd::present::SLOTS],
     hz: i32,
 }
 
-// SAFETY: the raw pointers are the NDK's thread-safe objects (AHardwareBuffer, ASurfaceControl are reference counted);
-// only the poster's thread calls the methods.
+// SAFETY: the NDK's objects are thread-safe. JavaLayer::native_parent checks its calling thread before using JNI.
 unsafe impl Send for Ahb {}
 
 impl Ahb {
-    /// window: the layer's (owned by its Window, which outlives this: both are in nRun's Present, the window last).
-    fn new(window: *mut ANativeWindow, hz: i32) -> Ahb {
-        Ahb { window, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
+    /// window: the layer's Window owns it through the run loop.
+    fn new(window: *mut ANativeWindow, java_layer: JavaLayer, hz: i32) -> Ahb {
+        Ahb { window, java_layer, sc: std::ptr::null_mut(), buffers: [std::ptr::null_mut(); xhd::present::SLOTS], hz }
     }
 
     fn desc(width: u32, height: u32, format: i32) -> AHardwareBufferDesc {
@@ -492,12 +546,24 @@ impl xhd::present::Backend for Ahb {
         unsafe { AHardwareBuffer_isSupported(&d) == 1 }
     }
 
-    fn open_child(&mut self) -> Result<(), String> {
+    fn open_child(&mut self, allow_parent: bool) -> Result<(), String> {
         // SAFETY: the layer's live window; a NUL-terminated name.
         self.sc = unsafe { ASurfaceControl_createFromWindow(self.window, c"OneiOS frame".as_ptr()) };
-        if self.sc.is_null() {
+        if !self.sc.is_null() {
+            return Ok(());
+        }
+        if !allow_parent {
             return Err("ASurfaceControl_createFromWindow gave none".into());
         }
+        let Some(parent) = self.java_layer.native_parent() else {
+            return Err("createFromWindow gave none and ASurfaceControl_fromJava is unavailable".into());
+        };
+        // SAFETY: the parent holds an owned reference through the call. The Java layer outlives the child.
+        self.sc = unsafe { ASurfaceControl_create(parent.0.as_ptr(), c"OneiOS frame".as_ptr()) };
+        if self.sc.is_null() {
+            return Err("both createFromWindow and create under the Java SurfaceControl gave none".into());
+        }
+        eprintln!("oneios-display: display-present=ahb: child under the Java layer's SurfaceControl");
         Ok(())
     }
 
@@ -627,11 +693,12 @@ impl run::Layer for Window {
 /// ready_path: SESSION/ready (--session), or null (--socket): the first post waits for it (xhd::hold_first). Until the
 /// first post the layer has no buffer and the OneOS boot screen under it shows.
 #[no_mangle]
-pub extern "C" fn Java_OneiOSDisplay_nRun(
+pub extern "C" fn Java_OneiOSDisplay_nRunWithLayer(
     env: Env,
     _type: Jobject,
     handle: Jlong,
     surface: Jobject,
+    ahb_parent: Jobject,
     format: Jint,
     dataspace: Jint,
     ready_path: Jstring,
@@ -651,8 +718,9 @@ pub extern "C" fn Java_OneiOSDisplay_nRun(
     // display-present (xnuhost's options, or ONEIOS_DISPLAY_PRESENT): write-only buffers on a child of the layer, else
     // the window; xhd::present chooses at the first post and falls back to the window by itself.
     let raw = window.0;
+    let java_layer = JavaLayer { env, object: ahb_parent, thread: thread::current().id() };
     let env = std::env::var(xhd::present::ENV).ok();
-    let present = xhd::present::Present::new(window, Ahb::new(raw, c.hz), f.format, env);
+    let present = xhd::present::Present::new(window, Ahb::new(raw, java_layer, c.hz), f.format, env);
     let end = run::run(c.fd.as_fd(), f, &mut c.direct, &present, format, dataspace, ready, signal_fd, &stopping);
     drop(present); // the child hidden and let go, then the window
     end as Jint

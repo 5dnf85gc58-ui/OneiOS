@@ -1059,6 +1059,7 @@ struct FakeAhbState {
     /// formats isSupported says yes to
     supported: Vec<i32>,
     no_child: bool,
+    parent_child_available: bool,
     alloc_fails_at: Option<usize>,
     /// the lock (counted from 0) that fails, and the post
     lock_fails_at: Option<usize>,
@@ -1101,9 +1102,9 @@ impl present::Backend for FakeAhb {
     fn supported(&mut self, _: u32, _: u32, format: i32) -> bool {
         self.st().supported.contains(&format)
     }
-    fn open_child(&mut self) -> std::result::Result<(), String> {
+    fn open_child(&mut self, allow_parent: bool) -> std::result::Result<(), String> {
         let mut s = self.st();
-        if s.no_child {
+        if s.no_child && !(allow_parent && s.parent_child_available) {
             return Err("none".into());
         }
         s.opened = true;
@@ -1175,9 +1176,27 @@ fn test_present_choice() {
     assert!(wanted(OPTION_PRESENT_AHB, None));
     assert!(wanted(OPTION_PRESENT_AHB | OPTION_SERIAL_POST, None));
     assert!(!wanted(0, None) && !wanted(OPTION_SERIAL_POST, None));
+    assert!(!wanted(OPTION_AHB_PARENT, None));
     // the helper's own environment wins either way; another word is no word
     assert!(wanted(0, Some("ahb")) && !wanted(OPTION_PRESENT_AHB, Some("window")));
     assert!(wanted(OPTION_PRESENT_AHB, Some("other")) && !wanted(0, Some("")));
+}
+
+#[test]
+fn test_present_parent_fallback_requires_option() {
+    for (flags, use_ahb) in [(OPTION_PRESENT_AHB, false), (OPTION_PRESENT_AHB | OPTION_AHB_PARENT, true)] {
+        let window = FakeLayer::new(3, 0, usize::MAX, PW, PH);
+        let ahb = FakeAhb::working();
+        {
+            let mut state = ahb.st();
+            state.no_child = true;
+            state.parent_child_available = true;
+        }
+        let p = present::Present::new(&window, ahb, FORMAT_BGRX, None);
+        run::Layer::set_geometry(&p, PW, PH, BUFFER_BGRA_8888);
+        present_frame(&p, flags, Rect::new(0, 0, PW, 1), 1);
+        assert_eq!(p.is_ahb(), use_ahb);
+    }
 }
 
 /// Every reason not to take the write-only path ends on the window, which then gets every frame; whatever was opened

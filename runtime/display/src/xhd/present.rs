@@ -25,7 +25,7 @@
 //! The way back to One UI: the child is hidden and taken off the layer when the run ends ([`Present`]'s drop), and
 //! the Java half then removes the layer itself (which takes its children with it); every buffer goes with the process.
 use super::run::{Layer, Locked};
-use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_PRESENT_AHB};
+use super::{Rect, BUFFER_BGRA_8888, BUFFER_RGBX_8888, FORMAT_BGRX, OPTION_AHB_PARENT, OPTION_PRESENT_AHB};
 use crate::sys;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -51,7 +51,7 @@ pub trait Backend: Send {
     /// AHardwareBuffer_isSupported for a write-only buffer of this size and format.
     fn supported(&mut self, width: u32, height: u32, format: i32) -> bool;
     /// The child surface of the layer. Err: why not.
-    fn open_child(&mut self) -> Result<(), String>;
+    fn open_child(&mut self, allow_parent: bool) -> Result<(), String>;
     /// The buffer of `slot`; its stride in pixels. Err: the NDK's number.
     fn allocate(&mut self, slot: usize, width: u32, height: u32, format: i32) -> Result<u32, i32>;
     /// The buffer of `slot` mapped for writing. Err: the NDK's number.
@@ -274,7 +274,7 @@ impl<W: Layer, B: Backend> Present<W, B> {
         } else {
             return refuse(i, format!("no write-only buffers of {w}x{h} here (AHardwareBuffer_isSupported)"));
         };
-        if let Err(why) = i.backend.open_child() {
+        if let Err(why) = i.backend.open_child(options & OPTION_AHB_PARENT != 0) {
             return refuse(i, format!("no child surface of the layer ({why})"));
         }
         for slot in 0..SLOTS {

@@ -14,7 +14,8 @@
 //!   options { "XHDO", flags, 0, 0, 0 }  (xnuhost -> helper, after the hello; an older helper ignores it) bit 0
 //!          (OPTION_SERIAL_POST, xnuhost's display-post=serial): the reader reads no further frame until the poster has
 //!          posted the last (the one loop before 2026-11-24, docs/switches.md); bit 1 (OPTION_PRESENT_AHB, display-present=ahb,
-//!          2026-11-25): the poster posts into write-only buffers on a child of the layer (xhd::present), else the window
+//!          2026-11-25): the poster posts into write-only buffers on a child of the layer (xhd::present), else the window;
+//!          bit 2 (OPTION_AHB_PARENT): allow creating that child from the Java layer when the window cannot provide it
 //!
 //! The session's folder is writable by the guest, so nothing from the socket is trusted.
 use super::direct::Direct;
@@ -66,6 +67,8 @@ pub const DONE_UNCHANGED: u32 = 2;
 pub const OPTION_SERIAL_POST: u32 = 1;
 /// The options' flags: the frames go in write-only buffers on a child of the layer (display-present=ahb, xhd::present).
 pub const OPTION_PRESENT_AHB: u32 = 2;
+/// Opt in to the Java SurfaceControl fallback when the window cannot create an AHB child surface.
+pub const OPTION_AHB_PARENT: u32 = 1 << 2;
 
 /// One message: a magic and four little-endian words (struct xhd_message, 20 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

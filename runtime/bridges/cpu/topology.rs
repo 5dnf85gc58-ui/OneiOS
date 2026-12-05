@@ -361,6 +361,7 @@ pub struct CpuPlan {
     pub v: Vec<Vcpu>,
     pub n_p: u32,
     pub n_e: u32,
+    fast_first: bool,
 }
 
 /// struct sched_attr of sched_setattr(2), as far as the utilisation clamps (Linux 5.3).
@@ -394,6 +395,11 @@ impl CpuPlan {
     /// core is always kept). With pin and nvcpu == host CPUs each vCPU gets one host CPU; otherwise a vCPU may run on
     /// any core of its kind and Linux places it. None on bad arguments.
     pub fn make(t: &Topology, nvcpu: usize, pin: bool) -> Option<CpuPlan> {
+        Self::make_with(t, nvcpu, pin, false, true)
+    }
+
+    /// Build a plan with the fastest performance cores first and optional synthetic E cores on all-P hosts.
+    pub fn make_with(t: &Topology, nvcpu: usize, pin: bool, fast_first: bool, lend_e: bool) -> Option<CpuPlan> {
         if nvcpu == 0 || nvcpu > MAX_VCPUS || t.ncpu() == 0 || t.n_p == 0 {
             return None;
         }
@@ -406,7 +412,7 @@ impl CpuPlan {
         // AMP scheduler and the iPhone's boot CPU want E cores too, so the slowest cores are lent as E: one in four
         // vCPUs, at least one, and one P core is always kept. A host whose cores are all alike stays all P.
         let mut lent = [false; MAX_CPUS];
-        if e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
+        if lend_e && e_list.is_empty() && nvcpu > 1 && p_list.len() > 1 {
             let first = t.cpu[p_list[0]].capacity;
             if p_list.iter().any(|&c| t.cpu[c].capacity != first) {
                 let lend = (nvcpu / 4).max(1).min(p_list.len() - 1);
@@ -451,7 +457,14 @@ impl CpuPlan {
             // table, capacity, caches), not as the fastest core of its kind: before (host-overhead, 2026-11-15) the
             // guest saw six X4s, and a frequency request of a vCPU on an A720 was sized against the X4's table.
             let (mut re, mut rp) = (0, 0);
-            for (c, cpu) in present() {
+            let order = if fast_first {
+                e_list.iter().chain(p_list.iter()).copied().collect::<Vec<_>>()
+            } else {
+                present().map(|(c, _)| c).collect()
+            };
+            for c in order {
+                let cpu = &t.cpu[c];
+
                 // A lent core (above) is an E vCPU's core although the topology calls it P.
                 let at = if lent[c] || cpu.kind == CoreKind::E {
                     (re < n_e).then(|| {
@@ -471,7 +484,7 @@ impl CpuPlan {
                 v[at] = described;
             }
         }
-        Some(CpuPlan { v, n_p: n_p as u32, n_e: n_e as u32 })
+        Some(CpuPlan { v, n_p: n_p as u32, n_e: n_e as u32, fast_first })
     }
 
     /// vCPU `index`'s affinity now (0 for a vCPU the plan does not have).
@@ -523,6 +536,12 @@ impl CpuPlan {
         // Linux spreads them.
         if same.len() > mask.count_ones() as usize {
             return mask;
+        }
+        if base.fast_first {
+            let homes = same.iter().filter_map(|&i| 1u64.checked_shl(base.v[i].host_cpu)).fold(0, |set, bit| set | bit);
+            if homes.count_ones() as usize == same.len() && mask & homes == homes {
+                return 1u64 << me.host_cpu;
+            }
         }
         (0..64).filter(|i| mask >> i & 1 != 0).nth(rank).map_or(mask, |i| 1 << i)
     }

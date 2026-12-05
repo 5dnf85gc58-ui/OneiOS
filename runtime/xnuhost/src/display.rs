@@ -40,7 +40,7 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
+    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_AHB_PARENT, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -646,6 +646,7 @@ struct Display {
     serial_post: bool,
     /// display-present=ahb: the helper posts into write-only buffers on a child of its layer (docs/switches.md)
     present_ahb: bool,
+    ahb_parent: bool,
     /// display-ack=send: direct frames are answered at the send (docs/switches.md; config.rs "display-ack")
     ack_send: bool,
     /// True once a connected SHM display helper disconnected (EOF/EPIPE/ECONNRESET) or `close()` ran, until another
@@ -1062,8 +1063,10 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
     // display-post=serial: the old timing (a helper older than 2026-11-24 ignores the message and has it anyway);
     // display-present=ahb (the default): write-only buffers on a child of the layer (a helper older than 2026-11-25
     // ignores the bit and keeps the window). Nothing is sent when neither is asked.
-    let options =
-        (if d.serial_post { OPTION_SERIAL_POST } else { 0 }) | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 });
+    let options = (if d.serial_post { OPTION_SERIAL_POST } else { 0 })
+        | (if d.present_ahb { OPTION_PRESENT_AHB } else { 0 })
+        | (if d.ahb_parent { OPTION_AHB_PARENT } else { 0 });
+
     if options != 0 {
         let _ = Message::new(Kind::Options, options, 0, 0, 0).send(fd.as_fd(), &[], 0);
     }
@@ -4013,6 +4016,12 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let mut first_flags = 0;
     let (panel, reported, known) = if let Some(d) = drm.as_ref() {
         (Some(PanelMode { width: d.w, height: d.h, hz: kms::mode_hz(&d.mode) }), false, true)
+    } else if session && pinned && c.display_ahb_parent && backend == DisplayBackend::Shm {
+        // Wait for the helper after One UI's memory reclaim, even when the guest frame size is fixed.
+        if let Some((_, flags)) = helper_report(listen.as_ref(), &mut first_client) {
+            first_flags = flags;
+        }
+        (None, false, false)
     } else if session && !pinned {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };
@@ -4068,6 +4077,7 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
         direct_enabled: c.display_direct,
         serial_post: c.display_post_serial,
         present_ahb: c.display_present_ahb,
+        ahb_parent: c.display_ahb_parent,
         ack_send: c.display_ack_send,
         headless: AtomicBool::new(false),
         drm_wake: drm.as_ref().and_then(|_| {

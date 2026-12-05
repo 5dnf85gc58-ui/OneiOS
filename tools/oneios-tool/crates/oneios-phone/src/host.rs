@@ -48,6 +48,16 @@ pub const TABLE: &[HostDevice] = &[
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
             "pen=auto",
             "encoder=auto",
+            "width=880",
+            "height=1912",
+            "scale=2",
+            "hz=60",
+            "cpu-fast-first=1",
+            "cpu-lend-e=0",
+            "cpu-pin-core-ctl=1",
+            "reusable-keep=1",
+            "display-ahb-parent=1",
+            "a8xx-double-pvtmem=1",
         ],
         env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
         takeover: false,
@@ -294,7 +304,11 @@ pub fn describe(f: &Facts) -> String {
 pub fn line(f: &Facts) -> String {
     match matched(f) {
         Some((e, why)) => {
-            let defaults: Vec<&str> = e.config.iter().chain(e.env).copied().collect();
+            let defaults: Vec<&str> = e.config.iter().copied().filter(|pair| {
+                e.name != "galaxy-s25-ultra" || !why.ends_with("(the SoC's entry)")
+                    || !pair.split_once('=').is_some_and(|(key, _)| oneios_switches::s25_ultra_tuning_key(key))
+            }).chain(e.env.iter().copied()).collect();
+
             let defaults = if defaults.is_empty() { "none (today's)".to_string() } else { defaults.join(", ") };
             format!("host: {} ({}), matched by {why}; defaults: {defaults}", e.name, e.label)
         }

@@ -275,7 +275,9 @@ fn log_governors(host: &Topology) {
 /// The CPU plan: E vCPUs first, then P, each placed on its kind of host core; the cpufreq device; the uclamp hook.
 fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let n = config.ncpu as usize;
-    let Some((host, plan)) = Topology::read("/sys").and_then(|h| CpuPlan::make(&h, n, false).map(|p| (h, p))) else {
+    let Some((host, plan)) = Topology::read("/sys").and_then(|host| {
+        CpuPlan::make_with(&host, n, false, config.cpu_fast_first, config.cpu_lend_e).map(|plan| (host, plan))
+    }) else {
         logi!("cpu: no host topology under /sys: vCPUs are not placed");
         return false;
     };
@@ -300,7 +302,7 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         Err(_) => None,
     };
     let pin = config.cpu_pin != CpuPin::Off;
-    let core_ctl_mask = host.core_ctl_mask();
+    let core_ctl_mask = if config.cpu_pin_core_ctl { 0 } else { host.core_ctl_mask() };
     let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
@@ -319,6 +321,9 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
             " (cpu-pin=0: a vCPU on any core of its kind)"
         }
     );
+    if pin && config.cpu_pin_core_ctl {
+        logi!("cpu: keeping per-core pins in Qualcomm core_ctl domains (cpu-pin-core-ctl=1)");
+    }
     if pin && core_ctl_mask != 0 {
         logi!(
             "cpu: Qualcomm core_ctl isolation active on host CPUs {:#x}: using cluster mask instead of single-core pins there",

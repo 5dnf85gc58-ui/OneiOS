@@ -15,7 +15,7 @@ public final class OneiOSDisplay {
     private static native int[] nFit(int sw, int sh, int dw, int dh);  // x, y, w, h
     private static native int[] nBuffer(int frameFormat);              // buffer format, dataspace
     // ready: SESSION/ready with --session (the first post waits for it: src/xhd/mod.rs hold_first), null with --socket
-    private static native int nRun(long handle, Object surface, int format, int dataspace, String ready);
+    private static native int nRunWithLayer(long handle, Object surface, Object ahbParent, int format, int dataspace, String ready);
     private static native void nClose(long handle);
 
     private static final int RGBX_8888 = 2, BGRA_8888 = 5, RGBA_FP16 = 22;
@@ -159,7 +159,7 @@ public final class OneiOSDisplay {
             place(transaction, layer, TOP);
             tx(transaction, "apply", new Class<?>[]{});
             log("layer up");
-            result = nRun(handle, surface, format, dataspace, ready);
+            result = nRunWithLayer(handle, surface, ahbParent(layer), format, dataspace, ready);
         } finally {
             for (Object gone : new Object[]{layer, back}) {
                 if (gone == null) continue;
@@ -171,11 +171,20 @@ public final class OneiOSDisplay {
             nClose(handle);
         }
         log("layer removed");
-        // nRun: 0 xnuhost closed the socket (End::Closed), 1 asked to stop (End::Stopped), < 0 a failure.
+        // The native run loop returns 0 on socket close, 1 when asked to stop, and a negative value on failure.
         return result < 0 ? 4 : result == 0 ? CLOSED : 0;
     }
 
     // ---- layers -------------------------------------------------------------------------------
+
+    private static Object ahbParent(Object layer) {
+        try {
+            int api = Class.forName("android.os.Build$VERSION").getField("SDK_INT").getInt(null);
+            return api >= 34 && Boolean.TRUE.equals(SC.getMethod("isValid").invoke(layer)) ? layer : null;
+        } catch (ReflectiveOperationException unavailable) {
+            return null;
+        }
+    }
 
     private static Object layer(String name) throws Exception {
         Object builder = Class.forName("android.view.SurfaceControl$Builder").getConstructor().newInstance();

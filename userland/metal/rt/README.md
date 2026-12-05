@@ -607,3 +607,12 @@ Not the cause either: the conformance list's `padded-fetch-*` refusals (`known-g
 pfx_fetch_read, argument 1": a fragment function that reads its padded attachment). `alpha_threshold_lph` does not read
 its attachment (its refusal names no argument), and through the bridge the padded forms are held in `R16Unorm`,
 `RG16Unorm` and `RGB10A2Unorm` (`stored`) [I: a fetching pair over them not tried]; those rows stay rt's own gaps.
+
+**Adreno 830 private memory.** The pinned Turnip now includes the wave-private-memory stride workaround
+adapted from Mesa `791d6d0f`. It doubles the per-SP allocation and stride for per-wave private memory on
+A8XX when the device setting `a8xx-double-pvtmem=1` enables it. The S25 Ultra profile selects it. Other
+devices can opt in with that setting or `oneios-a8xx-double-pvtmem=1`. Per-fiber allocations and Adreno 750
+keep their existing behavior. Unset or `oneios-a8xx-double-pvtmem=0` disables the workaround in Turnip. Metal RT
+remains the backend. The fork's legacy-backend A/B still showed rendering corruption with this workaround
+alone. A phone A/B of the current RT bundle is pending.
+[Fork source and evidence](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)

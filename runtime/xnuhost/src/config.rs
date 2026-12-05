@@ -476,7 +476,17 @@ macro_rules! take {
     };
 }
 
-/// The keys whose being given decides a merge or a default ([`Config::given`]).
+/// Use the device setting if neither the command line nor the image set supplies one.
+macro_rules! take_host {
+    ($c:expr, $image:expr, $device:expr, $key:literal, $field:ident) => {
+        if !$c.given($key) && !$image.given($key) && $device.given($key) {
+            $c.$field = $device.$field;
+        }
+        take!($c, $image, $key, $field);
+    };
+}
+
+/// Configuration keys that participate in merging.
 const GIVEN_KEYS: &[&str] = &[
     "gpu",
     "gpu-level",
@@ -545,6 +555,12 @@ const GIVEN_KEYS: &[&str] = &[
     "spin-host",
     "spin-task",
     "cpu-pin",
+    "cpu-fast-first",
+    "cpu-lend-e",
+    "cpu-pin-core-ctl",
+    "reusable-keep",
+    "display-ahb-parent",
+    "a8xx-double-pvtmem",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -793,6 +809,12 @@ pub struct Config {
     pub spin_host: Option<u32>,
     pub spin_task: Option<u32>,
     pub cpu_pin: CpuPin,
+    pub cpu_fast_first: bool,
+    pub cpu_lend_e: bool,
+    pub cpu_pin_core_ctl: bool,
+    pub reusable_keep: bool,
+    pub display_ahb_parent: bool,
+    pub a8xx_double_pvtmem: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1192,6 +1214,12 @@ impl Config {
             spin_host: None,
             spin_task: None,
             cpu_pin: CpuPin::On,
+            cpu_fast_first: false,
+            cpu_lend_e: true,
+            cpu_pin_core_ctl: false,
+            reusable_keep: false,
+            display_ahb_parent: false,
+            a8xx_double_pvtmem: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1436,6 +1464,12 @@ impl Config {
             "perf-log" => self.perf_log = Some(number(value, 0, 86400)?),
             "spin-host" => self.spin_host = Some(number(value, 0, 1000)?),
             "spin-task" => self.spin_task = Some(number(value, 0, 1000)?),
+            "cpu-fast-first" => self.cpu_fast_first = flag(value)?,
+            "cpu-lend-e" => self.cpu_lend_e = flag(value)?,
+            "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = flag(value)?,
+            "reusable-keep" => self.reusable_keep = flag(value)?,
+            "display-ahb-parent" => self.display_ahb_parent = flag(value)?,
+            "a8xx-double-pvtmem" => self.a8xx_double_pvtmem = flag(value)?,
             "cpu-pin" => {
                 self.cpu_pin = match value {
                     "2" => CpuPin::Always,
@@ -1868,6 +1902,12 @@ impl Config {
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "thermal-cap-uclamp-max", thermal_cap_uclamp_max);
         take!(self, image, "cpu-pin", cpu_pin);
+        take_host!(self, image, device, "cpu-fast-first", cpu_fast_first);
+        take_host!(self, image, device, "cpu-lend-e", cpu_lend_e);
+        take_host!(self, image, device, "cpu-pin-core-ctl", cpu_pin_core_ctl);
+        take_host!(self, image, device, "reusable-keep", reusable_keep);
+        take_host!(self, image, device, "display-ahb-parent", display_ahb_parent);
+        take_host!(self, image, device, "a8xx-double-pvtmem", a8xx_double_pvtmem);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -1986,7 +2026,16 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        if self.reusable_keep && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, "oneios-reusable-keep=1").is_err() {
+            return Err(ConfigError::new("cannot add oneios-reusable-keep=1 to boot arguments"));
+        }
+        if self.a8xx_double_pvtmem
+            && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, "oneios-a8xx-double-pvtmem=1").is_err()
+        {
+            return Err(ConfigError::new("cannot add oneios-a8xx-double-pvtmem=1 to boot arguments"));
+        }
         self.keystore_boot_arg()?;
+
         // Xiaomi Mi A3 (Adreno 610 / a6xx_gen1_low) lacks hardware multiview (`has_hw_multiview = false`), so Turnip
         // caps Vulkan apiVersion to 1.0 unless TU_DEBUG includes `noconform`, which NativeAdrenoMetalPlugin reads from
         // `sheng-tu-debug=`. On kgsl-svm hosts, also bound `backboardd`'s pooled block size, reserve window, and BO
@@ -2304,6 +2353,12 @@ impl Config {
             let Some((key, value)) = pair.split_once('=').filter(|(k, _)| k.len() < 64) else {
                 return Err(bad("not KEY=VALUE"));
             };
+            if entry.name == "galaxy-s25-ultra"
+                && why.ends_with("(the SoC's entry)")
+                && oneios_switches::s25_ultra_tuning_key(key)
+            {
+                continue;
+            }
             if !device_key(key) || device.set(key, value).is_err() {
                 return Err(bad("not a device default xnuhost takes"));
             }
@@ -2411,6 +2466,12 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "cpu-fast-first"
+            | "cpu-lend-e"
+            | "cpu-pin-core-ctl"
+            | "reusable-keep"
+            | "display-ahb-parent"
+            | "a8xx-double-pvtmem"
             | "sensors-hz" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -2517,6 +2578,12 @@ fn device_key(key: &str) -> bool {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
+            | "cpu-fast-first"
+            | "cpu-lend-e"
+            | "cpu-pin-core-ctl"
+            | "reusable-keep"
+            | "display-ahb-parent"
+            | "a8xx-double-pvtmem"
             | "sensors-hz"
     ) || key.starts_with("hw-backend")
 }

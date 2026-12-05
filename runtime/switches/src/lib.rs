@@ -134,7 +134,25 @@ const fn text(s: Switch, group: &'static str, title: &'static str, help: &'stati
     Switch { group, title, help, ..s }
 }
 
+/// Settings reserved for an exact or forced S25 Ultra match, rather than a generic SM8750 match.
+pub fn s25_ultra_tuning_key(key: &str) -> bool {
+    matches!(
+        key,
+        "width"
+            | "height"
+            | "scale"
+            | "hz"
+            | "cpu-fast-first"
+            | "cpu-lend-e"
+            | "cpu-pin-core-ctl"
+            | "reusable-keep"
+            | "display-ahb-parent"
+            | "a8xx-double-pvtmem"
+    )
+}
+
 const BOOL: Kind = Kind::Bool;
+
 const TIB: u64 = 1 << 40;
 
 /// xnuhost's TAKEOVER_STOPPABLE (config.rs; a test checks they agree).
@@ -956,6 +974,12 @@ pub const KEYS: &[Key] = &[
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
     Key { also: &["2"], ..flag("cpu-pin") },
+    flag("cpu-fast-first"),
+    flag("cpu-lend-e"),
+    flag("cpu-pin-core-ctl"),
+    flag("reusable-keep"),
+    flag("display-ahb-parent"),
+    flag("a8xx-double-pvtmem"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
