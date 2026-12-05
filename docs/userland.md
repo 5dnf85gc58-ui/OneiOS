@@ -197,6 +197,15 @@ root, so per-phone identity keyed to the store is NOT in effect on this boot [F]
 its selectors yet, so the selector map stays provisional (kernel/patches/oneios-hosted/fairplay/README.md
 "The first staged boot").
 
+**S24 Ultra follow-up (2026-12-05).** Kernel.kc `29a98642a4d0` reached its first frame and
+logged that FairPlayIOKit derived its root from the existing Data store. App Store still showed
+loading. Its first JetEngine prewarm XPC request reached jetpackassetd and was canceled. The
+daemon first opened the JetPack cache database about 105 seconds after receiving the request.
+App Store completed a separate HTTPS request with HTTP 200. The GUID warnings in that launch
+were from a request encoded before a bag had been supplied. These lines identify a failed startup
+dependency. They do not identify why the daemon took so long or establish that a guest serial or
+IMEI would solve the storefront. The FairPlay daemon still exits with status 0 and restarts.
+
 **The blocker this kit fixes (its IOKit channel, not a Foundation library).** The kernel collection
 carries **no FairPlayIOKit kext** — `com.apple.driver.FairPlayIOKit` is `FORCE_OUT` (obfuscated calls
 through computed tables; kernel/prelink/README.md "Which kexts") [F]. fairplayd looks the service up
