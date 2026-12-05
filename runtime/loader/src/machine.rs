@@ -234,6 +234,10 @@ pub struct Machine {
     /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
     /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
     pub udid_version: Option<u32>,
+    /// The root's model-number (the part number, e.g. `MXYZ3HN/A`): MobileGestalt answers ModelNumber and the region
+    /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
+    /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
+    pub model_number: Option<String>,
     /// /product unique-model with the cameras (xnuhost's camera-model=): None gives an identity tree's own, else
     /// [`CAMERA_MODEL`]. A name that AVFCapture's AVGestalt knows ("V54AP") makes VirtualAudio build a webcam subport
     /// it has no DSP chain for, and audio never starts (2026-11-23); [`CAMERA_MODEL`] is in no such table, and the
@@ -315,6 +319,7 @@ impl Default for Machine {
             mlb_serial_number: None,
             imei: None,
             udid_version: None,
+            model_number: None,
             text_fixups: None,
             host_vector: 0,
             host_io_base: 0,
@@ -523,6 +528,23 @@ pub fn mlb_property(mlb: &str) -> Option<[u8; 32]> {
     text_field(mlb, 12)
 }
 
+/// The root's model-number for `model`, 6 to 15 of A-Z, 0-9 and `/`, starting `M` and ending `/A`, NUL-padded to 32
+/// bytes (None for any other text). MobileGestalt reads ModelNumber and the RegionInfo region from it.
+pub fn model_number_property(model: &str) -> Option<[u8; 32]> {
+    let s = model.as_bytes();
+    if !(6..=15).contains(&s.len())
+        || !model.starts_with('M')
+        || !model.ends_with("/A")
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+    {
+        return None;
+    }
+    let mut p = [0u8; 32];
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
 /// /baseband device-imei for `imei`, 15 digits, NUL-padded to 32 bytes (None for any other text; the Luhn digit is
 /// xnuhost's config check, oneios_switches::identity).
 pub fn imei_property(imei: &str) -> Option<[u8; 32]> {
@@ -687,6 +709,10 @@ impl Machine {
         // The device-identity profile (xnuhost's identity-mlb=; docs/userland.md "The device identity").
         if let Some(p) = self.mlb_serial_number.as_deref().and_then(mlb_property) {
             root.put("mlb-serial-number", p);
+        }
+        // identity-model=: the root's model-number (MobileGestalt ModelNumber/RegionInfo, About "Model Number").
+        if let Some(p) = self.model_number.as_deref().and_then(model_number_property) {
+            root.put("model-number", p);
         }
         root.put_u32("#address-cells", 2);
         root.put_u32("#size-cells", 2);

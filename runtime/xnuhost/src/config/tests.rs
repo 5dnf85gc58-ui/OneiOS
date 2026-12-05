@@ -2182,7 +2182,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 14] = [
+    const LOOSE: [&str; 15] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2196,6 +2196,7 @@ fn the_catalog() {
         "identity-serial",
         "identity-mlb",
         "identity-imei",
+        "identity-model",
         "identity-ecid",
         "identity-udid-version",
     ];
@@ -2962,13 +2963,14 @@ fn identity_profile_from_the_session_config() {
     write(
         dir.join("config/xnuhost.conf"),
         "identity-serial=BCDFGH2345\nidentity-mlb=BCDFGHJKLMNPQRSTV\nidentity-imei=352099001761481\n\
-         identity-ecid=0x1A2B3C4D5E6F\nidentity-udid-version=2\n",
+         identity-ecid=0x1A2B3C4D5E6F\nidentity-model=MXYZ3HN/A\nidentity-udid-version=2\n",
     );
     let c = run(&base).unwrap();
     assert_eq!(c.identity_serial.as_deref(), Some("BCDFGH2345"));
     assert_eq!(c.identity_mlb.as_deref(), Some("BCDFGHJKLMNPQRSTV"));
     assert_eq!(c.identity_imei.as_deref(), Some("352099001761481"));
     assert_eq!(c.identity_ecid, Some(0x1a2b_3c4d_5e6f));
+    assert_eq!(c.identity_model.as_deref(), Some("MXYZ3HN/A"));
     assert_eq!(c.identity_udid_version, Some(2));
     assert!(c.conf_warnings.is_empty(), "{:?}", c.conf_warnings);
     // The command line wins, and off is unset.
@@ -2982,6 +2984,8 @@ fn identity_profile_from_the_session_config() {
         "identity-serial=bcdfgh2345",
         "identity-serial=BCDF-GH2345",
         "identity-mlb=BCDFGH2345",
+        "identity-model=XYZ3HN/A",
+        "identity-model=MXYZ3HN",
         "identity-imei=352099001761482",
         "identity-imei=35209900176148",
         "identity-ecid=0",
@@ -2996,6 +3000,7 @@ fn identity_profile_from_the_session_config() {
     let line = c.identity_line(Some(xnuloader::machine::ChipId { unique: 0x1a2b, chip: 0x8150 }));
     assert!(line.contains("imei ***********1481") && !line.contains("352099"), "{line}");
     assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
+    assert!(line.contains("model MXYZ3HN/A"), "{line}");
     assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -557,6 +557,7 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-mlb",
     "identity-imei",
     "identity-ecid",
+    "identity-model",
     "identity-udid-version",
     "display-post",
     "display-present",
@@ -816,6 +817,8 @@ pub struct Config {
     pub identity_imei: Option<String>,
     /// identity-ecid: /chosen unique-chip-id instead of the one kept with the Data store (DATA/unique-chip-id)
     pub identity_ecid: Option<u64>,
+    /// identity-model: the root's model-number (MobileGestalt's ModelNumber and RegionInfo; Settings > About "Model Number")
+    pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
@@ -993,8 +996,9 @@ impl Config {
             (Some(v), _) => v.to_string(),
             (None, _) => "unset (MobileGestalt's own)".to_owned(),
         };
+        let model = self.identity_model.as_deref().unwrap_or("unset");
         format!(
-            "identity: profile serial {}, mlb {}, imei {}, ecid {ecid}, udid-version {udid}",
+            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}",
             text(&self.identity_serial),
             text(&self.identity_mlb),
             text(&self.identity_imei)
@@ -1204,6 +1208,7 @@ impl Config {
             identity_mlb: None,
             identity_imei: None,
             identity_ecid: None,
+            identity_model: None,
             identity_udid_version: None,
             astc: true,
             display_post_serial: false,
@@ -1461,6 +1466,7 @@ impl Config {
             "identity-serial" => self.identity_serial = identity_text(value, identity::serial_ok)?,
             "identity-mlb" => self.identity_mlb = identity_text(value, identity::mlb_ok)?,
             "identity-imei" => self.identity_imei = identity_text(value, identity::imei_ok)?,
+            "identity-model" => self.identity_model = identity_text(value, identity::model_ok)?,
             "identity-ecid" => {
                 self.identity_ecid = if value == "off" { None } else { Some(named(identity::parse_ecid(value))?) };
             }
@@ -1754,6 +1760,7 @@ impl Config {
         take!(self, image, "identity-serial", identity_serial);
         take!(self, image, "identity-mlb", identity_mlb);
         take!(self, image, "identity-imei", identity_imei);
+        take!(self, image, "identity-model", identity_model);
         take!(self, image, "identity-ecid", identity_ecid);
         take!(self, image, "identity-udid-version", identity_udid_version);
         take!(self, image, "takeover-stops", takeover_stops);

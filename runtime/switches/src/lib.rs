@@ -944,6 +944,7 @@ pub const KEYS: &[Key] = &[
     key("identity-mlb", Kind::Text { max_len: 21 }),
     key("identity-imei", Kind::Text { max_len: 16 }),
     key("identity-ecid", Kind::Text { max_len: 19 }),
+    key("identity-model", Kind::Text { max_len: 16 }),
     key("identity-udid-version", Kind::Choice(&["off", "2"])),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),

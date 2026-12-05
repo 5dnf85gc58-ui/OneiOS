@@ -20,7 +20,8 @@ use oneios_switches::identity;
 use std::io::Read;
 
 /// The session config's identity keys, in the order `show` prints them.
-pub const KEYS: [&str; 5] = ["identity-serial", "identity-mlb", "identity-imei", "identity-ecid", "identity-udid-version"];
+pub const KEYS: [&str; 6] =
+    ["identity-serial", "identity-mlb", "identity-imei", "identity-model", "identity-ecid", "identity-udid-version"];
 
 /// The chip ID xnuhost gives /chosen chip-id (session/board.rs).
 const CHIP: u32 = 0x8150;
@@ -162,16 +163,18 @@ pub fn generate(adb: &Adb, force: bool, udid: bool) -> Result<()> {
     }
     let serial = identity::random_serial(&random_bytes(64)?).ok_or_else(|| anyhow!("too few random bytes"))?;
     let mlb = identity::random_mlb(&random_bytes(64)?).ok_or_else(|| anyhow!("too few random bytes"))?;
+    let model = identity::random_model(&random_bytes(64)?).ok_or_else(|| anyhow!("too few random bytes"))?;
     let mut changes = vec![
         ("identity-serial".to_owned(), Some(serial.clone())),
         ("identity-mlb".to_owned(), Some(mlb.clone())),
+        ("identity-model".to_owned(), Some(model.clone())),
     ];
     if udid {
         changes.push(("identity-udid-version".to_owned(), Some("2".to_owned())));
     }
     phone::conf_edit(adb, &changes)?;
     println!(
-        "identity: serial {serial}, mlb {mlb}{} (made up here at random; at the next switch xnuhost logs `identity: profile ...`)",
+        "identity: serial {serial}, mlb {mlb}, model {model}{} (made up here at random; at the next switch xnuhost logs `identity: profile ...`)",
         if udid { ", udid-version 2" } else { "" }
     );
     Ok(())

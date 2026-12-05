@@ -314,17 +314,20 @@ fn machine_identity_profile() {
     let plain_m = machine_default();
     let plain = plain_m.tree().unwrap();
     assert!(plain.get("mlb-serial-number").is_none() && plain.find("baseband").is_none());
+    assert!(plain.get("model-number").is_none());
     assert!(plain.find("product").unwrap().get("udid-version").is_none());
     let mut m = machine_default();
     m.serial_number = Some("BCDFGH2345".into());
     m.mlb_serial_number = Some("BCDFGHJKLMNPQRSTV".into());
     m.imei = Some("352099001761481".into());
+    m.model_number = Some("MXYZ3HN/A".into());
     m.udid_version = Some(2);
     let t = m.tree().unwrap();
     let field =
         |v: &[u8], text: &[u8]| v.len() == 32 && &v[..text.len()] == text && v[text.len()..].iter().all(|&b| b == 0);
     assert!(field(&t.get("serial-number").unwrap().value, b"BCDFGH2345"));
     assert!(field(&t.get("mlb-serial-number").unwrap().value, b"BCDFGHJKLMNPQRSTV"));
+    assert!(field(&t.get("model-number").unwrap().value, b"MXYZ3HN/A"));
     let bb = t.find("baseband").unwrap();
     assert!(field(&bb.get("device-imei").unwrap().value, b"352099001761481"));
     // only the IMEI: nothing for a driver to match
@@ -332,12 +335,13 @@ fn machine_identity_profile() {
     assert_eq!(u32_of(t.find("product").unwrap(), "udid-version"), Some(2));
     // each part changes MobileGestalt's cache identity (hosted 0084 then drops the cache)
     let h = machine::identity_hash(&plain);
-    for part in 0..4 {
+    for part in 0..5 {
         let mut one = machine_default();
         match part {
             0 => one.serial_number = m.serial_number.clone(),
             1 => one.mlb_serial_number = m.mlb_serial_number.clone(),
             2 => one.imei = m.imei.clone(),
+            3 => one.model_number = m.model_number.clone(),
             _ => one.udid_version = Some(2),
         }
         assert_ne!(machine::identity_hash(&one.tree().unwrap()), h, "part {part}");

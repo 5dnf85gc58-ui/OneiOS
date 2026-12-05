@@ -64,6 +64,35 @@ pub fn imei_ok(value: &str) -> bool {
     luhn_digit(&digits[..14]) == digits[14]
 }
 
+/// Apple region suffixes (the two letters before `/A` of a model number: the "Part Number" region in Settings >
+/// General > About). A made-up model number picks one of these so About shows a real-looking region. Not exhaustive;
+/// LL is the US, HN India, B UK/Ireland (one letter, handled by [`random_model`]), ZA Singapore, etc.
+pub const MODEL_REGIONS: &[&str] =
+    &["LL", "HN", "ZA", "ZP", "ZD", "CH", "TA", "KH", "J", "B", "X", "AE", "RU", "TU", "BR", "CN", "JP", "KS", "LZ"];
+
+/// identity-model=: a model/part number for the root's `model-number` (MobileGestalt's ModelNumber, and the region of
+/// its RegionInfo; the "Model Number" line of Settings > General > About). 6 to 15 of A-Z, 0-9 and `/`, starting with
+/// `M` and ending `/A` (e.g. `MXYZ3HN/A`): the shape Apple prints there. None for anything else.
+pub fn model_ok(value: &str) -> bool {
+    (6..=15).contains(&value.len())
+        && value.starts_with('M')
+        && value.ends_with("/A")
+        && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'/')
+        && value.bytes().filter(|b| *b == b'/').count() == 1
+}
+
+/// A made-up model number of the form `M` + four characters + a region + `/A` (e.g. `MX9K3HN/A`) from `random` (at
+/// least 64 bytes). None when the bytes ran out. The region is one of [`MODEL_REGIONS`]; the four characters are from
+/// [`SERIAL_ALPHABET`]. Never a real Apple SKU — it only has to look right in About.
+pub fn random_model(random: &[u8]) -> Option<String> {
+    let body = pick(random, 4);
+    if body.len() != 4 || random.len() < 5 {
+        return None;
+    }
+    let region = MODEL_REGIONS[usize::from(random[random.len() - 1]) % MODEL_REGIONS.len()];
+    Some(format!("M{body}{region}/A"))
+}
+
 /// identity-ecid=: the unique chip ID (/chosen unique-chip-id, MobileGestalt's UniqueChipID) in hex, with or without
 /// 0x, not 0. None for anything else.
 pub fn parse_ecid(value: &str) -> Option<u64> {
@@ -158,12 +187,26 @@ mod tests {
     }
 
     #[test]
+    fn model_rules() {
+        assert!(model_ok("MXYZ3HN/A"));
+        assert!(model_ok("MN9X2LL/A"));
+        assert!(model_ok("MQ6L3B/A"));
+        assert!(!model_ok("XYZ3HN/A")); // must start with M
+        assert!(!model_ok("MXYZ3HN")); // must end /A
+        assert!(!model_ok("MXYZ3hn/A")); // uppercase only
+        assert!(!model_ok("M/A")); // too short
+        assert!(!model_ok("MXYZ3/HN/A")); // one slash only
+    }
+
+    #[test]
     fn made_up_values() {
         let bytes: Vec<u8> = (0..=255u8).cycle().skip(7).take(64).collect();
         let s = random_serial(&bytes).unwrap();
         assert!(serial_ok(&s) && s.len() == SERIAL_LEN, "{s}");
         let m = random_mlb(&bytes).unwrap();
         assert!(mlb_ok(&m) && m.len() == MLB_LEN, "{m}");
+        let model = random_model(&bytes).unwrap();
+        assert!(model_ok(&model), "{model}");
         assert!(s.bytes().all(|b| SERIAL_ALPHABET.contains(&b)));
         // Bytes at or above 248 are skipped (uniform), so too few usable bytes give None.
         assert_eq!(random_serial(&[255; 64]), None);

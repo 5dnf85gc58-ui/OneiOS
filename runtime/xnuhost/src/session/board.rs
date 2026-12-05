@@ -875,6 +875,7 @@ impl Session {
         }
         machine.mlb_serial_number = config.identity_mlb.clone();
         machine.imei = config.identity_imei.clone();
+        machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
         logi!("{identity}");
         machine.display_width = fb_width;

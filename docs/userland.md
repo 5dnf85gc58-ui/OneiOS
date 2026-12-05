@@ -411,13 +411,15 @@ checked by one rule for xnuhost and oneios-tool (`runtime/switches/src/identity.
 | `identity-serial=` | 8-20 of A-Z 0-9 (the iPhone's is 10 since 2021) | root `serial-number`, NUL-padded to 32 bytes (Apple's `syscfg/SrNm/0x20`) | XNU's `IOPlatformExpertDevice::configureDefaults` -> `IOPlatformSerialNumber` -> MobileGestalt `SerialNumber` (adid, Settings > About) |
 | `identity-mlb=` | 12-20 of A-Z 0-9 (17 on an iPhone) | root `mlb-serial-number`, 32 bytes | libMobileGestalt names `mlb-serial-number` (MLBSerialNumber) |
 | `identity-imei=` | 15 digits, valid Luhn check digit | `/baseband device-imei`, the digits NUL-padded to 32 bytes; the node has nothing else (no compatible: no driver matches) | libMobileGestalt names `IODeviceTree:/baseband` and `device-imei` beside `InternationalMobileEquipmentIdentity` (its strings in 24B156's shared cache); whether it answers the IMEI from there or only from CommCenter is [U] |
+| `identity-model=` | 6-15 of A-Z 0-9 `/`, starts `M`, ends `/A`, one slash (e.g. `MXYZ3HN/A`) | root `model-number`, NUL-padded to 32 bytes | MobileGestalt `ModelNumber` and the region of `RegionInfo` (the two letters before `/A`); Settings > General > About "Model Number" |
 | `identity-ecid=` | hex, not 0 | `/chosen unique-chip-id` instead of the one kept with the Data store (`DATA/unique-chip-id`, which stays) | MobileGestalt `UniqueChipID` (adid), the UDID; the guest's MAC addresses follow it |
 | `identity-udid-version=` | `2` (or `off`) | `/product udid-version` | MobileGestalt `UniqueDeviceID` = `00008150-<ECID in 16 hex>` (adid; the `missing value for property udid-version` line goes away) |
 
 Each value is `off` or unset for "as before". The whole tree changes MobileGestalt's cache identity (`/chosen
-oneios-identity`, hosted 0084 drops the cache once); `/baseband` is hashed only when present. A serial or MLB is
-**never a real device's in this repo**: `phone identity generate` makes them at random on the owner's machine
-(digits and consonants), the IMEI is the owner's phone's own, and the values live only in the phone's session config.
+oneios-identity`, hosted 0084 drops the cache once); `/baseband` is hashed only when present. A serial, MLB or model
+is **never a real device's in this repo**: `phone identity generate` makes them at random on the owner's machine
+(digits and consonants; the model is `M` + four + a region + `/A`, a real-looking but made-up part number), the IMEI
+is the owner's phone's own, and the values live only in the phone's session config.
 Whether Apple's servers accept a made-up serial is Apple's decision. Also fixed with it (2026-12-05): the loader wrote
 the serial in the Mac's `IODTPlatformExpert` layout (bytes 13..21 then 0..3); ARM XNU reads the property as a C string
 (`pexpert/arm/pe_init.c` -> `ConfigureIOKit` -> `configureDefaults`), so the iOS 16.5 serial `ONEIOS16A56` showed as
@@ -425,7 +427,7 @@ the serial in the Mac's `IODTPlatformExpert` layout (bytes 13..21 then 0..3); AR
 
 **Commands** (tools/oneios-tool/README.md "phone identity"): `oneios-tool phone identity show [--reveal]` (the
 profile, the ECID and the UDID it gives, the phone's own IMEI; masked to the last four characters unless `--reveal`),
-`phone identity generate [--force] [--no-udid]` (serial, MLB, `identity-udid-version=2`), `phone identity imei
+`phone identity generate [--force] [--no-udid]` (serial, MLB, model number, `identity-udid-version=2`), `phone identity imei
 --from-phone` (Android's phone service as root: `service call iphonesubinfo 1`, getDeviceId, Luhn-checked; works
 without a SIM) or `phone identity imei VALUE`, `phone identity clear`. They edit the session config like `phone conf
 set` (no image restage, refused during a session). xnuhost logs one line each boot, masked: `identity: profile serial

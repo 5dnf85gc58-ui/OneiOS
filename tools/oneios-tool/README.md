@@ -2265,7 +2265,7 @@ oneios-tool phone conf set NAME=VALUE...      # edit STAGE/config/xnuhost.conf i
 oneios-tool phone conf unset NAME...          # remove settings from STAGE/config/xnuhost.conf
 oneios-tool phone conf clear                  # remove STAGE/config/xnuhost.conf (fall back to image/host defaults)
 oneios-tool phone identity show [--reveal]    # the device-identity profile (identity-* keys of STAGE/config/xnuhost.conf), the Data store's ECID and the UDID it gives, the phone's own IMEI (masked to the last four characters unless --reveal; read only)
-oneios-tool phone identity generate [--force] [--no-udid]   # a made-up serial (10) and MLB (17) from /dev/urandom here, and identity-udid-version=2, into the session config (--force replaces existing ones)
+oneios-tool phone identity generate [--force] [--no-udid]   # a made-up serial (10), MLB (17) and model number (MXXXXrr/A) from /dev/urandom here, and identity-udid-version=2, into the session config (--force replaces existing ones)
 oneios-tool phone identity imei --from-phone  # the phone's own IMEI (root: service call iphonesubinfo 1, getDeviceId; Luhn-checked; no SIM needed) as identity-imei=; or `phone identity imei VALUE`
 oneios-tool phone identity clear              # every identity-* key out of the session config (the device tree as before)
 oneios-tool phone system-apps prepare-upgrade # before switching into an updated image: stage stock apps for migration
