@@ -939,10 +939,11 @@ pub const KEYS: &[Key] = &[
     flag("bridges"),
     key("keystore-tee-alias", Kind::Text { max_len: 48 }),
     // The device-identity profile (identity.rs, docs/userland.md "The device identity"): unset = no property, as before.
-    key("identity-serial", Kind::Text { max_len: 20 }),
-    key("identity-mlb", Kind::Text { max_len: 20 }),
-    key("identity-imei", Kind::Text { max_len: 15 }),
-    key("identity-ecid", Kind::Text { max_len: 18 }),
+    // max_len is exclusive: one more than the longest value identity.rs accepts (serial/MLB 20, IMEI 15, ECID 0x+16).
+    key("identity-serial", Kind::Text { max_len: 21 }),
+    key("identity-mlb", Kind::Text { max_len: 21 }),
+    key("identity-imei", Kind::Text { max_len: 16 }),
+    key("identity-ecid", Kind::Text { max_len: 19 }),
     key("identity-udid-version", Kind::Choice(&["off", "2"])),
     key("clusters", Kind::Text { max_len: 9 }),
     key("wifi", Kind::Choice(&["auto", "off", "tap", "cell", "sim"])),
@@ -1199,6 +1200,22 @@ pub fn size(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The catalog takes the longest value identity.rs accepts (a 15-digit IMEI was refused as "text shorter than
+    /// 15 bytes" on 2026-12-05) and refuses one byte more.
+    #[test]
+    fn identity_keys_take_their_longest_values() {
+        for (name, longest) in [
+            ("identity-serial", "A".repeat(20)),
+            ("identity-mlb", "B".repeat(20)),
+            ("identity-imei", "352099001761481".to_owned()),
+            ("identity-ecid", format!("0x{}", "f".repeat(16))),
+        ] {
+            let rule = key_named(name).unwrap().rule();
+            assert_eq!(check(&rule, &longest), Ok(()), "{name}");
+            assert!(check(&rule, &format!("{longest}0")).is_err(), "{name}: one byte more");
+        }
+    }
 
     #[test]
     fn every_switch_is_whole() {
