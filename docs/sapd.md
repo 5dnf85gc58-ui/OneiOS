@@ -196,6 +196,15 @@ loaded the hook into the daemon. If the inject lines appear for the daemons but 
 dyld pruned `DYLD_INSERT_LIBRARIES` for the platform binary despite `get-task-allow` — the next step is a
 wider AMFI dyld-policy relaxation for the gated set (see `kernel/patches/oneios-hosted/README.md`, 0124).
 
+**Phone boot 2026-12-05 (S24 Ultra, kernel `0d073864…` with 0124, runtime `xnuhost` rebuilt the same day, merged
+addon: Metal + camera + sapd).** iOS 27.2.1 (24B156) reached its first frame with content about 40 s after the
+guest kernel started. In `xnuhost.log`: `oneios-service-addon` mounted `services.d`, `enabled` and `sapd` (stage 5,
+status 0), `OneiOS sapd-inject: <daemon> gets the Mescal hook via DYLD_INSERT_LIBRARIES` appeared for accountsd,
+amsaccountsd, jetpackassetd, itunescloudd, appstored and itunesstored, and `sapd: listening on 127.0.0.1:8099`
+followed ~100 s after the start; no panic. **Not yet seen:** `sapd: signer ready`, any `sign(N bytes)` line and the
+`hakios:` lines (iOS's own log could not be pulled beside the open session: the store checkpoint was older than its
+newest write), so whether dyld loads the hook in the daemons and whether the App Store signs is still open.
+
 Before Wi-Fi connects sapd may log `warning: initial signer setup failed (will retry on first request)` —
 normal; the first `/sign` retries setup. After a successful warm-up, requests reuse the same signer held by
 the listener. This avoids a second setup on the first request. The listener binds before starting the
