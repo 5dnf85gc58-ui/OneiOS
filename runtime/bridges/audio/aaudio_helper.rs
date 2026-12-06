@@ -472,6 +472,9 @@ pub struct Ring {
     discontinuity: bool,
     /// Set by `guest_period` when a near-miss raised `target` proactively: the writer resets its decay timer.
     proactive_raised: bool,
+    /// Active mid-stream starvation: the guest stalled while playing, so the writer paces minimal 5 ms silence chunks
+    /// instead of blasting full `aaudio_need` (40-60 ms) of silence into AAudio before the stalled guest bursts back.
+    starved: bool,
 }
 
 impl Ring {
@@ -499,6 +502,7 @@ impl Ring {
             raised_at: -1.0,
             discontinuity: false,
             proactive_raised: false,
+            starved: false,
         }
     }
 
@@ -536,9 +540,9 @@ impl Ring {
         }
         self.window_periods += 1;
         // Proactive near-miss raise on MMAP: when a real guest stall (>= 4 ms gap) drained ring+AAudio to within 3 ms
-        // of the writer's underrun threshold `low` (without having already underrun into priming), step `target` up
-        // 5 ms BEFORE a slightly worse spike causes an audible dropout.
-        if self.continuous && self.guest_on && !self.priming {
+        // of the writer's underrun threshold `low` (without having already underrun), step `target` up 5 ms BEFORE a
+        // slightly worse spike causes an audible dropout.
+        if self.continuous && self.guest_on && !self.priming && !self.starved {
             self.maybe_proactive_raise(gap_late, remaining, low, time::monotonic_s());
         }
         let Some(ahead) = ahead else { return };
@@ -552,7 +556,7 @@ impl Ring {
     }
 
     /// Proactive +5 ms target bump when a guest stall (`gap_late_s >= 4 ms`) drains `remaining` (`ring + queued`)
-    /// within 3 ms of `low`, coalesced by 100 ms so back-to-back events do not double-step.
+    /// within 3 ms of `low` on MMAP, coalesced by 100 ms so back-to-back events do not double-step.
     pub fn maybe_proactive_raise(&mut self, gap_late_s: f64, remaining: i64, low: i64, now: f64) -> bool {
         if !self.continuous || self.target >= ms_frames(self.target_max_ms) {
             return false;
@@ -604,6 +608,7 @@ impl Ring {
         self.reopen = Reopen::None;
         self.discontinuity = false;
         self.proactive_raised = false;
+        self.starved = false;
         self.stats = OutStats::default();
         self.clock = GuestClock::default();
     }
@@ -1340,7 +1345,7 @@ impl Helper {
         let low_blind = i64::from(d.burst / 2);
         // the level (less the pull's part), averaged over about 200 chunks (1 s)
         let (mut level, mut reference) = (-1.0f64, -1.0f64);
-        let (mut settled, mut seen) = (0u32, 0u32);
+        let (mut settled, mut seen, mut phase_chunks) = (0u32, 0u32, 0u32);
         // quiet_since: the last underrun or target change
         let (mut ring_average, mut quiet_since) = (0.0f64, time::monotonic_s());
         let mut phase = false;
@@ -1417,7 +1422,7 @@ impl Helper {
                 r.stats.xruns += (xruns - xruns_seen) as u64;
                 r.raise_target(now);
                 quiet_since = now;
-                (level, reference, settled) = (-1.0, -1.0, 0);
+                (level, reference, settled, phase_chunks) = (-1.0, -1.0, 0, 0);
             }
             xruns_seen = xruns;
             if !r.continuous && ahead.is_some() && !r.pulls.told {
@@ -1430,7 +1435,7 @@ impl Helper {
             }
             if ahead.is_some() != phase {
                 phase = ahead.is_some();
-                (level, reference, settled) = (-1.0, -1.0, 0);
+                (level, reference, settled, phase_chunks) = (-1.0, -1.0, 0, 0);
             }
             let ahead_v = ahead.unwrap_or(-1);
             let taken = read > 0;
@@ -1447,12 +1452,12 @@ impl Helper {
             }
             if seen != r.generation {
                 seen = r.generation;
-                (level, reference, settled, ring_average) = (-1.0, -1.0, 0, 0.0);
+                (level, reference, settled, ring_average, phase_chunks) = (-1.0, -1.0, 0, 0.0, 0);
             }
-            // The target back toward its floor after a quiet while. On MMAP the target is the slack the guest's periods
-            // have before the reader runs dry (the target less the 2 ms of `low`): it comes down only when the latest
-            // guest period of the quiet while came within that slack less 1 ms (on the CI runner, a VM, the guest's
-            // periods were late by 3 ms at times, and a 5 ms target then cost a gap of silence in 9 s).
+            // The target back toward its floor after a quiet while. While the guest is playing, the target comes down
+            // only when the latest guest period of the quiet while came within `lowered - 3 ms` (both MMAP and Legacy
+            // mixer: lowering below the guest's jitter immediately causes another underrun). While idle during linger,
+            // a Legacy mixer track still decays back to its floor.
             let decay_s = f64::from(self.settings.target_decay_s);
             if r.target > ms_frames(r.target_ms) && now - quiet_since >= decay_s {
                 let lowered = if r.target > ms_frames(r.target_ms + 5) {
@@ -1460,12 +1465,11 @@ impl Helper {
                 } else {
                     ms_frames(r.target_ms)
                 };
-                // (a quiet while with no guest period says nothing: the target stays.)
-                if !r.continuous
-                    || (r.window_periods != 0 && r.window_late_max * 1e3 + 3.0 < f64::from(frames_ms(lowered)))
-                {
+                let jitter_ok =
+                    r.window_periods != 0 && r.window_late_max * 1e3 + 3.0 < f64::from(frames_ms(lowered));
+                if jitter_ok || (!r.continuous && !r.guest_on) {
                     r.target = lowered;
-                    (level, reference, settled) = (-1.0, -1.0, 0);
+                    (level, reference, settled, phase_chunks) = (-1.0, -1.0, 0, 0);
                     eprintln!(
                         "oneios-audio: speaker: target {} ms ({} s without an underrun)",
                         frames_ms(r.target),
@@ -1514,6 +1518,7 @@ impl Helper {
                 r.head = (r.head + CHUNK) % RING_FRAMES;
                 r.count -= CHUNK;
                 r.stats.silence += u64::from(CHUNK);
+                r.discontinuity = true; // smooth across the cut if live audio follows a dropped silent gap
                 // Clamp the slow EMA to the post-cut reality instead of blindly subtracting CHUNK: a sudden burst
                 // of silent periods hasn't entered `level` yet, so subtracting CHUNK plunged `level` far below
                 // `target` and drove runaway `slips_up` into an already full AAudio queue.
@@ -1551,36 +1556,48 @@ impl Helper {
             }
             if play || r.priming || cut {
             } else if r.count >= CHUNK {
+                r.starved = false;
                 play = true;
                 discontinuity = r.discontinuity;
                 r.discontinuity = false;
                 let now_level = margin as f64;
-                level = if level < 0.0 { now_level } else { level + (now_level - level) / 200.0 };
+                phase_chunks = phase_chunks.saturating_add(1);
+                level = if level < 0.0 {
+                    now_level
+                } else if phase && phase_chunks <= 16 {
+                    // Running mean over the first 16 chunks (80 ms / ~4 mixer pulls) after a reset so a startup pull
+                    // transient does not lock the slow 1 s EMA onto a trough and drive spurious startup `slips_up`.
+                    level + (now_level - level) / f64::from(phase_chunks)
+                } else {
+                    level + (now_level - level) / 200.0
+                };
                 ring_average += (f64::from(r.count) - ring_average) / 200.0;
                 take = CHUNK;
                 let t = f64::from(r.target);
                 // A slip: the chunk's 240 ring frames are played as 239 or 237 (the level comes down by 1 or 3) or as
-                // 241 (up).
+                // 241 (up). Hold unity speed during the 80 ms settle window after a level reset.
                 if phase {
-                    // On MMAP the downward deadband stays 1 ms at a 5 ms target (preventing sitting at 0) and scales
-                    // smoothly up to 5 ms at higher targets so minor jitter doesn't oscillate pitch.
-                    let low_band =
-                        if r.continuous { ms_frames(1).max(r.target / 4).min(ms_frames(5)) } else { ms_frames(5) };
-                    // The level's aim is the target above what the next pull takes: one frame fewer per chunk while it
-                    // is 5 ms above (drift), three while 10 ms above (a start: the track's start threshold and its first
-                    // pull's phase leave 20-40 ms; a backlog), one more while below `target - low_band`.
-                    if level > t + f64::from(ms_frames(10)) {
-                        length = CHUNK - 3;
-                        r.stats.slips_down += 3;
-                        level -= 3.0;
-                    } else if level > t + f64::from(ms_frames(5)) {
-                        length = CHUNK - 1;
-                        r.stats.slips_down += 1;
-                        level -= 1.0;
-                    } else if level + f64::from(low_band) < t {
-                        length = CHUNK + 1;
-                        r.stats.slips_up += 1;
-                        level += 1.0;
+                    if phase_chunks > 16 {
+                        // On MMAP the downward deadband stays 1 ms at a 5 ms target (preventing sitting at 0) and scales
+                        // smoothly up to 5 ms at higher targets so minor jitter doesn't oscillate pitch.
+                        let low_band =
+                            if r.continuous { ms_frames(1).max(r.target / 4).min(ms_frames(5)) } else { ms_frames(5) };
+                        // The level's aim is the target above what the next pull takes: one frame fewer per chunk while it
+                        // is 5 ms above (drift), three while 10 ms above (a start: the track's start threshold and its first
+                        // pull's phase leave 20-40 ms; a backlog), one more while below `target - low_band`.
+                        if level > t + f64::from(ms_frames(10)) {
+                            length = CHUNK - 3;
+                            r.stats.slips_down += 3;
+                            level -= 3.0;
+                        } else if level > t + f64::from(ms_frames(5)) {
+                            length = CHUNK - 1;
+                            r.stats.slips_down += 1;
+                            level -= 1.0;
+                        } else if level + f64::from(low_band) < t {
+                            length = CHUNK + 1;
+                            r.stats.slips_up += 1;
+                            level += 1.0;
+                        }
                     }
                 } else {
                     // Blind (the pulls not seen yet): the level's reference is its value 1 s after the start; fewer
@@ -1612,20 +1629,29 @@ impl Helper {
                 }
             } else if !r.guest_on {
                 // the guest stopped: its tail, then silence
+                r.starved = false;
                 play = true;
                 take = r.count;
                 if take == 0 {
                     r.priming = true;
                 }
-            } else if queued < low {
-                // AAudio is about to run dry
+            } else if queued < (if r.starved {
+                low + i64::from(CHUNK) + if r.continuous { burst } else { 0 }
+            } else {
+                low
+            }) {
+                // AAudio is about to run dry while the guest is active: pace minimal silence chunks (keeping
+                // `low + CHUNK` on Legacy or `low + CHUNK + burst` on MMAP so AAudio does not xrun) instead of
+                // blasting full `aaudio_need` (40-80 ms) of silence before a briefly stalled guest bursts back.
                 play = true;
                 take = r.count;
-                r.priming = true;
-                r.stats.underruns += 1;
-                r.raise_target(now);
-                quiet_since = now;
-                (level, reference, settled) = (-1.0, -1.0, 0);
+                if !r.starved {
+                    r.starved = true;
+                    r.stats.underruns += 1;
+                    r.raise_target(now);
+                    quiet_since = now;
+                    (level, reference, settled, phase_chunks) = (-1.0, -1.0, 0, 0);
+                }
             }
             for i in 0..take as usize {
                 let at = 2 * r.head as usize;
@@ -1639,8 +1665,9 @@ impl Helper {
                 r.stats.fill_min = r.count;
             }
             if !play && !cut {
-                // nothing to do: wait for the guest's next period (1 ms when AAudio is getting thin on MMAP, else 2 ms)
-                let wait_ms = if r.guest_on && r.continuous && queued < low + i64::from(ms_frames(3)) { 1 } else { 2 };
+                // nothing to do: wait for the guest's next period (1 ms when AAudio is getting thin or starved, else 2 ms)
+                let wait_ms =
+                    if r.guest_on && (r.continuous || r.starved) && queued < low + i64::from(ms_frames(3)) { 1 } else { 2 };
                 r = self
                     .ring_more
                     .wait_timeout(r, Duration::from_millis(wait_ms))
@@ -1888,7 +1915,14 @@ impl Helper {
             return;
         }
         let ahead = pipeline.map(|p| p + i64::from(r.count));
-        let low = if r.out_path == OutPath::MmapShared { i64::from(dir.burst) } else { i64::from(ms_frames(2)) };
+        let now = time::monotonic_s();
+        let low = if r.out_path == OutPath::MmapShared {
+            i64::from(dir.burst)
+        } else if r.continuous {
+            i64::from(ms_frames(2))
+        } else {
+            r.pulls.ahead(now).unwrap_or(i64::from(dir.burst / 2))
+        };
         let remaining = i64::from(r.count) + queued;
         r.guest_period(frames, ahead, remaining, low);
         // Before the server takes its first frames (a new track's stall, about 200 ms) the whole ring holds: the start
@@ -2467,7 +2501,8 @@ mod playback_fix_tests {
         // After 100 ms cooldown: raises again on a new near-miss.
         assert!(r.maybe_proactive_raise(0.013, low + i64::from(ms_frames(1)), low, t0 + 0.120));
         assert_eq!(r.target, ms_frames(20));
-        // Legacy mixer (!continuous): never proactively raises.
+        // Legacy mixer (!continuous): never proactively raises (its 20 ms floor already absorbs normal jitter and
+        // raising during starved recovery would double-step target).
         r.continuous = false;
         assert!(!r.maybe_proactive_raise(0.040, low, low, t0 + 0.300));
         assert_eq!(r.target, ms_frames(20));

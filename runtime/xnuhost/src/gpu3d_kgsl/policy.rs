@@ -547,9 +547,14 @@ impl Policy {
     }
 
     /// A frame of `mid_us` at the interactive mid-tier clock, estimated at the governor's burst clock.
+    /// `Governor` removes the `Mid` clock floor (629 MHz -> down to 80 MHz on S24 Ultra), so never assume
+    /// `Governor` is faster than [`DOWN_GUESS_X16`] (2.0x of Top, 1.28x of Mid on S24 Ultra): a stale low
+    /// `gov_x16` measured on trivial warm-governor frames (e.g. x1.12 in boot13) otherwise evaluated `scale == mid_r`
+    /// (1.0x) and dropped heavy Safari frames from `Mid` straight into `Governor` misses.
     pub fn at_governor_from_mid(&self, mid_us: u32) -> u32 {
         let mid_r = self.mid_x16.max(self.mid_hw_x16).max(16);
-        let gov_r = if self.gov_x16 != 0 { self.gov_x16 } else { DOWN_GUESS_X16.min(self.ratio_x16.max(16)) };
+        let guess = DOWN_GUESS_X16.min(self.ratio_x16.max(16));
+        let gov_r = self.gov_x16.max(guess);
         let scale = gov_r.max(mid_r);
         (mid_us as u64 * scale as u64 / mid_r as u64) as u32
     }
@@ -724,7 +729,12 @@ impl Policy {
             };
             if self.has_mid {
                 let mid_too_slow = self.top_us != 0 && self.at_mid(self.top_us) > fit;
-                want = if bg_min_active || mid_too_slow {
+                // Across a brief 100..500 ms stall mid-session (`gap_us < quiet_us`), keep `Top` if we were already
+                // escalated there with active miss backoff instead of dropping `Top -> Mid` and immediately missing.
+                let keep_top = self.level == Level::Top
+                    && gap_us < self.quiet_us as u64
+                    && self.down_need > self.down_frames;
+                want = if bg_min_active || mid_too_slow || keep_top {
                     Level::Top
                 } else if in_touch_hold || predict == 0 || predict > fit {
                     Level::Mid
@@ -740,6 +750,13 @@ impl Policy {
             if gap_us >= self.quiet_us as u64 {
                 self.down_need = self.down_frames;
                 self.mid_down_need = MID_DOWN_FRAMES;
+                if !in_touch_hold && !in_anim {
+                    // A >= quiet_us (500 ms) idle gap ends any prior 120 Hz burst: clear a stale fast `interval_us`
+                    // (e.g. 9.2 ms frozen from a swipe 30 s earlier) so 1 Hz playback/clock updates do not grade
+                    // follow-up client submits against an 8.33 ms 120 Hz deadline and ping-pong Mid <-> Top every
+                    // second. Any real burst restores 120 Hz immediately via touch/anim hold or the fast-frame snap.
+                    self.interval_us = self.interval_us.max(self.idle_us);
+                }
             } else {
                 // Keep half the miss backoff across brief 100..500 ms inter-swipe pauses so Top <-> Mid and
                 // Mid <-> Governor do not immediately reset and ping-pong on the next gesture.
@@ -976,6 +993,13 @@ impl Policy {
         }
         if gpu_us > fit {
             // It (nearly) missed at the governor's clock: step up to Mid first when available, else Top.
+            // Never leave a stale low `gov_x16` (e.g. x1.12 from trivial warm-governor frames) below
+            // `DOWN_GUESS_X16` after a miss — even on cold or non-render submits — so step-down does not
+            // immediately drop back to Governor and ping-pong.
+            let guess = DOWN_GUESS_X16.min(self.ratio_x16.max(16));
+            if self.gov_x16 != 0 && self.gov_x16 < guess {
+                self.gov_x16 = guess;
+            }
             self.misses += 1;
             let target = if self.has_mid { Level::Mid } else { Level::Top };
             if (self.level as u8) < (target as u8) {

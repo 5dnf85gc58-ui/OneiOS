@@ -2773,8 +2773,9 @@ counted the Actuator's), and `ONEIOS AUDIO: late periods: ...` ("Late periods" b
 Boot arguments: `droidvm-snd=0`, `droidvm-audio=0`, `oneios-audio-out-uid=`, `oneios-audio-in-uid=` (default
 Speaker, Mic; `none`: no microphone), `oneios-audio-latency=FRAMES` (the speaker's "output latency", so iOS keeps
 video in step: since 2026-11-15 xnuhost passes the helper's measured latency, its probe before the boot; without it
-the default 720 = 15 ms, the MMAP path's prediction; 6480 = 135 ms before), `oneios-audio-ring=FRAMES` (the
-speaker's ring, default 1920: iOS's I/O buffer is at most 0.375 of it, "Latency end to end" below),
+the default 720 = 15 ms, the MMAP path's prediction; 6480 = 135 ms before), `oneios-audio-ring=FRAMES` (the speaker's ring, default 12000 since 2026-12-06, clamped 960..16384; was 1920: iOS's
+I/O buffer is at most `min(0.375 * ring, 4096)`, "Safari YouTube Music crackling" below), `oneios-audio-safety=FRAMES`
+(the speaker's output safety offset, default 480 = 10 ms since 2026-12-06, clamped 240..4096; was 240),
 `oneios-audio-rt=0` (the engines at kernel priority and their wait `clock_delay_until`'s, as before 2026-11-24;
 default 1: "Late periods" below), `oneios-audio-curve=0` (linear -64..0 dB volume; default 1: sheng -36 dB squared),
 `oneios-audio-zero-step=N` (steps `0..N` silenced to gain 0, default `0`, clamped to `0..127`),
@@ -3473,6 +3474,57 @@ even if `target` reaches 65–80 ms (`0 overflows`, `0 dropped`), no runaway `sl
 zero-drift), any route/server disconnect logs `reopening the speaker stream` and resumes without stopping playback, and
 `oneios-tool ioslog health` shows `audio: started 1` and `haptics: server up 1`.
 
+### Safari YouTube Music crackling (fix-audio-crackle, 2026-12-06; host-tested, needs Boot 14 phone boot)
+
+Traced from live S24 Ultra Boot 13 logs (`out/boot13-ytmusic-ioslog.log` and `out/boot13-ytmusic-xnuhost.log`):
+
+1. **Guest #1 — VirtualAudio rejected Safari's 4096-frame buffer and left Speaker at 256 frames (5.33 ms).**
+   Safari/WebKit explicitly requested `0.085333 s` (`4096` frames) via `VirtualAudio_Device` (`VirtualAudio_Device.cpp:3585`),
+   which `VirtualAudio_Device.cpp:4453` rejected with `EXCEPTION (kAudioHardwareIllegalOperationError)
+   [!IsValidIOBufferFrameSize(inIOBufferFrameSize) is true]: "Buffer size isn't valid"` because `oneios_speaker_ring = 1920`
+   capped CoreAudio's maximum I/O buffer at `1920 * 0.375 = 720` frames (and even the boot-arg clamp capped at
+   `RingFrames = 8192`, max `3072 < 4096`). Instead of clamping, VirtualAudio left Speaker stuck at its **256-frame
+   (5.33 ms) default** (`AQMEIO_HAL.cpp:3088 starting IO deviceID=81, frame size is 256`), where `audiomxd`'s 6–16 ms
+   hosted wakeup latency caused **110 `HALS_OverloadMessage` safety violations**, **99 `Deadline is prior to Start time`**
+   errors, and **54 partial/zeroed HAL writes** (`written by the HAL only in part`, +40 in 20 s of playback).
+   - **Fix (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`):** raise `oneios_speaker_ring` default from
+     `1920` to `12000` (`50 x 240` periods = 250 ms; `12000 * 0.375 = 4500`, capped by CoreAudio at `4096`; boot-arg
+     `oneios-audio-ring=` configurable `960..16384`). Low-latency callers still get the smaller I/O buffers they
+     request (e.g. SpringBoard clicks at `256` frames, Apple Music at `1024`), while Safari/WebKit's `4096`-frame
+     media buffer succeeds cleanly. Raise Speaker's `output safety offset` from `240` (5 ms) to `480` frames (10 ms,
+     configurable via `oneios-audio-safety=`, clamped `240..4096`) to absorb 5–9 ms HAL wakeup jitter.
+2. **Guest #2 — Torn `{sampleTime, hostTime}` zero-timestamp updates triggered `HALS_IORawClock` re-anchors.**
+   `oneiosSpeakerPeriod()` and `run()` wrote `s->hostTime`, `dmb ish`, then `s->sampleTime` as two separate stores; a
+   vCPU preemption between them let `audiomxd` read `(old sampleTime, new hostTime)` with unchanged `seed`, triggering
+   3 `HALS_IORawClock::Update: Re-anchoring IO timeline. Sample time is not consecutive, host time is consecutive.`
+   (`clockResetReason: TimeStampOutOfLine`) events.
+   - **Fix (`staged/audio.rs`):** `oneiosPublishZeroStamp()` publishes `{sampleTime, hostTime}` in `EngineStatus` with
+     one 16-byte ARM64 `stp` (`dmb ish; stp %0, %1, [%2]; dmb ish`) on Speaker, Mic, and Actuator.
+3. **Host — Legacy mixer underrun silence-blast, missing proactive raise / jitter-gated decay, silence-cut clicks,
+   and startup pull-transient `slips_up +200` (`runtime/bridges/audio/aaudio_helper.rs`).**
+   In Boot 13, S24 Ultra fell back to the Legacy AudioFlinger mixer (`burst 1600`, `server pulls 960 frames every
+   20.0 ms`) and logged `4 underruns`, `slips +200/-1547`, `7680 frames of silence cut`, and `ring 0..80 ms`:
+   - On a mid-stream underrun while `guest_on == true`, `writer()` re-entered full priming and immediately blasted
+     `aaudio_need - queued` (~40–50 ms) of silence into AAudio in <1 ms, turning a brief guest stall into a 50 ms
+     dropout hole and forcing the arriving guest burst into an 80 ms ring spike and `-973` frames of +1.25% `slips_down`.
+     **Fix:** `Ring::starved` paces minimal 5 ms (`CHUNK`) silence chunks keeping `low + CHUNK` ahead of the next pull
+     (preventing AudioFlinger/DSP xruns) without blasting 45 ms of silence, and resumes real guest audio immediately.
+   - Active Legacy mixer target decay previously ignored `window_late_max`. **Fix:** gate active Legacy target decay
+     on `window_late_max + 3 ms < lowered` (while idle linger still decays back to the 20 ms floor), and keep MMAP
+     proactive near-miss raises disabled during `starved` recovery.
+   - Cutting a silent chunk between live audio now sets `r.discontinuity = true` so `declick_chunk()` crossfades instead
+     of emitting a step click, and an 80 ms (16-chunk) running-mean settle window after `level` resets suppresses the
+     startup pull-transient `slips_up +200` burst.
+
+**Tested (host):** `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-kernel` (39/39 unit + 19/19 golden
+including real pinned `DroidVMAudio.cpp` and `staged.sha256` `868cfbae...`), `cargo test --manifest-path runtime/Cargo.toml
+-p onebridges --lib audio::` (unit + full `test_audio_helper`), `kernel/tests/host.sh` (30/30), `.github/scripts/check-invariants.sh`.
+**Boot 14 phone proof lines:** `DroidVMAudio: speaker: ring 12000 frames (iOS's I/O buffer at most 4096), safety offset 480`,
+no `VirtualAudio_Device.cpp:4453 ... "Buffer size isn't valid"`, `AQMEIO_HAL.cpp:3088 starting IO deviceID=81, frame size is 4096`
+(not `256`) during Safari YouTube Music, `HALS_OverloadMessage` and `HALS_IORawClock::Update` near 0, `written by the HAL
+only in part` near 0, and `oneios-audio: speaker running:` with `0` (or minimal) underruns and no runaway `slips` or 80 ms
+ring spikes.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
@@ -4004,15 +4056,56 @@ CPU and `Camera[427]` at 51–56% CPU.
   - Set `ModuleFocusID = 1` in `ModuleInfo` so `_FigMotionGetCameraCharacterizationData` takes the AF characterization path.
   - Truncate long `CFCopyDescription` values safely via `CFStringGetBytes` in `say_once` so `VideoOutputHandlers` logs its
     keys instead of blank.
+- **Build & live S24 Ultra boot13 verification (`out/boot13-camera-ioslog.log`):** `332855f9...` **completely
+  eliminated** both `FigMotionProcessingUtilities.c:1860` (`err=-12783`) and `BWMultiStreamCameraSourceNode.m:1781`
+  (`err=-12780`) on both Back (`format 19`) and Front (`format 34`) streams.
+
+### Boot13 `BWSmartStyleLearningNode` ANE failure (`preparationStatus=-31701` / `err=-12786`, 2026-12-06; built + host-tested, not yet phone-booted)
+
+On S24 Ultra boot13 (`out/boot13-camera-ioslog.log`, iOS 27.2.1 `24B156`, `H9ISP.mediacapture` CDHash `332855f9...`),
+both Back (`format 19`) and Front (`format 34`) streams passed `BWMultiStreamCameraSourceNode` cleanly and hit the
+single remaining graph-build blocker (188/188 failures):
+
+- **Evidence (boot13 `out/boot13-camera-ioslog.log`, lines 30720, 107406–107408, 171645–171673):**
+  1. **Fatal `-12786` at `FigCaptureCameraSourcePipeline.m:8833` (`BWSmartStyleLearningNode.m:476`, `err=-12780`,
+     `preparationStatus=-31701`):** V54's sealed `AVCaptureSession.plist` declares `SmartStyleRenderingVersion = 1` and
+     `SmartStyleRenderingSupported = true` (copied straight into source format dicts by
+     `_csu_createSourceFormatDictFromDeviceFormat` with no `FigCaptureStream`/`FigCaptureDevice` property gate).
+     `_captureSession_buildGraphWithConfiguration` (`0x1b05f8b68`) passes `[parsedConfig smartStyleRenderingEnabled]` to
+     `_captureSession_createCameraSourcePipelineConfigurationFromParsedConfiguration` (`0x1b06253f0..0x1b06255b0`), which
+     sets `config->smartStyleLearningEnabled = YES` (`[config, #332] = 1`). `FigCaptureCameraSourcePipeline`
+     (`0x1b065cb4c`, `0x1b0b7d008`) then builds `BWSmartStyleLearningNode` (`0x1b066060c`), whose
+     `_initVMRefinerInference` tries to add `BWInferenceTypeVMRefiner` to `BWInferenceEngine` and fails with
+     `preparationStatus=-31701` because S24 Ultra has no Apple Neural Engine (`ANEServicesDeviceOpen failed: 0x8` at
+     `cameracaptured[62]` startup).
+  2. **Non-fatal `-12787` at `BWFigVideoCaptureDevice.m:8658` / `8523` (97 Front + 91 Back = 188/188):**
+     `-[BWFigVideoCaptureDevice _copySensorRawBufferPoolRequirements:]` (`0x1b0651c30..0x1b0651cf8`) queries
+     `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` on single-stream `BWFigCaptureStream`
+     and validates the same 6 CoreVideo keys as `SensorRawOutputBufferPoolRequirements`.
+- **Fix (`userland/camera/OneiOSCamera.c`, `userland/camera/OneiOSCamera.h`, `userland/camera/OneiOSCaptureDevice.c`):**
+  - Added `oneios_camera_disable_ane_smartstyle()` (run in `oneios_camera_load()` and idempotently in
+    `H9ISPCaptureDeviceCreate()`, resolving `libobjc.A.dylib` via `dlsym` with arm64e `paciza`-signed IMPs; opt-out via
+    `oneios-camera-smartstyle=1` in `kern.bootargs`) to return `0`/`NO` from CMCapture's ANE-gated SmartStyle and
+    TextureStyle capability getters (`FigCaptureSourceCommonSettings.smartStyleRenderingVersion` /
+    `textureStyleRenderingVersion`, `FigCaptureSourceVideoFormat.isSmartStyleRenderingSupported` /
+    `isTextureStyleSupported`, and `FigCaptureSessionConfiguration` / `FigCaptureSessionParsedConfiguration`
+    `smartStyleRenderingEnabled` / `smartStyleReversibilityEnabled` / `textureStyleEnabled`). This keeps
+    `smartStyleLearningEnabled = NO` (`[config, #332] = 0`) and cleanly skips `BWSmartStyleLearningNode`,
+    `BWSmartStyleApplyNode`, and PhotonicEngine SmartStyle renderers on both rear and front cameras while keeping
+    Photo/Video preview and still capture working.
+  - Advertised and answered `"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements"` in `stream_props`
+    and `stream_copy_property` using `raw_pool_requirements(s)`.
 - **Build & host checks (2026-12-06, NOT yet phone-booted):** `oneios-tool build guest camera --build 24B156` built
   `out/guest-24B156/camera/H9ISP.mediacapture` (arm64e, 4096-byte pages, CDHash
-  `332855f935d053d34e24c0fd9acef34bfc1f1714`), `oneios-tool ios macho-check --sdk` PASS (141/141 undefined symbols bound),
-  and `userland/camera/tests/host.sh` passed (28 reader + 126 formats/scalers/pool checks, 0 failed).
-- **Boot13 proof lines:** iOS log has no `FigMotionProcessingUtilities.c:1860` (`err=-12783`), no
-  `BWMultiStreamCameraSourceNode.m:1781` (`err=-12780`), no `Tearing down graph to recover`, `Idle -> Starting Running -> Running`,
-  `ONEIOS CAMERA: ios: cameracaptured[...]: stream ...: the graph starts the stream`, `reading frames through AppleH9CamIn`,
-  `the first frame:`, and `PrimaryScaler: the first picture given` with live viewfinder frames (and idle CPU instead of
-  the 160% recovery spin).
+  `9a085acf49b0104f9d4b18f371ffda5d8359eb98`), verified arm64e `paciza` IMP signing via `llvm-objdump`,
+  `oneios-tool ios macho-check --sdk` PASS (141/141 undefined symbols bound), `userland/camera/tests/host.sh` PASS
+  (28 reader + 126 formats/scalers/pool checks, 0 failed), and `.github/scripts/check-invariants.sh` PASS.
+- **Boot14 proof lines:** iOS log shows `ONEIOS CAMERA: ios: cameracaptured[...]: smartstyle: disabled ANE-only
+  SmartStyle/TextureStyle on no-ANE host (N/10 methods)`, no `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements`
+  `-12787` / `BWFigVideoCaptureDevice.m:8658`, no `BWSmartStyleLearningNode` `-31701` / `FigCaptureCameraSourcePipeline`
+  `-12786`, no `Tearing down graph to recover`, `Idle -> Starting Running -> Running`, `the graph starts the stream`,
+  `reading frames through AppleH9CamIn`, `the first frame:`, and `PrimaryScaler: the first picture given` with live
+  rear and front viewfinder frames.
 
 ### Missing, unknown
 

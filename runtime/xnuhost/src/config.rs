@@ -583,6 +583,7 @@ const GIVEN_KEYS: &[&str] = &[
     "non-pac-emu",
     "a64-table",
     "thermal-cap",
+    "thermal-cap-dwell-ms",
     "thermal-cap-uclamp-max",
     "ram-tasks-awake",
     "ram-task-idle-cost",

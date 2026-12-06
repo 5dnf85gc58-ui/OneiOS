@@ -153,10 +153,45 @@ plug-in` at every boot) and its `-12780` gap is closed - no more `an output not 
     `"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"`.
   - Keep all passive outputs in `passive_output()` / `extra_handlers` / `extra_configs` / `extra_enabled`; set
     `ModuleFocusID = 1` in `ModuleInfo`; fix `say_once` truncation with `CFStringGetBytes`.
+- **Build & live S24 Ultra boot13 verification (`out/boot13-camera-ioslog.log`):** `332855f9...` **completely
+  eliminated** both `FigMotionProcessingUtilities.c:1860 (-12783)` and `BWMultiStreamCameraSourceNode.m:1781 (-12780)` on
+  both Back (`format 19`) and Front (`format 34`) cameras.
+
+**2026-12-06 (S24 Ultra boot13, `out/boot13-camera-ioslog.log`, iOS 27.2.1 `24B156`, `H9ISP.mediacapture` CDHash
+`332855f9...`): graph progressed past `BWMultiStreamCameraSourceNode` and hit a single remaining ANE-only graph-build
+blocker in `BWSmartStyleLearningNode` (188/188 failures across Back and Front).**
+- **Root causes (verified in `out/boot13-camera-ioslog.log` + 24B156 `CMCapture` via `oneios-tool sym`):**
+  1. **Fatal `-12786` at `FigCaptureCameraSourcePipeline.m:8833` (`BWSmartStyleLearningNode.m:476`, `-12780`,
+     `preparationStatus=-31701`):** V54's sealed `AVCaptureSession.plist` sets `SmartStyleRenderingVersion = 1` and
+     `SmartStyleRenderingSupported = true` (with no `FigCaptureStream`/`FigCaptureDevice` property override).
+     `_captureSession_buildGraphWithConfiguration` (`0x1b05f8b68`) passes `[parsedConfig smartStyleRenderingEnabled]` to
+     `_captureSession_createCameraSourcePipelineConfigurationFromParsedConfiguration` (`0x1b06253f0..0x1b06255b0`), which
+     sets `config->smartStyleLearningEnabled = YES` (`[config, #332] = 1`). `FigCaptureCameraSourcePipeline`
+     (`0x1b065cb4c`, `0x1b0b7d008`) then attaches `BWSmartStyleLearningNode` (`0x1b066060c`), whose
+     `_initVMRefinerInference` tries to add `BWInferenceTypeVMRefiner` to `BWInferenceEngine` and fails with
+     `preparationStatus=-31701` because Galaxy S24 Ultra has no Apple Neural Engine (`ANEServicesDeviceOpen failed: 0x8`).
+  2. **Non-fatal `-12787` at `BWFigVideoCaptureDevice.m:8658` / `8523` (97 Front + 91 Back = 188/188):**
+     `-[BWFigVideoCaptureDevice _copySensorRawBufferPoolRequirements:]` (`0x1b0651c30..0x1b0651cf8`) queries
+     `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` on single-stream `BWFigCaptureStream`
+     (validating the same 6 CoreVideo keys as `SensorRawOutputBufferPoolRequirements`).
+- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, built + host-tested, NOT yet phone-booted):**
+  - `oneios_camera_disable_ane_smartstyle()` (run at `dlopen` constructor time and idempotently in
+    `H9ISPCaptureDeviceCreate`, using `dlsym` on `libobjc.A.dylib` with arm64e `paciza`-signed IMPs; opt-out via
+    `oneios-camera-smartstyle=1` in `kern.bootargs`) overrides the ANE-gated SmartStyle/TextureStyle getters in
+    `CMCapture` (`FigCaptureSourceCommonSettings.smartStyleRenderingVersion` / `textureStyleRenderingVersion` -> `0`,
+    `FigCaptureSourceVideoFormat.isSmartStyleRenderingSupported` / `isTextureStyleSupported` -> `NO`, and
+    `FigCaptureSessionConfiguration` / `FigCaptureSessionParsedConfiguration` `smartStyleRenderingEnabled` /
+    `smartStyleReversibilityEnabled` / `textureStyleEnabled` -> `NO`). This causes `CMCapture` to leave
+    `smartStyleLearningEnabled = NO` and cleanly skip `BWSmartStyleLearningNode`, `BWSmartStyleApplyNode`, and
+    PhotonicEngine SmartStyle renderers on both rear and front cameras while keeping Photo/Video preview and still
+    capture intact.
+  - Advertise and answer `"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements"` with
+    `raw_pool_requirements(s)` in `OneiOSCaptureDevice.c`.
 - **Build & host checks:** `oneios-tool build guest camera --build 24B156` (arm64e, 4 KiB pages, CDHash
-  `332855f935d053d34e24c0fd9acef34bfc1f1714`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
-  `userland/camera/tests/host.sh` PASS (28 reader + 126 formats/scalers/pool checks, 0 failed). Remember to repack the
-  **COMBINED** `.gpuaddon` (Metal + camera + sapd/FairPlay) before staging on the phone!
+  `9a085acf49b0104f9d4b18f371ffda5d8359eb98`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
+  `userland/camera/tests/host.sh` PASS (28 reader + 126 formats/scalers/pool checks, 0 failed),
+  `.github/scripts/check-invariants.sh` PASS. Remember to repack the **COMBINED** `.gpuaddon` (Metal + camera +
+  sapd/FairPlay) and update `owner-trust.json`/manifest before boot14!
 
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 

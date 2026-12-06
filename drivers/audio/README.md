@@ -66,3 +66,17 @@ dB to the step (a third of iOS's volume about -16 dB, half -9 dB, step 0 silent)
 curve and gives the dB in tenths, and `OneiOSAudio.c`'s report says where the volume settled after a change: `ONEIOS
 AUDIO: speaker volume N of 128 (-X.Y dB applied, gain N of 65536) after N changes (N since the last report); curve
 ...`. `docs/hardware.md` section 6, "The volume curve".
+
+Since 2026-12-06 (fix-audio-crackle) the staged source (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`,
+block "fix-audio-crackle") fixes Safari YouTube Music crackling from S24 Ultra Boot 13:
+- `oneios-audio-ring` now defaults to `12000` frames (`50 x 240` periods = 250 ms; clamped `960..16384`, was `1920`
+  clamped to `8192`): CoreAudio caps a client's I/O buffer at `min(ring * 0.375, 4096)`, so `12000` allows Safari /
+  WebKit's 4096-frame (85.33 ms) request (`VirtualAudio_Device.cpp:4453` previously threw
+  `kAudioHardwareIllegalOperationError` and left Speaker stuck at 256 frames / 5.33 ms), while low-latency clients
+  (SpringBoard clicks at 256, Music at 1024, games) keep the smaller I/O buffers they request;
+- `oneios-audio-safety` (default `480` frames = 10 ms, clamped `240..4096`, was fixed `240` frames / 5 ms) gives
+  `audiomxd` 10 ms of safety offset against hosted wakeup jitter (eliminating partial/zeroed HAL writes);
+- `oneiosPublishZeroStamp` publishes `{sampleTime, hostTime}` in `EngineStatus` with a single 16-byte ARM64 `stp`
+  for Speaker, Mic, and Actuator, preventing torn `(old sampleTime, new hostTime)` reads across vCPU preemptions that
+  triggered `HALS_IORawClock::Update: Re-anchoring IO timeline` (`TimeStampOutOfLine`). `docs/hardware.md` section 6,
+  "Safari YouTube Music crackling".

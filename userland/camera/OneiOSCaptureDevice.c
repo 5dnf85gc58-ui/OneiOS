@@ -288,10 +288,13 @@ static const struct prop stream_props[] = {
 	{ "FocusNow", "Collection", "WriteOnly" }, { "LockAFNow", "Boolean", "WriteOnly" }, { "AFWindowParams", "Collection", "ReadWrite" },
 	{ "AutoFocusMode", "Number", "ReadWrite" },
 	/* BWMultiStreamCameraSourceNode + BWFigVideoCaptureDevice (iOS 27.2.1 24B156) query
-	 * SensorRawOutputBufferPoolRequirements during _updateOutputRequirements -> _supportedPixelFormatsForOutputID
-	 * ("StillImageRaw"/"Raw") and configure the shared raw pool via SensorRawOutputBufferPool(s) and
+	 * SensorRawOutputBufferPoolRequirements and
+	 * ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements during
+	 * _updateOutputRequirements -> _supportedPixelFormatsForOutputID ("StillImageRaw"/"Raw") and
+	 * sensorRawPixelFormat, and configure the shared raw pool via SensorRawOutputBufferPool(s) and
 	 * SensorRawOutputRetainedBufferCount(s). */
 	{ "SensorRawOutputBufferPoolRequirements", "Collection", "ReadOnly" },
+	{ "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements", "Collection", "ReadOnly" },
 	{ "SensorRawOutputBufferPool", "Collection", "ReadWrite" },
 	{ "SensorRawOutputBufferPools", "Collection", "ReadWrite" },
 	{ "SensorRawOutputRetainedBufferCount", "Number", "ReadWrite" },
@@ -1553,7 +1556,8 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments") ||
 	    key_is(key, "LTMThumbnailMetadataEnabled") || key_is(key, "DeliverLTMThumbnailMetadataOnStreamingOutputs")) {
 		value = CFRetain(kCFBooleanFalse);
-	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements")) {
+	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements") ||
+	    key_is(key, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements")) {
 		pthread_mutex_lock(&s->lock);
 		value = raw_pool_requirements(s);
 		pthread_mutex_unlock(&s->lock);
@@ -2516,6 +2520,7 @@ H9ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CMBa
 	if (oneios_camera_off()) {
 		return ERR_NOT_AVAILABLE;
 	}
+	oneios_camera_disable_ane_smartstyle();
 	if (!usable) {
 		static bool tried;
 

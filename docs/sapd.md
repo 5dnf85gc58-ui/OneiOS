@@ -243,23 +243,28 @@ addon).** Verified live on the phone:
      `-[AMSMescalFairPlay initWithMescalType:logKey:error:]` (`NSInteger` + `ns_consumed` / `ns_returns_retained`).
 - `tools/sapd/src/service.rs` builds `Signer::new()` outside the state mutex (coalescing concurrent `/sign`
   callers onto a `Condvar` while keeping `/healthz` and `/readyz` non-blocking, returning `503 Service
-  Unavailable` instead of running duplicate back-to-back `Signer::new()` calls when warming or offline).
-- **Live results (2026-12-06 boots 8–12):** `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`,
+  Unavailable` instead of running duplicate back-to-back `Signer::new()` calls when warming or offline). On iOS,
+  background warm-up now waits for `/var/run/mDNSResponder` (`wait_for_dns_ready()`, up to 45 s) before the first
+  certificate fetch, eliminating the 60 s `dnssd_clientstub` timeout observed in boot 13 before `mDNSResponder` bound
+  its socket.
+- **Live results (2026-12-06 boots 8–13):** `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`,
   consecutive `sign(N bytes) -> signature 501 bytes` responses, `com.apple.weatherkit.authservice` HTTP 200
   from `https://weatherkit.apple.com/v3/token`, `WeatherWidget` forecasts, **App Store** Today/catalog with
   zero crashes, and **Music** catalog browsing all confirmed live. In boot 12 (`out/boot12-music-xnuhost.log`),
   async `inject_mescal.m` delivered `signaturePromiseFromData 20 bytes -> sapd 501 bytes, finished promise (async)`,
   and Apple's real `fairplayd.H2` opened `com_apple_driver_FairPlayIOKitUserClient` for the first time — exposing
-  two concrete bugs now fixed for boot 13 (host-tested, awaiting phone boot):
+  two concrete bugs fixed and verified live in boot 13 (`out/boot13-latest-xnuhost.log`, `out/boot13-camera-ioslog.log`):
   1. `fairplayd.H2` called selectors 22 and 23 with `(in=0 out=4)` and hit `0xe00002db` (`kIOReturnNoSpace`) because
      `OneiOSFairPlay.cpp` demanded `out >= 104` / `out >= 24`, while `fairplaydeviceidentityd` flooded selector 40
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
-     alongside the full 104/24-byte structs, keeps hardware-keyed selectors 21 (`in=552`) and 40 (`in=32`) honestly
-     refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate selector 40 logs.
-  2. When real `fairplayd.H2` returned from `main()` (~2 s after startup), dyld's `libSystemHelpers->exit()` bypassed
+     alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
+     and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
+     selector 40 logs.
+  2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
-     plus receive-right validation and invalid-port exit in `serve_one_port()`.
+     plus receive-right validation and invalid-port exit in `serve_one_port()`, verified live in boot 13 (`destructor(0)`
+     caught `fairplayd.H2`'s exit at 4,993 ms and cleanly served `com.apple.fairplayd*` with zero respawn loop).
 
 Before Wi-Fi connects sapd retries warm-up up to 90 times (3 s interval) without spinning up Unicorn until the
 certificate fetch succeeds. After a successful warm-up, requests reuse the same signer held by the listener,

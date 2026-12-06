@@ -658,6 +658,7 @@ pub struct Cpufreq {
     apply: Option<ApplyFn>,
     select: [AtomicU32; MAX_VCPUS],
     requested: [AtomicU32; MAX_VCPUS],
+    requested_util: [AtomicU32; MAX_VCPUS],
 }
 
 impl std::fmt::Debug for Cpufreq {
@@ -669,7 +670,14 @@ impl std::fmt::Debug for Cpufreq {
 impl Cpufreq {
     /// `tid_of(vcpu)` gives the Linux thread to clamp when the guest writes (None: the calling thread).
     pub fn new(plan: &CpuPlan, tid_of: Option<TidOf>) -> Cpufreq {
-        Cpufreq { plan: plan.clone(), tid_of, apply: None, select: Default::default(), requested: Default::default() }
+        Cpufreq {
+            plan: plan.clone(),
+            tid_of,
+            apply: None,
+            select: Default::default(),
+            requested: Default::default(),
+            requested_util: Default::default(),
+        }
     }
 
     /// A device that records each request and hands it to `apply` (the VMM keeps the clamp: [`ApplyFn`]).
@@ -713,8 +721,10 @@ impl Cpufreq {
                 if self.requested[cpu].swap(khz, Ordering::AcqRel) == khz {
                     return;
                 }
+                let util = self.plan.util_for(cpu, khz);
+                self.requested_util[cpu].store(util, Ordering::Release);
                 if let Some(apply) = self.apply.as_ref() {
-                    apply(cpu, self.plan.util_for(cpu, khz));
+                    apply(cpu, util);
                     return;
                 }
                 let tid = self.tid_of.as_ref().map_or(0, |f| f(cpu));
@@ -731,6 +741,12 @@ impl Cpufreq {
     /// The last kHz asked of vCPU `vcpu`, 0 = none.
     pub fn requested(&self, vcpu: usize) -> u32 {
         self.requested.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
+    }
+
+    /// Precomputed `plan.util_for(vcpu, requested(vcpu))` (`0..=1024`), avoiding a 64-bit division on every user-space
+    /// release hot path.
+    pub fn requested_util(&self, vcpu: usize) -> u32 {
+        self.requested_util.get(vcpu).filter(|_| vcpu < self.plan.nvcpu()).map_or(0, |r| r.load(Ordering::Acquire))
     }
 
     /// The plan the device describes (a copy of the one it was made with).

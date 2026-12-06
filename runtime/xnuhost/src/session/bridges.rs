@@ -128,13 +128,13 @@ const fn vcpu_ceiling_setattr(hi: u32, cur_lo: u32) -> (u64, u32, u32) {
 }
 
 /// The guest's request for a vCPU as a clamp (cpu.rs set_uclamp): what its CLPC stand-in asks for it (DroidVMCpufreq's
-/// SET_PERF, Cpufreq::requested). thread_run gives the iOS thread it releases cpu::release_floor of it, which adds the
-/// thread's class and the GPU path's animation clamp.
+/// SET_PERF, Cpufreq::requested_util). thread_run gives the iOS thread it releases cpu::release_floor of it, which adds
+/// the thread's class and the GPU path's animation clamp.
 fn vcpu_uclamp(vcpu: usize) -> u32 {
     let Some(p) = PLACEMENT.get() else { return 0 };
     match p.cpufreq.as_ref().filter(|_| vcpu < p.plan.nvcpu()) {
         Some(f) => {
-            let raw = p.plan.util_for(vcpu, f.requested(vcpu)).min(1024);
+            let raw = f.requested_util(vcpu).min(1024);
             clamp_for_own_uclamp(raw, cpu::THERMAL_UCLAMP_MAX.load(Acquire))
         }
         None => 0,
@@ -184,9 +184,12 @@ fn thermal_step(state: &thermal::State) {
                 let tid = v.tid.load(Acquire);
                 if tid > 0 {
                     active += 1;
-                    let (flags, lo, max) = vcpu_ceiling_setattr(hi, v.own_uclamp.load(Relaxed));
+                    // Never boost an idle vCPU thread when applying a thermal ceiling; store `lo` (not `fetch_min`)
+                    // on success so `v.own_uclamp` always reflects the kernel's actual `uclamp.min`.
+                    let cur_lo = if v.idle.load(Acquire) != 0 { 0 } else { v.own_uclamp.load(Relaxed) };
+                    let (flags, lo, max) = vcpu_ceiling_setattr(hi, cur_lo);
                     if task::sched_setattr_uclamp(tid, flags, lo, max) == 0 {
-                        v.own_uclamp.fetch_min(lo, Relaxed);
+                        v.own_uclamp.store(lo, Relaxed);
                         set += 1;
                     }
                 }
@@ -676,6 +679,20 @@ fn encoder_device(
     true
 }
 
+/// Minimum host interval between motion frames sent to the guest, honouring `sensors-hz` (`5..=200`, default `50` ->
+/// `20_000_000 ns == motion::MIN_INTERVAL_NS`). On hosts where the sensor hub ignores the requested ODR (Samsung SSC
+/// streams at ~237 Hz on SM-S928B), this ensures lowering `sensors-hz` actually caps virtio-input motion wakeups.
+const fn motion_interval_ns(sensors_hz: u32) -> u64 {
+    let hz = if sensors_hz < 5 {
+        5
+    } else if sensors_hz > 200 {
+        200
+    } else {
+        sensors_hz
+    };
+    1_000_000_000 / (hz as u64)
+}
+
 /// A bridge device with its config; adds its slot.
 fn bridge_device(slots: &mut Slots, config: BridgeConfig) -> bool {
     let (base, spi) = slots.next();
@@ -873,11 +890,13 @@ impl Bridges {
             logi!("brightness: no light sensor: sensors=ssc and the sensor hub has no ambient_light (the rear sensor is not used)");
         }
         self.brightness = Bright::open(&bright).map(Arc::new);
-        // The hub's streams: motion frames to the guest's motion device (capped at 50 Hz so a 236 Hz sensor hub does
-        // not flood the shared virtio-input IRQ/worker), light readings to the brightness bridge.
+        // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
+        // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
+        // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
         if let Some((hub, motion_dev)) = sensors {
+            let interval_ns = motion_interval_ns(config.sensors_hz);
             let motion: Option<MotionFn> = motion_dev.map(|dev| {
-                let limiter = crate::motion::RateLimiter::new(crate::motion::MIN_INTERVAL_NS);
+                let limiter = crate::motion::RateLimiter::new(interval_ns);
                 Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
             });
             let light: Option<LightFn> = self
@@ -902,7 +921,9 @@ impl Bridges {
         if !config.thermal_cap {
             topts.cap_off = true;
         }
-        topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        if config.thermal_cap_dwell_ms != 0 {
+            topts.cap_dwell_ms = config.thermal_cap_dwell_ms;
+        }
         let ceiling = config.thermal_cap_uclamp_max.unwrap_or_else(|| {
             std::env::var("ONEIOS_THERMAL_CAP_UCLAMP_MAX").ok().map_or(0, |text| cpu::parse_thermal_ceiling(&text))
         });
@@ -1286,8 +1307,8 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_for_own_uclamp, resolve_oslog_path_from, vcpu_ceiling_setattr, SCHED_FLAG_UCLAMP_BOTH,
-        SCHED_FLAG_UCLAMP_MAX,
+        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
+        SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
@@ -1329,6 +1350,16 @@ mod tests {
         // Lifting ceiling: UTIL_CLAMP_MAX alone (cannot EINVAL, preserves concurrent own_uclamp).
         assert_eq!(vcpu_ceiling_setattr(1024, 448), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
         assert_eq!(vcpu_ceiling_setattr(1024, 0), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
+    }
+
+    #[test]
+    fn motion_rate_limiter_honors_sensors_hz() {
+        assert_eq!(motion_interval_ns(50), crate::motion::MIN_INTERVAL_NS);
+        assert_eq!(motion_interval_ns(25), 40_000_000);
+        assert_eq!(motion_interval_ns(20), 50_000_000);
+        assert_eq!(motion_interval_ns(10), 100_000_000);
+        assert_eq!(motion_interval_ns(0), 200_000_000); // clamped to 5 Hz
+        assert_eq!(motion_interval_ns(500), 5_000_000); // clamped to 200 Hz
     }
 
     #[test]

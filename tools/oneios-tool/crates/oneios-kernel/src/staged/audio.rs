@@ -691,6 +691,66 @@ pub const AUDIO: &[(&str, &str)] = &[
              "        return kIOReturnSuccess;\n",
              "    }\n",
              "    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n")),
+    // fix-audio-crackle (2026-12-06): Safari YouTube Music crackling (S24 Ultra boot13: 110 HALS_OverloadMessage
+    // safety violations, 99 Deadline-prior-to-Start errors, 54 partial HAL writes, 3 HALS_IORawClock re-anchors).
+    //  1. Safari/WebKit requests a 4096-frame (85.33 ms) I/O buffer (`VirtualAudio_Device.cpp:3585`), which
+    //     VirtualAudio_Device.cpp:4453 rejected (`IsValidIOBufferFrameSize` threw kAudioHardwareIllegalOperationError)
+    //     because `oneios_speaker_ring = 1920` capped CoreAudio's max I/O buffer at `1920 * 0.375 = 720` frames (and
+    //     even the boot-arg clamp capped at `RingFrames = 8192`, max 3072 < 4096). VirtualAudio left Speaker stuck at
+    //     its 256-frame (5.33 ms) default, overflowing on every 6-16 ms hosted wakeup jitter. Raising the speaker ring
+    //     default to 12000 frames (50 x 240 periods = 250 ms; `12000 * 0.375 = 4500`, capped by CoreAudio at 4096;
+    //     boot-arg `oneios-audio-ring=` configurable 960..16384) lets media players use up to 4096 frames while
+    //     low-latency callers (SpringBoard clicks at 256, Music at 1024, games) keep the smaller buffers they request.
+    //  2. Raising Speaker's `output safety offset` from 240 (5 ms) to 480 frames (10 ms, stock `SafetyOffset`;
+    //     boot-arg `oneios-audio-safety=`, clamped 240..4096) gives audiomxd 10 ms write-ahead margin so 5-9 ms wakeup
+    //     jitter no longer leaves half-written zeroed periods (`54 written by the HAL only in part`).
+    //  3. Publishing `{sampleTime, hostTime}` in `EngineStatus` with one 16-byte ARM64 `stp` (`oneiosPublishZeroStamp`)
+    //     eliminates torn `(old sampleTime, new hostTime)` reads across vCPU preemptions that triggered
+    //     `HALS_IORawClock::Update: Re-anchoring IO timeline. Sample time is not consecutive, host time is consecutive.`
+    ("uint32_t oneios_speaker_ring = 1920;\n",
+     concat!("uint32_t oneios_speaker_ring = 12000;\n",
+             "uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n")),
+    ("    setNumber(e, \"output safety offset\", speakerEngine() ? PeriodFrames : SafetyOffset);   // OneiOS: written by the period's start\n",
+     "    setNumber(e, \"output safety offset\", speakerEngine() ? oneios_speaker_safety : SafetyOffset);   // OneiOS (fix-audio-crackle): oneios-audio-safety= (default 480 = 10 ms)\n"),
+    ("void DroidVMAudioDevice::oneiosSpeakerPeriod(uint64_t deadline, uint64_t done) {\n",
+     concat!("// OneiOS (fix-audio-crackle): update {sampleTime, hostTime} in one 16-byte store pair (ARM64 LSE2 single-copy\n",
+             "// atomic at 16-byte alignment; cannot be split by a vCPU preemption into old sampleTime + new hostTime).\n",
+             "static inline void oneiosPublishZeroStamp(EngineStatus *s, uint64_t sampleTime, uint64_t hostTime) {\n",
+             "    static_assert(__builtin_offsetof(EngineStatus, sampleTime) == 0 && __builtin_offsetof(EngineStatus, hostTime) == 8,\n",
+             "                  \"EngineStatus zero-timestamp pair must be contiguous at offset 0\");\n",
+             "    if (!s) return;\n",
+             "#if defined(__aarch64__)\n",
+             "    __asm__ volatile(\"dmb ish\\n\\tstp %0, %1, [%2]\\n\\tdmb ish\"\n",
+             "                     :: \"r\"(sampleTime), \"r\"(hostTime), \"r\"(s)\n",
+             "                     : \"memory\");\n",
+             "#else\n",
+             "    s->hostTime = hostTime;\n",
+             "    __asm__ volatile(\"\" ::: \"memory\");\n",
+             "    s->sampleTime = sampleTime;\n",
+             "#endif\n",
+             "}\n",
+             "\n",
+             "void DroidVMAudioDevice::oneiosSpeakerPeriod(uint64_t deadline, uint64_t done) {\n")),
+    (concat!("        s->hostTime = startTime + absolute(wrap);\n",
+             "        __asm__ volatile(\"dmb ish\" ::: \"memory\");\n",
+             "        s->sampleTime = wrap;\n",
+             "        __asm__ volatile(\"dmb ish\" ::: \"memory\");\n"),
+     "        oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));\n"),
+    ("            s->hostTime = startTime + absolute(wrap);\n",
+     "            oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));\n"),
+    ("            s->sampleTime = wrap;\n",
+     "            (void)0;   // OneiOS (fix-audio-crackle): published atomically with hostTime above\n"),
+    ("    if (oneios_speaker_ring > RingFrames) oneios_speaker_ring = RingFrames;\n",
+     concat!("    if (oneios_speaker_ring > 16384) oneios_speaker_ring = 16384;\n",
+             "    // OneiOS (fix-audio-crackle): oneios-audio-safety=FRAMES (240..4096; default 480 = 10 ms).\n",
+             "    PE_parse_boot_argn(\"oneios-audio-safety\", &oneios_speaker_safety, sizeof(oneios_speaker_safety));\n",
+             "    if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;\n",
+             "    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n")),
+    (concat!("    IOLog(\"DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it \"\n",
+             "          \"starts; output latency %u frames\\n\", oneios_speaker_ring, oneios_speaker_ring * 3 / 8, (unsigned)PeriodFrames, oneios_output_latency);\n"),
+     concat!("    IOLog(\"DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it \"\n",
+             "          \"starts; output latency %u frames\\n\", oneios_speaker_ring,\n",
+             "          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n")),
 ];
 
 #[cfg(test)]
@@ -770,5 +830,46 @@ mod tests {
         let decl = staged.find("void proc_selfname(char *, int); int proc_selfpid(void);").unwrap();
         let call = staged.find("proc_selfname(who, sizeof who);").unwrap();
         assert!(decl < call, "proc_selfname/proc_selfpid must be declared before oneiosSetMicSources");
+    }
+
+    #[test]
+    fn speaker_ring_safety_and_atomic_zero_stamp_are_staged() {
+        let synthetic = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
+        ).unwrap();
+        let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
+        for needle in [
+            "uint32_t oneios_speaker_ring = 12000;",
+            "uint32_t oneios_speaker_safety = 480;",
+            "setNumber(e, \"output safety offset\", speakerEngine() ? oneios_speaker_safety : SafetyOffset);",
+            "if (oneios_speaker_ring > 16384) oneios_speaker_ring = 16384;",
+            "PE_parse_boot_argn(\"oneios-audio-safety\", &oneios_speaker_safety, sizeof(oneios_speaker_safety));",
+            "if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;",
+            "if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;",
+            "static inline void oneiosPublishZeroStamp(EngineStatus *s, uint64_t sampleTime, uint64_t hostTime)",
+            "stp %0, %1, [%2]",
+            "oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));",
+            "oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety",
+        ] {
+            assert!(staged.contains(needle), "missing staged audio crackle fix fragment: {needle}");
+        }
+        // Both Speaker (oneiosSpeakerPeriod) and Mic/Actuator (run) must publish zero-stamps atomically.
+        assert_eq!(staged.matches("oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));").count(), 2);
+        // Also verify against the real pinned DroidVMAudio.cpp if present, and confirm staged.sha256 agrees.
+        let real_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../external/UniXNU-droidvm/package/DroidVMAudio.cpp");
+        if real_path.exists() {
+            use sha2::{Digest, Sha256};
+            let real = std::fs::read_to_string(&real_path).unwrap();
+            let staged_real = crate::build_oneios_audio::staged_text(real).unwrap();
+            assert_eq!(staged_real.matches("oneiosPublishZeroStamp(s, wrap, startTime + absolute(wrap));").count(), 2);
+            assert!(staged_real.contains("uint32_t oneios_speaker_ring = 12000;"));
+            let sum: String = Sha256::digest(staged_real.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            let entry = format!("{sum}  {}  oneios-audio/DroidVMAudio.cpp", staged_real.len());
+            let sha_file = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/staged.sha256"),
+            ).unwrap();
+            assert!(sha_file.lines().any(|l| l == entry), "update staged.sha256 line to: {entry}");
+        }
     }
 }

@@ -163,12 +163,31 @@ impl Service {
         signer.sign(body).map_err(SignError::Sign)
     }
 
+    /// On iOS, `getaddrinfo()` blocks for 60 s inside `dnssd_clientstub` if called
+    /// before `mDNSResponder` is accepting connections, stalling `guard.warming`
+    /// even after Wi-Fi comes up. Wait briefly for `/var/run/mDNSResponder` to
+    /// accept a socket connection before starting the first warm-up attempt.
+    #[cfg(target_os = "ios")]
+    fn wait_for_dns_ready() {
+        use std::os::unix::net::UnixStream;
+        for _ in 0..45 {
+            if UnixStream::connect("/var/run/mDNSResponder").is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn wait_for_dns_ready() {}
+
     /// The warm-up: build the signer in the background so the first real
     /// request is fast. sapd starts early, often before Wi-Fi/DNS is up, so
-    /// retry with short backoff until Wi-Fi is ready and the SAP setup
-    /// handshake succeeds.
+    /// wait for mDNSResponder and retry with short backoff until Wi-Fi is ready
+    /// and the SAP setup handshake succeeds.
     fn warm(service: Arc<Self>) {
         std::thread::spawn(move || {
+            Self::wait_for_dns_ready();
             for attempt in 1..=90u32 {
                 match service.ensure_signer_warm(WARM_WAIT_TIMEOUT) {
                     Ok(()) => {

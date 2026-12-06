@@ -106,13 +106,17 @@ int main(void)
     CHECK(mi && mi[@"sensorID"] != nil && mi[@"ModuleLensID"] != nil && mi[@"ModuleActuatorID"] != nil &&
           mi[@"ModuleIntegratorID"] != nil && mi[@"ModuleFocusID"] != nil && [mi[@"ModuleFocusID"] intValue] != 0 &&
           mi[@"ModuleIRFilterID"] != nil);
-    // SensorRawOutputBufferPoolRequirements: all 6 CoreVideo keys checked by BWFigVideoCaptureDevice sensorRawPixelFormat
-    NSDictionary *rawReqs = (__bridge_transfer NSDictionary *)prop(stream, "SensorRawOutputBufferPoolRequirements");
-    CHECK(rawReqs && rawReqs[(id)kCVPixelBufferPoolMinimumBufferCountKey] != nil &&
-          rawReqs[(id)kCVPixelBufferWidthKey] != nil && rawReqs[(id)kCVPixelBufferHeightKey] != nil &&
-          rawReqs[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
-          rawReqs[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
-          [rawReqs[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+    // SensorRawOutputBufferPoolRequirements & ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements:
+    // all 6 CoreVideo keys checked by BWFigVideoCaptureDevice sensorRawPixelFormat
+    for (NSString *rawKey in @[ @"SensorRawOutputBufferPoolRequirements",
+                                @"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements" ]) {
+      NSDictionary *rawReqs = (__bridge_transfer NSDictionary *)prop(stream, rawKey.UTF8String);
+      CHECK(rawReqs && rawReqs[(id)kCVPixelBufferPoolMinimumBufferCountKey] != nil &&
+            rawReqs[(id)kCVPixelBufferWidthKey] != nil && rawReqs[(id)kCVPixelBufferHeightKey] != nil &&
+            rawReqs[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
+            rawReqs[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
+            [rawReqs[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+    }
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");
     CHECK(wb && [wb[@"RedGain"] intValue] == 4096 && [wb[@"GreenGain"] intValue] == 4096 && [wb[@"BlueGain"] intValue] == 4096);
