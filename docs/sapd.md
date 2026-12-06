@@ -141,12 +141,24 @@ union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and Sy
   `videosubscriptionsd`, `bookassetd`, `bookdatastored`, `promotedcontentd`, `sportsd`, `watchlistd`,
   `newsd`, `networkserviceproxy`, `AppStore`, `MobileStore`, `Music`, `Books`, `News`, `Podcasts`, `Weather`,
   `WeatherWidget` — `locationd` is excluded because the constructor deadlocks it).
-- `/System/Library/Extensions/liboneios-fairplay.dylib` (`tools/sapd/fairplay_serve.c`, patterned after
-  hakios's `inject_fairplay.c` serve mode) -> `fairplayd.H2`: checks in to `com.apple.fairplayd` and
-  `com.apple.fairplayd.versioned` (direct per-port `mach_msg` worker threads, avoiding Protobox's Mach trap 20
-  denial) and answers every MIG routine with `KERN_FAILURE`, plus rejects peers on `com.apple.fairplayd.xpc`
-  via `dlsym`-resolved XPC APIs, so `fairplayd.H2` stays resident (stopping its 10 s exit(0) loop) and AMS
-  FairPlay calls fail fast instead of hanging forever in `AMSURLRequestEncoder`.
+- `/System/Library/Extensions/liboneios-fairplay.dylib` (`tools/sapd/fairplay_serve.c`) -> `fairplayd.H2`:
+  - **Native passthrough + 15 s startup safety net (default when kernel 0118 registers
+    `com_apple_driver_FairPlayIOKit` or `AvpFairPlayDriver`):** probes IOKit via `dlopen`, detects the real
+    driver classes, and returns from the constructor so **Apple's real `fairplayd.H2`** runs unmodified against
+    our kernel `0118` bridge (never artificially denying legitimate signed-in Apple ID, Music, or App Store
+    flows). Standard `__DATA,__interpose` hooks on `bootstrap_check_in`, `exit`, and `_exit` remain dormant
+    unless real `fairplayd.H2` exits prematurely within 15 s of startup — in which case the stub catches the
+    early exit, reuses any already-checked-in Mach ports, and falls back to fast-fail MIG so AMS does not hang.
+    (`ONEIOS_FP_WATCH_ONLY=1` disables even the exit fallback; `ONEIOS_FP_FORCE_STUB=1` forces stub mode.)
+  - **Fast-fail MIG responder (automatic on older kernels without `com_apple_driver_FairPlayIOKit` /
+    `AvpFairPlayDriver`):** checks in to `com.apple.fairplayd` and `com.apple.fairplayd.versioned` on direct
+    per-port `mach_msg` worker threads (avoiding Protobox's Mach trap 20 denial), replies `KERN_FAILURE` while
+    calling `mach_msg_destroy()` to free complex OOL VM descriptors/vouchers on MIG `1200`/`1202` (preventing
+    per-RPC VM leaks), and rejects peers on `com.apple.fairplayd.xpc`. Static inspection of `24B156`
+    `fairplayd.H2` confirms its `com.apple.fairplayd.versioned` MIG subsystem defines only four routines
+    (`1200`–`1203`), where `1200` (`send=64`, complex 1 OOL -> `reply=212`, 2 descriptors) and `1202` (`send=84`,
+    complex 1 OOL -> complex OOL reply) are multiplexed FairPlay-obfuscated OOL RPCs; when stub fallback is
+    active, they stay honestly refused with `KERN_FAILURE`.
 
 The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
 `/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
@@ -213,15 +225,33 @@ addon).** Verified live on the phone:
   Apple's setup certificate before initializing Unicorn (so offline retries cost < 1 ms / 0% CPU).
 - `liboneios-fairplay.dylib` stayed resident in `fairplayd.H2`, serving `com.apple.fairplayd`,
   `com.apple.fairplayd.versioned`, and fast-failing `com.apple.fairplayd.xpc`.
-- `build_sapd.rs` patches hakios's `inject_mescal.m` to replace `dispatch_semaphore_wait` (Mach trap 38, denied
-  by `Autobox`) with `pthread_mutex_t` + `pthread_cond_timedwait` (60 s timeout), hook lazy-loaded
-  `AppleMediaServices`, and fix ARC ownership/parameter typing on `-[AMSMescalFairPlay initWithMescalType:logKey:error:]`
-  (`NSInteger` + `ns_consumed` / `ns_returns_retained`, eliminating the AppStore/`promotedcontentd` SIGSEGV).
-- **Live results:** `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`, consecutive
-  `sign(N bytes) -> signature 501 bytes` responses, and `hakios: mescal: ... -> sapd 501 bytes, finished promise`
-  all confirmed live. **Weather** loaded live forecasts, **App Store** loaded Today and catalog with zero
-  crashes, and **Music** loaded catalog/browsing via `sapd` (while signed-out subscription/FairPlay Streaming
-  playback stays restricted by Apple's servers and `fairplayd` fast-fail, per "The honest boundary" above).
+- `build_sapd.rs` patches hakios's `inject_mescal.m` to:
+  1. Mirror `say()` to `os_log` and cache `/dev/console` `EPERM`/`EACCES` (eliminating sandbox violation spam in
+     `Weather`, `AppStore`, and `Music`).
+  2. Route Mescal requests over a dedicated ephemeral loopback `NSURLSession` (empty proxy dict, no shared pool
+     contention) and make `+[AMSMescal signaturePromiseFromData:type:bag:]` and `-[AMSMescalSession signData:bag:]`
+     truly asynchronous via `AMSMutablePromise` (0 ms caller-thread blocking, eliminating the `Weather` app's
+     `runningboardd` `0x2182BAD2` watchdog kills during `sapd` warm-up and the 3x 60 s fallback cascade into
+     `signData:bag:` -> `AMSMescalFairPlay signData:error:`).
+  3. Keep synchronous hooks (`signData:bag:error:`, `AMSMescalFairPlay signData:error:`) on
+     `pthread_mutex_t` + `pthread_cond_timedwait` (no Mach trap 38, denied by `Autobox`) with a bounded 20 s
+     timeout and direct error return instead of falling back to broken in-process FairPlay SAP crypto.
+  4. Hook lazy-loaded `AppleMediaServices` and fix ARC ownership/parameter typing on
+     `-[AMSMescalFairPlay initWithMescalType:logKey:error:]` (`NSInteger` + `ns_consumed` / `ns_returns_retained`).
+- `tools/sapd/src/service.rs` builds `Signer::new()` outside the state mutex (coalescing concurrent `/sign`
+  callers onto a `Condvar` while keeping `/healthz` and `/readyz` non-blocking, returning `503 Service
+  Unavailable` instead of running duplicate back-to-back `Signer::new()` calls when warming or offline).
+- **Live results (2026-12-06 boots 8–11):** `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`,
+  consecutive `sign(N bytes) -> signature 501 bytes` responses, `com.apple.weatherkit.authservice` HTTP 200
+  from `https://weatherkit.apple.com/v3/token`, `WeatherWidget` forecasts, **App Store** Today/catalog with
+  zero crashes, and **Music** catalog browsing all confirmed live. In boots 8 and 11, the **Weather app**
+  itself stalled because `Weather` authenticates in-process (`Generate new JWT token` via `AMSMescal`) while
+  `WeatherWidget` used the unauthenticated MASQUE proxy path — synchronous 60 s blocking in `inject_mescal.m`
+  plus `sapd` holding its mutex across warm-up caused 8 s WDS request timeouts and `runningboardd` `0x2182BAD2`
+  kills. The async-promise `inject_mescal.m`, non-blocking `service.rs`, `OneiOSFairPlay.cpp` real driver-class
+  registration (`com_apple_driver_FairPlayIOKit` + `AvpFairPlayDriver`, fixing why `fairplayd.H2` exited 0
+  before opening `0118`), and `fairplay_serve.c` native-passthrough + 15 s exit fallback + OOL-cleanup updates
+  above are staged in code and await host rebuild/test and boot12 phone verification.
 
 Before Wi-Fi connects sapd retries warm-up up to 90 times (3 s interval) without spinning up Unicorn until the
 certificate fetch succeeds. After a successful warm-up, requests reuse the same signer held by the listener,

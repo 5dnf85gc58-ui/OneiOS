@@ -185,9 +185,10 @@ named!(
     Mode { Takeover = "takeover", Bench = "bench" }
 );
 named!(
-    /// session-mode=: hosted (the default: the session as before session-mode existed, byte for byte) or takeover (the
-    /// opt-in Android takeover, docs/booter.md 2.9d: mode=takeover, input=1 and a host-table row that allows it; it
-    /// turns the native touchscreen's grab on unless touch-exclusive= was given).
+    /// session-mode=: hosted (built-in default for unknown/other phones: iOS runs beside One UI) or takeover (Android
+    /// takeover, docs/booter.md 2.9d: default on S23/S24/S25/S26 Snapdragon Galaxy flagships when mode=takeover and
+    /// input=1; turns the native touchscreen's grab on unless touch-exclusive= was given; explicit session-mode=hosted
+    /// overrides cleanly).
     SessionMode { Hosted = "hosted", Takeover = "takeover" }
 );
 named!(
@@ -1786,10 +1787,33 @@ impl Config {
             self.display = image.display;
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
-        // session-mode= of the image set (its overlay/userland/xnuhost.conf) when the command line has none.
+        // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
+        if self.selftest {
+            if self.touch_exclusive
+                && self.session_mode != SessionMode::Takeover
+                && (self.mode != Mode::Bench || self.display != DisplayBackend::Shm || !self.input || self.bridges)
+            {
+                return Err(ConfigError::new(
+                    "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
+                ));
+            }
+            return Ok(());
+        }
+        // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
+        let (device, auto_backend) = self.host_device_layer(&image)?;
+        // session-mode= of the host device table (under CLI and image/user xnuhost.conf): a device default of
+        // takeover applies only in a OneOS session with input enabled (mode=takeover, input=1) so bench and
+        // --no-input runs stay hosted unless session-mode=takeover was explicitly requested.
+        if !self.given("session-mode")
+            && !image.given("session-mode")
+            && device.given("session-mode")
+            && (device.session_mode != SessionMode::Takeover || (self.mode == Mode::Takeover && self.input))
+        {
+            self.session_mode = device.session_mode;
+        }
         let takeover_mode = self.session_mode == SessionMode::Takeover;
-        // The touchscreen grab, outside the opt-in Android takeover, is a bounded non-takeover diagnostic only: never let
+        // The touchscreen grab, outside Android takeover, is a bounded non-takeover diagnostic only: never let
         // an input-grabbing guest take control of Android outside a SHM bench.
         if self.touch_exclusive
             && !takeover_mode
@@ -1799,11 +1823,6 @@ impl Config {
                 "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
             ));
         }
-        if self.selftest {
-            return Ok(());
-        }
-        // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
-        let (device, auto_backend) = self.host_device_layer(&image)?;
         // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
         // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
         // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
@@ -2329,6 +2348,11 @@ impl Config {
             }
             if self.given_above(image, &over, key, value) {
                 taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
+            } else if key == "session-mode"
+                && value == "takeover"
+                && (self.mode != Mode::Takeover || !self.input)
+            {
+                taken.push(format!("{pair} not taken (needs mode=takeover and input=1)"));
             } else {
                 taken.push((*pair).to_owned());
             }
@@ -2426,6 +2450,7 @@ impl Config {
             | "thermal-cap"
             | "pen"
             | "encoder"
+            | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
@@ -2548,6 +2573,7 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "pen"
             | "encoder"
+            | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"

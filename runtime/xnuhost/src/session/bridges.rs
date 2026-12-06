@@ -4,7 +4,7 @@
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -79,6 +79,14 @@ fn place(tid: i32, vcpu: usize) {
             loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
         }
     }
+    // A vCPU thread starting while a thermal-cap-uclamp-max ceiling already stands inherits the ceiling at once.
+    if tid == 0 {
+        let hi = cpu::THERMAL_UCLAMP_MAX.load(Acquire);
+        if hi < 1024 {
+            let (flags, lo, max) = vcpu_ceiling_setattr(hi, 0);
+            let _ = task::sched_setattr_uclamp(0, flags, lo, max);
+        }
+    }
 }
 
 fn vcpu_tid(vcpu: usize) -> i32 {
@@ -89,13 +97,46 @@ fn vcpu_tid(vcpu: usize) -> i32 {
     }
 }
 
+/// `sched_setattr(2)` flags: keep policy & nice, set `uclamp.max` alone (safe when lifting to 1024).
+const SCHED_FLAG_UCLAMP_MAX: u64 = 0x18 | 0x40;
+/// `sched_setattr(2)` flags: keep policy & nice, set `uclamp.min` and `uclamp.max` atomically (required when lowering
+/// `uclamp.max` so Linux never rejects the call with `EINVAL` when the thread's existing `uclamp.min` exceeds `hi`).
+const SCHED_FLAG_UCLAMP_BOTH: u64 = 0x18 | 0x20 | 0x40;
+
+/// Clamps a vCPU's requested `uclamp.min` so `cpu::quantize_uclamp` (which rounds non-zero values up to 64-unit
+/// buckets) never exceeds the active thermal ceiling `hi`.
+const fn clamp_for_own_uclamp(lo: u32, hi: u32) -> u32 {
+    let hi = if hi > 1024 { 1024 } else { hi };
+    if cpu::quantize_uclamp(lo) <= hi {
+        lo
+    } else {
+        hi & !63
+    }
+}
+
+/// `sched_setattr(2)` `(flags, uclamp.min, uclamp.max)` for applying thermal ceiling `hi` to a vCPU carrying `cur_lo`:
+/// - Lowering (`hi < 1024`): sets both `UTIL_CLAMP_MIN` and `UTIL_CLAMP_MAX` atomically with `lo <= hi` (and
+///   `quantize_uclamp(lo) <= hi`). Setting `UTIL_CLAMP_MAX` alone returns `EINVAL` whenever the vCPU's current
+///   `uclamp.min > hi` (boot11 on S24 Ultra: 7 of 8 vCPU threads rejected `uclamp.max 448` at `sleeping` 50.2 C).
+/// - Lifting (`hi >= 1024`): sets `UTIL_CLAMP_MAX = 1024` alone so concurrent `own_uclamp` updates are untouched.
+const fn vcpu_ceiling_setattr(hi: u32, cur_lo: u32) -> (u64, u32, u32) {
+    if hi < 1024 {
+        (SCHED_FLAG_UCLAMP_BOTH, clamp_for_own_uclamp(cur_lo, hi), hi)
+    } else {
+        (SCHED_FLAG_UCLAMP_MAX, 0, 1024)
+    }
+}
+
 /// The guest's request for a vCPU as a clamp (cpu.rs set_uclamp): what its CLPC stand-in asks for it (DroidVMCpufreq's
 /// SET_PERF, Cpufreq::requested). thread_run gives the iOS thread it releases cpu::release_floor of it, which adds the
 /// thread's class and the GPU path's animation clamp.
 fn vcpu_uclamp(vcpu: usize) -> u32 {
     let Some(p) = PLACEMENT.get() else { return 0 };
     match p.cpufreq.as_ref().filter(|_| vcpu < p.plan.nvcpu()) {
-        Some(f) => p.plan.util_for(vcpu, f.requested(vcpu)).min(1024),
+        Some(f) => {
+            let raw = p.plan.util_for(vcpu, f.requested(vcpu)).min(1024);
+            clamp_for_own_uclamp(raw, cpu::THERMAL_UCLAMP_MAX.load(Acquire))
+        }
         None => 0,
     }
 }
@@ -105,7 +146,8 @@ fn vcpu_uclamp(vcpu: usize) -> u32 {
 /// Before 2026-11-23 the device set the vCPU thread's clamp itself, and drm2kgsl's boost overwrote it (and back).
 fn cpufreq_apply(vcpu: usize, util: u32) {
     if let Some(v) = cpu::current().filter(|v| v.index() == vcpu) {
-        cpu::own_uclamp_active(v, util, cpu::counter());
+        let clamped = clamp_for_own_uclamp(util, cpu::THERMAL_UCLAMP_MAX.load(Acquire));
+        cpu::own_uclamp_active(v, clamped, cpu::counter());
     }
 }
 
@@ -127,26 +169,50 @@ fn thermal_step(state: &thermal::State) {
     let Some(host) = &p.host else { return };
     if let Some(hi) = cpu::thermal_ceiling(state.cap, THERMAL_CEILING.load(Relaxed)) {
         // thermal-cap-uclamp-max (opt-in): every vCPU keeps its cores (the plan is not narrowed, no thread is moved);
-        // the step is a uclamp.max on the vCPU threads now (UTIL_CLAMP_MAX alone: own_uclamp's UTIL_CLAMP_MIN keeps
-        // it) and on each iOS thread at its next release (cpu::THERMAL_UCLAMP_MAX, task.rs thread_run). Linux's
-        // governor then clocks the cores lower for xnuhost's work; nothing outside the process is written, and the
-        // clamps end with the threads.
-        cpu::THERMAL_UCLAMP_MAX.store(hi, Relaxed);
-        let mut set = 0;
-        for i in 0..p.plan.nvcpu() {
-            let tid = vcpu_tid(i);
-            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MAX
-            if tid > 0 && task::sched_setattr_uclamp(tid, 0x18 | 0x40, 0, hi) == 0 {
-                set += 1;
+        // the step sets uclamp.max (and lowers uclamp.min <= hi atomically so Linux never rejects with EINVAL) on
+        // every vCPU thread now and on each iOS thread at its next release (cpu::THERMAL_UCLAMP_MAX, task.rs
+        // thread_run). Ordering: publish a lowered ceiling before clamping threads; lift threads before clearing.
+        let n = p.plan.nvcpu().min(cpu::ncpu());
+        let (mut set, mut active) = (0usize, 0usize);
+        if hi < 1024 {
+            cpu::THERMAL_UCLAMP_MAX.store(hi, Release);
+            for i in 0..n {
+                let v = cpu::vcpu(i);
+                // Keep cpu-ui-hold-ms idle clamp within the ceiling too.
+                let ui_cap = clamp_for_own_uclamp(v.ui_clamp.load(Relaxed), hi);
+                v.ui_clamp.fetch_min(ui_cap, Relaxed);
+                let tid = v.tid.load(Acquire);
+                if tid > 0 {
+                    active += 1;
+                    let (flags, lo, max) = vcpu_ceiling_setattr(hi, v.own_uclamp.load(Relaxed));
+                    if task::sched_setattr_uclamp(tid, flags, lo, max) == 0 {
+                        v.own_uclamp.fetch_min(lo, Relaxed);
+                        set += 1;
+                    }
+                }
             }
+        } else {
+            for i in 0..n {
+                let tid = cpu::vcpu(i).tid.load(Acquire);
+                if tid > 0 {
+                    active += 1;
+                    let (flags, lo, max) = vcpu_ceiling_setattr(1024, 0);
+                    if task::sched_setattr_uclamp(tid, flags, lo, max) == 0 {
+                        set += 1;
+                    }
+                }
+            }
+            cpu::THERMAL_UCLAMP_MAX.store(1024, Release);
         }
+        let of_active = if set != active { format!(" (of {active})") } else { String::new() };
         logi!(
-            "thermal: step {} ({}): every vCPU keeps its host CPUs; uclamp.max {} on {} vCPU threads and on the iOS \
+            "thermal: step {} ({}): every vCPU keeps its host CPUs; uclamp.max {} on {}{} vCPU threads and on the iOS \
              threads at their next release (thermal-cap-uclamp-max)",
             state.cap,
             thermal::level_name(state.level),
             hi,
-            set
+            set,
+            of_active
         );
         return;
     }
@@ -1196,7 +1262,8 @@ impl Bridges {
             b.shutdown(); // One UI's backlight level again, the touch and pen ICs awake, the light sensor as it was
         }
         self.battery = None; // read only: the worker stops
-        self.thermal = None; // read only; the step was affinities of our own threads
+        self.thermal = None; // read only; the step was affinities/clamps of our own threads
+        cpu::THERMAL_UCLAMP_MAX.store(1024, Release);
         if self.wifi_up {
             onebridges::wifi::wlan::close(); // the network left, the supplicant and wlan0 as One UI left them
         }
@@ -1218,8 +1285,51 @@ pub fn request_shutdown() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_oslog_path_from;
+    use super::{
+        clamp_for_own_uclamp, resolve_oslog_path_from, vcpu_ceiling_setattr, SCHED_FLAG_UCLAMP_BOTH,
+        SCHED_FLAG_UCLAMP_MAX,
+    };
+    use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn thermal_ceiling_uclamp_helpers() {
+        // Uncapped (1024): requested floors pass through unchanged.
+        assert_eq!(clamp_for_own_uclamp(0, 1024), 0);
+        assert_eq!(clamp_for_own_uclamp(897, 1024), 897);
+        assert_eq!(clamp_for_own_uclamp(1024, 1024), 1024);
+
+        // 64-aligned ceiling (448, S24 Ultra A/B value): floors > 448 clamp to 448; <= 448 pass through.
+        assert_eq!(clamp_for_own_uclamp(1024, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(897, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(448, 448), 448);
+        assert_eq!(clamp_for_own_uclamp(384, 448), 384);
+        assert_eq!(clamp_for_own_uclamp(0, 448), 0);
+
+        // Non-64-aligned ceiling (500, 50): quantized result must NEVER round up past `hi`.
+        for hi in [1, 50, 63, 64, 448, 450, 500, 1023, 1024] {
+            for lo in [0, 1, 32, 64, 384, 448, 450, 512, 768, 897, 1024] {
+                let c = clamp_for_own_uclamp(lo, hi);
+                assert!(c <= hi, "clamped {c} > hi {hi} for lo {lo}");
+                assert!(
+                    cpu::quantize_uclamp(c) <= hi,
+                    "quantize_uclamp({c}) = {} > hi {hi} for lo {lo}",
+                    cpu::quantize_uclamp(c)
+                );
+            }
+        }
+
+        // Lowering ceiling: must pass UTIL_CLAMP_MIN | UTIL_CLAMP_MAX atomically with lo <= hi.
+        assert_eq!(vcpu_ceiling_setattr(448, 1024), (SCHED_FLAG_UCLAMP_BOTH, 448, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 897), (SCHED_FLAG_UCLAMP_BOTH, 448, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 384), (SCHED_FLAG_UCLAMP_BOTH, 384, 448));
+        assert_eq!(vcpu_ceiling_setattr(448, 0), (SCHED_FLAG_UCLAMP_BOTH, 0, 448));
+        assert_eq!(vcpu_ceiling_setattr(500, 768), (SCHED_FLAG_UCLAMP_BOTH, 448, 500));
+
+        // Lifting ceiling: UTIL_CLAMP_MAX alone (cannot EINVAL, preserves concurrent own_uclamp).
+        assert_eq!(vcpu_ceiling_setattr(1024, 448), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
+        assert_eq!(vcpu_ceiling_setattr(1024, 0), (SCHED_FLAG_UCLAMP_MAX, 0, 1024));
+    }
 
     #[test]
     fn oslog_path_resolution() {

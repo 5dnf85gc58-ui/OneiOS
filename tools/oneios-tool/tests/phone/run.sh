@@ -70,15 +70,15 @@ else echo "skipped status (no fork root script)"; fi
 # the host phone (crates/oneios-phone/src/host.rs, runtime/bridges/hw/host_device.rs's table): the line xnuhost's start
 # would log, from getprop and soc0 (with or without the fork's root script: the line comes before it)
 hs() { sh -c "'$TOOL' phone status 2>&1; true"; }
-check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto$" hs
+check "status: host S24 Ultra (the default stand-in)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-S928W]\n[ro.product.vendor.model]: [SM-S928U]\n[ro.bootloader]: [S928USQU6EZIF]\n[ro.product.device]: [e3q]\n[ro.board.platform]: [pineapple]\n[ro.soc.model]: [SM8650]\n' > "$P/.fake/props"
-check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto$" hs
+check "status: host S24 Ultra SM-S928W (Canada, the US vendor model)" 0 "^host: galaxy-s24-ultra \(Galaxy S24 Ultra \(SM-S928, SM8650\)\), matched by ro.product.model=SM-S928W; defaults: pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-S948B]\n[ro.soc.model]: [SM8850]\n' > "$P/.fake/props"
-check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1$" hs
+check "status: host S26 Ultra" 0 "^host: galaxy-s26-ultra .*matched by ro.product.model=SM-S948B; defaults: session-mode=takeover, ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1$" hs
 printf '[ro.product.model]: [SM-A566E]\n[ro.product.device]: [a56x]\n[ro.soc.model]: [s5e8855]\n' > "$P/.fake/props"
 check "status: host A56" 0 "^host: galaxy-a56 .*matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1$" hs
 printf '[ro.product.model]: [SM-S938B]\n' > "$P/.fake/props"
-check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3$" hs
+check "status: host S25 Ultra" 0 "^host: galaxy-s25-ultra .*defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices, pen=auto, encoder=auto, session-mode=takeover, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1$" hs
 printf '[ro.product.model]: [Pixel 11 Pro]\n[ro.soc.model]: [Tensor G5]\n' > "$P/.fake/props"
 check "status: host unknown" 0 "^host: unknown phone \(ro.product.model=Pixel 11 Pro ro.product.device=\(none\) .*ro.soc.model=Tensor G5 .*\): xnuhost keeps today's defaults" hs
 : > "$P/.fake/props"; mkdir -p "$P/sys/devices/soc0"; echo SM8750 > "$P/sys/devices/soc0/machine"

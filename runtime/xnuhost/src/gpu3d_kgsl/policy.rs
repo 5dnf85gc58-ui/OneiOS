@@ -362,6 +362,10 @@ pub enum Action {
 pub struct Frame {
     pub level: Level,
     pub cold: bool,
+    /// True for render-server (`Class::Render`, `backboardd`) submissions. Sub-frame submits from other contexts
+    /// (posters, widgets, apps) can still escalate on misses and prevent premature step-downs when heavy, but must
+    /// never pull `top_us`/`mid_us`/`gov_us` downward or accumulate easy frames toward stepping down.
+    pub render: bool,
     pub budget_us: u32,
 }
 
@@ -675,8 +679,9 @@ impl Policy {
         if cls == Class::Render {
             if !cold && self.last_render_ns != 0 {
                 let since = (now_ns - self.last_render_ns) / 1000;
-                if since >= 500 {
-                    // a second submission of one frame is not an interval
+                if since >= 500 && since < self.idle_us as u64 {
+                    // a second submission of one frame is not an interval, and a >= idle_us render-server pause
+                    // bridged by other clients' submits must not poison `interval_us` into widening the budget
                     let sample = since.min(u32::MAX as u64) as u32;
                     // Entering an active burst (<= SLOW_INTERVAL_US, >28 fps) from a slow idle cadence
                     // (> SLOW_INTERVAL_US) must restore the 120 Hz budget immediately instead of taking 5-7 EMA
@@ -770,7 +775,7 @@ impl Policy {
             Level::Mid => self.frames_mid += 1,
             Level::Governor => {}
         }
-        let frame = Frame { level: want, cold, budget_us: budget };
+        let frame = Frame { level: want, cold, render: cls == Class::Render, budget_us: budget };
         let action = match want {
             Level::Top => Action::Top, // always renews drm2kgsl's PWR_MAX hold timer
             Level::Mid => {
@@ -803,12 +808,37 @@ impl Policy {
             self.late += 1;
         }
         if f.level == Level::Top {
-            self.top_us = avg(self.top_us, gpu_us);
+            if f.render {
+                self.top_us = avg(self.top_us, gpu_us);
+            }
             if self.mode != Mode::Deadline {
                 return;
             }
             if self.in_anim_hold(self.last_frame_ns) {
                 self.easy = 0;
+                return;
+            }
+            if !f.render {
+                // Non-render sub-frames (posters, widgets, apps) must never pull `top_us` down or count as easy
+                // frames toward stepping down from `Top`; a heavy client submit still resets step-down progress.
+                if self.has_mid {
+                    if self.at_mid(gpu_us) > fit {
+                        self.easy = 0;
+                        if gpu_us > f.budget_us {
+                            self.fast_at_top = 0;
+                        } else {
+                            self.fast_at_top = self.fast_at_top.saturating_sub(4);
+                        }
+                    }
+                } else {
+                    let cost = if self.down_at_bottom { self.at_bottom(gpu_us) } else { self.at_governor(gpu_us) };
+                    if cost > fit {
+                        self.easy = 0;
+                    }
+                    if (gpu_us as u64 * DOWN_GUESS_X16 as u64 / 16) as u32 > fit {
+                        self.fast_at_top = 0;
+                    }
+                }
                 return;
             }
             if self.has_mid {
@@ -879,11 +909,13 @@ impl Policy {
             return;
         }
         if f.level == Level::Mid {
-            self.mid_us = avg(self.mid_us, gpu_us);
-            if !f.cold && self.top_us != 0 {
-                let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.mid_max_x16() as u64) as u32;
-                self.mid_x16 =
-                    if self.mid_x16 != 0 { ((self.mid_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+            if f.render {
+                self.mid_us = avg(self.mid_us, gpu_us);
+                if !f.cold && self.top_us != 0 {
+                    let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.mid_max_x16() as u64) as u32;
+                    self.mid_x16 =
+                        if self.mid_x16 != 0 { ((self.mid_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+                }
             }
             if self.mode != Mode::Deadline {
                 return;
@@ -904,6 +936,12 @@ impl Policy {
             } else if gpu_us > fit {
                 self.mid_over_fit += 1;
                 self.mid_easy = 0;
+            } else if !f.render {
+                // Non-render sub-frames never count toward stepping down `Mid -> Governor` or clear `mid_over_fit`,
+                // and a heavy client submit that would miss at the governor still resets `mid_easy`.
+                if self.at_governor_from_mid(gpu_us) > fit {
+                    self.mid_easy = 0;
+                }
             } else {
                 self.mid_over_fit = 0;
                 // Never drop Mid -> Governor while interactive touch or animation-window hysteresis is active.
@@ -926,13 +964,15 @@ impl Policy {
             }
             return;
         }
-        self.gov_us = avg(self.gov_us, gpu_us);
-        if f.cold {
-            self.cold_us = avg(self.cold_us, gpu_us);
-        } else if self.top_us != 0 {
-            // What the governor's clock costs this work in a burst, against the top's (bounded by KGSL's own ratio).
-            let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;
-            self.gov_x16 = if self.gov_x16 != 0 { ((self.gov_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+        if f.render {
+            self.gov_us = avg(self.gov_us, gpu_us);
+            if f.cold {
+                self.cold_us = avg(self.cold_us, gpu_us);
+            } else if self.top_us != 0 {
+                // What the governor's clock costs this work in a burst, against the top's (bounded by KGSL's own ratio).
+                let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;
+                self.gov_x16 = if self.gov_x16 != 0 { ((self.gov_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+            }
         }
         if gpu_us > fit {
             // It (nearly) missed at the governor's clock: step up to Mid first when available, else Top.

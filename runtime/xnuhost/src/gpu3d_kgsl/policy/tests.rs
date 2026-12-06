@@ -351,7 +351,7 @@ fn run_kgsl_down(s: &Stream, mode: Mode, ratio_x16: u32, bottom: bool) -> (f64, 
             }
             frames += 1;
             let level = if top { Level::Top } else { Level::Governor };
-            p.frame_done(&Frame { level, cold: f.cold, budget_us: f.budget_us }, gpu);
+            p.frame_done(&Frame { level, cold: f.cold, render: f.render, budget_us: f.budget_us }, gpu);
         }
         at += period;
     }
@@ -778,10 +778,10 @@ fn down_with_a_wide_clock_range() {
     let mut p = Policy::new(Mode::Deadline);
     p.ratio_x16 = wide;
     p.top_us = 2000;
-    p.frame_done(&Frame { level: Level::Governor, cold: false, budget_us: 8333 }, 3000);
+    p.frame_done(&Frame { level: Level::Governor, cold: false, render: true, budget_us: 8333 }, 3000);
     assert_eq!(p.gov_x16, 24); // x1.5
     assert_eq!(p.at_governor(2000), 3000);
-    p.frame_done(&Frame { level: Level::Governor, cold: false, budget_us: 8333 }, 900_000);
+    p.frame_done(&Frame { level: Level::Governor, cold: false, render: true, budget_us: 8333 }, 900_000);
     assert!(p.gov_x16 <= wide);
     // Unmeasured: half the top's clock, never more than KGSL's own ratio.
     let mut p = Policy::new(Mode::Deadline);
@@ -795,7 +795,7 @@ fn down_with_a_wide_clock_range() {
     p.gov_x16 = 126;
     p.level = Level::Top;
     for _ in 0..120 {
-        p.frame_done(&Frame { level: Level::Top, cold: false, budget_us: 8333 }, 2000);
+        p.frame_done(&Frame { level: Level::Top, cold: false, render: true, budget_us: 8333 }, 2000);
     }
     assert_eq!(p.gov_x16, DOWN_GUESS_X16);
     assert!(p.downs > 0, "gov_x16 decayed and allowed stepping down from TOP");
@@ -1308,4 +1308,65 @@ fn anim_hold_keeps_top_and_120hz_budget_across_app_launch_stalls_then_steps_down
     assert_eq!(off_act, Action::Governor);
     assert!(!p.in_anim_hold(t + 100 * MS));
     assert_eq!(p.level, Level::Governor);
+}
+
+/// Regression test for boot11 wallpaper gallery GPU clock-drop spiral:
+/// Interleaving hundreds of short sub-ms/2 ms submits from non-render clients (`PosterBoard`, `MercuryPosterExtension`,
+/// `WeatherPoster`, `AegirPoster`) between heavy `10-14 ms` `backboardd` frames previously dragged `top_us` down to
+/// `648-845 us` and incremented `easy`/`mid_easy`, tripping `Top -> Mid -> Governor (80 MHz)` 4-9 times every 10 s;
+/// non-render submits bridging a >= 100 ms `backboardd` stall also poisoned `interval_us` to `229 ms`.
+/// Non-render submits must never lower `top_us`/`mid_us`/`gov_us`, accumulate easy step-down frames, or poison
+/// `interval_us`, while heavy non-render submits still escalate on misses and hold `Top`.
+#[test]
+fn non_render_subframes_do_not_drop_clock_or_poison_estimates() {
+    let mut p = Policy::new(Mode::Deadline);
+    p.ratio_x16 = 200; // S24U 80-1000 MHz
+    p.configure_mid(25); // 629 MHz (x1.56)
+    let mut t = 50_000 * MS;
+
+    // 1. Seed a heavy backboardd frame that escalates straight to Top (10 ms > 8.33 ms budget).
+    let (_, f0) = p.frame_start(Class::Render, t, 0);
+    p.frame_done(&f0, 10_000);
+    assert_eq!(p.level, Level::Top);
+
+    // 2. Interleave 10 ms backboardd frames with 6 short (600 us) poster/widget submits per frame.
+    for _ in 0..30 {
+        for _ in 0..6 {
+            t += 2 * MS;
+            let (_, fp) = p.frame_start(Class::Front, t, 0);
+            assert!(!fp.render);
+            p.frame_done(&fp, 600);
+            assert!(p.take_step_down_action().is_none(), "short non-render submit must never step down from Top");
+        }
+        t += 4 * MS;
+        let (_, fr) = p.frame_start(Class::Render, t, 0);
+        assert!(fr.render);
+        assert_eq!(fr.level, Level::Top);
+        p.frame_done(&fr, 10_000);
+    }
+    assert_eq!(p.level, Level::Top, "gallery compositing must stay at Top");
+    assert_eq!(p.downs, 0, "zero spurious Top -> Mid -> Governor drops");
+    assert!(p.top_us >= 9_000, "top_us must reflect backboardd (~10 ms), not 600 us posters (got {})", p.top_us);
+
+    // 3. A >= 100 ms backboardd pause bridged by frequent non-render submits must not poison interval_us.
+    let prev_interval = p.interval_us;
+    for _ in 0..10 {
+        t += 20 * MS; // 200 ms total gap since last Render, < 100 ms gap between frames
+        let (_, fp) = p.frame_start(Class::Front, t, 0);
+        p.frame_done(&fp, 600);
+    }
+    t += 20 * MS;
+    let (_, fr) = p.frame_start(Class::Render, t, 0);
+    assert_eq!(p.interval_us, prev_interval, "render pause >= idle_us bridged by clients must not poison interval_us");
+    assert_eq!(fr.budget_us, 8333, "budget must stay at 120 Hz, not widen to slow_budget_us");
+    p.frame_done(&fr, 10_000);
+
+    // 4. Heavy non-render submit at Mid still escalates Mid -> Top on a budget miss.
+    p.level = Level::Mid;
+    p.told = Level::Mid;
+    t += 8333 * US;
+    let (_, fp) = p.frame_start(Class::Front, t, 0);
+    assert_eq!(fp.level, Level::Mid);
+    p.frame_done(&fp, 12_000);
+    assert_eq!(p.level, Level::Top, "heavy non-render submit at Mid must still escalate to Top");
 }

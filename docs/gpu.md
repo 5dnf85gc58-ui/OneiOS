@@ -2246,6 +2246,33 @@ Ported onto `NativeMetal b0d6a07` and `metal2vulkan-rt` from `YumikoHayamato/One
 All new prewarm/archive/screenrec switches stay OFF by default on S24 Ultra (`RtSwitches.inc` and `abi/device.rs` defaults
 unchanged). Host-tested and cross-compiled on Linux for `METAL_RUNTIME=rt` (`24A446` and `24B156`); **not yet booted on a phone**.
 
+**Wallpaper gallery slowdown & Astronomy (`AegirPoster`) / `WeatherPoster` fixes (2026-12-06, from `boot11` S24 Ultra
+logs; awaiting host test verification & boot12 A/B phone boot):**
+1. **Non-render sub-frame isolation in GPU level policy (`runtime/xnuhost/src/gpu3d_kgsl/policy.rs`, `gpu3d_kgsl.rs`):**
+   In `boot11`, browsing the Add New Wallpaper gallery ran 207–573 short submits/10 s from poster/widget extensions
+   (`PosterBoard`, `MercuryPosterExtension`, `WeatherPoster`, `AegirPoster`) alongside 10–15 ms `backboardd` frames.
+   `Policy::frame_done()` averaged those sub-ms submits into `top_us`/`mid_us`/`gov_us` (pulling `top_us` down to
+   `648–845 us`, 11–15× below `backboardd`'s real 9.65–9.96 ms) and incremented `easy`/`mid_easy`, tripping `Top ->
+   Mid -> Governor` 4–9 times per 10 s; non-render submits bridging a `>= idle_us` render-server pause also poisoned
+   `interval_us` to `229 ms`. `Frame` now carries `render: bool` (`cls == Class::Render`): non-render submits still
+   escalate on misses and reset step-down progress when heavy, but never drag `top_us`/`mid_us`/`gov_us` downward or
+   accumulate easy step-down frames, and `interval_us` ignores render gaps `>= idle_us`.
+2. **Poster process GPU memory-footprint profile & 10 s Turnip BO-cache trim (`userland/metal/rt/RtSwitches.inc`,
+   `userland/metal/CommandPoolRow.inc`):** In `boot11`, 6–9 concurrent `*Poster*` processes under the generic client
+   profile drove host GPU blobs from `1,314 -> 2,583 MiB` (`1,834 MiB` wired IOKIT, `124 MiB` free RAM, 208 jetsam
+   kills, `kernel_task` 176%, `PosterBoard` 208k faults, starving `AegirPoster` into a 10 s `0x8BADF00D` `scene-create`
+   watchdog kill). `*Poster*` processes (`strstr(name, "Poster")`) now use `METAL2VULKAN_BLOCK_MIB=4`,
+   `FREE_RESERVE_MS=500`, `IDLE_MS=200`, `IDLE_MAX_MIB=4`, `TU_DARWIN_BO_CACHE_MB=8`, `TU_DARWIN_BO_CACHE_SMALL_MB=4`
+   (`overwrite=0`), and `CommandPoolRow.inc` trims idle Turnip BOs every 10 s (10 s idle age) for `*Poster*` processes
+   while keeping the 60 s `GM` log cadence and 30 s trim for all other processes. (**S24 Ultra default change: requires
+   boot12 A/B verification before any tagged release.**)
+3. **`WeatherPoster` Metal RT patches (`userland/metal/rt/patches/0034-reflection-rate-map-data.patch`,
+   `0035-texture-view-1d-and-ms-array-casts.patch`):** Reflect `constant metal::rasterization_rate_map_data &`
+   parameters (`custom_mesh_vert` / `particle_quad_vert`) and allow `1D <-> 1DArray` and `2DMultisample <->
+   2DMultisampleArray` texture view casts in `texture.rs::view_type_check`. (An observed `WeatherPoster`
+   `particle_quad_frag` translator refusal on `air.sample_texture_cube.v4f16` remains documented for AIR bitcode
+   inspection.)
+
 **Lasting debug tooling, off by default** (`stage`): `userland/metal/trace-turnip-init.patch` (into
 `patches/mesa/` and the staged mesa-work tree, and appended to `adreno-compiler-inputs.json`),
 `trace-metal-vulkan-init.patch` (into `patches/metal2vulkan/`), and `trace-metal-surfaces.patch` (into `patches/`,

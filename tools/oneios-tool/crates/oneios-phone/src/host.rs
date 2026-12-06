@@ -32,8 +32,8 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["e3q"],
         socs: &["SM8650"],
         platforms: &["pineapple"],
-        config: &["pen=auto", "encoder=auto"],
-        env: &[],
+        config: &["pen=auto", "encoder=auto", "session-mode=takeover"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
     HostDevice {
@@ -48,6 +48,7 @@ pub const TABLE: &[HostDevice] = &[
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices",
             "pen=auto",
             "encoder=auto",
+            "session-mode=takeover",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -56,7 +57,7 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
         ],
-        takeover: false,
+        takeover: true,
     },
     HostDevice {
         name: "galaxy-s25",
@@ -71,9 +72,15 @@ pub const TABLE: &[HostDevice] = &[
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
+            "session-mode=takeover",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     HostDevice {
         name: "galaxy-s25-plus",
@@ -86,9 +93,15 @@ pub const TABLE: &[HostDevice] = &[
             "panel-fallback=1440x3120@120",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
             "encoder=auto",
+            "session-mode=takeover",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     HostDevice {
         name: "galaxy-s26-ultra",
@@ -97,8 +110,13 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["m3q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: &[],
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_AUDIO_PROBE_PREFILL=1"],
+        config: &["session-mode=takeover"],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
         takeover: true,
     },
     HostDevice {
@@ -108,9 +126,15 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["m1q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        config: &["panel-fallback=1080x2340@120", "session-mode=takeover"],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     HostDevice {
         name: "galaxy-s26-exynos",
@@ -120,7 +144,7 @@ pub const TABLE: &[HostDevice] = &[
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
         config: &["gpu=2d", "panel-fallback=1080x2340@120"],
-        env: &[],
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
     HostDevice {
@@ -180,9 +204,9 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["dm1q"],
         socs: &["SM8550"],
         platforms: &["kalama"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: &[],
-        takeover: false,
+        config: &["panel-fallback=1080x2340@120", "session-mode=takeover"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: true,
     },
 ];
 
@@ -366,19 +390,19 @@ mod tests {
     #[test]
     fn lines() {
         let f = parse("ro.product.model=SM-S928B\nro.product.device=e3q\nro.board.platform=pineapple\nro.soc.model=SM8650\nro.soc.manufacturer=QTI\nsoc0.machine=\nsoc0.soc_id=\ndt=\n");
-        assert_eq!(line(&f), "host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto");
+        assert_eq!(line(&f), "host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1");
         let f = parse("ro.product.model=SM-A566E\nro.soc.model=s5e8855\n");
         assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1");
         let f = parse("ro.product.model=Mi A3\nro.product.device=laurel_sprout\nro.board.platform=trinket\nro.soc.model=\n");
         assert_eq!(line(&f), "host: xiaomi-mi-a3 (Xiaomi Mi A3 (laurel_sprout, SM6125)), matched by ro.product.model=Mi A3; defaults: gpu=auto, panel-fallback=720x1560@60, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend=treble, hw-backend-fallback=1, ram-gpu-reserve=1024M, ram-tasks=200, ram-tasks-awake=100, ram-task-cost=2M, ram-session-reserve=512M, sensors-hz=25, ONEIOS_BRIGHT_MAX=2047");
         let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
-        assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
+        assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, session-mode=takeover, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1");
         let f = parse("ro.product.model=SM-S938B\nro.product.device=pa3q\nro.soc.model=SM8750\n");
-        assert_eq!(line(&f), "host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1");
+        assert_eq!(line(&f), "host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices, pen=auto, encoder=auto, session-mode=takeover, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
-        assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
+        assert!(line(&f).ends_with("defaults: session-mode=takeover, ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
-        assert_eq!(line(&f), "host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120");
+        assert_eq!(line(&f), "host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1");
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),

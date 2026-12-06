@@ -26,6 +26,7 @@
 //   ONEIOS_OSLOG_PREDICATE=...  same as --predicate
 
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -92,6 +93,12 @@
 - (void)prepareWithCompletionHandler:(void (^)(id _Nullable source, NSError * _Nullable error))handler;
 @end
 
+@protocol OneiOSLogEventSource <NSObject>
+@optional
+@property (nonatomic, readonly, nullable) NSUUID *uniqueIdentifier;
+@property (nonatomic, readonly, nullable) NSDate *newestDate;
+@end
+
 @protocol OneiOSLogEventStream <NSObject>
 @optional
 - (nullable instancetype)initWithSource:(id)source;
@@ -100,6 +107,7 @@
 - (void)setEventHandler:(void (^)(id<OneiOSLogEventProxy> event))handler;
 - (void)setInvalidationHandler:(void (^)(NSUInteger reason, id _Nullable position))handler;
 - (void)activateStreamFromDate:(NSDate *)date;
+- (void)activateStreamFromPosition:(id)position;
 - (void)activateStreamFromLastBoot;
 - (void)invalidate;
 @end
@@ -150,7 +158,46 @@ static bool g_emitted_banner = false;
 static bool g_have_watermark = false;
 static time_t g_last_sec = 0;
 static suseconds_t g_last_usec = 0;
+static id g_last_position = nil;
+static NSUUID *g_last_source_uuid = nil;
 static volatile sig_atomic_t g_stopping = 0;
+
+// OSLogEventProxy overrides -respondsToSelector: to return NO unconditionally in iOS 27
+// LoggingSupport.framework; probe the runtime class method table directly once instead.
+typedef struct {
+  bool probed;
+  bool type;
+  bool logType;
+  bool unixDate;
+  bool date;
+  bool composedMessage;
+  bool formatString;
+  bool process;
+  bool processImagePath;
+  bool processIdentifier;
+  bool subsystem;
+  bool category;
+} ProxyCaps;
+
+static ProxyCaps g_proxy_caps = {0};
+
+static void probe_proxy_caps(id event) {
+  if (g_proxy_caps.probed || !event) return;
+  Class cls = object_getClass(event);
+  if (!cls) return;
+  g_proxy_caps.type = class_respondsToSelector(cls, @selector(type));
+  g_proxy_caps.logType = class_respondsToSelector(cls, @selector(logType));
+  g_proxy_caps.unixDate = class_respondsToSelector(cls, @selector(unixDate));
+  g_proxy_caps.date = class_respondsToSelector(cls, @selector(date));
+  g_proxy_caps.composedMessage = class_respondsToSelector(cls, @selector(composedMessage));
+  g_proxy_caps.formatString = class_respondsToSelector(cls, @selector(formatString));
+  g_proxy_caps.process = class_respondsToSelector(cls, @selector(process));
+  g_proxy_caps.processImagePath = class_respondsToSelector(cls, @selector(processImagePath));
+  g_proxy_caps.processIdentifier = class_respondsToSelector(cls, @selector(processIdentifier));
+  g_proxy_caps.subsystem = class_respondsToSelector(cls, @selector(subsystem));
+  g_proxy_caps.category = class_respondsToSelector(cls, @selector(category));
+  g_proxy_caps.probed = true;
+}
 
 static void say(bool to_console, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void say(bool to_console, const char *fmt, ...) {
@@ -424,28 +471,18 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
   @autoreleasepool {
     if (!event || g_stopping) return;
 
-    NSUInteger ev_type = [event respondsToSelector:@selector(type)] ? [event type] : OSLOG_EVENT_LOG;
-    NSUInteger log_type = [event respondsToSelector:@selector(logType)] ? [event logType] : OSLOG_LEVEL_DEFAULT;
-
-    if (!g_opt_all && ev_type != OSLOG_EVENT_LOG && ev_type != OSLOG_EVENT_LOSS) {
-      return;
-    }
-
-    if (!g_opt_all && ev_type == OSLOG_EVENT_LOG &&
-        (log_type == OSLOG_LEVEL_INFO || log_type == OSLOG_LEVEL_DEBUG)) {
-      return;
-    }
+    probe_proxy_caps(event);
 
     struct timeval tv = {0, 0};
     bool have_time = false;
-    if ([event respondsToSelector:@selector(unixDate)]) {
+    if (g_proxy_caps.unixDate) {
       struct timeval *u = [event unixDate];
       if (u != NULL) {
         tv = *u;
         have_time = true;
       }
     }
-    if (!have_time && [event respondsToSelector:@selector(date)]) {
+    if (!have_time && g_proxy_caps.date) {
       NSDate *d = [event date];
       if (d != nil) {
         double secs = [d timeIntervalSince1970];
@@ -462,15 +499,33 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
     if (tv.tv_usec < 0) tv.tv_usec = 0;
     if (tv.tv_usec > 999999) tv.tv_usec = 999999;
 
-    // Deduplicate across localStore poll sweeps using strict (sec, usec) watermark.
-    if (!g_opt_live && have_time && g_have_watermark) {
-      if (tv.tv_sec < g_last_sec || (tv.tv_sec == g_last_sec && tv.tv_usec <= g_last_usec)) {
+    // Deduplicate across localStore poll sweeps using strict (sec, usec) watermark, and
+    // advance the watermark for every seen event (even filtered/nil-msg ones) so subsequent
+    // polls never re-scan old chunks.
+    if (!g_opt_live && have_time) {
+      if (g_have_watermark &&
+          (tv.tv_sec < g_last_sec || (tv.tv_sec == g_last_sec && tv.tv_usec <= g_last_usec))) {
         return;
       }
+      g_have_watermark = true;
+      g_last_sec = tv.tv_sec;
+      g_last_usec = tv.tv_usec;
     }
 
-    NSString *msg = [event respondsToSelector:@selector(composedMessage)] ? [event composedMessage] : nil;
-    if (!msg && [event respondsToSelector:@selector(formatString)]) {
+    NSUInteger ev_type = g_proxy_caps.type ? [event type] : OSLOG_EVENT_LOG;
+    NSUInteger log_type = g_proxy_caps.logType ? [event logType] : OSLOG_LEVEL_DEFAULT;
+
+    if (!g_opt_all && ev_type != OSLOG_EVENT_LOG && ev_type != OSLOG_EVENT_LOSS) {
+      return;
+    }
+
+    if (!g_opt_all && ev_type == OSLOG_EVENT_LOG &&
+        (log_type == OSLOG_LEVEL_INFO || log_type == OSLOG_LEVEL_DEBUG)) {
+      return;
+    }
+
+    NSString *msg = g_proxy_caps.composedMessage ? [event composedMessage] : nil;
+    if (!msg && g_proxy_caps.formatString) {
       msg = [event formatString];
     }
 
@@ -483,15 +538,6 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
 
     if (!msg) return;
 
-    if (!g_opt_live && have_time) {
-      if (!g_have_watermark || tv.tv_sec > g_last_sec ||
-          (tv.tv_sec == g_last_sec && tv.tv_usec > g_last_usec)) {
-        g_have_watermark = true;
-        g_last_sec = tv.tv_sec;
-        g_last_usec = tv.tv_usec;
-      }
-    }
-
     bool urgent = false;
     const char *level = event_level_name(ev_type, log_type, &urgent);
 
@@ -500,17 +546,17 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
       memset(&tm_utc, 0, sizeof(tm_utc));
     }
 
-    NSString *proc_ns = [event respondsToSelector:@selector(process)] ? [event process] : nil;
-    if (proc_ns.length == 0 && [event respondsToSelector:@selector(processImagePath)]) {
+    NSString *proc_ns = g_proxy_caps.process ? [event process] : nil;
+    if (proc_ns.length == 0 && g_proxy_caps.processImagePath) {
       proc_ns = [event processImagePath];
     }
     char proc_buf[128];
     sanitize_process(proc_buf, sizeof(proc_buf), basename_cstr(proc_ns ? [proc_ns UTF8String] : NULL));
 
-    pid_t pid = [event respondsToSelector:@selector(processIdentifier)] ? [event processIdentifier] : 0;
+    pid_t pid = g_proxy_caps.processIdentifier ? [event processIdentifier] : 0;
 
-    NSString *sub_ns = [event respondsToSelector:@selector(subsystem)] ? [event subsystem] : nil;
-    NSString *cat_ns = [event respondsToSelector:@selector(category)] ? [event category] : nil;
+    NSString *sub_ns = g_proxy_caps.subsystem ? [event subsystem] : nil;
+    NSString *cat_ns = g_proxy_caps.category ? [event category] : nil;
     const char *sub_raw = (sub_ns && sub_ns.length > 0) ? [sub_ns UTF8String] : NULL;
     const char *cat_raw = (cat_ns && cat_ns.length > 0) ? [cat_ns UTF8String] : NULL;
 
@@ -611,6 +657,22 @@ static void prepare_store_poll(void) {
               return;
             }
             g_prepare_failures = 0;
+            id<OneiOSLogEventSource> ev_src = source;
+            NSUUID *src_uuid = [ev_src respondsToSelector:@selector(uniqueIdentifier)]
+                ? [ev_src uniqueIdentifier] : nil;
+            // Skip stream creation/decompression when the local store has no events newer than
+            // our last watermark (keeps idle CPU near 0%).
+            if (g_have_watermark && [ev_src respondsToSelector:@selector(newestDate)]) {
+              NSDate *newest = [ev_src newestDate];
+              if (newest != nil) {
+                double nsecs = [newest timeIntervalSince1970];
+                double wsecs = (double)g_last_sec + (double)g_last_usec / 1000000.0;
+                if (nsecs >= 0.0 && nsecs <= wsecs) {
+                  schedule_next_poll((int64_t)g_poll_sec * NSEC_PER_SEC);
+                  return;
+                }
+              }
+            }
             id<OneiOSLogEventStream> stream = nil;
             id alloc_stream = [g_stream_cls alloc];
             if ([alloc_stream respondsToSelector:@selector(initWithSource:)]) {
@@ -653,9 +715,23 @@ static void prepare_store_poll(void) {
             }
             if ([stream respondsToSelector:@selector(setInvalidationHandler:)]) {
               [stream setInvalidationHandler:^(NSUInteger reason, id _Nullable position) {
-                (void)reason;
-                (void)position;
                 dispatch_async(g_ctrl_queue, ^{
+                  if (reason == 5 && position != nil) {
+                    // OSLogEventStreamInvalidationReasonStreamEOF: save exact stream position
+                    // so the next poll jumps straight to the tail instead of re-scanning chunks.
+                    g_last_position = position;
+                    g_last_source_uuid = src_uuid;
+                  } else if (reason != 5) {
+                    g_last_position = nil;
+                    g_last_source_uuid = nil;
+                  }
+                  if (!g_have_watermark) {
+                    struct timeval now_tv = {0, 0};
+                    gettimeofday(&now_tv, NULL);
+                    g_have_watermark = true;
+                    g_last_sec = now_tv.tv_sec;
+                    g_last_usec = now_tv.tv_usec;
+                  }
                   pthread_mutex_lock(&g_io_lock);
                   flush_locked();
                   pthread_mutex_unlock(&g_io_lock);
@@ -667,17 +743,26 @@ static void prepare_store_poll(void) {
               }];
             }
             g_active_stream = stream;
-            NSDate *since = g_have_watermark
-                ? [NSDate dateWithTimeIntervalSince1970:(double)g_last_sec + (double)g_last_usec / 1000000.0]
-                : [NSDate dateWithTimeIntervalSinceNow:-INITIAL_LOOKBACK_SEC];
-            if ([stream respondsToSelector:@selector(activateStreamFromDate:)]) {
-              [stream activateStreamFromDate:since];
-            } else if ([stream respondsToSelector:@selector(activateStreamFromLastBoot)]) {
-              [stream activateStreamFromLastBoot];
+            bool can_use_pos = (g_last_position != nil &&
+                                src_uuid != nil &&
+                                g_last_source_uuid != nil &&
+                                [src_uuid isEqual:g_last_source_uuid] &&
+                                [stream respondsToSelector:@selector(activateStreamFromPosition:)]);
+            if (can_use_pos) {
+              [stream activateStreamFromPosition:g_last_position];
             } else {
-              say(true, "oneios-oslog: OSLogEventStream lacks activateStreamFromDate:");
-              g_active_stream = nil;
-              schedule_next_poll(PREPARE_RETRY_NS);
+              NSDate *since = g_have_watermark
+                  ? [NSDate dateWithTimeIntervalSince1970:(double)g_last_sec + (double)g_last_usec / 1000000.0]
+                  : [NSDate dateWithTimeIntervalSinceNow:-INITIAL_LOOKBACK_SEC];
+              if ([stream respondsToSelector:@selector(activateStreamFromDate:)]) {
+                [stream activateStreamFromDate:since];
+              } else if ([stream respondsToSelector:@selector(activateStreamFromLastBoot)]) {
+                [stream activateStreamFromLastBoot];
+              } else {
+                say(true, "oneios-oslog: OSLogEventStream lacks activateStreamFromDate:");
+                g_active_stream = nil;
+                schedule_next_poll(PREPARE_RETRY_NS);
+              }
             }
           } @catch (NSException *ex) {
             const char *name = [[ex name] UTF8String];

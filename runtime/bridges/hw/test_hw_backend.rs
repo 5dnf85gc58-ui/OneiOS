@@ -73,6 +73,7 @@ fn host_device() {
                     | "astc"
                     | "pen"
                     | "encoder"
+                    | "session-mode"
                     | "wifi"
                     | "gpu-level"
                     | "ram-gpu-reserve"
@@ -98,8 +99,12 @@ fn host_device() {
             );
         }
     }
-    // The home device: its S Pen and its hardware codecs only (2026-11-28), no environment.
-    assert!(t[0].config == ["pen=auto", "encoder=auto"] && t[0].env.is_empty());
+    // The home device (S24 Ultra): S Pen, hardware codecs, takeover session default, and Boot11-proved fast-first / core_ctl pins.
+    assert!(
+        t[0].config == ["pen=auto", "encoder=auto", "session-mode=takeover"]
+            && t[0].env == ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]
+            && t[0].takeover
+    );
     assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[9]) && host_find("pixel").is_none());
@@ -180,8 +185,17 @@ fn host_device() {
         s25p.config.contains(&"panel-fallback=1440x3120@120") && !s25p.config.iter().any(|c| c.contains("1080x2340"))
     );
     assert!(s25p.config.contains(&"boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
-    assert!(s25p.config.contains(&"encoder=auto"));
-    assert!(s25p.env == ["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"] && !s25p.takeover);
+    assert!(s25p.config.contains(&"encoder=auto") && s25p.config.contains(&"session-mode=takeover"));
+    assert!(
+        s25p.env
+            == [
+                "ONEIOS_THERMAL_SOC_TRIPS=1",
+                "ONEIOS_THERMAL_SOC_SAMPLES=3",
+                "ONEIOS_CPU_FAST_FIRST=1",
+                "ONEIOS_CPU_PIN_CORE_CTL=1",
+            ]
+            && s25p.takeover
+    );
     let p = phone(&tmp, "s24", "SM-S921B", "e1q", "pineapple", "SM8650", "QTI");
     assert_eq!(detect(&p, &empty), ("galaxy-s24-ultra", "matched by ro.soc.model=SM8650 (the SoC's entry)".to_owned()));
     let p = phone(&tmp, "platform", "", "", "SUN", "", "");
@@ -228,30 +242,49 @@ fn host_device() {
     assert!(host_choose("pixel", &p, &empty).unwrap_err().contains("host-device=pixel is not a known phone"));
     assert_eq!(host_choose("", &p, &empty).unwrap().0, Some(&t[0]));
 
-    // The environment's defaults: taken when unset, a variable already set wins (the S26 Ultra's brightness cap).
-    env::remove_var("ONEIOS_BRIGHT_MAX");
-    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    // The environment's defaults: taken when unset, a variable already set wins (the S26 Ultra's brightness cap & CPU placement).
+    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+        env::remove_var(v);
+    }
     let s26 = host_find("galaxy-s26-ultra").unwrap();
-    assert_eq!(host_env_describe(s26), "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1");
+    assert_eq!(
+        host_env_describe(s26),
+        "ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
+    );
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("2300"));
     assert_eq!(env::var("ONEIOS_AUDIO_PROBE_PREFILL").as_deref(), Ok("1"));
+    assert_eq!(env::var("ONEIOS_CPU_FAST_FIRST").as_deref(), Ok("1"));
+    assert_eq!(env::var("ONEIOS_CPU_PIN_CORE_CTL").as_deref(), Ok("1"));
     env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    env::remove_var("ONEIOS_CPU_FAST_FIRST");
+    env::remove_var("ONEIOS_CPU_PIN_CORE_CTL");
     env::set_var("ONEIOS_BRIGHT_MAX", "1000");
     assert_eq!(
         host_env_describe(s26),
-        "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000), ONEIOS_AUDIO_PROBE_PREFILL=1"
+        "ONEIOS_BRIGHT_MAX=2300 not taken (the environment's 1000), ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
     );
     host_env_apply(s26);
     assert_eq!(env::var("ONEIOS_BRIGHT_MAX").as_deref(), Ok("1000"));
-    env::remove_var("ONEIOS_BRIGHT_MAX");
-    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+        env::remove_var(v);
+    }
+    // S24 Ultra sets ONEIOS_CPU_FAST_FIRST=1 and ONEIOS_CPU_PIN_CORE_CTL=1 (and respects explicit =0 env opt-out).
+    assert_eq!(host_env_describe(&t[0]), "ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1");
+    env::set_var("ONEIOS_CPU_FAST_FIRST", "0");
+    assert_eq!(
+        host_env_describe(&t[0]),
+        "ONEIOS_CPU_FAST_FIRST=1 not taken (the environment's 0), ONEIOS_CPU_PIN_CORE_CTL=1"
+    );
     host_env_apply(&t[0]);
-    assert!(env::var("ONEIOS_BRIGHT_MAX").is_err()); // the S24 Ultra's entry sets nothing
-    assert_eq!(host_env_describe(&t[0]), "");
+    assert!(env::var("ONEIOS_BRIGHT_MAX").is_err());
+    assert_eq!(env::var("ONEIOS_CPU_FAST_FIRST").as_deref(), Ok("0"));
+    assert_eq!(env::var("ONEIOS_CPU_PIN_CORE_CTL").as_deref(), Ok("1"));
+    env::remove_var("ONEIOS_CPU_FAST_FIRST");
+    env::remove_var("ONEIOS_CPU_PIN_CORE_CTL");
 
     // The ctl tools: ONEIOS_HOST_DEVICE, ONEIOS_HOST_PROPS, ONEIOS_HOST_ROOT; the line; the environment set; hw untouched
-    // (no entry has hw-backend defaults today) and what the environment gave kept.
+    // and what the environment gave kept.
     let mut hw = HwSettings::default();
     hw.setting("hw-backend-backlight", "treble").unwrap();
     let p = phone(&tmp, "s26u", "SM-S948B", "", "", "SM8850", "QTI");
@@ -263,15 +296,22 @@ fn host_device() {
         line,
         "host: galaxy-s26-ultra, matched by ro.product.model=SM-S948B; read: ro.product.model=SM-S948B \
          ro.product.device=(none) ro.board.platform=(none) ro.soc.model=SM8850 ro.soc.manufacturer=QTI; defaults: \
-         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"
+         ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"
     );
     assert!(hw.one[Bridge::Backlight as usize] == Backend::Treble && hw.all == Backend::Unset);
-    env::remove_var("ONEIOS_BRIGHT_MAX");
-    env::remove_var("ONEIOS_AUDIO_PROBE_PREFILL");
+    for v in ["ONEIOS_BRIGHT_MAX", "ONEIOS_AUDIO_PROBE_PREFILL", "ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+        env::remove_var(v);
+    }
     env::set_var("ONEIOS_HOST_PROPS", phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI"));
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(e == Some(&t[0]) && line.contains("host: galaxy-s24-ultra, matched by ro.product.model=SM-S928B;"));
-    assert!(line.contains("; defaults: none (today's)") && env::var("ONEIOS_BRIGHT_MAX").is_err());
+    assert!(
+        line.contains("; defaults: ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1")
+            && env::var("ONEIOS_BRIGHT_MAX").is_err()
+    );
+    for v in ["ONEIOS_CPU_FAST_FIRST", "ONEIOS_CPU_PIN_CORE_CTL"] {
+        env::remove_var(v);
+    }
     env::set_var("ONEIOS_HOST_PROPS", phone(&tmp, "pixel", "Pixel 11 Pro", "frankel", "zuma", "Tensor G5", "Google"));
     let (e, line) = host_tool(&mut hw).unwrap();
     assert!(
@@ -291,7 +331,15 @@ fn host_device() {
     env::set_var("ONEIOS_HOST_DEVICE", "toaster");
     let line = host_tool(&mut hw).unwrap_err();
     assert!(line.contains("toaster is not a known phone") && line.contains("galaxy-a56"));
-    for v in ["ONEIOS_HOST_DEVICE", "ONEIOS_HOST_PROPS", "ONEIOS_HOST_ROOT", "ONEIOS_BRIGHT_MAX"] {
+    for v in [
+        "ONEIOS_HOST_DEVICE",
+        "ONEIOS_HOST_PROPS",
+        "ONEIOS_HOST_ROOT",
+        "ONEIOS_BRIGHT_MAX",
+        "ONEIOS_AUDIO_PROBE_PREFILL",
+        "ONEIOS_CPU_FAST_FIRST",
+        "ONEIOS_CPU_PIN_CORE_CTL",
+    ] {
         env::remove_var(v);
     }
 }

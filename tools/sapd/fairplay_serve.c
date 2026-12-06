@@ -1,36 +1,52 @@
 // SPDX-License-Identifier: MIT
 /*
- * liboneios-fairplay.dylib: fast-fail MIG responder for fairplayd.H2 on hosted iOS boots.
+ * liboneios-fairplay.dylib: FairPlay daemon companion for fairplayd.H2 on hosted iOS boots.
  *
- * Why: on a SEP-less hosted boot, Apple's fairplayd.H2 exits 0 immediately and launchd respawns it
- * every 10 seconds while keeping its MachService ports alive. Every client calling FairPlay over
- * Mach (AppleMediaServices' _AMSFairPlayGetDeviceType, Swift AMS, Weather, App Store, Music)
- * queues a synchronous MIG RPC on launchd's port and blocks forever.
+ * Modes:
+ * - Native passthrough + exit safety net (default when the kernel registers
+ *   com_apple_driver_FairPlayIOKit or AvpFairPlayDriver via 0118): lets Apple's real fairplayd.H2
+ *   run unmodified against our software FairPlayIOKit bridge so legitimate Apple ID / Music /
+ *   App Store flows are never artificially denied by our stub. If real fairplayd.H2 still calls
+ *   exit()/_exit() during startup (within 15 s) before staying resident, interposed exit/_exit
+ *   catches the premature exit and falls back to the fast-fail MIG serve loop (reusing any Mach
+ *   service ports fairplayd.H2 already checked in to) so AMS clients do not hang forever.
+ * - Fast-fail MIG responder (automatic on older kernels without com_apple_driver_FairPlayIOKit or
+ *   AvpFairPlayDriver, or when ONEIOS_FP_FORCE_STUB=1 is set): checks in to com.apple.fairplayd
+ *   and com.apple.fairplayd.versioned on direct per-port mach_msg worker threads (avoiding
+ *   Protobox's Mach trap 20 denial), replies KERN_FAILURE, and calls mach_msg_destroy() to release
+ *   complex OOL VM descriptors/vouchers on MIG 1200/1202.
  *
- * Patterned after hakios's inject_fairplay.c serve mode (oosexgang/hakios-xnu-kernel, MIT): inside
- * fairplayd.H2, check in to the FairPlay MachServices and reply to every MIG routine with a
- * standard MIG error reply (RetCode = KERN_FAILURE, msgh_id = request id + 100). Clients get an
- * immediate error instead of hanging forever, launchd stops the respawn loop, and AMS proceeds to
- * its bag fetch and Mescal signing (which libhakios-mescal.dylib delegates to local sapd).
- *
- * No private framework imports, no hardcoded shared-cache offsets, no content decryption.
- * Set ONEIOS_FP_WATCH_ONLY=1 in fairplayd.H2's environment to opt out of serve mode.
+ * No DRM bypass, no fake licenses, no private framework imports, no hardcoded shared-cache offsets.
+ * Set ONEIOS_FP_WATCH_ONLY=1 to opt out completely (pure passthrough, no exit fallback).
  */
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern mach_port_t bootstrap_port;
 extern kern_return_t bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *server_port);
+
+#define ONEIOS_INTERPOSE(replacement, replacee) \
+	__attribute__((used)) static const struct { \
+		const void *replacement_fn; \
+		const void *replacee_fn; \
+	} _oneios_interpose_##replacee \
+	__attribute__((section("__DATA,__interpose"))) = { \
+		(const void *)(replacement), \
+		(const void *)(replacee) \
+	};
 
 typedef struct {
 	mach_msg_header_t Head;
@@ -43,9 +59,71 @@ typedef struct {
 	mach_port_t port;
 } fairplay_port_ctx_t;
 
+static bool g_bridge_passthrough;
+static bool g_fallback_entered;
+static struct timespec g_start_ts;
+
+/* Ports checked in by real fairplayd.H2 before an unexpected startup exit, reused on fallback. */
+static pthread_mutex_t g_checked_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+	char name[64];
+	mach_port_t port;
+} g_checked_ports[4];
+static size_t g_checked_count;
+
+static void
+record_checked_port(const char *service_name, mach_port_t port)
+{
+	if (service_name == NULL || !MACH_PORT_VALID(port)) {
+		return;
+	}
+	pthread_mutex_lock(&g_checked_mu);
+	for (size_t i = 0; i < g_checked_count; ++i) {
+		if (strcmp(g_checked_ports[i].name, service_name) == 0) {
+			g_checked_ports[i].port = port;
+			pthread_mutex_unlock(&g_checked_mu);
+			return;
+		}
+	}
+	if (g_checked_count < sizeof(g_checked_ports) / sizeof(g_checked_ports[0])) {
+		strlcpy(g_checked_ports[g_checked_count].name, service_name,
+		    sizeof(g_checked_ports[g_checked_count].name));
+		g_checked_ports[g_checked_count].port = port;
+		g_checked_count++;
+	}
+	pthread_mutex_unlock(&g_checked_mu);
+}
+
+static mach_port_t
+find_checked_port(const char *service_name)
+{
+	mach_port_t found = MACH_PORT_NULL;
+	pthread_mutex_lock(&g_checked_mu);
+	for (size_t i = 0; i < g_checked_count; ++i) {
+		if (strcmp(g_checked_ports[i].name, service_name) == 0) {
+			found = g_checked_ports[i].port;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_checked_mu);
+	return found;
+}
+
+static long
+elapsed_ms_since_start(void)
+{
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+		return 0;
+	}
+	return (now.tv_sec - g_start_ts.tv_sec) * 1000L +
+	    (now.tv_nsec - g_start_ts.tv_nsec) / 1000000L;
+}
+
 static void
 say(const char *format, ...)
 {
+	static bool console_denied;
 	char line[320];
 	va_list ap;
 	int n, fd;
@@ -60,11 +138,59 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
-	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
-	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
-		close(fd);
+	if (!__atomic_load_n(&console_denied, __ATOMIC_RELAXED)) {
+		fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fd >= 0) {
+			(void)write(fd, line, (size_t)n);
+			close(fd);
+		} else if (errno == EPERM || errno == EACCES) {
+			__atomic_store_n(&console_denied, true, __ATOMIC_RELAXED);
+		}
 	}
+}
+
+/*
+ * Probe whether the hosted kernel's software FairPlayIOKit bridge (0118) registers Apple's real
+ * driver classes (`com_apple_driver_FairPlayIOKit` for non-VMM or `AvpFairPlayDriver` for VMM).
+ * Uses dlopen/dlsym so liboneios-fairplay.dylib stays linked to libSystem only.
+ */
+static bool
+kernel_has_real_fairplay_driver(bool *has_main, bool *has_avp)
+{
+	typedef void *(*matching_fn_t)(const char *);
+	typedef mach_port_t (*get_service_fn_t)(mach_port_t, void *);
+	typedef kern_return_t (*obj_release_fn_t)(mach_port_t);
+
+	*has_main = false;
+	*has_avp = false;
+	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+	if (iokit == NULL) {
+		return false;
+	}
+	matching_fn_t fn_matching = (matching_fn_t)dlsym(iokit, "IOServiceMatching");
+	get_service_fn_t fn_get = (get_service_fn_t)dlsym(iokit, "IOServiceGetMatchingService");
+	obj_release_fn_t fn_release = (obj_release_fn_t)dlsym(iokit, "IOObjectRelease");
+	if (!fn_matching || !fn_get || !fn_release) {
+		return false;
+	}
+
+	void *m1 = fn_matching("com_apple_driver_FairPlayIOKit");
+	if (m1 != NULL) {
+		mach_port_t svc = fn_get(MACH_PORT_NULL, m1);
+		if (MACH_PORT_VALID(svc)) {
+			*has_main = true;
+			(void)fn_release(svc);
+		}
+	}
+	void *m2 = fn_matching("AvpFairPlayDriver");
+	if (m2 != NULL) {
+		mach_port_t svc = fn_get(MACH_PORT_NULL, m2);
+		if (MACH_PORT_VALID(svc)) {
+			*has_avp = true;
+			(void)fn_release(svc);
+		}
+	}
+	return *has_main || *has_avp;
 }
 
 /*
@@ -99,6 +225,8 @@ serve_one_port(void *arg)
 			continue;
 		}
 		int id = req.Head.msgh_id;
+		mach_msg_size_t req_size = req.Head.msgh_size;
+		bool complex = (req.Head.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0;
 		mach_port_t reply = req.Head.msgh_remote_port;
 		handled++;
 		if (MACH_PORT_VALID(reply)) {
@@ -116,13 +244,22 @@ serve_one_port(void *arg)
 			kr = mach_msg(&rep.Head, MACH_SEND_MSG, sizeof(rep), 0, MACH_PORT_NULL,
 			    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
 			if (handled <= 32 || (handled % 100) == 0) {
-				say("oneios-fairplay-stub: %s MIG id %d -> KERN_FAILURE (send %#x, total %lu)\n",
-				    ctx.name, id, kr, handled);
+				say("oneios-fairplay-stub: %s MIG id %d (size %u%s) -> KERN_FAILURE (send %#x, total %lu)\n",
+				    ctx.name, id, (unsigned)req_size, complex ? ", complex" : "", kr, handled);
 			}
 		} else if (handled <= 32) {
-			say("oneios-fairplay-stub: %s MIG id %d had no reply port (total %lu)\n",
-			    ctx.name, id, handled);
+			say("oneios-fairplay-stub: %s MIG id %d (size %u%s) had no reply port (total %lu)\n",
+			    ctx.name, id, (unsigned)req_size, complex ? ", complex" : "", handled);
 		}
+		/*
+		 * Release all complex OOL buffers, port descriptors, and vouchers attached to the
+		 * request (MIG 1200 and 1202 always carry OOL VM descriptors) without touching our
+		 * checked-in receive port (msgh_local_port) or the already-moved reply port.
+		 */
+		req.Head.msgh_local_port = MACH_PORT_NULL;
+		req.Head.msgh_remote_port = MACH_PORT_NULL;
+		req.Head.msgh_bits &= ~(mach_msg_bits_t)(MACH_MSGH_BITS_LOCAL_MASK | MACH_MSGH_BITS_REMOTE_MASK);
+		mach_msg_destroy(&req.Head);
 	}
 	return NULL;
 }
@@ -178,9 +315,16 @@ fairplay_serve(void)
 	size_t checked = 0;
 
 	for (size_t i = 0; i < sizeof(services) / sizeof(services[0]); ++i) {
-		mach_port_t sp = MACH_PORT_NULL;
+		mach_port_t sp = find_checked_port(services[i]);
+		if (MACH_PORT_VALID(sp)) {
+			active[checked].name = services[i];
+			active[checked].port = sp;
+			checked++;
+			say("oneios-fairplay-stub: reusing %s (port %#x) checked in by fairplayd\n",
+			    services[i], (unsigned)sp);
+			continue;
+		}
 		kern_return_t kr = bootstrap_check_in(bootstrap_port, services[i], &sp);
-
 		if (kr == KERN_SUCCESS && MACH_PORT_VALID(sp)) {
 			active[checked].name = services[i];
 			active[checked].port = sp;
@@ -192,7 +336,7 @@ fairplay_serve(void)
 		}
 	}
 	if (checked == 0) {
-		say("oneios-fairplay-stub: checked in to no FairPlay service; letting fairplayd run\n");
+		say("oneios-fairplay-stub: checked in to no FairPlay service; cannot enter fallback\n");
 		return;
 	}
 	say("oneios-fairplay-stub: serving %zu FairPlay MachService(s) with fast-fail MIG errors (direct per-port)\n",
@@ -211,6 +355,49 @@ fairplay_serve(void)
 	serve_one_port(&active[checked - 1]);
 }
 
+static kern_return_t
+oneios_bootstrap_check_in(mach_port_t bp, const char *service_name, mach_port_t *server_port)
+{
+	kern_return_t kr = bootstrap_check_in(bp, service_name, server_port);
+	if (kr == KERN_SUCCESS && service_name != NULL && server_port != NULL &&
+	    MACH_PORT_VALID(*server_port)) {
+		record_checked_port(service_name, *server_port);
+	}
+	return kr;
+}
+
+static void __attribute__((noreturn))
+oneios_exit(int status)
+{
+	if (__atomic_load_n(&g_bridge_passthrough, __ATOMIC_ACQUIRE) &&
+	    elapsed_ms_since_start() < 15000L &&
+	    !__atomic_exchange_n(&g_fallback_entered, true, __ATOMIC_ACQ_REL)) {
+		say("oneios-fairplay-stub: real fairplayd exited early via exit(%d) after %ld ms — "
+		    "entering fast-fail MIG fallback so AMS does not hang\n",
+		    status, elapsed_ms_since_start());
+		fairplay_serve();
+	}
+	exit(status);
+}
+
+static void __attribute__((noreturn))
+oneios__exit(int status)
+{
+	if (__atomic_load_n(&g_bridge_passthrough, __ATOMIC_ACQUIRE) &&
+	    elapsed_ms_since_start() < 15000L &&
+	    !__atomic_exchange_n(&g_fallback_entered, true, __ATOMIC_ACQ_REL)) {
+		say("oneios-fairplay-stub: real fairplayd exited early via _exit(%d) after %ld ms — "
+		    "entering fast-fail MIG fallback so AMS does not hang\n",
+		    status, elapsed_ms_since_start());
+		fairplay_serve();
+	}
+	_exit(status);
+}
+
+ONEIOS_INTERPOSE(oneios_bootstrap_check_in, bootstrap_check_in)
+ONEIOS_INTERPOSE(oneios_exit, exit)
+ONEIOS_INTERPOSE(oneios__exit, _exit)
+
 __attribute__((constructor))
 static void
 oneios_fairplay_stub_init(void)
@@ -220,10 +407,28 @@ oneios_fairplay_stub_init(void)
 	if (name == NULL || strncmp(name, "fairplayd", 9) != 0) {
 		return;
 	}
+	(void)clock_gettime(CLOCK_MONOTONIC, &g_start_ts);
 	if (getenv("ONEIOS_FP_WATCH_ONLY") != NULL) {
-		say("oneios-fairplay-stub: opt-out (ONEIOS_FP_WATCH_ONLY); letting %s run\n", name);
+		say("oneios-fairplay-stub: opt-out (ONEIOS_FP_WATCH_ONLY); letting %s run unmodified\n", name);
 		return;
 	}
-	say("oneios-fairplay-stub: loaded in %s, entering fast-fail MIG serve loop\n", name);
+	if (getenv("ONEIOS_FP_FORCE_STUB") != NULL) {
+		say("oneios-fairplay-stub: ONEIOS_FP_FORCE_STUB set in %s; entering fast-fail MIG serve loop\n", name);
+		fairplay_serve();
+		return;
+	}
+	bool has_main = false, has_avp = false;
+	if (kernel_has_real_fairplay_driver(&has_main, &has_avp)) {
+		__atomic_store_n(&g_bridge_passthrough, true, __ATOMIC_RELEASE);
+		say("oneios-fairplay-stub: kernel bridge present (%s%s%s) — letting real %s run natively "
+		    "(15 s startup exit fallback armed)\n",
+		    has_main ? "com_apple_driver_FairPlayIOKit" : "",
+		    (has_main && has_avp) ? " + " : "",
+		    has_avp ? "AvpFairPlayDriver" : "",
+		    name);
+		return;
+	}
+	say("oneios-fairplay-stub: neither com_apple_driver_FairPlayIOKit nor AvpFairPlayDriver present "
+	    "in kernel — entering fast-fail MIG serve loop in %s\n", name);
 	fairplay_serve();
 }

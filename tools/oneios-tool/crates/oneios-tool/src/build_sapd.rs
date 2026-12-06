@@ -411,16 +411,23 @@ impl<'a> SapdBuild<'a> {
     }
 }
 
-/// Stage small OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
-/// 1. Mirror `say()` to `os_log` as well as `/dev/console` (with `O_NOCTTY`) so sandboxed apps and
-///    daemons still record `hakios: mescal:` in `ioslog.txt`.
-/// 2. Replace `dispatch_semaphore_wait` (Mach trap 38, denied by Apple's `Autobox` sandbox in
-///    `com.apple.weatherkit.authservice`) with `pthread_mutex_t` + `pthread_cond_timedwait`
-///    (BSD `psynch_cvwait`) inside `sapd_sign()`, with a 60 s wait so cold sapd warm-up completes.
-/// 3. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
-///    `mescalType` is an `NSInteger` (typically 1), not `id`; declaring it `id` under `-fobjc-arc`
-///    caused `objc_retain(0x1)` -> SIGSEGV inside AppStore whenever it fell back to AMSMescalFairPlay.
-/// 4. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor.
+/// Stage OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
+/// 1. Mirror `say()` to `os_log` and cache `/dev/console` `EPERM`/`EACCES` so sandboxed apps
+///    (Weather, App Store, Music) record `hakios: mescal:` in `ioslog.txt` without spamming
+///    kernel sandbox denials on `/dev/console`.
+/// 2. Use a dedicated ephemeral loopback `NSURLSession` (no proxy, no shared-session pool
+///    contention or cookies) and make the promise-returning Mescal hooks
+///    (`+[AMSMescal signaturePromiseFromData:type:bag:]` and `-[AMSMescalSession signData:bag:]`)
+///    truly asynchronous via `AMSMutablePromise` (0 ms caller-thread blocking, eliminating
+///    Weather's `runningboardd` `0x2182BAD2` watchdog kills and the 3x 60 s fallback cascade).
+/// 3. Keep synchronous hooks (`signData:bag:error:`, `AMSMescalFairPlay signData:error:`) on
+///    `pthread_mutex_t` + `pthread_cond_timedwait` (no Mach trap 38, denied by `Autobox` in
+///    `com.apple.weatherkit.authservice`) with a bounded 20 s timeout and direct error return
+///    instead of cascading into broken in-process FairPlay SAP crypto.
+/// 4. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
+///    `mescalType` is an `NSInteger` (typically 1), not `id`, and `-init...` under `-fobjc-arc`
+///    requires `ns_consumed` + `ns_returns_retained`.
+/// 5. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor.
 fn stage_mescal_source(path: &Path) -> Result<()> {
     let mut text = fs::read_to_string(path)?;
     let include_target = "#include <unistd.h>";
@@ -429,28 +436,41 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
     }
     text = text.replacen(
         include_target,
-        "#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
+        "#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
         1,
     );
-    let console_target = "fd = open(\"/dev/console\", O_WRONLY);";
-    if text.contains(console_target) {
-        text = text.replacen(
-            console_target,
-            "fd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);",
-            1,
-        );
-    }
-    let say_target = "\twrite(2, line, (size_t)n);\n}";
-    if !text.contains(say_target) {
-        return Err("sapd-build: inject_mescal.m missing say() write(2, ...)".into());
-    }
-    text = text.replacen(
-        say_target,
-        "\tos_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, \"%{public}s\", line);\n\twrite(2, line, (size_t)n);\n}",
-        1,
+    let say_old = concat!(
+        "\tfd = open(\"/dev/console\", O_WRONLY);\n",
+        "\tif (fd >= 0) {\n",
+        "\t\twrite(fd, line, (size_t)n);\n",
+        "\t\tclose(fd);\n",
+        "\t}\n",
+        "\twrite(2, line, (size_t)n);\n",
+        "}",
     );
-    // Avoid Mach trap 38 (semaphore_timedwait_trap) in Autobox-sandboxed XPC services like
-    // com.apple.weatherkit.authservice by waiting on a pthread_cond_t instead of a dispatch_semaphore_t.
+    if !text.contains(say_old) {
+        return Err("sapd-build: inject_mescal.m missing expected say() body".into());
+    }
+    let say_new = concat!(
+        "\tstatic bool console_denied;\n",
+        "\tif (!__atomic_load_n(&console_denied, __ATOMIC_RELAXED)) {\n",
+        "\t\tfd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);\n",
+        "\t\tif (fd >= 0) {\n",
+        "\t\t\twrite(fd, line, (size_t)n);\n",
+        "\t\t\tclose(fd);\n",
+        "\t\t} else if (errno == EPERM || errno == EACCES) {\n",
+        "\t\t\t__atomic_store_n(&console_denied, true, __ATOMIC_RELAXED);\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tos_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, \"%{public}s\", line);\n",
+        "\twrite(2, line, (size_t)n);\n",
+        "}",
+    );
+    text = text.replacen(say_old, say_new, 1);
+
+    // Replace synchronous shared-session sapd_sign() with a dedicated ephemeral loopback
+    // NSURLSession, a truly async AMSMutablePromise helper for promise-returning AMS hooks,
+    // and a bounded pthread_cond_timedwait (no Mach trap 38) helper for synchronous hooks.
     let sapd_sign_old = concat!(
         "static NSData *\n",
         "sapd_sign(NSData *data)\n",
@@ -479,6 +499,83 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         return Err("sapd-build: inject_mescal.m missing expected sapd_sign() body".into());
     }
     let sapd_sign_new = concat!(
+        "@protocol OneiOSAMSPromise <NSObject>\n",
+        "- (BOOL)finishWithResult:(id)result;\n",
+        "- (BOOL)finishWithError:(NSError *)error;\n",
+        "@end\n\n",
+        "static NSURLSession *\n",
+        "oneios_sapd_session(void)\n",
+        "{\n",
+        "\tstatic NSURLSession *session;\n",
+        "\tstatic dispatch_once_t once;\n",
+        "\tdispatch_once(&once, ^{\n",
+        "\t\tNSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];\n",
+        "\t\tcfg.connectionProxyDictionary = @{};\n",
+        "\t\tcfg.URLCache = nil;\n",
+        "\t\tcfg.HTTPCookieStorage = nil;\n",
+        "\t\tcfg.HTTPMaximumConnectionsPerHost = 16;\n",
+        "\t\tcfg.timeoutIntervalForRequest = 120.0;\n",
+        "\t\tcfg.timeoutIntervalForResource = 120.0;\n",
+        "\t\tsession = [NSURLSession sessionWithConfiguration:cfg];\n",
+        "\t});\n",
+        "\treturn session;\n",
+        "}\n\n",
+        "static NSError *\n",
+        "oneios_sapd_error(long code, NSString *desc)\n",
+        "{\n",
+        "\treturn [NSError errorWithDomain:@\"OneiOSSapdErrorDomain\" code:code userInfo:@{\n",
+        "\t\tNSLocalizedDescriptionKey: desc != nil ? desc : @\"sapd signing unavailable\"\n",
+        "\t}];\n",
+        "}\n\n",
+        "static void\n",
+        "sapd_sign_async(NSData *data, NSTimeInterval timeout, void (^completion)(NSData *sig, NSError *err))\n",
+        "{\n",
+        "\tNSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];\n",
+        "\trequest.HTTPMethod = @\"POST\";\n",
+        "\trequest.timeoutInterval = timeout;\n",
+        "\trequest.HTTPBody = [data copy];\n",
+        "\t[request setValue:@\"application/octet-stream\" forHTTPHeaderField:@\"Content-Type\"];\n",
+        "\t[[oneios_sapd_session() dataTaskWithRequest:request\n",
+        "\t    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {\n",
+        "\t\t    long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;\n",
+        "\t\t    if (status == 200 && body.length > 0) {\n",
+        "\t\t\t    completion([body copy], nil);\n",
+        "\t\t    } else {\n",
+        "\t\t\t    NSError *err = error != nil ? error : oneios_sapd_error(status > 0 ? status : -1, @\"sapd returned no signature\");\n",
+        "\t\t\t    completion(nil, err);\n",
+        "\t\t    }\n",
+        "\t    }] resume];\n",
+        "}\n\n",
+        "static id\n",
+        "oneios_sapd_promise(NSData *data, const char *label)\n",
+        "{\n",
+        "\tClass cls = objc_getClass(\"AMSMutablePromise\");\n",
+        "\tif (cls == Nil) {\n",
+        "\t\tcls = objc_getClass(\"AMSPromise\");\n",
+        "\t}\n",
+        "\tif (cls == Nil) {\n",
+        "\t\treturn nil;\n",
+        "\t}\n",
+        "\tid promise = [[cls alloc] init];\n",
+        "\tif (promise == nil ||\n",
+        "\t    ![promise respondsToSelector:@selector(finishWithResult:)] ||\n",
+        "\t    ![promise respondsToSelector:@selector(finishWithError:)]) {\n",
+        "\t\treturn nil;\n",
+        "\t}\n",
+        "\tNSUInteger len = data.length;\n",
+        "\tsapd_sign_async(data, 120.0, ^(NSData *sig, NSError *err) {\n",
+        "\t\tif (sig.length > 0) {\n",
+        "\t\t\tsay(\"hakios: mescal: %s %lu bytes -> sapd %lu bytes, finished promise (async)\\n\",\n",
+        "\t\t\t    label, (unsigned long)len, (unsigned long)sig.length);\n",
+        "\t\t\t[(id<OneiOSAMSPromise>)promise finishWithResult:sig];\n",
+        "\t\t} else {\n",
+        "\t\t\tsay(\"hakios: mescal: %s %lu bytes -> sapd unavailable (code %ld), finished promise with error\\n\",\n",
+        "\t\t\t    label, (unsigned long)len, (long)err.code);\n",
+        "\t\t\t[(id<OneiOSAMSPromise>)promise finishWithError:err];\n",
+        "\t\t}\n",
+        "\t});\n",
+        "\treturn promise;\n",
+        "}\n\n",
         "typedef struct {\n",
         "\tpthread_mutex_t mu;\n",
         "\tpthread_cond_t cv;\n",
@@ -503,7 +600,6 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         "static NSData *\n",
         "sapd_sign(NSData *data)\n",
         "{\n",
-        "\tNSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];\n",
         "\t__block NSData *signature = nil;\n",
         "\toneios_sapd_wait_t *w = (oneios_sapd_wait_t *)calloc(1, sizeof(*w));\n",
         "\tif (w == NULL) {\n",
@@ -513,27 +609,20 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         "\tpthread_cond_init(&w->cv, NULL);\n",
         "\tw->refs = 2;\n",
         "\n",
-        "\trequest.HTTPMethod = @\"POST\";\n",
-        "\trequest.timeoutInterval = 60.0;\n",
-        "\trequest.HTTPBody = data;\n",
-        "\t[request setValue:@\"application/octet-stream\" forHTTPHeaderField:@\"Content-Type\"];\n",
-        "\t[[[NSURLSession sharedSession] dataTaskWithRequest:request\n",
-        "\t    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {\n",
-        "\t\t    long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;\n",
-        "\t\t    (void)error;\n",
-        "\n",
-        "\t\t    pthread_mutex_lock(&w->mu);\n",
-        "\t\t    if (status == 200 && body.length > 0) {\n",
-        "\t\t\t    signature = [body copy];\n",
-        "\t\t    }\n",
-        "\t\t    w->done = true;\n",
-        "\t\t    pthread_cond_signal(&w->cv);\n",
-        "\t\t    pthread_mutex_unlock(&w->mu);\n",
-        "\t\t    oneios_sapd_wait_release(w);\n",
-        "\t    }] resume];\n",
+        "\tsapd_sign_async(data, 20.0, ^(NSData *sig, NSError *err) {\n",
+        "\t\t(void)err;\n",
+        "\t\tpthread_mutex_lock(&w->mu);\n",
+        "\t\tif (sig.length > 0) {\n",
+        "\t\t\tsignature = sig;\n",
+        "\t\t}\n",
+        "\t\tw->done = true;\n",
+        "\t\tpthread_cond_signal(&w->cv);\n",
+        "\t\tpthread_mutex_unlock(&w->mu);\n",
+        "\t\toneios_sapd_wait_release(w);\n",
+        "\t});\n",
         "\tstruct timeval tv;\n",
         "\tgettimeofday(&tv, NULL);\n",
-        "\tstruct timespec ts = { tv.tv_sec + 60, tv.tv_usec * 1000 };\n",
+        "\tstruct timespec ts = { tv.tv_sec + 20, tv.tv_usec * 1000 };\n",
         "\tpthread_mutex_lock(&w->mu);\n",
         "\twhile (!w->done) {\n",
         "\t\tif (pthread_cond_timedwait(&w->cv, &w->mu, &ts) != 0) {\n",
@@ -547,6 +636,137 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         "}",
     );
     text = text.replacen(sapd_sign_old, sapd_sign_new, 1);
+
+    // Stop synchronous hooks from falling back into broken FairPlay SAP crypto (-42605)
+    // and causing cascading timeouts when sapd is warming or offline.
+    let sign_data_fallback_old = concat!(
+        "\tsay(\"hakios: mescal: signData %lu bytes -> sapd gave nothing, falling back to the device\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\treturn old_signData(self, _cmd, data, bag, error);",
+    );
+    if !text.contains(sign_data_fallback_old) {
+        return Err("sapd-build: inject_mescal.m missing new_signData fallback".into());
+    }
+    let sign_data_fallback_new = concat!(
+        "\tif (![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0) {\n",
+        "\t\treturn old_signData(self, _cmd, data, bag, error);\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: signData %lu bytes -> sapd unavailable, returning error\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\tif (error != NULL) {\n",
+        "\t\t*error = oneios_sapd_error(503, @\"sapd signing unavailable\");\n",
+        "\t}\n",
+        "\treturn nil;",
+    );
+    text = text.replacen(sign_data_fallback_old, sign_data_fallback_new, 1);
+
+    let sig_from_data_old = concat!(
+        "static id\n",
+        "new_sig_from_data(id self, SEL _cmd, id data, NSInteger type, id bag)\n",
+        "{\n",
+        "\tNSData *signature = [data isKindOfClass:[NSData class]] ? sapd_sign(data) : nil;\n",
+        "\tClass promiseCls = objc_getClass(\"AMSPromise\");\n",
+        "\n",
+        "\tif (signature.length > 0 && promiseCls != Nil) {\n",
+        "\t\tid promise = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls,\n",
+        "\t\t    sel_registerName(\"promiseWithResult:\"), signature);\n",
+        "\n",
+        "\t\tsay(\"hakios: mescal: signaturePromiseFromData %lu bytes -> sapd %lu bytes, finished promise (no FairPlay)\\n\",\n",
+        "\t\t    (unsigned long)[data length], (unsigned long)signature.length);\n",
+        "\t\tif (promise != nil) {\n",
+        "\t\t\treturn promise;\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: signaturePromiseFromData %lu bytes -> sapd gave nothing (or no AMSPromise), falling back\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\treturn old_sig_from_data(self, _cmd, data, type, bag);\n",
+        "}",
+    );
+    if !text.contains(sig_from_data_old) {
+        return Err("sapd-build: inject_mescal.m missing expected new_sig_from_data body".into());
+    }
+    let sig_from_data_new = concat!(
+        "static id\n",
+        "new_sig_from_data(id self, SEL _cmd, id data, NSInteger type, id bag)\n",
+        "{\n",
+        "\tif ([data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {\n",
+        "\t\tid promise = oneios_sapd_promise((NSData *)data, \"signaturePromiseFromData\");\n",
+        "\t\tif (promise != nil) {\n",
+        "\t\t\treturn promise;\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: signaturePromiseFromData %lu bytes -> fallback (no data or AMSMutablePromise)\\n\",\n",
+        "\t    [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)data length] : 0UL);\n",
+        "\treturn old_sig_from_data(self, _cmd, data, type, bag);\n",
+        "}",
+    );
+    text = text.replacen(sig_from_data_old, sig_from_data_new, 1);
+
+    let fp_sign_fallback_old = concat!(
+        "\tsay(\"hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd gave nothing, falling back to FairPlay\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\treturn old_fp_signData(self, _cmd, data, error);",
+    );
+    if !text.contains(fp_sign_fallback_old) {
+        return Err("sapd-build: inject_mescal.m missing new_fp_signData fallback".into());
+    }
+    let fp_sign_fallback_new = concat!(
+        "\tif (![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0) {\n",
+        "\t\treturn old_fp_signData(self, _cmd, data, error);\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: AMSMescalFairPlay signData %lu bytes -> sapd unavailable, returning error\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\tif (error != NULL) {\n",
+        "\t\t*error = oneios_sapd_error(503, @\"sapd signing unavailable\");\n",
+        "\t}\n",
+        "\treturn nil;",
+    );
+    text = text.replacen(fp_sign_fallback_old, fp_sign_fallback_new, 1);
+
+    let session_sign_old = concat!(
+        "static id\n",
+        "new_session_signData(id self, SEL _cmd, id data, id bag)\n",
+        "{\n",
+        "\tNSData *signature = [data isKindOfClass:[NSData class]] ? sapd_sign(data) : nil;\n",
+        "\tClass promiseCls = objc_getClass(\"AMSPromise\");\n",
+        "\n",
+        "\tif (signature.length > 0 && promiseCls != Nil) {\n",
+        "\t\t/* signData:bag: is async: it returns a Promise<Data>, and the caller sends it -thenWithBlock:.\n",
+        "\t\t * Hand back a finished AMSPromise holding sapd's signature, not the raw bytes (that crashed with\n",
+        "\t\t * -[OS_dispatch_data thenWithBlock:] unrecognized selector). */\n",
+        "\t\tid promise = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls,\n",
+        "\t\t    sel_registerName(\"promiseWithResult:\"), signature);\n",
+        "\n",
+        "\t\tsay(\"hakios: mescal: -[AMSMescalSession signData:bag:] %lu bytes -> sapd %lu bytes, finished promise\\n\",\n",
+        "\t\t    (unsigned long)[data length], (unsigned long)signature.length);\n",
+        "\t\tif (promise != nil) {\n",
+        "\t\t\treturn promise;\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: -[AMSMescalSession signData:bag:] %lu bytes -> sapd gave nothing, falling back\\n\",\n",
+        "\t    (unsigned long)[data length]);\n",
+        "\treturn old_session_signData(self, _cmd, data, bag);\n",
+        "}",
+    );
+    if !text.contains(session_sign_old) {
+        return Err("sapd-build: inject_mescal.m missing expected new_session_signData body".into());
+    }
+    let session_sign_new = concat!(
+        "static id\n",
+        "new_session_signData(id self, SEL _cmd, id data, id bag)\n",
+        "{\n",
+        "\tif ([data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {\n",
+        "\t\tid promise = oneios_sapd_promise((NSData *)data, \"-[AMSMescalSession signData:bag:]\");\n",
+        "\t\tif (promise != nil) {\n",
+        "\t\t\treturn promise;\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tsay(\"hakios: mescal: -[AMSMescalSession signData:bag:] %lu bytes -> fallback (no data or AMSMutablePromise)\\n\",\n",
+        "\t    [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData *)data length] : 0UL);\n",
+        "\treturn old_session_signData(self, _cmd, data, bag);\n",
+        "}",
+    );
+    text = text.replacen(session_sign_old, session_sign_new, 1);
     // Fix ARC in -[AMSMescalFairPlay initWithMescalType:logKey:error:]:
     // 1. Upstream declared `id type` instead of `NSInteger type` (retaining 0x1 -> SIGSEGV at 0x1).
     // 2. As a plain C function implementing an `-init...` method under ARC, it must carry

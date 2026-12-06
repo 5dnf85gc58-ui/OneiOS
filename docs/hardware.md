@@ -1614,6 +1614,19 @@ next step here if the A56's log shows BlueTool failing. **The proof lines** (the
 (`oneios-tool phone pull-log`, `ioslog show ... --proc bluetoothd --grep "BlueTool|Unknown platform|HCI Transport|
 PowerState|restarting"`) which of the two it was.
 
+### WCN785x LE extended advertising `STATUS 718` (`0x12`) loop and unsolicited handle-`0x0000` ACL packets (2026-12-06)
+
+- **The faults [F]** (boot10 `ioslog.txt` and boot11 `xnuhost.log`, S24 Ultra WCN785x, iOS 27 `24B156`):
+  1. `bluetoothd[91]` emitted **1,092,652** log lines (8,274 retries at ~18 Hz over 16 minutes) and burned **9–11% permanent idle CPU** (`~2,690 os_channel_sync / 30 s`) repeating `StartAdvertising tech=1 handle=0` -> `multipleAdvStartCb Could not start advertising : STATUS 718` (HCI `0x12` Invalid HCI Command Parameters) -> 125-line `Stack.UNKNOWN` dump -> `LE_GAP_StopAdvertising Force stop` until the 978 s `PrivateAddressTimer` fired (`04:54:28`), after which advertising succeeded 5/5 times (`Started advertising successfully status=0`).
+  2. `bluetoothd[91]` logged **12,447** `connection handle 0x0000000000000000 is invalid, ignoring ACL packet` errors (Qualcomm WCN785x HAL emits unsolicited firmware diagnostic ACL packets on handle `0x0000` immediately after HAL init, before `HCI_Reset`).
+  3. (Also noted: `addScanFilterByUUID failed 0xFE25` / `0xFCA0` appeared 146 times total — `0xFE25` and `0xFCA0` are 16-bit BLE Service UUIDs, not HCI errors; in VM mode `chipset=6000` registers the generic stub VSC table and falls back to software UUID filtering on normal LE Extended Scan reports.)
+- **The causes [F, read in `24B156` `/usr/sbin/bluetoothd`]:**
+  1. During init (`_refreshLeAddressHelper`), `bluetoothd` sends `LE_Set_Advertising_Set_Random_Address` (`0x2035`) for handle 0 *before* `LE_Set_Extended_Advertising_Parameters` (`0x2036`) creates that advertising set, immediately caches the address in `gLastSetAdvAddr[0]`, and ignores `0x2035`'s HCI status. Strict Bluetooth 5.3 controllers (WCN785x) reject `0x2035` for an unconfigured handle with `0x42` (Unknown Advertising Identifier, Core Spec 7.8.52). When `sharingd` starts advertising, `bluetoothd` sends `0x2036` (`Own_Address_Type=1`) and `0x2037`, skips `0x2035` because `gLastSetAdvAddr[0]` already matches, and calls `LE_Set_Extended_Advertising_Enable` (`0x2039`), which WCN785x rejects with `0x12` (Core Spec 7.8.56) because handle 0 has no random address set.
+  2. `runtime/bridges/bt/hci.rs` forwarded all valid-length H4 ACL frames directly to the guest, including WCN785x's unsolicited handle-`0x0000` diagnostic ACL packets.
+- **The fixes (host-tested only, not yet phone-booted):**
+  1. `runtime/bridges/bt/le_adv.rs` (wired into `runtime/bridges/bt/hci.rs`) caches the last `0x2035` random address per advertising handle and tracks whether the controller accepted it (`status == 0x00`). Whenever `0x2036` (or `0x207f` v2) succeeds for a random-address set whose cached address was rejected earlier, the bridge replays `0x2035` immediately (before forwarding the `0x2036` Command Complete to the guest) and swallows the replayed Command Complete; as a second guard, `0x2039` enable prepends `0x2035` if still unapplied.
+  2. `runtime/bridges/bt/hci.rs` tracks active ACL/LE connection handles from `0x03`, `0x05`, and `0x3e` (`0x01`/`0x0a`/`0x29`) events (cleared on `0x0c03` / `close()`) and drops unsolicited handle-`0x0000` ACL packets when `0x0000` is not an active connection handle.
+
 ### Missing, unknown
 
 - [U] **SELinux**: hwservicemanager checks `find` for the caller's context, and the HAL's domain must be allowed to
@@ -4324,6 +4337,18 @@ the same numbers by hand are in it). Ordinary app use (Safari, the camera, widge
 
 A default flip for the S24 Ultra's table row (`host_device.rs`) or a change of the default dwell happens only after
 such an A/B records better-or-equal `thermal:` lines (level/case/steadiness) at equal `oneios-cpu` throughput.
+
+**Fixed 2026-12-06 (`thermal-cap-uclamp-max` vCPU `EINVAL` in S24 Ultra boot11):** in `out/boot11-xnuhost.log`
+(`thermal-cap-uclamp-max=448`), entering `step 2 (sleeping)` at `case 50.2 C` logged `uclamp.max 448 on 1 vCPU threads`
+(while lifting back to `1024` succeeded on `8 vCPU threads`): `thermal_step` (`runtime/xnuhost/src/session/bridges.rs`)
+passed `SCHED_FLAG_UTIL_CLAMP_MAX` alone without `SCHED_FLAG_UTIL_CLAMP_MIN`, which Linux `sched_setattr(2)` rejects
+with `EINVAL` whenever a thread's current `uclamp.min` exceeds the new `uclamp.max`. As a result, 7 of 8 vCPU threads
+remained uncapped (`policy2` 97% -> 82% at 3.15 GHz, `policy7` 80% -> 59% at 3.40 GHz during `sleeping`). `thermal_step`
+now lowers `uclamp.min` and `uclamp.max` atomically (`UTIL_CLAMP_MIN | UTIL_CLAMP_MAX`, rounded down to a 64-unit
+bucket <= `hi`), clamps `v.own_uclamp`, `v.ui_clamp` (`cpu-ui-hold-ms`), `cpufreq_apply`, `vcpu_uclamp`, and
+late-starting vCPU threads in `place(0, vcpu)` to `THERMAL_UCLAMP_MAX`, and logs `(of N)` if any active vCPU fails.
+Host-tested (`cargo test -p xnuhost --lib session::bridges::tests::thermal_ceiling_uclamp_helpers`); awaiting boot12
+verification (`uclamp.max 448 on 8 vCPU threads`).
 
 Where a still lock screen's CPU goes (`thermalctl top`, session 4, 10 s after the first frame): xnuhost 281%, all of it
 the eight vCPU threads (`xnu-cpu0` 55% ... `xnu-cpu7` 6%), the iOS processes 80% (two at 26% and 23%). The vCPU

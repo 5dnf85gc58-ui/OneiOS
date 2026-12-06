@@ -225,6 +225,20 @@ __attribute__((constructor)) static void rtSwitches() {
         setenv("METAL2VULKAN_FREE_RESERVE_MS", "2000", 0);
         setenv("METAL2VULKAN_IDLE_MS", "2000", 0);
         setenv("METAL2VULKAN_IDLE_MAX_MIB", "16", 0);
+    } else if (name && strstr(name, "Poster")) {
+        // Wallpaper gallery and Lock Screen poster processes (PosterBoard, MercuryPosterExtension, WeatherPoster,
+        // AegirPoster, CollectionsPoster, etc.) run 6-9 concurrent Metal clients during gallery browsing under
+        // 130-150 MiB per-process jetsam limits. In boot11, holding the generic 1 s reserve / 16 MiB per-class idle
+        // cap + 16+8 MiB Turnip freed-BO cache across concurrent posters drove host GPU blobs from 1,314 -> 2,583 MiB
+        // (1,834 MiB wired IOKIT, 124 MiB free RAM, 208 jetsam kills, 176% kernel_task, and 0x8BADF00D watchdog kills
+        // on AegirPoster and WeatherPoster). Keep 4 MiB blocks, tighter reserve/surplus eviction (500 ms / 200 ms /
+        // 4 MiB idle cap), and an 8+4 MiB Turnip BO cache so finished gallery previews return wired RAM promptly.
+        if (access("/private/var/ngpu/debug/block-mib", R_OK) != 0) setenv("METAL2VULKAN_BLOCK_MIB", "4", 0);
+        setenv("METAL2VULKAN_FREE_RESERVE_MS", "500", 0);
+        setenv("METAL2VULKAN_IDLE_MS", "200", 0);
+        setenv("METAL2VULKAN_IDLE_MAX_MIB", "4", 0);
+        setenv("TU_DARWIN_BO_CACHE_MB", "8", 0);
+        setenv("TU_DARWIN_BO_CACHE_SMALL_MB", "4", 0);
     } else {
         // Default client/daemon pooled GPU memory (rt 0019 + 0026 + 0033): 4 MiB blocks, 1 s reserve age, default
         // 250 ms surplus idle age, and a 16 MiB idle cap so memory-capped background daemons (cameracaptured,

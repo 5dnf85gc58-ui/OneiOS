@@ -28,12 +28,29 @@ material this phone (no SEP) and this bridge do not have and do not fake.
 fairplayd has run since 2026-11-23 ("App Store apps need it"; it left the hardware group's list in the same
 change and runs by its own job default — daemons.toml's hardware-group note), and the bridge has now booted
 once (2026-12-04, `oneios-fairplay: FairPlayIOKit started in software (device root constant fallback ...)`)
-—but fairplayd.H2 still drives no selector: it `exit(0)`s 0.2-1 s after its container lookup and KeepAlive
-respawns it, 132 exits in that boot's pulled iOS log, with no `oneios-fairplay: selector` line. Whether a
-client of this bridge would find the service is thus still untested; the next step is the exit guard in the
-fairplayd.H2 binary. This archive stands the service back up so the channel **completes instead of hanging**,
-and answers the identity provisioning a staged boot can be made to exercise with defined statuses and
-per-selector log accounting.
+—but fairplayd.H2 still drove no selector: it `exit(0)`ed 0.2-1 s after its container lookup and KeepAlive
+respawned it, 132 exits in that boot's pulled iOS log, with no `oneios-fairplay: selector` line.
+
+**Root cause found (2026-12-06, `24B156/kernelcache.macho` + `fairplayd.H2` binary):**
+1. Apple's real `com.apple.driver.FairPlayIOKit` `Info.plist` registers `IOClass = com_apple_driver_FairPlayIOKit`
+   (NOT `FairPlayIOKit`), with `IOUserClientClass = com_apple_driver_FairPlayIOKitUserClient` and
+   `IOMatchCategory = FairPlayIOKit`.
+2. Both `fairplayd.H2` (which carries plaintext `kern.hv_vmm_present` and the `AvpFairPlayUserClient` entitlement)
+   and `fairplaydeviceidentityd` check `kern.hv_vmm_present`, and on a VM (`kern.hv_vmm_present == 1`, true on
+   hosted boots where neither daemon is in `owner-hide-vmm`) match Apple's virtual-platform driver class
+   `AvpFairPlayDriver` (with `IOUserClientClass = AvpFairPlayUserClient`).
+3. Earlier `OneiOSFairPlay.cpp` registered ONLY `class FairPlayIOKit` (`setName("FairPlayIOKit (software bridge)")`),
+   so neither `IOServiceMatching("com_apple_driver_FairPlayIOKit")` nor `IOServiceMatching("AvpFairPlayDriver")`
+   ever matched — causing `fairplayd.H2` to exit(0) before opening a single user client!
+
+**Fix (2026-12-06, awaiting kernel rebuild + phone boot):** `OneiOSFairPlay.cpp` now registers both
+`com_apple_driver_FairPlayIOKit` (opening `com_apple_driver_FairPlayIOKitUserClient`) and `AvpFairPlayDriver`
+(opening `AvpFairPlayUserClient`) as subclasses of `FairPlayIOKit`, logs exact `(in=N out=M)` struct sizes on
+every selector call so any unmapped selector is immediately visible on boot, and `tools/sapd/fairplay_serve.c`
+automatically lets Apple's real `fairplayd.H2` run natively when either kernel class is present (with a 15 s
+startup `exit`/`_exit` fallback to fast-fail MIG only if real `fairplayd.H2` still exits early). This archive
+stands the service back up so the channel **completes instead of hanging**, and answers the identity provisioning
+a staged boot can be made to exercise with defined statuses and per-selector log accounting.
 
 ## What the boot logs already showed (before this bridge)
 

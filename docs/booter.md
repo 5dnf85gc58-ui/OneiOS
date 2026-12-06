@@ -120,7 +120,7 @@ xnuhost --selftest            # on the phone: page size, address bits, PAC keys 
 | `--set identity-serial=S`, `identity-mlb=M`, `identity-imei=N`, `identity-model=P`, `identity-ecid=HEX`, `identity-udid-version=2` (also in `xnuhost.conf`; the session config via `oneios-tool phone identity`; 2026-12-05) | unset (`off`) | the device-identity profile ([userland.md](userland.md) 4c; rules in `runtime/switches/src/identity.rs`): the root's `serial-number` (8-20 A-Z 0-9, NUL-padded to 32 bytes, replaces the iOS 16 one) and `mlb-serial-number` (12-20), `/baseband device-imei` (15 digits, Luhn-checked; the node has nothing else), the root's `model-number` (6-15, starts `M` ends `/A`; MobileGestalt's ModelNumber/RegionInfo, About's "Model Number"), `/chosen unique-chip-id` instead of `DATA/unique-chip-id` (the file stays), `/product udid-version` (MobileGestalt's UDID `00008150-ECID`). Unset: the tree as before. A bad value in the session config is a warning and left out. Line each boot: `identity: profile serial ******XXXX, mlb ..., imei ..., model ..., ecid ..., udid-version ...` (masked to the last four characters) |
 | `--host-device auto\|none\|NAME` (`host-device=`, also in `xnuhost.conf`) | `auto` | the host phone ([hardware.md](hardware.md) 7h): `auto` reads `ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer` (fallbacks: `/sys/devices/soc0/machine`, `/proc/device-tree/compatible`) and takes the matching entry of `runtime/bridges/hw/host_device.rs` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s26-exynos`, `galaxy-a56`, `xiaomi-mi-a3`, `galaxy-s23`); `none`: no entry; a name forces that entry; another name is refused (exit 2). The entry's defaults go under the command line and the image set. One line at the start: `host: NAME (...), matched by ro.product.model=...; read: ...; defaults: ...` (or `host: unknown phone (read: ...): today's defaults`) |
 | `--host-props FILE`, `--host-root DIR` (`host-props=`, `host-root=`) | the property area, `/` | a getprop dump read instead of the property area (`[key]: [value]` or `key=value` lines; an unreadable file is refused), and a folder for `/` of the sysfs and proc fallbacks: host tests, or a PC replaying a phone's `adb shell getprop` |
-| `--set session-mode=hosted\|takeover` (`session-mode=`, also in `xnuhost.conf`; 2026-11-23) | `hosted` | `takeover`: the opt-in Android takeover (section 2.9d): only with `mode=takeover`, `input=1` and a host-table row that allows it (the S24 Ultra, the S26 Ultra), else exit 2; it grabs the native touchscreen alone (`touch-exclusive` on unless given), the side keys read and never grabbed. `hosted`: the session as before, byte for byte |
+| `--set session-mode=hosted\|takeover` (`session-mode=`, also in `xnuhost.conf`; 2026-11-23, default updated 2026-12-06) | `takeover` on S23/S24/S25/S26 Snapdragon Galaxy flagships; `hosted` elsewhere | `takeover`: the Android takeover (section 2.9d): only with `mode=takeover`, `input=1` and a host-table row with `takeover: true` (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`, `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s23`), else exit 2; it grabs the native touchscreen alone (`touch-exclusive` on unless given), the side keys read and never grabbed. Bench and `--no-input` runs stay `hosted` unless `session-mode=takeover` is explicitly requested. `hosted`: iOS runs beside One UI (explicit `session-mode=hosted` overrides the device default cleanly) |
 | `--host-info` | - | prints `host-info: device=NAME takeover=yes\|no (why)` for this phone and exits (section 2.9d); no image needed. The OneOS switch's preflight reads it |
 | `--set takeover-stops=default\|none\|NAME,...` (`takeover-stops=`, also in `xnuhost.conf`; 2026-11-23) | `default` | the Android services the OneOS switch stops in `session-mode=takeover` (section 2.9d): each NAME one of `cameraserver`, `mediaextractor`, `mediametrics`, `media.tuner`, `perfmond`, `wificond`, `netd`, `media`, once; anything else is a bad setting (exit 2). xnuhost only checks it and names it in the takeover line; the switch reads it from the image's `xnuhost.conf` and does the stops. Accepted and unused in `hosted` |
 | `--set takeover-reclaim=0\|1`, `takeover-swappiness=N\|keep` (also in `xnuhost.conf`; takeover-ram, 2026-11-23) | `1`, `keep` | the OneOS switch's memory steps in `session-mode=takeover`, after its stops and before xnuhost (section 2.9d, "More RAM in the takeover"): `takeover-reclaim=1` drops the caches (`sync`, `drop_caches` 3) and compacts each zram device; `takeover-swappiness=N` (0-200) sets `vm.swappiness` for the session, One UI's value saved first and written back by every return. xnuhost only checks the words (anything else is a bad setting, exit 2) and names a value that is not the default in the takeover line. Accepted and unused in `hosted` |
@@ -1169,12 +1169,19 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   cores it is a wake-up of another CPU (an IPI, the way out of idle) each way. The thermal step's masks still apply: a
   narrowed mask gives the vCPUs of a kind its CPUs in turn. `cpu-pin=0` is the old placement (any core of the kind).
   `cpu-pin=2` also pins with no plan, vCPU *i* on CPU *i* (for `check-arm64.sh bench`).
-  Three opt-in overrides (all default off on the S24 Ultra; enabled on `galaxy-s25-ultra` from
-  `DriftCore647/OneiOS-S25-Ultra` `2c07baaf`): `ONEIOS_CPU_FAST_FIRST=1` (or `cpu-fast-first=1` in `xnuhost.conf`)
-  orders P vCPUs fastest host core first (`CpuPlan::make_ordered`, putting the lowest/busiest P vCPUs on the prime
-  cores), `ONEIOS_CPU_PIN_CORE_CTL=1` (or `cpu-pin-core-ctl=1` in `xnuhost.conf`) keeps 1:1 core pins even when
-  Qualcomm `core_ctl` isolation is present, and `ONEIOS_CPU_ALL_P=1` disables lending slow P cores as E vCPUs on all-P
-  SoCs (`CpuPlan::make_with`, no-op where real E cores exist).
+  Three CPU placement overrides (enabled via host-table environment defaults, or explicitly via `xnuhost.conf` / env):
+  `ONEIOS_CPU_FAST_FIRST=1` (or `cpu-fast-first=1` in `xnuhost.conf`) orders P vCPUs fastest host core first
+  (`CpuPlan::make_ordered`, putting the lowest/busiest P vCPUs on the prime cores), `ONEIOS_CPU_PIN_CORE_CTL=1`
+  (or `cpu-pin-core-ctl=1` in `xnuhost.conf`) keeps 1:1 core pins even when Qualcomm `core_ctl` isolation is present,
+  and `ONEIOS_CPU_ALL_P=1` disables lending slow P cores as E vCPUs on all-P Oryon SoCs (`CpuPlan::make_with`, no-op
+  where real E cores exist). Since 2026-12-06, `ONEIOS_CPU_FAST_FIRST=1` + `ONEIOS_CPU_PIN_CORE_CTL=1` are enabled by
+  default on `galaxy-s24-ultra` (A/B-proved in Boot11 on SM-S928B: first frame `79 s` → `44 s` (−44%), host IRQ CPU
+  `47–64%` → `12–25%`, active scroll `45–49 fps` with `p50 10.5 ms`, touch read avg `48–86 µs`, Wi-Fi ring-full drops
+  `4` → `0`) and all matching asymmetric-prime Qualcomm flagship rows (`galaxy-s23`, `galaxy-s25`, `galaxy-s25-plus`,
+  `galaxy-s25-ultra`, `galaxy-s26`, `galaxy-s26-ultra`), while `galaxy-s26-exynos` enables `ONEIOS_CPU_FAST_FIRST=1`
+  (no Qualcomm `core_ctl` on Exynos), and `galaxy-s25-ultra` also keeps `ONEIOS_CPU_ALL_P=1`. Explicit opt-out via
+  `cpu-fast-first=0` / `cpu-pin-core-ctl=0` or `ONEIOS_CPU_FAST_FIRST=0` / `ONEIOS_CPU_PIN_CORE_CTL=0` overrides the
+  device default cleanly.
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with
@@ -2232,8 +2239,9 @@ The OneOS fork's way back to One UI depends on these (`docs/agents.md`, "booter 
 and any change that would break one goes on the board first:
 
 - no `EVIOCGRAB` on any input device, and never on the side keys; the Volume Up + Volume Down chord is the fork's.
-  One exception, opt-in and off by default (the owner, 2026-11-23): `session-mode=takeover` grabs the native
-  touchscreen `sec_touchscreen` alone (2.9d); a key device is never grabbed in any mode;
+  One exception: `session-mode=takeover` (default on S23/S24/S25/S26 Snapdragon Galaxy flagships since 2026-12-06;
+  opt-out via `session-mode=hosted`) grabs the native touchscreen `sec_touchscreen` alone (2.9d); a key device is never
+  grabbed in any mode;
 - no thread in a realtime class or above nice -10 (affinity and uclamp only);
 - nothing leaves the mount namespace or the session's cgroup; no change to `oom_score_adj`; no signal to a
   process that is not xnuhost's own (the factory kills only its own process group);
@@ -2246,16 +2254,19 @@ the phone reboots, and wlan0 keeps GRO off and `disable_ipv6` 1 if xnuhost is ki
 SESSION/wifi.state` puts them back). With `wifi=tap`, the tap's routing rules and iptables chains stay until
 `oneios-net.sh down` (the tap itself goes with the process).
 
-### 2.9d The Android takeover: `session-mode=takeover` (port-opt-in-takeover-session, 2026-11-23)
+### 2.9d The Android takeover: `session-mode=takeover` (port-opt-in-takeover-session, 2026-11-23; default on S23/S24/S25/S26 Snapdragon flagships, 2026-12-06)
 
 The owner (2026-11-23): YMGPwcca/OneOS's Framework-takeover experiment, ported as an option "part of the iOS hosted
 session / Android takeover option we have", for the speed that the iOS-first plan
-([plan-ios-first-session.md](plan-ios-first-session.md), stages 2-4) gets later. Off by default. **Not run on a phone
-yet**; host-tested only (below).
+([plan-ios-first-session.md](plan-ios-first-session.md), stages 2-4) gets later. Since 2026-12-06, `session-mode=takeover`
+is the host-table default on Snapdragon Galaxy S-series flagships (`galaxy-s24-ultra`, `galaxy-s25-ultra`, `galaxy-s25`,
+`galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s23`) in normal sessions (`mode=takeover`, `input=1`);
+explicit `session-mode=hosted` in `xnuhost.conf` or `--set session-mode=hosted` overrides it cleanly, bench / `--no-input`
+runs stay `hosted`, and non-matching / unknown / Exynos / Treble rows keep `hosted` as default.
 
 | Setting | Values | Default | Where |
 |---|---|---|---|
-| `session-mode` | `hosted` (the session as it always was), `takeover` (the opt-in Android takeover) | `hosted` | the command line (`--set session-mode=takeover`, which the OneOS switch adds in this mode only), or the image set's `xnuhost.conf` / `overlay/userland/xnuhost.conf` (the command line wins) |
+| `session-mode` | `hosted` (iOS runs beside One UI), `takeover` (Android takeover) | `takeover` on S23/S24/S25/S26 Snapdragon Galaxy flagships; `hosted` elsewhere | the command line (`--set session-mode=hosted\|takeover`), `xnuhost.conf` / `overlay/userland/xnuhost.conf` / `<stage>/config/xnuhost.conf`, or the host device table (`host_device.rs`; CLI and `xnuhost.conf` win over the table) |
 | `takeover-stops` (2026-11-23, takeover-stages; `mediametrics` dropped from `default` 2026-11-28) | `default` (the switch's five: `cameraserver`, `mediaextractor`, `media.tuner`, `perfmond`, `wificond`), `none`, or names of `TAKEOVER_STOPPABLE` (those five, `mediametrics`, `netd`, `media`) separated by commas, each once | `default` | the image set's `xnuhost.conf` (the switch reads the last line there, then in `overlay/userland/xnuhost.conf`); xnuhost checks the word (`config.rs` `takeover_stops_ok`: anything else is a bad setting, so `--host-info --config` refuses it too) and names it in the takeover line; the stops are the switch's ([oneos/interface.md](../oneos/interface.md) 4a) |
 
 What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `runtime/xnuhost/src/config.rs`
@@ -2263,10 +2274,12 @@ What xnuhost does in `takeover` (the Rust runtime, rust-runtime 2026-11-23: `run
 `xh_config_finish`, `input.c`, `main.c`, the same rules and lines):
 
 - **Refused at the start (exit 2) unless** `mode=takeover` (the OneOS session), `input=1`, and the host phone's row of
-  the host table has `takeover: true` (`runtime/bridges/hw/host_device.rs`, the C's `host_device.c` `.takeover = true`:
-  the S24 Ultra and the S26 Ultra; no other row, no unknown phone, not `host-device=none`): `xnuhost: session-mode=takeover
+  the host table has `takeover: true` (`runtime/bridges/hw/host_device.rs`: `galaxy-s24-ultra`, `galaxy-s25-ultra`,
+  `galaxy-s25`, `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s23`; no Exynos/midrange/Treble row, no
+  unknown phone, not `host-device=none`): `xnuhost: session-mode=takeover
   is not supported on this phone (NAME): the host table (runtime/bridges/hw/host_device.rs) does not allow it; ...` (the
-  C's line names `host_device.c`, the file it had). A forced `host-device=NAME` is that row.
+  C's line names `host_device.c`, the file it had). A forced `host-device=NAME` is that row. On takeover-default rows,
+  `mode=bench` and `--no-input` stay `hosted` unless `session-mode=takeover` is passed explicitly.
 - **The touchscreen grab:** `touch-exclusive` turns on (unless `touch-exclusive=` was given): `EVIOCGRAB` of the native
   `sec_touchscreen` only (`input::exclusive_touch_allowed`; C `xh_input_exclusive_touch_allowed`), so nothing else on
   the phone reads it while iOS has it. The side keys are read as in every session and never grabbed (`input::start`'s

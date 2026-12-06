@@ -94,6 +94,6 @@ mod tests {
         let s23 = &v["devices"].as_array().unwrap()[crate::host::TABLE.len() - 1];
         assert_eq!(s23["models"][0], "SM-S911");
         assert_eq!(s23["socs"][0], "SM8550");
-        assert_eq!(s23["takeover"], false);
+        assert_eq!(s23["takeover"], true);
     }
 }
