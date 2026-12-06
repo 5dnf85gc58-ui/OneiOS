@@ -3525,6 +3525,47 @@ no `VirtualAudio_Device.cpp:4453 ... "Buffer size isn't valid"`, `AQMEIO_HAL.cpp
 only in part` near 0, and `oneios-audio: speaker running:` with `0` (or minimal) underruns and no runaway `slips` or 80 ms
 ring spikes.
 
+### End-to-end microphone capture (fix-mic-capture, 2026-12-06; host-tested, needs Boot 15 phone boot)
+
+Traced from S24 Ultra Boot 13 logs (`out/boot13-camera-ioslog.log` and `out/boot13-latest-xnuhost.log`) and full
+end-to-end audit of `staged/audio.rs` -> `virtio_snd.rs` -> `oneios-audio`:
+
+1. **Guest #1 — `Mic` had a nested `OSArray` inside `controls` and was dropped by CoreAudio.**
+   In Boot 13, `audiomxd` logged `VolumeControl.cpp:79 Device Mic does not support hardware volume range property [inpt/0]`
+   and `VirtualAudio_Devices (2)` listed only Speaker and Actuator (`Mic` missing). In `staged/audio.rs`,
+   `oneiosMicAllControls()` called `list->setObject(v)` where `v` was the `OSArray*` returned by
+   `oneiosMicVolumeControl()`, producing `[dsrc_dict, [vlme_dict]]` instead of a flat array of `OSDictionary*` controls.
+   - **Fix (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`):** iterate `v` and append each control
+     dictionary directly into `list`.
+2. **Guest #2 — `Mic` ring (8192) wasn't a multiple of 240 and capped client buffers below 4096.**
+   - **Fix (`staged/audio.rs`):** raise `oneios_mic_ring` to `12000` frames (`50 x 240` = 250 ms; boot-arg
+     `oneios-audio-mic-ring=` `960..16384`) and `oneios_mic_safety` to `480` frames (10 ms; boot-arg
+     `oneios-audio-mic-safety=` `240..4096`), matching Speaker and using the atomic `stp` zero-timestamp path.
+3. **Host #1 — AAudio mic preset & mono fallback, short-read chopping, disconnect hang, and 200 ms Speaker stall on stop.**
+   - `open_mic()` (`runtime/bridges/audio/aaudio_helper.rs`, `oneios_audio.rs`) now tries `(ch, VOICE_RECOGNITION)` ->
+     `GENERIC` -> `UNPROCESSED` -> `CAMCORDER`, and if mono is rejected falls back to stereo `(2)` and averages L+R down
+     to mono in `reader()`.
+   - `reader()` now accumulates short AAudio reads into a full 240-frame stack buffer before sending `AU_PCM` (zero
+     per-period heap allocations, zero chopped/zero-padded gaps) and logs `mic PCM peak N/32768 in M frames`.
+   - On `AAUDIO_ERROR_DISCONNECTED` (or 3 consecutive read errors), `reader()` flags `in_reopen` and `Helper::run()`
+     restarts the mic (bounded to 3 reconnects without a read; 100 ms poll timeout while mic is active).
+   - `stop_dir(false)` calls `request_stop()` before joining `in_thread` so stopping the mic unblocks `read()` without
+     stalling the Speaker receive loop for 200 ms.
+   - `AudioHelper::start(false, ...)` (`runtime/bridges/audio/backend.rs`) logs non-zero `AU_STATE` errors before
+     flushing stale packets.
+4. **Host #2 — `virtio_snd.rs` capture zero-padding and `EPIPE` handling.**
+   - `capture()` (`runtime/bridges/devices/virtio_snd.rs`) accumulates partial backend reads to a full 240-frame period
+     instead of zero-padding gaps, exits cleanly on `-libc::EPIPE`, and removes the redundant 5 ms sleep on `got == 0`.
+
+**Tested (host):** `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-kernel` (39/39 unit + 19/19 golden,
+`staged.sha256` `25a4f2c9...`), `cargo test --manifest-path runtime/Cargo.toml -p onebridges --lib -- audio:: devices::virtio_snd`
+(including `mic_open_preset_and_stereo_fallback`, `mic_short_reads_accumulate_and_reconnects_on_disconnect`, and
+`capture_accumulates_partial_reads_without_zero_padding_and_exits_on_epipe`).
+**Boot 15 phone proof lines:** `DroidVMAudio: mic: ring 12000 frames (iOS's I/O buffer at most 4096), safety offset 480`,
+no `VolumeControl.cpp:79 Device Mic does not support hardware volume range property`, `VirtualAudio_Devices (3)` (Speaker,
+Mic, Actuator), and during Voice Memos / Camera recording `oneios-audio: mic open: ...`, `mic running: ... mic PCM peak N/32768`
+with nonzero peak and `virtio-snd: ... rx +N` advancing cleanly.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`
@@ -5272,28 +5313,36 @@ panel, 1..2300 of 12750 detected, 1..12750 with `none` or the S24's properties, 
 `phone status`'s host line for each phone). 2026-11-23, on the build laptop: every S24 Ultra model number above (SM-S928B, U, U1, W, N, 0; the W with its US vendor model and bootloader) in `test_hw_backend.c` (the C, on main), `host.rs`, `test-verify-host.sh` and `run.sh`; the same day in the Rust (`cargo test -p onebridges host_device`, `test_hw_backend.rs`): those models, the stock SM-S928W, and the S26 Ultra by its codename `m3q` and by its platform `canoe` alone; `cpu::test_cpu::cpu` has the S26 Ultra's SM8850 topology (the C's `test_bridges.c` `test_cpu`). **Not run on a phone**: the first phone start shows the line above; on the
 S24 Ultra it must say `galaxy-s24-ultra ... defaults: none (today's)`.
 
-## 7i. Sensors: motion and the front light, from the sensor hub (fix/sensors-als, 2026-11-25; on by default since the merge into main, `sensors=off` turns it off; not booted)
+## 7i. Sensors: motion, front light, barometer, and proximity from the sensor hub (fix/sensors-als, 2026-11-25; extended 2026-12-06)
 
 Details: `runtime/bridges/sensors/README.md` (the host, the route, the HAL fallback), `kernel/patches/oneios-hosted/hid/README.md`
-("Motion sensors", "The SPU light sensor"), `drivers/brightness/README.md` (the light sensor). The research behind it:
-`docs/ports-2026-11-25-hw.md` sections 1 and 2.
+("Motion sensors", "The SPU light sensor", "SPU Barometer, Proximity, and fast SPU wrap watch"), `drivers/brightness/README.md`.
+The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
 
-### The phone
+### The phone (verified in S24 Ultra Boot 13, 2026-12-06)
 
-- The accelerometer, gyroscope, magnetometer, pressure, proximity and the **front** light sensor are on Qualcomm's sensor
-  hub (SSC, the ADSP's sensors PD, its SEE), not on `/dev/input`; Android's sensors HAL reaches the hub over QRTR (QMI
-  service 400) [F `docs/ports-2026-11-25-hw.md` 1, ios-redfin's and iOSPlus10's readings of the SEE protocol]. The rear
-  light sensor `als_rear` (section 7a) gives 0 lux on the S24 [F `docs/TODO.md`].
-- [U] whether a root process beside One UI may open `AF_QIPCRTR` and sees service 400 (SELinux: KernelSU's domain
-  allows most things [I]), and the S24's data type names and light sensors. **`oneios-tool phone qrtr --sensors`** answers
-  all of it, read only (`tools/oneios-tool/README.md`).
+- The accelerometer (`lsm6dsv`, 30..960 Hz), gyroscope (`lsm6dsv`, 30..960 Hz), magnetometer (`ak0991x`, 10..100 Hz),
+  front light (`STK33F11 Light`, 5..15 Hz), barometer (`pressure`), and proximity (`proximity`) are on Qualcomm's sensor
+  hub (SSC, the ADSP's sensors PD, its SEE), reached directly over Linux `AF_QIPCRTR` (QMI service 400, node 5 port
+  `0x17` on S24 Ultra Boot 13). The rear light sensor `als_rear` (section 7a) gives 0 lux on the S24 [F `docs/TODO.md`].
+- Boot 13 observations (`out/boot13-latest-xnuhost.log`):
+  - `sensors=auto` opened `accel`, `gyro`, `mag`, and front `ambient_light` cleanly and streamed `oneios-motion=15`.
+  - `oneios-als-spu=0` was active because the phone's `xnuhost.conf` explicitly set `oneios-als-spu=0` in `boot-args`,
+    preventing SPU ALS auto-brightness.
+  - `ak0991x` streamed at 50 Hz (3000 samples/min) because asking for 25 Hz forced the hardware up to its next rate above
+    25 Hz; `pick_rate()` in `sns.rs` now picks the highest supported rate `<= target` (20 Hz on `ak0991x`).
+  - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
 
 ### The host (`runtime/bridges/sensors`, xnuhost `motion.rs`; `sensors=auto|ssc`, default auto since 2026-11-25)
 
 - A SEE client ported from ios-redfin (MIT) on Linux's own QRTR: the hub's service 400 found at xnuhost's boot, each
-  sensor's SUID and attributes; the light used is the first whose name does not say "rear" (`sensors-light=N` picks one).
-- The accelerometer and gyroscope at `sensors-hz` (50), the magnetometer at 25 Hz, the light on change; one thread in
-  `poll()`; streams stop while iOS's display is off and at the stop (closing the sockets ends them on the hub).
+  sensor's SUID and attributes (`accel`, `gyro`, `mag`, front `ambient_light`, `pressure`, `proximity`; `sensorctl qrtr
+  --sensors` probes 9 types including `rgb`).
+- `pick_rate()` selects an exact or lower supported ODR (preventing magnetometer ODR overshoot); `pressure` streams at
+  the lowest rate `>= 1 Hz`; `proximity` subscribes on-change and decodes both `SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`
+  (769: `0=FAR, 1=NEAR`, raw) and fallback `1025` distance events. `Hub::start_with(Listeners { motion, light, pressure,
+  proximity })` fans out all sensors on one `poll()` thread, stops every stream on display-off, and re-sends cached
+  light/barometer/proximity values on display-on wake. `Hub::start(motion, light)` remains backwards-compatible.
 - Motion frames go to a third virtio-input device, `/arm-io/input-N` "OneiOS motion sensors" (INPUT_PROP_ACCELEROMETER;
   the gravity vector 256 per g in iOS's sign, 16 per degree per second, 16 per microtesla); xnuhost adds `oneios-motion=7`
   (15 with a magnetometer). Only when the kernel collection has no `com.apple.driver.AppleSPU` member (`motion_allowed`,
@@ -5333,22 +5382,31 @@ Details: `runtime/bridges/sensors/README.md` (the host, the route, the HAL fallb
   classes are in use: `oneios-hid: motion: AppleSPUHIDDevice registered below IOHIDDevice, ...; the kernel's classes:
   com.apple.driver.AppleSPU is not in the collection`.
 - Light (`oneios-als-spu=1`): the light sensor as an iPhone's SPU ALS `{0xff00, 4}` (Transport SPU, Built-In, VendorID
-  0x5ac, `ALSCurveInfo`: Jesvi-iOS's reading of CoreBrightness), its event driver's events turned into ambient light
-  events, and the last reading re-posted within 15 ms of a wake (ios-redfin 1298: CoreBrightness's 250 ms
-  `FirstALSSampleTimeout`). 0: the HID Sensor device for `AppleUSBALSService` of section 7a, as before.
+  0x5ac, `ALSCurveInfo`: Jesvi-iOS's reading of CoreBrightness), wrapped via `OneiOSALSEvents.cpp` to emit
+  `kIOHIDEventTypeAmbientLightSensor` (12) with `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance
+  (`IOHIDEvent::setFixedValue`, slot 26, PAC `0x6e23`), re-posted within 15 ms of wake. `watchLightSensor()` now polls
+  at 100 ms for the first 10 s so the wrapper attaches before `backboardd`/`CoreBrightness` open the service.
+- Proximity (`oneios-prox=1`, **default 0**) and Barometer (`oneios-baro=1`, **default 0**): share `OneiOSALSDevice`'s
+  `IOHIDDevice` metaclass (`OneiOSSensorRole`) over `OB_CH_BRIGHT` (`OB_BRIGHT_PROXIMITY=6`, `OB_BRIGHT_PRESSURE=7`),
+  matching `IOHIDEventDriver` personalities `{"SPU", 0xff00, 0x08}` (Placement=1 top, `kIOHIDEventTypeProximity` mask
+  `0x42`) and `{"SPU", 0x0020, 0x0031}` (`kIOHIDEventTypeAtmosphericPressure` (31), kPa 16.16 `IOFixed` + sequence for
+  `CMAltimeter`). Host-tested (`kernel/tests/host.sh` + `cargo test -p onebridges sensors::`); needs small `xnuhost` /
+  `brightness` / `oneios_bridge_proto.h` wiring and a Boot 15 phone test before enabling by default.
 
-### Proof lines (none seen yet)
+### Proof lines (Boot 13 verified motion/ALS; Boot 15 targets barometer/proximity/SPU ALS)
 
-- `oneios-tool phone qrtr`: `qrtr: SSC: service 400 version V at node N port P answers: ...`.
-- xnuhost: `sensors: on: ssc ...`, `sensors: streaming: ...`, `sensors: 60 s: accelerometer N, ... light N readings, last N lux`.
+- `oneios-tool phone qrtr --sensors`: `qrtr: SSC: service 400 version V at node N port P answers: ...` listing `accel`,
+  `gyro`, `mag`, `ambient_light`, `pressure`, `proximity`, and `rgb` (if present).
+- xnuhost: `sensors: on: ssc ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light, barometer, proximity ...`,
+  `sensors: 60 s: accelerometer N, gyroscope N, magnetometer ~1200 (20 Hz), ... light N readings, last N lux; barometer N
+  readings, last NNN.N hPa; proximity N events, last far|near`.
 - The kernel: no `class AppleSPUHIDDevice is a duplicate` panic; `oneios-hid: motion: AppleSPUHIDDevice registered below
-  IOHIDDevice, ...; the kernel's classes: com.apple.driver.AppleSPU is not in the collection`,
-  `oneios-hid: motion: AppleSPUHIDDevice accelerometer, gyroscope, orientation, compass published`, its 60 s
-  line, `ONEIOS ALS: SPU ambient light service (0xff00/4) published`, `ONEIOS ALS: IOHIDEventDriver's dispatch wrapped`,
-  `ONEIOS ALS: 60 s: ...`.
-- iOS (`oneios-tool phone pull-log DIR`, `ioslog --proc locationd`, `--proc backboardd`): locationd's `CLIoHidInterface`
-  matching the services, CoreMotion's orientation, CoreBrightness's ALS lines; on the screen an app that rotates, and
-  auto-brightness following a hand over the front sensor.
+  IOHIDDevice, ...`, `ONEIOS ALS: SPU ambient light service (0xff00/4) published`, `ONEIOS ALS: IOHIDEventDriver's
+  dispatch wrapped`, and (with `oneios-prox=1 oneios-baro=1`) `ONEIOS PROX: SPU proximity service (0xff00/8) published`,
+  `ONEIOS BARO: SPU barometer service (0x20/0x31) published`, plus their wrapped dispatch and 60 s counters.
+- iOS (`oneios-tool phone pull-log DIR`, `ioslog --proc locationd`, `--proc backboardd`): `CLIoHidInterface` matching
+  motion + barometer (`CMAltimeter`), `backboardd` proximity near/far dimming, `CoreBrightness` SPU ALS lines, auto-
+  brightness following a hand over the front sensor, and autorotation.
 
 ## 8. Sources
 

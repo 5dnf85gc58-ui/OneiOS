@@ -751,6 +751,59 @@ pub const AUDIO: &[(&str, &str)] = &[
      concat!("    IOLog(\"DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it \"\n",
              "          \"starts; output latency %u frames\\n\", oneios_speaker_ring,\n",
              "          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n")),
+    // fix-mic-capture (2026-12-06): end-to-end microphone capture fixes traced from Boot 13 iOS log:
+    //  1. oneiosMicAllControls() previously called `list->setObject(v)` where `v` was an `OSArray*` from
+    //     oneiosMicVolumeControl(), nesting `[dsrc_dict, [vlme_dict]]` instead of a flat `[dsrc_dict, vlme_dict]`
+    //     array. CoreAudio's HALS_IOA2Device ignored the nested OSArray, causing Boot 13 to still log
+    //     `VolumeControl.cpp:79 Device Mic does not support hardware volume range property [inpt/0]` and drop Mic
+    //     from VirtualAudio (`VirtualAudio_Devices (2)` = Speaker + Actuator only). Flattening `v` into `list`
+    //     exposes both 'dsrc' and 'vlme' dictionaries to CoreAudio.
+    //  2. Raising Mic's ring buffer from RingFrames (8192, not a multiple of 240 and max I/O buffer 3072 < 4096)
+    //     to `oneios_mic_ring = 12000` (50 x 240 periods = 250 ms; boot-arg `oneios-audio-mic-ring=` 960..16384)
+    //     matches Speaker in duplex aggregate contexts (Voice Memos, Camera video, Safari WebRTC) and eliminates
+    //     wrap-split bounce copies on Mic. `oneios-audio-mic-safety=` (default 480 = 10 ms, 240..4096) configures
+    //     Mic's `input safety offset`.
+    ("uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n",
+     concat!("uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)\n",
+             "uint32_t oneios_mic_ring = 12000;       // OneiOS (fix-mic-capture): 50 x 240 periods, matches Speaker in duplex contexts\n",
+             "uint32_t oneios_mic_safety = 480;       // OneiOS (fix-mic-capture): 10 ms input safety offset (oneios-audio-mic-safety=)\n")),
+    ("    ringFrames = speakerEngine() ? oneios_speaker_ring : RingFrames;   // OneiOS\n",
+     "    ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;   // OneiOS (fix-mic-capture)\n"),
+    ("    setNumber(e, \"io buffer frame size\", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it\n",
+     concat!("    setNumber(e, \"io buffer frame size\", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it\n",
+             "    if (isInput) setNumber(e, \"input safety offset\", oneios_mic_safety);   // OneiOS (fix-mic-capture)\n")),
+    (concat!("OSArray *oneiosMicAllControls() {\n",
+             "    OSArray *list = oneiosMicControls();\n",
+             "    if (OSArray *v = oneiosMicVolumeControl()) {\n",
+             "        if (list) list->setObject(v);\n",
+             "        v->release();\n",
+             "    }\n",
+             "    return list;\n",
+             "}\n"),
+     concat!("OSArray *oneiosMicAllControls() {\n",
+             "    OSArray *list = oneiosMicControls();\n",
+             "    if (OSArray *v = oneiosMicVolumeControl()) {\n",
+             "        if (list) {\n",
+             "            for (unsigned i = 0; i < v->getCount(); i++)\n",
+             "                if (OSObject *item = v->getObject(i)) list->setObject(item);\n",
+             "        }\n",
+             "        v->release();\n",
+             "    }\n",
+             "    return list;\n",
+             "}\n")),
+    ("    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n",
+     concat!("    if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;\n",
+             "    // OneiOS (fix-mic-capture): oneios-audio-mic-ring=FRAMES (960..16384; default 12000), oneios-audio-mic-safety=FRAMES (240..4096; default 480).\n",
+             "    PE_parse_boot_argn(\"oneios-audio-mic-ring\", &oneios_mic_ring, sizeof(oneios_mic_ring));\n",
+             "    if (oneios_mic_ring < 4 * PeriodFrames) oneios_mic_ring = 4 * PeriodFrames;\n",
+             "    if (oneios_mic_ring > 16384) oneios_mic_ring = 16384;\n",
+             "    PE_parse_boot_argn(\"oneios-audio-mic-safety\", &oneios_mic_safety, sizeof(oneios_mic_safety));\n",
+             "    if (oneios_mic_safety < PeriodFrames) oneios_mic_safety = PeriodFrames;\n",
+             "    if (oneios_mic_safety > 4096) oneios_mic_safety = 4096;\n")),
+    ("          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n",
+     concat!("          oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);\n",
+             "    IOLog(\"DroidVMAudio: mic: ring %u frames (iOS's I/O buffer at most %u), input safety offset %u, flat controls ('dsrc' + 'vlme')\\n\",\n",
+             "          oneios_mic_ring, oneios_mic_ring * 3 / 8 > 4096 ? 4096U : oneios_mic_ring * 3 / 8, oneios_mic_safety);\n")),
 ];
 
 #[cfg(test)]
@@ -826,6 +879,20 @@ mod tests {
             "in[0] != OneiosMicSourceID",
         ] {
             assert!(staged.contains(needle), "missing staged mic fragment: {needle}");
+        }
+        assert!(staged.contains("if (OSObject *item = v->getObject(i)) list->setObject(item);"),
+                "oneiosMicAllControls must flatten volume control dictionary into the controls OSArray");
+        assert!(!staged.contains("if (list) list->setObject(v);"),
+                "oneiosMicAllControls must not nest OSArray inside OSArray");
+        for needle in [
+            "uint32_t oneios_mic_ring = 12000;",
+            "uint32_t oneios_mic_safety = 480;",
+            "ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;",
+            "if (isInput) setNumber(e, \"input safety offset\", oneios_mic_safety);",
+            "PE_parse_boot_argn(\"oneios-audio-mic-ring\", &oneios_mic_ring, sizeof(oneios_mic_ring));",
+            "PE_parse_boot_argn(\"oneios-audio-mic-safety\", &oneios_mic_safety, sizeof(oneios_mic_safety));",
+        ] {
+            assert!(staged.contains(needle), "missing staged mic capture fix fragment: {needle}");
         }
         let decl = staged.find("void proc_selfname(char *, int); int proc_selfpid(void);").unwrap();
         let call = staged.find("proc_selfname(who, sizeof who);").unwrap();

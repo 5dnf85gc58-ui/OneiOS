@@ -550,9 +550,21 @@ pub fn create(base: u64, spi: u32, config: BridgeConfig) -> Option<Arc<Virtio<Br
 /// (it waits in the backlog until the guest's driver reads it); false when there is no bridge to ask through. The
 /// caller does not depend on the guest acting: it kills at return-graceful-ms regardless.
 pub fn request_shutdown() -> bool {
+    send_active(OB_CH_CONTROL, OB_CTL_SHUTDOWN, &[])
+}
+
+/// Forward a pressure or proximity reading using the brightness channel.
+pub fn send_sensor(kind: u16, value: u32, raw: u32) {
+    let mut payload = [0; 16];
+    payload[..4].copy_from_slice(&value.to_le_bytes());
+    payload[4..8].copy_from_slice(&raw.to_le_bytes());
+    send_active(OB_CH_BRIGHTNESS, kind, &payload);
+}
+
+fn send_active(channel: u16, kind: u16, payload: &[u8]) -> bool {
     let active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(Weak::upgrade);
     let Some(dev) = active else { return false };
-    to_guest(&dev, OB_CH_CONTROL, OB_CTL_SHUTDOWN, &[]);
+    to_guest(&dev, channel, kind, payload);
     true
 }
 

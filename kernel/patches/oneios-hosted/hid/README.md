@@ -20,7 +20,9 @@ start is called from `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`, a 
    -> IOHIDEventDriver -> locationd, CoreMotion, backboardd's rotation                    see "Motion sensors"
  OneiOSALSDevice (drivers/brightness)   Sensor / Ambient Light, same parent class, same archive; with oneios-als-spu=1
                                         an iPhone's SPU light sensor {0xff00, 4}, its driver's dispatch wrapped
-                                        (OneiOSALSEvents.cpp): see "The SPU light sensor"
+                                        (OneiOSALSEvents.cpp). Opt-in SPU proximity {0xff00, 0x08} (oneios-prox=1)
+                                        and SPU barometer {0x0020, 0x0031} (oneios-baro=1) share the same
+                                        IOHIDDevice subclass (no new OSMetaClass) and vtable wrapper.
 ```
 
 ## Files
@@ -34,7 +36,7 @@ start is called from `oneios_drivers_start` (`drivers/bridge/OneiOSBridge.c`, a 
 | `oneios-tool kernel gen hid` | Checks the header against the record, stages and compiles the sources, generates the bindings, makes the archive |
 | `OneiOSHidInput.cpp` | `oneios_hid_input_start`: loads IOHIDFamily and IOHIDEventDriver, registers the classes below the live `IOHIDDevice`, starts the transport, publishes the two devices under `IOHIDResource`, starts the light sensor's device; the log lines |
 | `OneiOSSideKeys.inc` | The side keys of the transport: evdev key codes to the buttons device's report bits |
-| `OneiOSALSEvents.cpp` | (oneios-als-spu=1) the light sensor's IOHIDEventDriver gets a copy of its vtable with `dispatchEvent` wrapped, as NativeHidInput's edge wrapper does for the touch screen (its slot table, exported by `staged/hid_motion.rs`): each accelerometer event of that driver (the lux in X and Y) becomes an ambient light event (`setType` 12; level, raw channel 0, illuminance) |
+| `OneiOSALSEvents.cpp` | (oneios-als-spu=1, oneios-prox=1, oneios-baro=1) clones the IOHIDEventDriver's vtable with `dispatchEvent` wrapped via PAC-verified slots (`setIntegerValue` `0x130e`, `getFixedValue` `0xf637`, `setFixedValue` `0x6e23`): SPU ALS converts each report into `kIOHIDEventTypeAmbientLightSensor` (12) with `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance; SPU Proximity sets `kIsBuiltIn=1` + `0x42` (`LargeBodyContact \| Receiver`); SPU Barometer emits `kIOHIDEventTypeAtmosphericPressure` (31) with kPa 16.16 `IOFixed` and sequence |
 | `staged/hid_motion.rs` (in `tools/oneios-tool/crates/oneios-kernel/src`) | The motion edits: the transport keeps the magnetometer's axes and wakes the devices per frame; `DroidVMMotionHid.inc` gets the compass, frame-driven ticks and counts and becomes `DroidVMMotionHid.cpp`; NativeHidInput's slot table exported |
 | `OneiOSTouchTime.inc` | Each touch frame's scan time (xnuhost's `EV_MSC` / `MSC_TIMESTAMP`): kept while the frame is reported, so the touch report goes to the family with `handleReportWithTime(scan time)`; the latency counts of the log line |
 
@@ -466,3 +468,17 @@ the buttons' event service when its event driver attaches (and re-publishes up t
 `oneios-hid-lock-key-delay=N` sets another delay in ms (`150` restores iOS's own hold). Not booted on a phone here:
 proof is `oneios-hid: buttons: LockKeyDelay 0 ms published in ...` and no ~150 ms `Event latency` on power key-down in
 iOS's log.
+
+## SPU Barometer, Proximity, and fast SPU wrap watch (2026-12-06; host-tested, opt-in)
+
+- `OneiOSHidInput.cpp` adds `IOHIDEventDriver` personalities for SPU Proximity (`{"SPU", 0xff00, 0x08}`) and SPU
+  Barometer (`{"SPU", 0x0020, 0x0031}`), and polls `watchLightSensor()` every **100 ms** during the first 10 s while any
+  enabled SPU sensor driver is waiting to be wrapped (eliminating the previous 5 s startup gap before `backboardd` and
+  `CoreBrightness` attach).
+- `drivers/brightness/OneiOSALSDevice.cpp` reuses its existing `IOHIDDevice` metaclass (`OneiOSSensorRole`: ALS,
+  Proximity, Barometer) gated by `oneios-prox=1` and `oneios-baro=1` (both **default 0** until phone-booted). Proximity
+  publishes `Placement=1` (top) and `HIDDefaultBehavior=true`; Barometer publishes `{0x0020, 0x0031}` for `CMAltimeter`.
+- `OneiOSALSEvents.cpp` sets `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance (`IOHIDEvent::setFixedValue`,
+  slot 26, discriminator `0x6e23`) on SPU ALS events, plus `oneios_prox_spu_wrap` and `oneios_baro_spu_wrap`.
+- Host-tested via `kernel/tests/host.sh` (`drivers/brightness/test_als_hid.c` validates all 4 HID descriptors and
+  fixed-point conversions + verifies default-off gates and PAC discriminator).

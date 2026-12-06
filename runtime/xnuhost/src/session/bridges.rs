@@ -17,7 +17,7 @@ use onebridges::devices::{self, bridge_dev, virtio_net, virtio_snd, BridgeConfig
 use onebridges::haptics::{self, Haptic};
 use onebridges::hw::{Backend, Bridge};
 use onebridges::net::{Net, NetConfig};
-use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Motion, MotionFn};
+use onebridges::sensors::{Hub, Kind as SensorKind, LightFn, Listeners, Motion, MotionFn, PressureFn, ProximityFn};
 use onebridges::thermal::{self, Thermal};
 use onecamera::link::Camera;
 use onecamera::proto::{OC_ROLE_FRONT, OC_ROLE_TELE5, OC_ROLE_WIDE};
@@ -346,7 +346,8 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let n = config.ncpu as usize;
     // cpu-fast-first=1 / ONEIOS_CPU_FAST_FIRST=1 (a host row's environment, the S25 Ultra's): the P vCPUs XNU fills
     // first on the fastest cores (bridges/cpu/topology.rs CpuPlan::make_ordered).
-    let fast_first = config.cpu_fast_first.unwrap_or_else(|| std::env::var("ONEIOS_CPU_FAST_FIRST").is_ok_and(|v| v == "1"));
+    let fast_first =
+        config.cpu_fast_first.unwrap_or_else(|| std::env::var("ONEIOS_CPU_FAST_FIRST").is_ok_and(|v| v == "1"));
     // ONEIOS_CPU_ALL_P=1 (the S25 Ultra's row): no host core lent as E (CpuPlan::make_with): every vCPU is P.
     let lend_e = !std::env::var("ONEIOS_CPU_ALL_P").is_ok_and(|v| v == "1");
     let Some((host, plan)) =
@@ -462,6 +463,8 @@ pub struct Bridges {
     pub net_up: bool,
     /// wlan0 is the guest's en0 (runtime/bridges/wifi)
     pub wifi_up: bool,
+    /// opt-in AIDL IRadio* v2 client when wifi=cell runs with ONEIOS_CELL_IRADIO=1 (detached at stop)
+    pub cell: Option<onecell::client::RadioClient>,
     runtime: String,
     /// the haptics line's counters at its last line, and when
     haptic_shown: Mutex<Option<(u64, onebridges::haptics::HapticStats)>>,
@@ -543,6 +546,27 @@ fn mobile_instead_of_wifi(ipv4: &[(String, String)]) -> Option<String> {
     let mobile =
         |prefixes: &[&str]| ipv4.iter().map(|(n, _)| n).find(|n| prefixes.iter().any(|p| n.starts_with(p))).cloned();
     mobile(&["rmnet", "ccmni"]).or_else(|| mobile(&["v4-rmnet", "v4-ccmni"]))
+}
+
+/// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop` and `ip -4 route get 1.1.1.1`
+/// (both work when zygote/system_server is stopped in a session).
+fn cell_startup_line(getprop: &str, route_get: &str) -> String {
+    onecell::Snapshot::parse_session(getprop, route_get).summary()
+}
+
+/// Logs the phone's cellular / uplink summary at `wifi=cell` startup (never invokes `dumpsys`, since zygote
+/// is stopped in a session).
+fn log_cell_startup() {
+    let getprop = std::process::Command::new("getprop")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let route = std::process::Command::new("ip")
+        .args(["-4", "route", "get", "1.1.1.1"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    logi!("{}", cell_startup_line(&getprop, &route));
 }
 
 /// `oneios-net.sh`'s gateway text as an address: `A.B.C.D`, or None (`none`, anything else).
@@ -703,7 +727,11 @@ fn bridge_device(slots: &mut Slots, config: BridgeConfig) -> bool {
     ok
 }
 
-fn resolve_oslog_path_from(env_val: Option<&str>, session_dir: &str, logs_dir_exists: bool) -> Option<std::path::PathBuf> {
+fn resolve_oslog_path_from(
+    env_val: Option<&str>,
+    session_dir: &str,
+    logs_dir_exists: bool,
+) -> Option<std::path::PathBuf> {
     if let Some(raw) = env_val {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
@@ -808,12 +836,8 @@ impl Bridges {
             let factory: Option<devices::HciFactory> =
                 bt_sim.then(|| Box::new(hci_sim::open_sim) as devices::HciFactory);
             let oslog = open_oslog_sink(&config.session);
-            let bridge = BridgeConfig {
-                haptic: self.haptic.clone(),
-                hci_factory: factory,
-                oslog,
-                ..BridgeConfig::default()
-            };
+            let bridge =
+                BridgeConfig { haptic: self.haptic.clone(), hci_factory: factory, oslog, ..BridgeConfig::default() };
             if bridge_device(slots, bridge) {
                 if bt_sim {
                     bt_sim_on(machine);
@@ -890,28 +914,7 @@ impl Bridges {
             logi!("brightness: no light sensor: sensors=ssc and the sensor hub has no ambient_light (the rear sensor is not used)");
         }
         self.brightness = Bright::open(&bright).map(Arc::new);
-        // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
-        // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
-        // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
-        if let Some((hub, motion_dev)) = sensors {
-            let interval_ns = motion_interval_ns(config.sensors_hz);
-            let motion: Option<MotionFn> = motion_dev.map(|dev| {
-                let limiter = crate::motion::RateLimiter::new(interval_ns);
-                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
-            });
-            let light: Option<LightFn> = self
-                .brightness
-                .clone()
-                .filter(|_| hub_light)
-                .map(|b| Arc::new(move |mlx: u32| b.als_feed(mlx)) as LightFn);
-            if hub.start(motion, light) {
-                logi!(
-                    "sensors: streaming: {} (paused while iOS's display is off)",
-                    hub.found().sensors.iter().map(|(k, ..)| k.name()).collect::<Vec<_>>().join(", ")
-                );
-                self.sensors = Some(hub);
-            }
-        }
+
         if let Some(br) = &self.brightness {
             let _ = BRIGHT.set(br.clone());
             crate::input::set_power_key(Some(power_key_pressed)); // the touch IC is woken at each press
@@ -958,6 +961,43 @@ impl Bridges {
             oslog,
         };
         let have_bridge = bridge_device(slots, bridge);
+        // The hub's streams: motion frames to the guest's motion device (rate-limited to `sensors-hz`, default 50 Hz,
+        // so a 236 Hz sensor hub does not flood the shared virtio-input IRQ/worker and lowering `sensors-hz` takes
+        // effect even when the hub ignores the requested ODR), light readings to the brightness bridge.
+        if let Some((hub, motion_dev)) = sensors {
+            let interval_ns = motion_interval_ns(config.sensors_hz);
+            let motion: Option<MotionFn> = motion_dev.map(|dev| {
+                let limiter = crate::motion::RateLimiter::new(interval_ns);
+                Arc::new(move |m: &Motion| limiter.send(&dev, m)) as MotionFn
+            });
+            let light: Option<LightFn> = self
+                .brightness
+                .clone()
+                .filter(|_| hub_light)
+                .map(|b| Arc::new(move |mlx: u32| b.als_feed(mlx)) as LightFn);
+            let enabled = |flag| have_bridge && config.boot_args.split_ascii_whitespace().any(|arg| arg == flag);
+            let pressure: Option<PressureFn> = if enabled("oneios-baro=1") {
+                Some(Arc::new(|pa| {
+                    bridge_dev::send_sensor(onebridges::proto::OB_BRIGHT_PRESSURE, pa, 0);
+                }))
+            } else {
+                None
+            };
+            let proximity: Option<ProximityFn> = if enabled("oneios-prox=1") {
+                Some(Arc::new(|near, raw| {
+                    bridge_dev::send_sensor(onebridges::proto::OB_BRIGHT_PROXIMITY, u32::from(near), raw);
+                }))
+            } else {
+                None
+            };
+            if hub.start_with(Listeners { motion, light, pressure, proximity }) {
+                logi!(
+                    "sensors: streaming: {} (paused while iOS's display is off)",
+                    hub.found().sensors.iter().map(|(k, ..)| k.name()).collect::<Vec<_>>().join(", ")
+                );
+                self.sensors = Some(hub);
+            }
+        }
         if self.keystore.is_some() && !have_bridge {
             loge!("keystore-tee: cannot attach the opted-in bridge device");
             return Err(BootFailed);
@@ -1038,6 +1078,21 @@ impl Bridges {
                 // The phone's uplink as a made-up, already-joined network with no 802.11 (wifi::cell): iOS's
                 // configd leases an address from the bridge and its frames go to the tap and oneios-net.sh's NAT,
                 // so data works over mobile data when there is no Wi-Fi.
+                log_cell_startup();
+                if std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1") {
+                    let slot = match std::env::var("ONEIOS_CELL_SLOT").ok().as_deref() {
+                        Some("2") => onecell::iradio::RadioSlot::Slot2,
+                        _ => onecell::iradio::RadioSlot::Slot1,
+                    };
+                    match onecell::client::RadioClient::open(None, slot) {
+                        Ok(client) => {
+                            let st = client.refresh_all(Duration::from_millis(1500));
+                            logi!("{}", st.summary_line());
+                            self.cell = Some(client);
+                        }
+                        Err(e) => logi!("cell: iradio slot{}: {e}", slot.number()),
+                    }
+                }
                 net.dns_relay = true;
                 let open = onebridges::wifi::cell::prepare(net.guest_mac);
                 if net_device(slots, &net, open) {
@@ -1288,6 +1343,9 @@ impl Bridges {
         if self.wifi_up {
             onebridges::wifi::wlan::close(); // the network left, the supplicant and wlan0 as One UI left them
         }
+        if let Some(cell) = self.cell.take() {
+            cell.close(); // detach IRadio* callbacks cleanly before One UI's com.android.phone restarts
+        }
         if self.net_up {
             net_script(&self.runtime, "down");
         }
@@ -1383,7 +1441,23 @@ mod tests {
 
 #[cfg(test)]
 mod uplink_tests {
-    use super::{mobile_instead_of_wifi, parse_ipv4};
+    use super::{cell_startup_line, mobile_instead_of_wifi, parse_ipv4};
+
+    #[test]
+    fn cell_startup_line_summarises_mobile_data_and_nosim() {
+        let gp = "[gsm.sim.state]: [READY,ABSENT]\n[gsm.network.type]: [NR,Unknown]\n\
+                  [persist.radio.multisim.config]: [dsds]\n[ril.data.intfprefix]: [rmnet_data]\n\
+                  [gsm.version.baseband]: [S928BXXS6EZJ1,S928BXXS6EZJ1]\n";
+        let route = "1.1.1.1 dev rmnet_data2 table rmnet_data2 src 10.120.7.33 uid 0\n";
+        let line = cell_startup_line(gp, route);
+        assert!(line.starts_with("cell: SIM1 ready, NR; SIM2 absent (dsds);"), "{line}");
+        assert!(line.contains("wifi=cell: over mobile data (rmnet_data2, SIM1 NR)"), "{line}");
+        assert!(line.contains("baseband S928BXXS6EZJ1"), "{line}");
+
+        let nosim = "[gsm.sim.state]: [ABSENT,ABSENT]\n[persist.radio.multisim.config]: [dsds]\n";
+        let none = cell_startup_line(nosim, "RTNETLINK answers: Network is unreachable\n");
+        assert!(none.contains("wifi=cell: no uplink: no SIM"), "{none}");
+    }
 
     // `ip -4 -o addr show` as toybox prints it on the phone; Wi-Fi connected at the switch keeps the Wi-Fi chip.
     #[test]

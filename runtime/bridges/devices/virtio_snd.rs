@@ -53,24 +53,34 @@ pub struct SndDevice {
     pub rx_dropped: AtomicU64,
 }
 
-/// The capture thread: a period from the backend into each receive buffer the guest posted.
+/// The capture thread: a full period from the backend into each receive buffer the guest posted.
 fn capture(weak: Weak<Virtio<SndDevice>>, backend: Arc<dyn AudioBackend>, gen: Arc<AtomicU32>, mine: u32) {
     let mut pcm = [0i16; PERIOD_FRAMES];
+    let mut have = 0usize;
     loop {
-        // The backend blocks until a period is recorded (or returns less when it is stopped).
-        let got = backend.read(&mut pcm);
+        // The backend blocks until frames are recorded (or returns 0 on poll timeout / -EPIPE on helper exit).
+        let got = backend.read(&mut pcm[have..]);
         let Some(dev) = weak.upgrade() else { return };
         let g = dev.lock();
         if gen.load(Ordering::Acquire) != mine || !g.running[D_INPUT].load(Ordering::Acquire) {
             return;
         }
+        if got == -libc::EPIPE {
+            return;
+        }
         if got <= 0 {
             drop(g);
             drop(dev);
-            std::thread::sleep(Duration::from_millis(5));
+            if got < 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             continue;
         }
-        pcm[got as usize..].fill(0);
+        have += (got as usize).min(PERIOD_FRAMES - have);
+        if have < PERIOD_FRAMES {
+            continue; // accumulate a complete 240-frame period instead of zero-padding gaps
+        }
+        have = 0;
         let mut iov = [Viov::EMPTY; 4];
         let Some((head, n)) = dev.pop(Q_RX, &mut iov) else {
             g.rx_dropped.fetch_add(1, Ordering::Relaxed);
@@ -534,5 +544,93 @@ mod tests {
             "BENCH bench_snd_transmit_capture: {TX_ITERS} TX ({tx_ms:.2} ms, {tx_mb_s:.1} MB/s) + \
              {RX_ITERS} RX ({rx_ms:.2} ms, {rx_mb_s:.1} MB/s) = {total_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn capture_accumulates_partial_reads_without_zero_padding_and_exits_on_epipe() {
+        struct ChunkedAudio {
+            chunks: Mutex<std::collections::VecDeque<Result<Vec<i16>, i32>>>,
+            cv: Condvar,
+        }
+        impl AudioBackend for ChunkedAudio {
+            fn start(&self, _output: bool, _rate: u32, _channels: u32) -> Result<(), i32> {
+                Ok(())
+            }
+            fn stop(&self, _output: bool) -> Result<(), i32> {
+                self.cv.notify_all();
+                Ok(())
+            }
+            fn write(&self, pcm: &[i16]) -> usize {
+                pcm.len() / 2
+            }
+            fn read(&self, pcm: &mut [i16]) -> i32 {
+                let mut q = self.chunks.lock().unwrap();
+                while q.is_empty() {
+                    q = self.cv.wait(q).unwrap();
+                }
+                match q.pop_front().unwrap() {
+                    Ok(v) => {
+                        let n = v.len().min(pcm.len());
+                        pcm[..n].copy_from_slice(&v[..n]);
+                        n as i32
+                    }
+                    Err(e) => -e,
+                }
+            }
+        }
+
+        install();
+        // Three short chunks (96 + 96 + 48 = 240 frames) carrying a continuous ramp, then EPIPE.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok((1..=96i16).collect()));
+        q.push_back(Ok((97..=192i16).collect()));
+        q.push_back(Ok((193..=240i16).collect()));
+        q.push_back(Err(libc::EPIPE));
+        let audio = Arc::new(ChunkedAudio { chunks: Mutex::new(q), cv: Condvar::new() });
+        let dev = create(0, 43, Arc::clone(&audio) as Arc<dyn AudioBackend>).unwrap();
+
+        const BUF: usize = 0x10000;
+        let ram = GuestRam::new(BUF + 0x10000);
+        let mut drv = Driver::up(dev.clone(), 0, 4, 32, ram.pa(0)).unwrap();
+        let slot_off = |i: usize| BUF + i * 0x800;
+        let slot_pa = |i: usize| ram.pa(slot_off(i));
+
+        let control = |drv: &mut Driver, request: &[u8]| -> u32 {
+            ram.write(slot_off(0), request);
+            ram.fill(slot_off(1), 0, 4);
+            drv.post(Q_CONTROL, &[(slot_pa(0), request.len() as u32, false), (slot_pa(1), 4, true)]);
+            assert!(drv.reap(Q_CONTROL).is_some_and(|(_, n)| n >= 4));
+            ram.u32(slot_off(1))
+        };
+
+        let mut params = u32s(&[R_PCM_SET_PARAMS, 1, 7680, 480, 0]);
+        params.extend([1u8, FMT_S16, RATE_48000, 0]);
+        assert_eq!(control(&mut drv, &params), S_OK);
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_PREPARE, 1])), S_OK);
+
+        // Post one RX chain (stream_id, 480-byte data buffer, 8-byte status) before starting capture.
+        ram.write(slot_off(2), &1u32.to_le_bytes());
+        ram.fill(slot_off(3), 0, 480);
+        ram.fill(slot_off(4), 0, 8);
+        drv.post(Q_RX, &[(slot_pa(2), 4, false), (slot_pa(3), 480, true), (slot_pa(4), 8, true)]);
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_START, 1])), S_OK);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while Instant::now() < deadline {
+            if let Some(r) = drv.reap(Q_RX) {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(got.map(|(_, n)| n), Some(488));
+        assert_eq!(ram.u32(slot_off(4)), S_OK);
+        let bytes = ram.read(slot_off(3), 480);
+        let samples: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let expected: Vec<i16> = (1..=240i16).collect();
+        assert_eq!(samples, expected, "short capture reads must accumulate cleanly without zero-padding");
+        assert_eq!(dev.lock().rx_periods.load(Ordering::Relaxed), 1);
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_STOP, 1])), S_OK);
     }
 }

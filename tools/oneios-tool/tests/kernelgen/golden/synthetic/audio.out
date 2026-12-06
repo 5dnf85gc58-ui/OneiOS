@@ -84,6 +84,8 @@ uint32_t droidvm_snd_capture(int16_t *frames, uint32_t count);
 // OneiOS (fix-audio-latency): the speaker's ring (oneios-audio-ring) and its engine's timing (OneiOSAudio.c reports it).
 uint32_t oneios_speaker_ring = 12000;
 uint32_t oneios_speaker_safety = 480;   // OneiOS (fix-audio-crackle): 10 ms safety offset (oneios-audio-safety=)
+uint32_t oneios_mic_ring = 12000;       // OneiOS (fix-mic-capture): 50 x 240 periods, matches Speaker in duplex contexts
+uint32_t oneios_mic_safety = 480;       // OneiOS (fix-mic-capture): 10 ms input safety offset (oneios-audio-mic-safety=)
 // OneiOS (fix-audio-curve): oneios-audio-curve (1: UniXNU-sheng's curve, 0: linear -64 dB) and the applied dB of
 // the step iOS set, in tenths below 0 dB (OneiOSAudio.c's report reads both).
 uint32_t oneios_audio_curve = 1;
@@ -111,12 +113,13 @@ volatile uint64_t oneios_speaker_periods, oneios_speaker_late_sum, oneios_speake
     void oneiosRealtime();                // OneiOS (fix-audio-late): the engine's thread realtime (oneios-audio-rt)
     void oneiosWait(uint64_t deadline);   // OneiOS (fix-audio-late): to the period's deadline, no timer slop
 // (before anchor 21)
-    ringFrames = speakerEngine() ? oneios_speaker_ring : RingFrames;   // OneiOS
+    ringFrames = speakerEngine() ? oneios_speaker_ring : isInput ? oneios_mic_ring : RingFrames;   // OneiOS (fix-mic-capture)
     ring = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, Shared, ringFrames * 2 * channels(), page_size);
 // (before anchor 22)
     setNumber(e, "output safety offset", speakerEngine() ? oneios_speaker_safety : SafetyOffset);   // OneiOS (fix-audio-crackle): oneios-audio-safety= (default 480 = 10 ms)
 // (before anchor 23)
     setNumber(e, "io buffer frame size", ringFrames);   // OneiOS: iOS's I/O buffer is at most 0.375 of it
+    if (isInput) setNumber(e, "input safety offset", oneios_mic_safety);   // OneiOS (fix-mic-capture)
 // (before anchor 24)
 void DroidVMAudioDevice::engineMain(void *self, wait_result_t) { static_cast<DroidVMAudioDevice *>(self)->run(); }
 
@@ -338,6 +341,13 @@ uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry 
     PE_parse_boot_argn("oneios-audio-safety", &oneios_speaker_safety, sizeof(oneios_speaker_safety));
     if (oneios_speaker_safety < PeriodFrames) oneios_speaker_safety = PeriodFrames;
     if (oneios_speaker_safety > 4096) oneios_speaker_safety = 4096;
+    // OneiOS (fix-mic-capture): oneios-audio-mic-ring=FRAMES (960..16384; default 12000), oneios-audio-mic-safety=FRAMES (240..4096; default 480).
+    PE_parse_boot_argn("oneios-audio-mic-ring", &oneios_mic_ring, sizeof(oneios_mic_ring));
+    if (oneios_mic_ring < 4 * PeriodFrames) oneios_mic_ring = 4 * PeriodFrames;
+    if (oneios_mic_ring > 16384) oneios_mic_ring = 16384;
+    PE_parse_boot_argn("oneios-audio-mic-safety", &oneios_mic_safety, sizeof(oneios_mic_safety));
+    if (oneios_mic_safety < PeriodFrames) oneios_mic_safety = PeriodFrames;
+    if (oneios_mic_safety > 4096) oneios_mic_safety = 4096;
     // OneiOS (fix-audio-late): oneios-audio-rt=0: the engines at kernel priority, their wait clock_delay_until's.
     PE_parse_boot_argn("oneios-audio-rt", &oneios_audio_rt, sizeof(oneios_audio_rt));
     // OneiOS (fix-audio-curve): oneios-audio-curve=0: the volume linear over -64..0 dB, as before 2026-11-25.
@@ -352,6 +362,8 @@ uint32_t DroidVMAudioDevice::oneiosSetMicVolume(uint64_t value, IORegistryEntry 
     IOLog("DroidVMAudio: speaker: ring %u frames (iOS's I/O buffer at most %u), safety offset %u, each period handed on as it "
           "starts; output latency %u frames\n", oneios_speaker_ring,
           oneios_speaker_ring * 3 / 8 > 4096 ? 4096U : oneios_speaker_ring * 3 / 8, oneios_speaker_safety, oneios_output_latency);
+    IOLog("DroidVMAudio: mic: ring %u frames (iOS's I/O buffer at most %u), input safety offset %u, flat controls ('dsrc' + 'vlme')\n",
+          oneios_mic_ring, oneios_mic_ring * 3 / 8 > 4096 ? 4096U : oneios_mic_ring * 3 / 8, oneios_mic_safety);
 // (before anchor 33)
 uint64_t absolute(uint64_t frames) { uint64_t t; nanoseconds_to_absolutetime(frames * 1000000000ULL / Rate, &t); return t; }
 // OneiOS (fix-audio-volume): the speaker's volume control as the HAL reads it (24A446 CoreAudio's HALS_IOA2Control):
@@ -505,7 +517,10 @@ OSArray *oneiosMicControls() {
 OSArray *oneiosMicAllControls() {
     OSArray *list = oneiosMicControls();
     if (OSArray *v = oneiosMicVolumeControl()) {
-        if (list) list->setObject(v);
+        if (list) {
+            for (unsigned i = 0; i < v->getCount(); i++)
+                if (OSObject *item = v->getObject(i)) list->setObject(item);
+        }
         v->release();
     }
     return list;

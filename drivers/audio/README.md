@@ -80,3 +80,22 @@ block "fix-audio-crackle") fixes Safari YouTube Music crackling from S24 Ultra B
   for Speaker, Mic, and Actuator, preventing torn `(old sampleTime, new hostTime)` reads across vCPU preemptions that
   triggered `HALS_IORawClock::Update: Re-anchoring IO timeline` (`TimeStampOutOfLine`). `docs/hardware.md` section 6,
   "Safari YouTube Music crackling".
+
+Since 2026-12-06 (fix-mic-capture, host-tested, needs Boot 15 phone boot) the staged source
+(`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`, block "fix-mic-capture") and host audio bridge
+(`runtime/bridges/audio/aaudio_helper.rs`, `oneios_audio.rs`, `backend.rs`, `runtime/bridges/devices/virtio_snd.rs`)
+fix end-to-end microphone capture:
+- **Flat `Mic` controls array:** `oneiosMicAllControls()` previously passed the `OSArray*` from `oneiosMicVolumeControl()`
+  directly to `list->setObject(v)`, nesting `[dsrc_dict, [vlme_dict]]` inside `controls`. CoreAudio ignored the nested
+  array, logged `VolumeControl.cpp:79 Device Mic does not support hardware volume range property [inpt/0]`, and omitted
+  `Mic` from `VirtualAudio_Devices` in Boot 13 (`VirtualAudio_Devices (2)` = Speaker + Actuator only). Flattening the
+  entries registers both `dsrc` and `vlme` directly on `Mic`.
+- **`Mic` ring and safety offset:** `oneios_mic_ring` defaults to `12000` frames (`50 x 240`, boot-arg
+  `oneios-audio-mic-ring=` `960..16384`; CoreAudio caps client buffers at `0.375 * ring`, allowing up to 4096 frames),
+  and `oneios_mic_safety` defaults to `480` frames (10 ms, boot-arg `oneios-audio-mic-safety=` `240..4096`).
+- **Host AAudio mic fallbacks, framing, and reconnect:** `oneios-audio` falls back across input presets
+  (`VOICE_RECOGNITION` -> `GENERIC` -> `UNPROCESSED` -> `CAMCORDER`) and stereo-to-mono downmix if mono capture is
+  rejected; accumulates short AAudio reads into exact 240-frame `AU_PCM` packets (and `virtio_snd.rs` accumulates
+  partial reads without zero-padding gaps and exits cleanly on `EPIPE`); reconnects on `AAUDIO_ERROR_DISCONNECTED`;
+  and calls `request_stop()` before joining `in_thread` so stopping the mic does not stall Speaker for 200 ms.
+  `docs/hardware.md` section 6, "End-to-end microphone capture".

@@ -634,4 +634,26 @@ postmodload_short_circuit "${hosted_files[@]}" ||
   fail "a hosted source short-circuits OSMetaClass::postModLoad behind || or && (leaks global class-loading lock)"
 ok "hosted sources always call OSMetaClass::postModLoad unconditionally (no short-circuit lock leak)"
 
+# Hosted sensor HID descriptors & SPU gates (drivers/brightness/oneios_als_hid.h, OneiOSALSDevice.cpp,
+# kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp + OneiOSHidInput.cpp): legacy ALS, SPU ALS, SPU Barometer
+# ({0x0020, 0x0031}), and SPU Proximity ({0xff00, 0x08}) descriptors parse cleanly and new S24U sensor services stay
+# opt-in (default 0) until phone-booted.
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  als_test=(-std=c11 -O1 -g -Wall -Wextra $werror -I drivers/brightness drivers/brightness/test_als_hid.c -o "$t/test_als_hid")
+  "${CC:-cc}" -fsanitize=address,undefined "${als_test[@]}" 2> /dev/null || "${CC:-cc}" "${als_test[@]}" || fail "sensor HID descriptors: build"
+  "$t/test_als_hid" || fail "sensor HID descriptors"
+  rm -rf "$t"
+  ok "drivers/brightness: ALS, SPU ALS, Barometer and Proximity HID descriptors + fixed-point conversions"
+else
+  echo "skipped: sensor HID descriptors (no ${CC:-cc})"
+fi
+grep -q 'uint32_t spu = 0, prox = 0, baro = 0;' drivers/brightness/OneiOSALSDevice.cpp &&
+  grep -q 'oneios-prox' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
+  grep -q 'oneios-baro' kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp &&
+  grep -q '0x6e23' kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp ||
+  fail "SPU barometer/proximity: default-off gates (oneios-prox/oneios-baro=0) or PAC discriminator missing"
+ok "SPU barometer & proximity: opt-in boot-args default to 0, PAC discriminators pinned"
+
 echo "all $pass tests passed"

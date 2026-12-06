@@ -1,20 +1,27 @@
-# onecell: the phone's cellular state, read from Android's own text (getprop, `dumpsys telephony.registry`,
-# `dumpsys isub`, `ip -4 route get`), and whether xnuhost's `wifi=cell` uplink would carry iOS over mobile data
-# (docs/cellular.md). No dependency, no I/O, no private identifier kept (ICCID, IMSI, numbers are never stored).
-# Meant for `oneios-tool phone sim` (a path dependency, as oneios-switches) and xnuhost's cellular uplink check.
-#   cargo test --manifest-path runtime/bridges/cell/Cargo.toml
-# Its fields are written out, not taken from runtime/'s workspace, because oneios-tool's workspace will build it too.
-# The empty [workspace] keeps it standalone until it is a member of runtime/Cargo.toml (then remove the table).
+# onecell: Android telephony parser (`onecell-parse`), `wifi=cell` uplink verdict, and direct Android Stable AIDL
+# `IRadio*` v2 host client + `cellctl` binary for Samsung S24 Ultra `rild` (docs/cellular.md).
+#   cargo test --manifest-path runtime/Cargo.toml -p onecell
+#   cargo build --release --manifest-path runtime/Cargo.toml --target aarch64-linux-android -p onecell --bin cellctl
 [package]
 name = "onecell"
-description = "The phone's SIM, registration, data and uplink state from Android's text, for phone sim and wifi=cell"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-rust-version = "1.85"
+description = "Cellular state parser, wifi=cell verdict, and Android AIDL IRadio v2 host client for S24 Ultra rild"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 publish = false
 
 [lib]
 path = "src/lib.rs"
 
-[workspace]
+[[bin]]
+name = "cellctl"
+path = "src/bin/cellctl.rs"
+
+[dependencies]
+libc.workspace = true
+onebridges.workspace = true
+onecell-parse = { path = "parse" }
+
+[lints]
+workspace = true

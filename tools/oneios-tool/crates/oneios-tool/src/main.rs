@@ -91,7 +91,7 @@ enum Tool {
         #[command(subcommand)]
         command: oneios_ioslog::Command,
     },
-    /// The phone on adb: status, switch, return, stage, sums, log, pull-data, sparse-write
+    /// The phone on adb: status, sim, switch, return, stage, sums, log, pull-data, sparse-write
     Phone(oneios_phone::Cli),
     /// The OneOS fork's app: version, build, doctor, install, stage-scripts
     App(oneios_phone::AppCli),

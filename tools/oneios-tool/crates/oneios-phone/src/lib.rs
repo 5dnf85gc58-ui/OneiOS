@@ -22,6 +22,7 @@ pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
 pub mod session;
+pub mod sim;
 pub mod sparse;
 pub mod wifi;
 
@@ -117,6 +118,12 @@ pub enum Command {
     Wifi {
         #[command(subcommand)]
         command: WifiCommand,
+    },
+    /// Read-only SIM, eSIM, mobile data uplink (`wifi=cell` verdict), and Samsung `rild` AIDL `IRadio*` v2 inspection
+    /// (docs/cellular.md): never prints ICCID, IMSI, EID, phone numbers, or cell identities
+    Sim {
+        #[command(subcommand)]
+        command: Option<SimCommand>,
     },
     /// Whether a root process beside One UI reaches the sensor hub (SSC) over Linux's QRTR, read only: the runtime's
     /// `sensorctl qrtr` lists the QRTR nodes and services and asks the SNS service (400) one lookup; `--sensors` also
@@ -381,6 +388,39 @@ pub enum WifiCommand {
 }
 
 #[derive(clap::Subcommand)]
+pub enum SimCommand {
+    /// SIM1/SIM2 state, active/stored eSIM counts, default network and `wifi=cell` verdict (default when omitted)
+    Status {
+        /// Include per-slot and eUICC/RIL breakdown lines
+        #[arg(long)]
+        detail: bool,
+        /// Also write the privacy-safe report to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
+    Esim,
+    /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
+    Probe {
+        /// Restrict to slot 1 or 2 (default: both slots)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: Option<u8>,
+        /// Push this local `cellctl` binary to `/data/local/tmp`, run it, and remove it afterwards
+        #[arg(long, value_name = "FILE")]
+        binary: Option<String>,
+        /// Run `cellctl status` (live callback query — only inside a session when `com.android.phone` is stopped)
+        #[arg(long)]
+        live: bool,
+        /// Callback wait timeout in milliseconds for `--live` (default 2500)
+        #[arg(long, default_value_t = 2500)]
+        timeout_ms: u64,
+        /// Also write what the phone printed to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
 pub enum BacklightCommand {
     /// The level, max_brightness, and One UI's own value that the return writes back (read only)
     Status,
@@ -530,6 +570,14 @@ pub fn main(cli: Cli) -> i32 {
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
+        Command::Sim { command } => Adb::connect(serial).and_then(|adb| match command {
+            None => sim::status(&adb, true, &None),
+            Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
+            Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
+                sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
+            }
+        }),
         Command::Qrtr { sensors, binary, save } => Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save)),
         Command::Procs { seconds, sort, top, kernel, raw, from } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
@@ -733,5 +781,36 @@ mod cli_tests {
             }
             _ => panic!("expected Command::PullLog"),
         }
+    }
+
+    #[test]
+    fn phone_sim_subcommands_parse() {
+        let bare = TestPhoneCli::try_parse_from(["phone", "sim"]).unwrap();
+        assert!(matches!(bare.cli.command, Command::Sim { command: None }));
+
+        let st = TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
+        match st.cli.command {
+            Command::Sim { command: Some(SimCommand::Status { detail, save }) } => {
+                assert!(detail);
+                assert_eq!(save.as_deref(), Some("/tmp/sim.txt"));
+            }
+            _ => panic!("expected Command::Sim Status"),
+        }
+
+        let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
+        assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+
+        let probe = TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"]).unwrap();
+        match probe.cli.command {
+            Command::Sim { command: Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) } => {
+                assert_eq!(slot, Some(1));
+                assert_eq!(binary, None);
+                assert!(live);
+                assert_eq!(timeout_ms, 1500);
+                assert_eq!(save, None);
+            }
+            _ => panic!("expected Command::Sim Probe"),
+        }
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "3"]).is_err());
     }
 }

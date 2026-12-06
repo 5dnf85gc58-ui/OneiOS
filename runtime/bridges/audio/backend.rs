@@ -214,9 +214,13 @@ fn spawn_with_fd3(path: &str, fd: &OwnedFd) -> Result<libc::pid_t, i32> {
 impl AudioBackend for AudioHelper {
     fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32> {
         if !output {
-            // What the last recording left in the socket (and the helper's reports) is old: drop it.
+            // What the last recording left in the socket is old: drop it (still surface any error state).
             let mut buf = [0u8; RECV_BUF];
-            while let Ok(Some(_)) = self.recv(&mut buf) {}
+            while let Ok(Some((hdr, _))) = self.recv(&mut buf) {
+                if hdr.kind == AU_STATE && hdr.value != 0 {
+                    AudioHelper::state_line(&hdr);
+                }
+            }
         }
         let header = AuHeader {
             kind: AU_START,
