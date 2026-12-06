@@ -257,6 +257,27 @@ describe(void *obj, const char *sel_name, char *out, size_t size)
 	return out;
 }
 
+/* [obj sel] for a selector that returns a FourCharCode (BWNodeOutput mediaType: 'vide', not an object; Boot 15e
+ * crashed cameracaptured by asking that number for its description), as its four letters; "????" when unanswered. */
+static const char *
+fourcc(void *obj, const char *sel_name, char out[8])
+{
+	void *sel = objc.sel(sel_name);
+	uint32_t v;
+
+	if (obj == NULL || sel == NULL || !objc.responds(objc.object_class(obj), sel)) {
+		return strcpy(out, "????");
+	}
+	v = ((uint32_t (*)(void *, void *))objc.msg_send)(obj, sel);
+	for (int i = 0; i < 4; i++) {
+		char c = (char)(v >> (24 - 8 * i));
+
+		out[i] = c >= 0x20 && c < 0x7f ? c : '.';
+	}
+	out[4] = 0;
+	return out;
+}
+
 /* A long text over several lines of the log (oneios_camera_say keeps 512 bytes a line). */
 static void
 say_long(const char *label, const char *text)
@@ -297,13 +318,13 @@ hook_resolve_common(void *self, void *cmd)
 	resolving_depth--;
 	if (!ok && resolving_depth == 0 && format_failures < FORMAT_FAILURE_LOGS) {
 		void *pool = objc.pool_push != NULL ? objc.pool_push() : NULL;
-		char from[DESCRIPTION_MAX], to[DESCRIPTION_MAX], media[64];
+		char from[DESCRIPTION_MAX], to[DESCRIPTION_MAX], media[8];
 		void *output = send0(self, "output");
 		void *input = send0(self, "input");
 
 		format_failures++;
 		oneios_camera_say("format: connection %d of this process found no common format (graph -16401): media %s",
-		    format_failures, describe(output, "mediaType", media, sizeof(media)));
+		    format_failures, fourcc(output, "mediaType", media));
 		say_long("from", describe(send0(output, "node"), NULL, from, sizeof(from)));
 		say_long("to", describe(send0(input, "node"), NULL, to, sizeof(to)));
 		say_long("output requires", describe(output, "formatRequirements", from, sizeof(from)));
@@ -357,6 +378,42 @@ oneios_camera_name_format_failures(void)
 	    orig_resolve_common != NULL ? "wrapped" : "not found", orig_format_by_resolving != NULL ? "wrapped" : "not found");
 }
 
+
+/*
+ * Pocket detection off where CoreMotion cannot back it (Boot 15e, 2026-12-06). The camera opened from the Cover Sheet
+ * (or the lock screen) asks for pocket detection: FigCapturePreviewSinkPipeline adds a BWPocketDetectionNode, whose
+ * BWCoreMotionSuppressionStateMonitor needs [CMSuppressionManager isAvailable] (the always-on motion processor's
+ * pocket state). On the S24 Ultra it is not available, so the node is nil and every graph build failed -12780
+ * (FigCapturePreviewSinkPipeline.m:1092 "pocketDetectionNode", FigCaptureSession.m:15770), 100+ times a session.
+ * -[FigCaptureSourceVideoFormat isPocketDetectionSupported] (V54's PocketDetectionSupported format key) answers NO
+ * then, so CMCapture never asks for the node. Kept when the suppression manager reports itself available.
+ */
+void
+oneios_camera_disable_pocket_detection(void)
+{
+	static bool done;
+	void *mgr, *avail, *m;
+
+	if (done || oneios_camera_off() || objc.get_class == NULL || objc.sel == NULL || objc.instance_method == NULL ||
+	    objc.set_imp == NULL || objc.responds == NULL || objc.object_class == NULL || objc.msg_send == NULL) {
+		return;
+	}
+	done = true;
+	mgr = objc.get_class("CMSuppressionManager");
+	avail = objc.sel("isAvailable");
+	if (mgr != NULL && avail != NULL && objc.responds(objc.object_class(mgr), avail) &&
+	    ((bool (*)(void *, void *))objc.msg_send)(mgr, avail)) {
+		oneios_camera_say("pocket: CMSuppressionManager is available: pocket detection kept");
+		return;
+	}
+	m = objc.get_class("FigCaptureSourceVideoFormat") != NULL ?
+	    objc.instance_method(objc.get_class("FigCaptureSourceVideoFormat"), objc.sel("isPocketDetectionSupported")) : NULL;
+	if (m != NULL) {
+		(void)objc.set_imp(m, (oneios_objc_imp_t)oneios_ret_false_bool);
+	}
+	oneios_camera_say("pocket: no CMSuppressionManager%s: pocket detection %s", mgr == NULL ? " class" : " (not available)",
+	    m != NULL ? "off (isPocketDetectionSupported -> NO)" : "left (isPocketDetectionSupported not found)");
+}
 __attribute__((constructor))
 static void
 oneios_camera_load(void)
@@ -364,4 +421,5 @@ oneios_camera_load(void)
 	oneios_camera_say("loaded (H9ISPCaptureDeviceCreate for CMCapture's vendor)%s", access(OFF_FILE, F_OK) == 0 ? "; off" : "");
 	oneios_camera_disable_ane_smartstyle();
 	oneios_camera_name_format_failures();
+	oneios_camera_disable_pocket_detection();
 }

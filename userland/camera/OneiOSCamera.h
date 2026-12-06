@@ -22,6 +22,9 @@ void oneios_camera_disable_ane_smartstyle(void);
 /* Wrap -[BWNodeConnection resolveCommonBufferFormat] and +[BWVideoFormat formatByResolvingRequirements:printErrors:]
  * (answers unchanged) so a connection with no common format logs its nodes and requirements ("format: ..."). */
 void oneios_camera_name_format_failures(void);
+/* -[FigCaptureSourceVideoFormat isPocketDetectionSupported] -> NO when [CMSuppressionManager isAvailable] is not YES (the
+ * Cover Sheet camera's BWPocketDetectionNode needs it; graph -12780 without). After oneios_camera_name_format_failures. */
+void oneios_camera_disable_pocket_detection(void);
 
 /* Scales a frame's NV12 picture into a two-plane 4:2:0 buffer of any size (nearest pixel; video_range: 420v's
  * 16-235/240 levels), into a two-plane 10-bit buffer ('x420'/'xf20' 4:2:0, or 'x422'/'xf22' 4:2:2 with chroma_422;

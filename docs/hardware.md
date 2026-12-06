@@ -4157,7 +4157,9 @@ single remaining graph-build blocker (188/188 failures):
   commitConfigurationWithID:error:]` -> `_resolveFormats:` -> a `-[BWNodeConnection resolveCommonBufferFormat]` with no
   common format, which CMCapture does not log. The plug-in now wraps it (answers unchanged) and logs the connection's
   nodes and unmet requirements on a failure (`format: ...` lines; userland/camera/README.md "The graph's format
-  resolution, named"). Built (CDHash `c1cbeb46`), staged as `out/boot15e-stage/kernel.kc.gpuaddon`; not booted.
+  resolution, named"). Boot 15e: the log itself crashed cameracaptured (mediaType is a FourCharCode; fixed), and the
+  Cover Sheet camera failed -12780 on pocket detection (no CMSuppressionManager; now off where unavailable). Built
+  (CDHash `5626e2f9`), staged as `out/boot15f-stage/kernel.kc.gpuaddon`; not booted.
 
 ### Missing, unknown
 

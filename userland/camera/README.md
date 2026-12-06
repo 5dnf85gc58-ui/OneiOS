@@ -426,6 +426,24 @@ wrapped)`. A lasting log (only on a failure), so the next mismatch is named in o
 `c1cbeb46`), merged over Boot 15c's addon with `ios addon --merge ... --camera ... --replace` (`out/boot15e-stage`).
 **Not booted** when written.
 
+**Booted 2026-12-06 (Boot 15e, `out/boot15e/ioslog.txt`; the Camera opened by injected touches, Cover Sheet then a
+left swipe):** the wrappers loaded (`format: graph format failures are named (... wrapped, ... wrapped)`), and two
+faults followed:
+
+- **cameracaptured crashed** (`service has crashed 1 times`, 17:22:55) right after `_setupProcessorControllerConfigurations`:
+  the first format failure reached the wrapper's log, which sent `description` to `-[BWNodeOutput mediaType]`'s
+  answer, a FourCharCode (`'vide'`), not an object. Fixed: `fourcc()` reads it as a number. This also shows the
+  -16401 format failure is real on this path too.
+- **Cover Sheet camera: -12780 every build** (`FigCapturePreviewSinkPipeline.m:1092` `"pocketDetectionNode"` after
+  `BWCoreMotionSuppressionStateMonitor.m:51` `"[CMSuppressionManager isAvailable]"`): a camera opened from the Cover
+  Sheet or lock screen gets pocket detection, which needs CoreMotion's suppression manager, absent here. Fixed:
+  `oneios_camera_disable_pocket_detection()` makes `-[FigCaptureSourceVideoFormat isPocketDetectionSupported]` answer
+  NO, only when `[CMSuppressionManager isAvailable]` is not YES (load line `pocket: ...`).
+
+Built 2026-12-06 (CDHash `5626e2f9`), host tests pass, staged as `out/boot15f-stage/kernel.kc.gpuaddon`. Proof
+lines: `pocket: no CMSuppressionManager ...: pocket detection off`, no `pocketDetectionNode` assert, no cameracaptured
+crash, and `format: connection 1 ...` naming the -16401 connection.
+
 ## What the next session's logs must show
 
 Kernel log (`xnuhost.log`):
