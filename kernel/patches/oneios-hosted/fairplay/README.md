@@ -43,14 +43,38 @@ respawned it, 132 exits in that boot's pulled iOS log, with no `oneios-fairplay:
    so neither `IOServiceMatching("com_apple_driver_FairPlayIOKit")` nor `IOServiceMatching("AvpFairPlayDriver")`
    ever matched — causing `fairplayd.H2` to exit(0) before opening a single user client!
 
-**Fix (2026-12-06, awaiting kernel rebuild + phone boot):** `OneiOSFairPlay.cpp` now registers both
+**Fix (2026-12-06, booted on S24 Ultra boot12 + refined for boot13):** `OneiOSFairPlay.cpp` registers both
 `com_apple_driver_FairPlayIOKit` (opening `com_apple_driver_FairPlayIOKitUserClient`) and `AvpFairPlayDriver`
-(opening `AvpFairPlayUserClient`) as subclasses of `FairPlayIOKit`, logs exact `(in=N out=M)` struct sizes on
-every selector call so any unmapped selector is immediately visible on boot, and `tools/sapd/fairplay_serve.c`
-automatically lets Apple's real `fairplayd.H2` run natively when either kernel class is present (with a 15 s
-startup `exit`/`_exit` fallback to fast-fail MIG only if real `fairplayd.H2` still exits early). This archive
-stands the service back up so the channel **completes instead of hanging**, and answers the identity provisioning
-a staged boot can be made to exercise with defined statuses and per-selector log accounting.
+(opening `AvpFairPlayUserClient`) as subclasses of `FairPlayIOKit` and logs exact `(in=N out=M)` struct sizes.
+
+**Live S24 Ultra boot12 findings (`out/boot12-music-xnuhost.log`, 2026-12-06) + `24B156/kernelcache.macho` wire
+shapes:**
+- `fairplayd.H2` opened `com_apple_driver_FairPlayIOKitUserClient` for the first time and immediately drove
+  selectors **22** `(in=0 out=4)`, **23** `(in=0 out=4)`, and **21** `(in=552 out=552)`.
+- `fairplaydeviceidentityd` drove selector **26** (`in=96 out=96` -> `0xe00002c2` `kIOReturnBadArgument`, then
+  `in=16 out=16` -> `0x0` `kIOReturnSuccess`) and selector **40** `(in=32 out=32)` (~35x -> `0xe00002c7`).
+- Cross-checking `com_apple_driver_FairPlayIOKitUserClient::getTargetAndMethodForIndex` in `24B156/kernelcache.macho`
+  confirmed the real kext dispatches selectors `1..40` (all `kIOUCStructIStructO`):
+  - **Selector 22 `(in=0 out=4)`** and **Selector 23 `(in=0 out=4)`**: 4-byte `uint32_t` version/capability queries
+    (unpacked bytewise by `fairplaydeviceidentityd` and read by `fairplayd.H2`). Boot12 returned `0xe00002db`
+    (`kIOReturnNoSpace`) because our bridge previously required `out >= 104` / `out >= 24`. **Fixed:** selectors 22
+    and 23 now answer BOTH the 4-byte wire form (`out >= 4`, returning honest OneiOS software version/status words
+    with `outSize = 4`) AND keep the full 104-byte `'OFP1'` / 24-byte `'OHW1'` forms when `out >= 104` / `out >= 24`.
+  - **Selector 21 `(in=552 out=552)`**: Apple's multiplexed FairPlay kernel RPC frame
+    `[u32 arg0][u32 arg1][u32 arg2][u8 hdr[20]][u8 payload[512]][u32 payloadLen@544 <= 512][i32 status@548]`
+    dispatched into Apple's obfuscated FairPlay kernel engine (requiring Apple SEP/hardware keys). Non-OneiOS
+    552-byte frames stay honestly refused with `0xe00002c7` (zero DRM bypass), while OneiOS's `[mode <= 1]`
+    scoped-identity sign stays intact.
+  - **Selector 40 `(in=32 out=32)`**: user-buffer `IOMemoryDescriptor` crypto RPC (`userAddr@8`, `bufSize@16`,
+    `dataLen@20`, returning FairPlay error `-42028` on failure). Stays honestly refused with `0xe00002c7` (zero DRM
+    bypass); raising `kMaxSelector` from 32 to 48 deduplicates its log line to once per boot instead of flooding
+    35+ identical lines.
+- `tools/sapd/fairplay_serve.c` lets Apple's real `fairplayd.H2` run natively when either kernel class is present,
+  and now arms **`atexit()` + `__attribute__((destructor))`** in addition to `__DATA,__interpose` on `exit`/`_exit`
+  (because `fairplayd.H2`'s `main()` returns via `retab` into dyld -> `libSystem`'s `exit()`, which bypassed
+  `__DATA,__interpose` in boot12 and caused a 10.5 s respawn loop that hung Apple Music's Radio tab). This archive
+  stands the service back up so the channel **completes instead of hanging**, and answers the identity provisioning
+  a staged boot can be made to exercise with defined statuses and per-selector log accounting.
 
 ## What the boot logs already showed (before this bridge)
 
@@ -84,8 +108,8 @@ the `CFBundleIdentifier` property `com.apple.driver.FairPlayIOKit` and `OneiOSSo
 | The start | `oneios_fairplay_start` from `oneios_board_late_start` (0118): reads the `oneios-fairplay` boot arg, registers the **four** classes in a module load (the service plus the user client's base and three entitled spellings), makes and **self-tests** the device identity (stage 2; `0x82` if it fails), attaches the service and publishes the identity in the registry. |
 | Selectors 0-5 | the open/init handshake (like libaks's): succeed with no outputs, so a client does not drop and reopen on every call while the ABI is unknown. |
 | Selector 21 — **scoped identity sign** (the recovered 552-byte in-place workhorse) | the FairPlay device-identity provider's `sign(DataBufferView, IBag, BundleInfoWrapper, byte)`: the input frame `[1 byte mode][1 byte scope length][scope (≤64)][request bytes…]` parsed from the shared buffer (in place, up to the recovered 0x228 frame), mode `0` basic / `1` full (anything else refused); the output is a 140-byte `OFS1` blob — device id, scope hash, request hash, mode, HMAC self-signature — written at the frame's head with the actual length reported by reference; selector 8 verifies it. |
-| Selector 22 — **device identity** (the recovered NULL-input/byref-out query shape) | the per-device identity blob: a self-signed, self-describing certificate ("OFP1", v1, device id, public half, HMAC-SHA-256 self-signature), the same on every boot. Returned as a 104-byte structure, out-length by reference. |
-| Selector 23 — **hardware info** (the same recovered query shape; the operation is new) | the 24-byte kind-tagged `OHW1` record the AppleMediaServices evidence demands (`AMSFairPlayGetHardwareInfo`: kind must validate in 1..20, and the global FairPlay context refuses to initialize without it). The kind VALUES are OneiOS's own allocation (the table at `kHwInfoMagic` in the source); no Apple kind number is evidenced, so none is used. Empty input answers the default kind 1 (the root record); 4 bytes request a kind. |
+| Selector 22 — **device identity** (the recovered NULL-input/byref-out query shape) | returns the 104-byte self-signed `"OFP1"` certificate when `out >= 104`, or a 4-byte `uint32_t` OneiOS software version/status word (`(kIdentityVersion << 24) \| storeKeyed`, `outSize = 4`) for the live `(in=0 out=4)` wire query observed from `fairplayd.H2` / `fairplaydeviceidentityd` in boot12. |
+| Selector 23 — **hardware info** (the same recovered query shape; the operation is new) | returns the 24-byte kind-tagged `OHW1` record (`AMSFairPlayGetHardwareInfo`, kinds `1..20` OneiOS's own allocation) when `out >= 24`, or the 4-byte `uint32_t` kind value (`kOneiOSDeviceType = 1` for default kind 1, `outSize = 4`) for the live `(in=0 out=4)` wire query observed from `fairplayd.H2` / `fairplaydeviceidentityd` in boot12. Empty input answers default kind 1; 4 bytes request a kind. |
 | Selector 26 — **device type** (the recovered 16-byte in-place control op) | word 0 = the OneiOS device-type code (1 = "OneiOS hosted software FairPlay device"), bytes 4..16 = the first model bytes when a full frame is offered — first-word compatible with the bare-`uint32` device-type consumer the AMS evidence describes (`AMSFairPlayGetDeviceType` fills exactly 4 bytes). The full model string stays in the registry (`OneiOSFairPlayDeviceTypeModel`). |
 | Selector 7 — **keyseed** (OneiOS number kept) | a 32-byte key derived from the device root for a caller-supplied label (a label is optional; the default is `keyseed`): a stable per-device, per-label key a client can use as an opaque key. The number is kept because the shape (a key out for a label in) fits none of the recovered frames and no recovered immediate contradicts it [U]. |
 | Selector 8 — **verify identity** (OneiOS number kept) | check a presented blob's self-signature; a well-formed blob this service did not sign (or any wrong size) answers `0xe00002c7` "not answered by this service". Verifies the `OFP1` identity blob and the `OFS1` scoped-identity blob. |

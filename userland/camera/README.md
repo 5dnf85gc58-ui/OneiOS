@@ -125,6 +125,39 @@ plug-in` at every boot) and its `-12780` gap is closed - no more `an output not 
   `oneios-camera-notify` is on), kernel `reading frames through AppleH9CamIn`, nonzero cameracaptured surfaces in
   `oneios-gpu-pixels`, and finally a viewfinder with content.
 
+**2026-12-06 (S24 Ultra boot12, `out/boot12-pulled-ioslog/ioslog.txt`, `out/boot12-camera-xnuhost.log`, iOS 27.2.1
+`24B156`, `H9ISP.mediacapture` CDHash `be0ddf8b...`): both rear and front cameras still showed a black viewfinder while
+`cameracaptured[62]` spun at 155–161% CPU and `Camera[427]` at 51–56% CPU.**
+- **Root causes (verified in 24B156 `CMCapture` via `oneios-tool sym`):**
+  1. **Fatal `-12780` at `BWMultiStreamCameraSourceNode.m:1781`:** `_retrieveCameraCharacterizationDataForCameraIntrinsicMatrixDelivery`
+     does NOT cause `:1781`; `configure:` (`0x1b063dbac`) calls `_updateOutputRequirements` (`0x1b06456f4`), which in Photo
+     mode (`sensorRawStillImageOutputEnabled = YES`, both Back and Front) maps `StillImageRaw` (`0x1b064b604`) and checks
+     `[[format[@"SupportedOutputs"] allKeys] containsObject:@"StillImageRaw"]` (`0x1b06459ec..0x1b0645ac4`), jumping
+     straight to `mov w20, #-12780` (`0x1b06462f8`) with no inner assert because `StillImageRaw` was absent from
+     `SupportedOutputs`. Immediately after that passes, `_supportedPixelFormatsForOutputID:` (`0x1b064fc64..0x1b064fd34`)
+     calls `-[BWFigVideoCaptureDevice sensorRawPixelFormat]` (`0x1b0651ae4`), which queries
+     `SensorRawOutputBufferPoolRequirements` (`0x1b0651c38`) and validates all 6 CoreVideo keys
+     (`MinimumBufferCount`, `Width`, `Height`, `BytesPerRowAlignment`, `PlaneAlignment`, `PixelFormatType`).
+  2. **`FigMotionProcessingUtilities.c:1860` (`err=-12783`):** `_FigMotionGetCameraCharacterizationData` (`0x1b063e0d8..0x1b063e184`)
+     requires `ModuleFocusID != 0 && ModuleActuatorID != 0` to enter `_GetFocalLengthParametersFromArrayUsingModuleInfo`
+     (which matches V54 `CameraSetup.plist` cleanly via entry `[0]`). Leaving `ModuleFocusID = 0` forced the legacy
+     fixed-focus `_GetFocalLengthParametersFromArrayUsingModuleLensID` (`0x1b0a09960`) -> line `1860` assert.
+- **Fix (`OneiOSCaptureDevice.c`, built + host-tested, NOT yet phone-booted):**
+  - Advertise `"StillImageRaw"`, `"Raw"`, `"StillImageQuadra"` (Bayer raw `'bgg4'`/`'rgg4'`/`'gbr4'`/`'grb4'`/`'bgp2'`/`'bp16'` +
+    `'420f'`/`'420v'`, omitting `'btp2'` ProRes RAW), `"HueMap"` (`'L008'` + video), `"FrontEndPyramidScale0"`,
+    `"FrontEndPyramidScale1"`, and `"SecureSurfaces"` in `SupportedOutputs` on every stream format, plus
+    `"SensorRawPixelFormat"` = `'bgg4'`.
+  - Serve `"SensorRawOutputBufferPoolRequirements"` (all 6 CoreVideo keys + `IOSurfaceProperties`, sized from the active
+    format, `'bgg4'`) and read/write `"SensorRawOutputBufferPool"`, `"SensorRawOutputBufferPools"`,
+    `"SensorRawOutputRetainedBufferCount"`, `"SensorRawOutputRetainedBufferCounts"`, and
+    `"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"`.
+  - Keep all passive outputs in `passive_output()` / `extra_handlers` / `extra_configs` / `extra_enabled`; set
+    `ModuleFocusID = 1` in `ModuleInfo`; fix `say_once` truncation with `CFStringGetBytes`.
+- **Build & host checks:** `oneios-tool build guest camera --build 24B156` (arm64e, 4 KiB pages, CDHash
+  `332855f935d053d34e24c0fd9acef34bfc1f1714`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
+  `userland/camera/tests/host.sh` PASS (28 reader + 126 formats/scalers/pool checks, 0 failed). Remember to repack the
+  **COMBINED** `.gpuaddon` (Metal + camera + sapd/FairPlay) before staging on the phone!
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:

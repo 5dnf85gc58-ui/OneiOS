@@ -5,10 +5,15 @@
 //
 // Default mode polls `OSLogEventStore.localStore` + `OSLogEventStream` every 5 seconds (ZERO
 // `diagnosticd` involvement, ~1-2% CPU, full `composedMessage` via OSLogEventSource's uuidtext+dsc
-// tables, strict (sec, usec) watermark deduplication). The old always-on `OSLogEventLiveStream`
-// (`diagnosticd`) pumped ~3,500 XPC messages/s across two processes (~250% CPU on xnuhost,
-// thermal `trapping`) and returned `composedMessage == nil`; it remains available only via explicit
-// `--live` or boot-arg `oneios-oslog=live`.
+// tables). Starts with `activateStreamFromLastBoot` (skipping prior boots' `.tracev3` chunks),
+// filters to `kern.bootsessionuuid` via `OSLogEventProxy.bootUUID` before any watermark check,
+// deduplicates intra-boot events via monotonic `machContinuousTimestamp` (immune to early-boot
+// pre-`timed` wall-clock jumps backwards), guards the fallback `(sec, usec)` watermark against
+// implausible future timestamps (> now + 60 s), and resumes via `activateStreamFromPosition:` on
+// subsequent polls. The old always-on `OSLogEventLiveStream` (`diagnosticd`) pumped ~3,500 XPC
+// messages/s across two processes (~250% CPU on xnuhost, thermal `trapping`) and returned
+// `composedMessage == nil`; it remains available only via explicit `--live` or boot-arg
+// `oneios-oslog=live`.
 //
 // Uses LoggingSupport.framework via dlopen + runtime protocols (zero private SDK headers, links only Foundation).
 //
@@ -54,6 +59,7 @@
 #define PREPARE_RETRY_NS (5LL * NSEC_PER_SEC)
 #define DEFAULT_POLL_SEC 5
 #define INITIAL_LOOKBACK_SEC 30.0
+#define FUTURE_CLOCK_SLACK_SEC 60
 
 // OSLogEventType values from LoggingSupport.
 #define OSLOG_EVENT_ACTIVITY_CREATE 0x201UL
@@ -84,6 +90,8 @@
 @property (nonatomic, readonly, nullable) NSString *formatString;
 @property (nonatomic, readonly, nullable) NSDate *date;
 @property (nonatomic, readonly, nullable) struct timeval *unixDate;
+@property (nonatomic, readonly, nullable) NSUUID *bootUUID;
+@property (nonatomic, readonly) uint64_t machContinuousTimestamp;
 @end
 
 @protocol OneiOSLogEventStore <NSObject>
@@ -154,10 +162,26 @@ static unsigned g_invalidation_count = 0;
 static unsigned g_write_failures = 0;
 static bool g_logged_first_event = false;
 static bool g_logged_first_line = false;
+static bool g_logged_first_sweep = false;
 static bool g_emitted_banner = false;
+static NSUUID *g_boot_uuid = nil;
+static bool g_seen_current_boot = false;
+static bool g_have_mct_watermark = false;
+static uint64_t g_committed_mct = 0;
 static bool g_have_watermark = false;
 static time_t g_last_sec = 0;
 static suseconds_t g_last_usec = 0;
+static time_t g_sweep_now_sec = 0;
+static unsigned g_sweep_future_checks = 0;
+static bool g_sweep_saw_mct = false;
+static uint64_t g_sweep_max_mct = 0;
+static bool g_sweep_saw_time = false;
+static time_t g_sweep_max_sec = 0;
+static suseconds_t g_sweep_max_usec = 0;
+static uint64_t g_sweep_seen = 0;
+static uint64_t g_sweep_skipped_boot = 0;
+static uint64_t g_sweep_skipped_dup = 0;
+static uint64_t g_sweep_emitted = 0;
 static id g_last_position = nil;
 static NSUUID *g_last_source_uuid = nil;
 static volatile sig_atomic_t g_stopping = 0;
@@ -170,6 +194,8 @@ typedef struct {
   bool logType;
   bool unixDate;
   bool date;
+  bool bootUUID;
+  bool machContinuousTimestamp;
   bool composedMessage;
   bool formatString;
   bool process;
@@ -189,6 +215,8 @@ static void probe_proxy_caps(id event) {
   g_proxy_caps.logType = class_respondsToSelector(cls, @selector(logType));
   g_proxy_caps.unixDate = class_respondsToSelector(cls, @selector(unixDate));
   g_proxy_caps.date = class_respondsToSelector(cls, @selector(date));
+  g_proxy_caps.bootUUID = class_respondsToSelector(cls, @selector(bootUUID));
+  g_proxy_caps.machContinuousTimestamp = class_respondsToSelector(cls, @selector(machContinuousTimestamp));
   g_proxy_caps.composedMessage = class_respondsToSelector(cls, @selector(composedMessage));
   g_proxy_caps.formatString = class_respondsToSelector(cls, @selector(formatString));
   g_proxy_caps.process = class_respondsToSelector(cls, @selector(process));
@@ -197,6 +225,23 @@ static void probe_proxy_caps(id event) {
   g_proxy_caps.subsystem = class_respondsToSelector(cls, @selector(subsystem));
   g_proxy_caps.category = class_respondsToSelector(cls, @selector(category));
   g_proxy_caps.probed = true;
+}
+
+static NSUUID *read_boot_session_uuid(void) {
+  char buf[64];
+  size_t len = sizeof(buf) - 1;
+  if (sysctlbyname("kern.bootsessionuuid", buf, &len, NULL, 0) != 0 || len == 0) {
+    return nil;
+  }
+  buf[len] = '\0';
+  size_t slen = strlen(buf);
+  while (slen > 0 && (buf[slen - 1] == '\n' || buf[slen - 1] == '\r' || buf[slen - 1] == ' ')) {
+    buf[--slen] = '\0';
+  }
+  if (slen == 0) return nil;
+  NSString *s = [NSString stringWithUTF8String:buf];
+  if (!s) return nil;
+  return [[NSUUID alloc] initWithUUIDString:s];
 }
 
 static void say(bool to_console, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -472,6 +517,42 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
     if (!event || g_stopping) return;
 
     probe_proxy_caps(event);
+    g_sweep_seen++;
+
+    // Filter out events from prior boots BEFORE inspecting or advancing any watermark,
+    // so old .tracev3 chunks with future pre-timed timestamps cannot poison watermarks
+    // or waste formatting CPU.
+    if (!g_opt_live && g_boot_uuid != nil && g_proxy_caps.bootUUID) {
+      id ev_boot = [event bootUUID];
+      if (ev_boot != nil && [ev_boot isKindOfClass:[NSUUID class]]) {
+        if (![ev_boot isEqual:g_boot_uuid]) {
+          g_sweep_skipped_boot++;
+          return;
+        }
+        g_seen_current_boot = true;
+      }
+    }
+
+    // Deduplicate across localStore poll sweeps using monotonic machContinuousTimestamp
+    // within the current boot (immune to wall-clock steps backwards when timed/NTP syncs
+    // after early boot). Track per-sweep max and commit on sweep EOF so equal-tick events
+    // inside one sweep are never dropped.
+    bool have_mct = false;
+    uint64_t ev_mct = 0;
+    if (!g_opt_live && g_proxy_caps.machContinuousTimestamp) {
+      ev_mct = [event machContinuousTimestamp];
+      if (ev_mct != 0) {
+        have_mct = true;
+        if (g_have_mct_watermark && ev_mct <= g_committed_mct) {
+          g_sweep_skipped_dup++;
+          return;
+        }
+        if (!g_sweep_saw_mct || ev_mct > g_sweep_max_mct) {
+          g_sweep_saw_mct = true;
+          g_sweep_max_mct = ev_mct;
+        }
+      }
+    }
 
     struct timeval tv = {0, 0};
     bool have_time = false;
@@ -499,17 +580,30 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
     if (tv.tv_usec < 0) tv.tv_usec = 0;
     if (tv.tv_usec > 999999) tv.tv_usec = 999999;
 
-    // Deduplicate across localStore poll sweeps using strict (sec, usec) watermark, and
-    // advance the watermark for every seen event (even filtered/nil-msg ones) so subsequent
-    // polls never re-scan old chunks.
+    // Track a guarded (sec, usec) wall-clock watermark (fallback dedup if machContinuousTimestamp
+    // is unavailable, and used by the newestDate idle short-circuit). Reject implausible future
+    // timestamps (> now + FUTURE_CLOCK_SLACK_SEC) so early-boot pre-NTP timestamps (~38h ahead)
+    // can never poison g_last_sec and drop real live events.
     if (!g_opt_live && have_time) {
-      if (g_have_watermark &&
+      bool plausible_time = (tv.tv_sec <= g_sweep_now_sec + FUTURE_CLOCK_SLACK_SEC);
+      if (!plausible_time && (g_sweep_future_checks++ & 0x3ffU) == 0) {
+        time_t cur_now = time(NULL);
+        if (cur_now > g_sweep_now_sec) g_sweep_now_sec = cur_now;
+        plausible_time = (tv.tv_sec <= g_sweep_now_sec + FUTURE_CLOCK_SLACK_SEC);
+      }
+      if (!have_mct && g_have_watermark && plausible_time &&
           (tv.tv_sec < g_last_sec || (tv.tv_sec == g_last_sec && tv.tv_usec <= g_last_usec))) {
+        g_sweep_skipped_dup++;
         return;
       }
-      g_have_watermark = true;
-      g_last_sec = tv.tv_sec;
-      g_last_usec = tv.tv_usec;
+      if (plausible_time &&
+          (!g_sweep_saw_time ||
+           tv.tv_sec > g_sweep_max_sec ||
+           (tv.tv_sec == g_sweep_max_sec && tv.tv_usec > g_sweep_max_usec))) {
+        g_sweep_saw_time = true;
+        g_sweep_max_sec = tv.tv_sec;
+        g_sweep_max_usec = tv.tv_usec;
+      }
     }
 
     NSUInteger ev_type = g_proxy_caps.type ? [event type] : OSLOG_EVENT_LOG;
@@ -531,8 +625,9 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
 
     if (!g_logged_first_event) {
       g_logged_first_event = true;
-      say(true, "oneios-oslog: first event (type=0x%lx logType=0x%lx hasMsg=%d mode=%s)",
+      say(true, "oneios-oslog: first event (type=0x%lx logType=0x%lx hasMsg=%d hasBoot=%d hasMct=%d mode=%s)",
           (unsigned long)ev_type, (unsigned long)log_type, msg != nil ? 1 : 0,
+          g_proxy_caps.bootUUID ? 1 : 0, g_proxy_caps.machContinuousTimestamp ? 1 : 0,
           g_opt_live ? "live" : "store");
     }
 
@@ -604,6 +699,7 @@ static void handle_event(id<OneiOSLogEventProxy> event) {
     line[out_len++] = '\n';
 
     append_line(line, out_len, urgent || !g_logged_first_line);
+    g_sweep_emitted++;
     if (!g_logged_first_line) {
       g_logged_first_line = true;
       say(true, "oneios-oslog: wrote first formatted os_log line (%zu bytes)", out_len);
@@ -657,17 +753,32 @@ static void prepare_store_poll(void) {
               return;
             }
             g_prepare_failures = 0;
+            g_sweep_now_sec = time(NULL);
+            // If the system wall clock stepped backwards (e.g. timed/NTP sync after early boot),
+            // clear any future-poisoned wall-clock watermark so newestDate cannot falsely
+            // short-circuit live events.
+            if (g_have_watermark && g_last_sec > g_sweep_now_sec + FUTURE_CLOCK_SLACK_SEC) {
+              g_have_watermark = false;
+              g_last_sec = 0;
+              g_last_usec = 0;
+            }
             id<OneiOSLogEventSource> ev_src = source;
             NSUUID *src_uuid = [ev_src respondsToSelector:@selector(uniqueIdentifier)]
                 ? [ev_src uniqueIdentifier] : nil;
             // Skip stream creation/decompression when the local store has no events newer than
-            // our last watermark (keeps idle CPU near 0%).
-            if (g_have_watermark && [ev_src respondsToSelector:@selector(newestDate)]) {
+            // our last plausible wall-clock watermark (keeps idle CPU near 0%). When future-dated
+            // chunks exist on disk (newestDate > now + slack), fall through to
+            // activateStreamFromPosition: which seeks straight to EOF in O(1).
+            if (g_have_watermark && g_seen_current_boot &&
+                g_last_sec <= g_sweep_now_sec + FUTURE_CLOCK_SLACK_SEC &&
+                [ev_src respondsToSelector:@selector(newestDate)]) {
               NSDate *newest = [ev_src newestDate];
               if (newest != nil) {
                 double nsecs = [newest timeIntervalSince1970];
                 double wsecs = (double)g_last_sec + (double)g_last_usec / 1000000.0;
-                if (nsecs >= 0.0 && nsecs <= wsecs) {
+                if (nsecs >= 0.0 &&
+                    nsecs <= (double)(g_sweep_now_sec + FUTURE_CLOCK_SLACK_SEC) &&
+                    nsecs <= wsecs) {
                   schedule_next_poll((int64_t)g_poll_sec * NSEC_PER_SEC);
                   return;
                 }
@@ -700,9 +811,21 @@ static void prepare_store_poll(void) {
             }
             if (!g_emitted_banner) {
               g_emitted_banner = true;
-              emit_self_line("store poller active (poll=%ds, default_flags=0x%lx, all=%d)",
-                             g_poll_sec, (unsigned long)default_flags, g_opt_all ? 1 : 0);
+              const char *boot_cstr = g_boot_uuid ? [[g_boot_uuid UUIDString] UTF8String] : "unknown";
+              emit_self_line("store poller active (poll=%ds, default_flags=0x%lx, all=%d, boot=%s)",
+                             g_poll_sec, (unsigned long)default_flags, g_opt_all ? 1 : 0,
+                             boot_cstr ? boot_cstr : "unknown");
             }
+            g_sweep_future_checks = 0;
+            g_sweep_saw_mct = false;
+            g_sweep_max_mct = 0;
+            g_sweep_saw_time = false;
+            g_sweep_max_sec = 0;
+            g_sweep_max_usec = 0;
+            g_sweep_seen = 0;
+            g_sweep_skipped_boot = 0;
+            g_sweep_skipped_dup = 0;
+            g_sweep_emitted = 0;
             if ([stream respondsToSelector:@selector(setEventHandler:)]) {
               [stream setEventHandler:^(id<OneiOSLogEventProxy> event) {
                 @try {
@@ -716,21 +839,40 @@ static void prepare_store_poll(void) {
             if ([stream respondsToSelector:@selector(setInvalidationHandler:)]) {
               [stream setInvalidationHandler:^(NSUInteger reason, id _Nullable position) {
                 dispatch_async(g_ctrl_queue, ^{
-                  if (reason == 5 && position != nil) {
-                    // OSLogEventStreamInvalidationReasonStreamEOF: save exact stream position
-                    // so the next poll jumps straight to the tail instead of re-scanning chunks.
-                    g_last_position = position;
-                    g_last_source_uuid = src_uuid;
-                  } else if (reason != 5) {
+                  if (g_sweep_saw_mct && (!g_have_mct_watermark || g_sweep_max_mct > g_committed_mct)) {
+                    g_have_mct_watermark = true;
+                    g_committed_mct = g_sweep_max_mct;
+                  }
+                  if (g_sweep_saw_time &&
+                      (!g_have_watermark ||
+                       g_sweep_max_sec > g_last_sec ||
+                       (g_sweep_max_sec == g_last_sec && g_sweep_max_usec > g_last_usec))) {
+                    g_have_watermark = true;
+                    g_last_sec = g_sweep_max_sec;
+                    g_last_usec = g_sweep_max_usec;
+                  }
+                  // Save exact EOF position (reason == 5) once we have matched the current boot
+                  // (or confirmed bootUUID is absent). On idle sweeps (0 new events) that pass
+                  // position == nil on reason == 5, preserve the existing g_last_position so
+                  // subsequent 5s polls continue jumping straight to EOF in O(1).
+                  bool boot_ready = (g_seen_current_boot || g_boot_uuid == nil ||
+                                     (g_proxy_caps.probed && !g_proxy_caps.bootUUID));
+                  if (reason == 5) {
+                    if (position != nil && boot_ready) {
+                      g_last_position = position;
+                      g_last_source_uuid = src_uuid;
+                    }
+                  } else {
                     g_last_position = nil;
                     g_last_source_uuid = nil;
                   }
-                  if (!g_have_watermark) {
-                    struct timeval now_tv = {0, 0};
-                    gettimeofday(&now_tv, NULL);
-                    g_have_watermark = true;
-                    g_last_sec = now_tv.tv_sec;
-                    g_last_usec = now_tv.tv_usec;
+                  if (!g_logged_first_sweep) {
+                    g_logged_first_sweep = true;
+                    say(true, "oneios-oslog: first sweep done (reason=%lu hasPos=%d seen=%llu emit=%llu skipBoot=%llu skipDup=%llu mct=%d bootMatch=%d)",
+                        (unsigned long)reason, g_last_position != nil ? 1 : 0,
+                        (unsigned long long)g_sweep_seen, (unsigned long long)g_sweep_emitted,
+                        (unsigned long long)g_sweep_skipped_boot, (unsigned long long)g_sweep_skipped_dup,
+                        g_have_mct_watermark ? 1 : 0, g_seen_current_boot ? 1 : 0);
                   }
                   pthread_mutex_lock(&g_io_lock);
                   flush_locked();
@@ -743,23 +885,24 @@ static void prepare_store_poll(void) {
               }];
             }
             g_active_stream = stream;
+            bool src_uuid_ok = (src_uuid == nil && g_last_source_uuid == nil) ||
+                               (src_uuid != nil && g_last_source_uuid != nil &&
+                                [src_uuid isEqual:g_last_source_uuid]);
             bool can_use_pos = (g_last_position != nil &&
-                                src_uuid != nil &&
-                                g_last_source_uuid != nil &&
-                                [src_uuid isEqual:g_last_source_uuid] &&
+                                src_uuid_ok &&
                                 [stream respondsToSelector:@selector(activateStreamFromPosition:)]);
             if (can_use_pos) {
               [stream activateStreamFromPosition:g_last_position];
+            } else if ([stream respondsToSelector:@selector(activateStreamFromLastBoot)]) {
+              [stream activateStreamFromLastBoot];
             } else {
               NSDate *since = g_have_watermark
                   ? [NSDate dateWithTimeIntervalSince1970:(double)g_last_sec + (double)g_last_usec / 1000000.0]
                   : [NSDate dateWithTimeIntervalSinceNow:-INITIAL_LOOKBACK_SEC];
               if ([stream respondsToSelector:@selector(activateStreamFromDate:)]) {
                 [stream activateStreamFromDate:since];
-              } else if ([stream respondsToSelector:@selector(activateStreamFromLastBoot)]) {
-                [stream activateStreamFromLastBoot];
               } else {
-                say(true, "oneios-oslog: OSLogEventStream lacks activateStreamFromDate:");
+                say(true, "oneios-oslog: OSLogEventStream lacks activateStreamFromLastBoot/activateStreamFromDate:");
                 g_active_stream = nil;
                 schedule_next_poll(PREPARE_RETRY_NS);
               }
@@ -1009,6 +1152,7 @@ int main(int argc, char **argv) {
     g_opt_live = opt_live;
     g_poll_sec = poll_sec;
     g_stream_flags = opt_all ? 0x3UL : 0x0UL;
+    g_boot_uuid = read_boot_session_uuid();
 
     if (pred_cstr && *pred_cstr) {
       NSString *pred_str = [NSString stringWithUTF8String:pred_cstr];
@@ -1084,10 +1228,12 @@ int main(int argc, char **argv) {
           (pred_cstr && *pred_cstr) ? ", predicate=" : "",
           (pred_cstr && *pred_cstr) ? pred_cstr : "");
     } else {
-      say(true, "oneios-oslog: polling local OSLogEventStore every %ds -> %s (flags=0x%lx%s%s)",
+      const char *boot_cstr = g_boot_uuid ? [[g_boot_uuid UUIDString] UTF8String] : "unknown";
+      say(true, "oneios-oslog: polling local OSLogEventStore every %ds -> %s (flags=0x%lx, boot=%s%s%s)",
           g_poll_sec,
           g_use_stdout ? "stdout" : g_out_path,
           (unsigned long)g_stream_flags,
+          boot_cstr ? boot_cstr : "unknown",
           (pred_cstr && *pred_cstr) ? ", predicate=" : "",
           (pred_cstr && *pred_cstr) ? pred_cstr : "");
     }
