@@ -99,3 +99,12 @@ fix end-to-end microphone capture:
   partial reads without zero-padding gaps and exits cleanly on `EPIPE`); reconnects on `AAUDIO_ERROR_DISCONNECTED`;
   and calls `request_stop()` before joining `in_thread` so stopping the mic does not stall Speaker for 200 ms.
   `docs/hardware.md` section 6, "End-to-end microphone capture".
+
+Since 2026-12-06 (fix-mic-open-thread; host-tested, not booted), the host bridge no longer loses a recording to a slow
+AAudio input open. In S24 Ultra Boot 15b the open took about 5 s on `oneios-audio`'s only loop. The speaker's socket
+filled, xnuhost's `AU_STOP` of the microphone was dropped (`MSG_DONTWAIT`), and the microphone ran on for 4500 s while
+Voice Memos saved silence. Now the microphone is opened on its own `audio-reader` thread and a STOP during the open closes
+the stream when the open returns (`aaudio_helper.rs`). START, STOP and PROBE wait up to 50 ms for room in the socket and
+are logged if still lost (`backend.rs`). Each recording ends with one `virtio-snd: microphone capture ended (...)` line
+giving the periods delivered to the guest (`virtio_snd.rs`). `docs/hardware.md` section 6, "The microphone's open off the
+helper's main loop".

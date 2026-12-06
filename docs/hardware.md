@@ -3569,6 +3569,56 @@ no `VolumeControl.cpp:79 Device Mic does not support hardware volume range prope
 Mic, Actuator), and during Voice Memos / Camera recording `oneios-audio: mic open: ...`, `mic running: ... mic PCM peak N/32768`
 with nonzero peak and `virtio-snd: ... rx +N` advancing cleanly.
 
+### The microphone's open off the helper's main loop, no lost STOP (fix-mic-open-thread, 2026-12-06; host-tested, not booted)
+
+**What Boot 15b showed** (S24 Ultra, runtime f0199e94-era, kernel with fix-mic-capture; the session's `xnuhost.log`):
+the Mic was published and adopted, Voice Memos recorded, and the recording was silent.
+- The guest started the Mic at 140723.24 (`DroidVMAudio: Mic engine: realtime ...`). `oneios-audio: microphone open: 48000 Hz,
+  1 channel(s) ... preset voice recognition` came about 5 s later. AAudio's input open (with system_server stopped in a session,
+  a binder lookup that waits for its timeout is a guess) ran on the helper's **only** loop, so for 5 s nothing read
+  xnuhost's packets: `oneios-audio: speaker running: 0.7 s, 41040 frames in, 1440 played, 1 underruns, 11 overflows (31680
+  frames dropped)`.
+- The guest's Mic ran about 8 s and got nothing: `virtio-snd 2420 tx periods, ... 0 rx periods, 1615 rx empty, 1 error`.
+  At the guest's STOP xnuhost gave its 16 receive buffers back (`virtio: 60 s: ... snd#0 ... q3 +16`), but its `AU_STOP`
+  went out with `MSG_DONTWAIT` into a full socket and was lost without a line.
+- The helper then kept the microphone on for the rest of the session (4500 s), every period lost:
+  `oneios-audio: microphone running: 70.1 s, 3361200 frames, 308 periods sent, 13697 lost (xnuhost behind) ...; mic PCM
+  peak 1754/32768`. The microphone itself recorded sound (peaks up to 25942/32768). xnuhost read none of the 308 periods
+  the helper sent; why is not proven yet (see the capture line below).
+
+**Fix:**
+- `runtime/bridges/audio/aaudio_helper.rs`: the guest's START of the microphone (`start_mic`) opens and starts the AAudio
+  stream on the `audio-reader` thread (`mic_thread`), never on the main loop, which goes on with the speaker and with
+  xnuhost's next START/STOP. A number (`in_gen`) moves on every START and STOP of the input. The open thread puts its
+  stream in place only if the number is still its own; after a STOP that came during the open, it stops and closes the
+  stream when AAudio returns. New lines: `oneios-audio: microphone: opened and started in N ms` (`(on its own thread: ...)`
+  when it took 1 s or more), `... after the guest's STOP: closed`, `microphone: no stream after N ms`, and
+  `microphone stopped while it opened: closed when AAudio's open returns`.
+- `runtime/bridges/audio/backend.rs`: START, STOP and PROBE go through `send_control`. When the socket is full it waits up
+  to 50 ms (`CONTROL_WAIT_MS`, `poll(POLLOUT)`) for the helper to read. If it is still full, it logs `audio: helper: STOP of
+  the microphone lost: its socket stayed full 50 ms (the helper is not reading)` instead of dropping the packet without a
+  line. Speaker periods are still dropped without waiting: a vCPU never blocks on a period.
+- `runtime/bridges/devices/virtio_snd.rs`: one lasting line per recording when the capture thread ends: `virtio-snd:
+  microphone capture ended (the guest stopped it | the helper closed its socket | the device is gone) after N s: N periods
+  to the guest, N with no free buffer, N reads from the helper`. A capture thread that failed to spawn was ignored before;
+  now it is logged (`virtio-snd: microphone: no capture thread: ...`) and START answers an I/O error. A capture thread that
+  had ended by itself (the helper closed its socket) was kept as if it still ran, so no later recording got a capture
+  thread; START now starts a new one.
+
+**Tested (host):** `cargo test --manifest-path runtime/Cargo.toml -p onebridges --lib -- audio:: devices::virtio_snd`:
+new `mic_slow_open_does_not_block_and_stop_during_open_closes` (a 0.6 s fake AAudio input open: the speaker starts at
+once, a STOP during the open closes the stream when the open returns, and without a STOP the periods arrive),
+`control_packets_wait_for_room_in_a_full_socket`, and `helper_capture_reaches_the_guest_and_stop_reaches_the_helper` (the
+real `AudioHelper` over a socket pair with a fake helper, in the guest's order: SET_PARAMS, PREPARE, 16 receive buffers,
+START, 40 periods, STOP, and the helper gets `AU_STOP`). `cargo clippy -p onebridges --all-targets -- -D warnings` is clean.
+
+**Phone proof lines (not booted; stage the runtime's `bin/xnuhost` and `bin/oneios-audio`):** during a Voice Memos
+recording, `oneios-audio: microphone: opened and started in N ms`, then `microphone running: ... N periods sent, 0 lost`
+with `sent` going up; the guest's `ONEIOS AUDIO: ... N captured; virtio-snd ... N rx periods` above 0 and `0 errors`. No
+`speaker running: ... overflows` at the start of the recording. After the recording stops: `oneios-audio: microphone
+stopped: ...` and `virtio-snd: microphone capture ended (the guest stopped it) after N s: N periods to the guest`. If the
+guest still gets 0 periods, the capture line's `reads from the helper` and `no free buffer` counts say which side to fix.
+
 ### Missing, unknown
 
 - **Confirmed broken in Batch 12 (2026-12-03):** do NOT add `audiomxd` or `mediaplaybackd` to `owner-hide-vmm`

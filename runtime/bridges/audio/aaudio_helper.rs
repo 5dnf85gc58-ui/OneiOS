@@ -34,8 +34,9 @@
 //!     new track's first ~200 ms before the server takes frames). Then it is closed. 60 s covers a typing or a browsing
 //!     session's pauses; the price is the phone's speaker path kept on with silence for that minute.
 //!
-//! Input: a reader thread reads the microphone in periods of 240 frames (blocking AAudioStream_read) and sends each one
-//! to xnuhost.
+//! Input: a reader thread opens and starts the microphone's stream (off the main loop: an open took 5 s in a session,
+//! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
+//! xnuhost. A STOP during the open closes the stream when the open returns.
 //!
 //! Volume (2026-11-22): iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
 //! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
@@ -701,6 +702,9 @@ pub struct Helper {
     in_reconnects_since_read: AtomicU32,
     in_want_rate: AtomicU32,
     in_want_channels: AtomicU32,
+    /// The microphone's start number (fix-mic-open-thread, 2026-12-06): each START and STOP of the input moves it; the
+    /// thread that opens a stream keeps it only if the number is still its own (a STOP during a slow open closes it).
+    in_gen: AtomicU64,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -955,6 +959,7 @@ impl Helper {
             in_reconnects_since_read: AtomicU32::new(0),
             in_want_rate: AtomicU32::new(RATE),
             in_want_channels: AtomicU32::new(1),
+            in_gen: AtomicU64::new(0),
         })
     }
 
@@ -1910,7 +1915,27 @@ impl Helper {
     }
 
     fn stop_dir(&self, output: bool) {
-        let Some(d) = self.dir(output) else { return };
+        let d = if output {
+            self.dir(true)
+        } else {
+            // The microphone's open runs on its own thread (start_mic): a new number under the lock that thread takes
+            // to put its stream in place, so an open still inside AAudio closes its stream when it returns. That
+            // thread is not joined while it opens: an open took 5 s on the phone (Boot 15b), and the main loop must
+            // go on reading xnuhost's speaker periods and its next START/STOP.
+            let mut inp = locked(&self.inp);
+            self.in_gen.fetch_add(1, Ordering::AcqRel);
+            let d = inp.take();
+            drop(inp);
+            if d.is_none() {
+                if let Some(t) = locked(&self.in_thread).take() {
+                    if !t.is_finished() {
+                        eprintln!("oneios-audio: microphone stopped while it opened: closed when AAudio's open returns");
+                    }
+                }
+            }
+            d
+        };
+        let Some(d) = d else { return };
         if output {
             self.ring().guest_on = false;
         } else {
@@ -1988,6 +2013,7 @@ impl Helper {
             self.in_reopen.store(false, Ordering::Release);
             self.in_want_rate.store(rate, Ordering::Relaxed);
             self.in_want_channels.store(channels, Ordering::Relaxed);
+            return self.start_mic(rate, channels);
         }
         let Some(stream) = self.open_stream(output, rate, channels, prefill) else { return libc::EIO };
         if output {
@@ -2027,6 +2053,63 @@ impl Helper {
         }
         demote_realtime();
         0
+    }
+
+    /// The guest's START of the microphone (fix-mic-open-thread, 2026-12-06): the stream is opened and started on the
+    /// reader's own thread, never on the main loop. S24 Ultra Boot 15b: AAudio's input open took about 5 s in a session
+    /// (`microphone open` 5 s after the START); the main loop read nothing from xnuhost meanwhile, so the speaker's
+    /// socket filled (31680 frames dropped) and xnuhost's STOP of the microphone found it full and was lost: the
+    /// microphone then ran for 4500 s, its periods filling a socket nobody read, and Voice Memos got only silence.
+    fn start_mic(self: &Arc<Helper>, rate: u32, channels: u32) -> i32 {
+        let mine = self.in_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let me = Arc::clone(self);
+        match xh_core::thread::spawn("audio-reader", move || me.mic_thread(mine, rate, channels)) {
+            Ok(t) => {
+                *locked(&self.in_thread) = Some(t);
+                demote_realtime();
+                0
+            }
+            Err(_) => libc::EAGAIN,
+        }
+    }
+
+    /// The microphone's thread: open and start the stream, keep it only if no STOP came meanwhile (`in_gen`), then
+    /// read it (reader). Always says how long the open and start took.
+    fn mic_thread(self: Arc<Helper>, mine: u64, rate: u32, channels: u32) {
+        let t0 = time::monotonic_s();
+        let stream = self.open_stream(false, rate, channels, false);
+        let took_ms = ((time::monotonic_s() - t0) * 1000.0) as u64;
+        let Some(stream) = stream else {
+            eprintln!("oneios-audio: microphone: no stream after {took_ms} ms");
+            if self.in_gen.load(Ordering::Acquire) == mine {
+                self.report(false, libc::EIO);
+            }
+            return;
+        };
+        let d = Arc::new(Dir {
+            burst: usable_burst(stream.frames_per_burst()),
+            channels: stream.channel_count() as u32,
+            stream,
+            run: AtomicBool::new(true),
+            frames: AtomicU64::new(0),
+            started: Mutex::new(time::monotonic_s()),
+        });
+        {
+            let mut inp = locked(&self.inp);
+            if self.in_gen.load(Ordering::Acquire) != mine {
+                drop(inp);
+                d.stream.request_stop();
+                d.stream.close();
+                eprintln!("oneios-audio: microphone: opened and started in {took_ms} ms, after the guest's STOP: closed");
+                return;
+            }
+            *inp = Some(Arc::clone(&d));
+        }
+        eprintln!(
+            "oneios-audio: microphone: opened and started in {took_ms} ms{}",
+            if took_ms >= 1000 { " (on its own thread: the speaker and xnuhost's messages went on)" } else { "" }
+        );
+        self.reader(d);
     }
 
     fn put_pcm(&self, dir: &Dir, pcm: &[i16], frames: u32) {

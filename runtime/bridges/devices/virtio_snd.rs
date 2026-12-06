@@ -53,20 +53,43 @@ pub struct SndDevice {
     pub rx_dropped: AtomicU64,
 }
 
-/// The capture thread: a full period from the backend into each receive buffer the guest posted.
+/// The capture thread: a full period from the backend into each receive buffer the guest posted, with one line when it ends (fix-mic-open-thread, 2026-12-06; stays on, one line a recording): why
+/// it ended, the periods it gave the guest, those it had no free buffer for, and how long it ran. S24 Ultra Boot 15b had
+/// no line of xnuhost's side of a recording: the guest saw 0 receive periods while the helper had sent 308.
 fn capture(weak: Weak<Virtio<SndDevice>>, backend: Arc<dyn AudioBackend>, gen: Arc<AtomicU32>, mine: u32) {
+    let t0 = std::time::Instant::now();
+    let (mut given, mut no_buffer, mut reads) = (0u64, 0u64, 0u64);
+    let why = capture_loop(&weak, &*backend, &gen, mine, &mut given, &mut no_buffer, &mut reads);
+    crate::br_info!(
+        "virtio-snd: microphone capture ended ({why}) after {:.1} s: {given} periods to the guest, {no_buffer} with no free buffer, {reads} reads from the helper",
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+fn capture_loop(
+    weak: &Weak<Virtio<SndDevice>>,
+    backend: &dyn AudioBackend,
+    gen: &AtomicU32,
+    mine: u32,
+    given: &mut u64,
+    no_buffer: &mut u64,
+    reads: &mut u64,
+) -> &'static str {
     let mut pcm = [0i16; PERIOD_FRAMES];
     let mut have = 0usize;
     loop {
         // The backend blocks until frames are recorded (or returns 0 on poll timeout / -EPIPE on helper exit).
         let got = backend.read(&mut pcm[have..]);
-        let Some(dev) = weak.upgrade() else { return };
+        if got > 0 {
+            *reads += 1;
+        }
+        let Some(dev) = weak.upgrade() else { return "the device is gone" };
         let g = dev.lock();
         if gen.load(Ordering::Acquire) != mine || !g.running[D_INPUT].load(Ordering::Acquire) {
-            return;
+            return "the guest stopped it";
         }
         if got == -libc::EPIPE {
-            return;
+            return "the helper closed its socket";
         }
         if got <= 0 {
             drop(g);
@@ -84,6 +107,7 @@ fn capture(weak: Weak<Virtio<SndDevice>>, backend: Arc<dyn AudioBackend>, gen: A
         let mut iov = [Viov::EMPTY; 4];
         let Some((head, n)) = dev.pop(Q_RX, &mut iov) else {
             g.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            *no_buffer += 1;
             continue;
         };
         // header (readable), data (writable), status (writable, 8 bytes: status, latency)
@@ -138,6 +162,7 @@ fn capture(weak: Weak<Virtio<SndDevice>>, backend: Arc<dyn AudioBackend>, gen: A
             }
         }
         g.rx_periods.fetch_add(1, Ordering::Relaxed);
+        *given += 1;
         dev.push(Q_RX, head, written);
     }
 }
@@ -172,12 +197,22 @@ impl SndDevice {
                     return S_IO_ERR;
                 }
                 self.running[d].store(true, Ordering::Release);
-                if !output && self.capture.borrow().is_none() {
+                // A thread that ended by itself (the helper closed its socket) no longer counts: it was kept and stopped
+                // every later recording from getting a capture thread.
+                if !output && self.capture.borrow().as_ref().is_none_or(|t| t.is_finished()) {
                     let mine = self.capture_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     let (weak, backend, gen) =
                         (self.me.borrow().clone(), Arc::clone(&self.backend), Arc::clone(&self.capture_gen));
-                    let thread = xh_core::thread::spawn("snd-capture", move || capture(weak, backend, gen, mine));
-                    *self.capture.borrow_mut() = thread.ok();
+                    match xh_core::thread::spawn("snd-capture", move || capture(weak, backend, gen, mine)) {
+                        Ok(t) => *self.capture.borrow_mut() = Some(t),
+                        Err(e) => {
+                            // was silent: the guest's microphone then ran with every period empty
+                            crate::br_error!("virtio-snd: microphone: no capture thread: {e}");
+                            self.running[d].store(false, Ordering::Release);
+                            let _ = self.backend.stop(output);
+                            return S_IO_ERR;
+                        }
+                    }
                 }
                 S_OK
             }
@@ -632,5 +667,106 @@ mod tests {
         assert_eq!(samples, expected, "short capture reads must accumulate cleanly without zero-padding");
         assert_eq!(dev.lock().rx_periods.load(Ordering::Relaxed), 1);
         assert_eq!(control(&mut drv, &u32s(&[R_PCM_STOP, 1])), S_OK);
+    }
+
+    /// The phone's path end to end: the real AudioHelper socket backend, a fake helper on the other end that answers
+    /// AU_START(input) with 240-frame AU_PCM packets as oneios-audio does, and DroidVMVirtioSnd.c's order (16 receive
+    /// chains posted, then START, each period reposted as the engine takes it, then STOP). S24 Ultra Boot 15b
+    /// (2026-12-06): the helper sent 308 periods and then lost every one ("xnuhost behind"), the guest saw 0 rx periods.
+    #[test]
+    fn helper_capture_reaches_the_guest_and_stop_reaches_the_helper() {
+        use crate::audio::proto::{au_message, AuHeader, AU_HEADER, AU_PCM, AU_START, AU_STOP};
+        use crate::proto::wire::Wire;
+        use crate::audio::AudioHelper;
+        use std::os::fd::AsRawFd;
+
+        install();
+        let (mine, theirs) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let helper = Arc::new(AudioHelper::from_fd(mine));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicU64::new(0));
+        let fake = {
+            let (stopped, sent) = (Arc::clone(&stopped), Arc::clone(&sent));
+            std::thread::spawn(move || {
+                let fd = theirs.as_raw_fd();
+                let mut buf = [0u8; 4096];
+                let mut capturing = false;
+                let mut n = 0i16;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    // SAFETY: a valid buffer of its length on an open socket.
+                    let got = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+                    if got >= AU_HEADER as isize {
+                        let h = AuHeader::read_from(&buf);
+                        if h.output == 0 && h.kind == AU_START {
+                            capturing = true;
+                        }
+                        if h.output == 0 && h.kind == AU_STOP {
+                            stopped.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                    if capturing {
+                        let pcm: Vec<i16> = (0..240).map(|_| { n = n.wrapping_add(1); n }).collect();
+                        let pkt = au_message(
+                            AuHeader { kind: AU_PCM, output: 0, channels: 1, value: 240, ..Default::default() },
+                            &pcm,
+                        );
+                        // SAFETY: a valid buffer of its length on an open socket.
+                        let r = unsafe { libc::send(fd, pkt.as_ptr().cast(), pkt.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+                        if r > 0 {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let dev = create(0, 44, Arc::clone(&helper) as Arc<dyn AudioBackend>).unwrap();
+
+        const BUF: usize = 0x10000;
+        const SLOTS: usize = 16;
+        let ram = GuestRam::new(BUF + 0x20000);
+        let mut drv = Driver::up(dev.clone(), 0, 4, 64, ram.pa(0)).unwrap();
+        let slot_off = |i: usize| BUF + i * 0x800;
+        let slot_pa = |i: usize| ram.pa(slot_off(i));
+        let control = |drv: &mut Driver, request: &[u8]| -> u32 {
+            ram.write(slot_off(0), request);
+            ram.fill(slot_off(1), 0, 4);
+            drv.post(Q_CONTROL, &[(slot_pa(0), request.len() as u32, false), (slot_pa(1), 4, true)]);
+            assert!(drv.reap(Q_CONTROL).is_some_and(|(_, n)| n >= 4));
+            ram.u32(slot_off(1))
+        };
+        let mut params = u32s(&[R_PCM_SET_PARAMS, 1, 480 * SLOTS as u32, 480, 0]);
+        params.extend([1u8, FMT_S16, RATE_48000, 0]);
+        assert_eq!(control(&mut drv, &params), S_OK);
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_PREPARE, 1])), S_OK);
+        // Each receive slot: stream id (4), data (480), status (8), at slots 2 + 3 s ...
+        let post_slot = |drv: &mut Driver, s: usize| {
+            let base = 2 + 3 * s;
+            ram.write(slot_off(base), &1u32.to_le_bytes());
+            drv.post(Q_RX, &[(slot_pa(base), 4, false), (slot_pa(base + 1), 480, true), (slot_pa(base + 2), 8, true)]);
+        };
+        for s in 0..SLOTS {
+            post_slot(&mut drv, s);
+        }
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_START, 1])), S_OK);
+
+        let mut periods = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while periods < 40 && Instant::now() < deadline {
+            match drv.reap(Q_RX) {
+                Some((_, n)) => {
+                    assert_eq!(n, 488);
+                    periods += 1;
+                    post_slot(&mut drv, periods % SLOTS);
+                }
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(control(&mut drv, &u32s(&[R_PCM_STOP, 1])), S_OK);
+        fake.join().unwrap();
+        assert!(periods >= 40, "the guest got {periods} periods of the {} the helper sent", sent.load(Ordering::Relaxed));
+        assert!(stopped.load(Ordering::Acquire), "the helper never got AU_STOP(input)");
     }
 }

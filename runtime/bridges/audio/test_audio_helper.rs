@@ -96,6 +96,8 @@ struct Knobs {
     mic_fail_mono: bool,
     mic_short_chunk: i32,
     mic_disconnect_once: bool,
+    /// An input open takes this long inside AAudio (S24 Ultra Boot 15b: about 5 s in a session).
+    mic_open_delay_s: f64,
 }
 
 impl Knobs {
@@ -126,6 +128,7 @@ impl Knobs {
             mic_fail_mono: false,
             mic_short_chunk: 0,
             mic_disconnect_once: false,
+            mic_open_delay_s: 0.0,
         }
     }
 }
@@ -445,6 +448,10 @@ struct FakeAAudio(Arc<Fake>);
 
 impl AAudio for FakeAAudio {
     fn open(&self, r: &StreamRequest) -> Result<Arc<dyn AStream>, i32> {
+        let delay = self.0.k().mic_open_delay_s;
+        if !r.output && delay > 0.0 {
+            nap_s(delay); // the knobs' lock is not held: the speaker's opens go on meanwhile
+        }
         let mut k = self.0.k();
         if !r.output {
             if k.mic_fail_mono && r.channels == 1 {
@@ -1468,6 +1475,54 @@ fn mic_short_reads_accumulate_and_reconnects_on_disconnect() {
     assert_eq!(after.len(), 3, "reopened mic did not resume PCM packets");
     assert_eq!(after[0].0, 240);
 
+    run.header(AU_STOP, false, 0, 0);
+    run.down();
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// fix-mic-open-thread (2026-12-06): a slow AAudio input open (S24 Ultra Boot 15b: about 5 s) runs on the reader's
+/// thread. The main loop goes on (the speaker starts at once), and a STOP of the microphone during the open closes the
+/// stream when the open returns: no microphone left running with nobody reading it.
+#[test]
+fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().mic_open_delay_s = 0.6;
+
+    // 1. A STOP during the open: the main loop answers at once, the stream is closed when the open returns.
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    run.header(AU_START, true, 2, 48000);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 0.4 && !run.helper.streams_open().0 {
+        nap_s(0.005);
+    }
+    assert!(run.helper.streams_open().0, "the speaker waited for the microphone's open");
+    assert!(time::monotonic_s() - t0 < 0.4);
+    run.header(AU_STOP, false, 0, 0);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && fake.k().in_opens == 0 {
+        nap_s(0.01);
+    }
+    let in_stream = fake.k().last_in.clone().expect("the open returned");
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 1.0 && !in_stream.closed.load(Ordering::Relaxed) {
+        nap_s(0.01);
+    }
+    assert!(in_stream.closed.load(Ordering::Relaxed), "a STOP during the open left the microphone open");
+    assert!(!run.helper.streams_open().1);
+    assert!(recv_mic_pcm(run.guest.as_raw_fd(), 1).is_empty());
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+
+    // 2. No STOP: after the slow open the microphone runs and its periods reach the guest.
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, false, 1, 48000);
+    let pkts = recv_mic_pcm(run.guest.as_raw_fd(), 3);
+    assert_eq!(pkts.len(), 3);
+    assert_eq!(pkts[0].0, 240);
     run.header(AU_STOP, false, 0, 0);
     run.down();
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
