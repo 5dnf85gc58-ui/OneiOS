@@ -5,6 +5,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_common::Map;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The name of the main cache file in the cache's folder.
@@ -24,21 +25,20 @@ pub fn is_call(word: u32) -> bool {
     (word & 0xfc00_0000) == 0x9400_0000 || (word & 0xffff_fc1f) == 0xd63f_0000 || (word & 0xfeff_f800) == 0xd63f_0800
 }
 
+#[inline]
 pub fn u32_at(data: &[u8], off: usize) -> Option<u32> {
-    let b = data.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    oneios_common::bytes::u32_le(data, off)
 }
 
+#[inline]
 pub fn u64_at(data: &[u8], off: usize) -> Option<u64> {
-    let b = data.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    oneios_common::bytes::u64_le(data, off)
 }
 
 /// The bytes from `off` to the next NUL (to the end of the data when there is none).
+#[inline]
 pub fn cstr_at(data: &[u8], off: usize) -> &[u8] {
-    let tail = data.get(off..).unwrap_or(&[]);
-    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    &tail[..end]
+    oneios_common::bytes::cstr_at(data, off)
 }
 
 /// The UUID of a cache: 16 bytes at 0x58 of the main file's header. Reads only the header.
@@ -76,6 +76,34 @@ pub struct TextRange {
     pub image: u32,
 }
 
+struct LocalSymbolsIndex {
+    local_off: usize,
+    nlist_off: usize,
+    str_off: usize,
+    /// `dylibOffset` -> `(start, count)` in the `.symbols` local nlist table.
+    entries: HashMap<u64, (usize, usize)>,
+}
+
+fn index_local_symbols(sym: &[u8]) -> Option<LocalSymbolsIndex> {
+    let local_off = usize::try_from(u64_at(sym, 0x48)?).ok()?;
+    let field = |i: usize| u32_at(sym, local_off.checked_add(4 * i)?).map(|v| v as usize);
+    let (nlist_off, str_off, ent_off, ent_count) = (field(0)?, field(2)?, field(4)?, field(5)?);
+    let table_start = local_off.checked_add(ent_off)?;
+    let table_end = table_start.checked_add(ent_count.checked_mul(16)?)?;
+    if table_end > sym.len() {
+        return None;
+    }
+    let mut entries = HashMap::with_capacity(ent_count);
+    for i in 0..ent_count {
+        let at = table_start + 16 * i;
+        let dylib_off = u64_at(sym, at)?;
+        let start = u32_at(sym, at + 8)? as usize;
+        let count = u32_at(sym, at + 12)? as usize;
+        entries.entry(dylib_off).or_insert((start, count));
+    }
+    Some(LocalSymbolsIndex { local_off, nlist_off, str_off, entries })
+}
+
 pub struct Cache {
     pub dir: PathBuf,
     /// MAIN_NAMES[0] or [1]: which the folder has.
@@ -92,6 +120,7 @@ pub struct Cache {
     /// (address, path) of every image.
     pub images: Vec<(u64, String)>,
     symbols_file: Option<Map>,
+    local_symbols: Option<LocalSymbolsIndex>,
     /// The subcache files the header names that are not in the folder (a partial copy: `apfs-copy` of only the
     /// files a question needs, tools/oneios-tool/README.md "sym"). Empty for a whole cache.
     pub missing: Vec<String>,
@@ -197,7 +226,8 @@ impl Cache {
         maps.sort_by_key(|m| m.addr);
         let symbols_path = dir.join(format!("{main_name}.symbols"));
         let symbols_file = if symbols_path.exists() { Some(Map::open(&symbols_path)?) } else { None };
-        Ok(Cache { dir: dir.to_path_buf(), main_name, files, file_names: names, uuid, base, size, max_slide, maps, images, symbols_file, missing })
+        let local_symbols = symbols_file.as_deref().and_then(index_local_symbols);
+        Ok(Cache { dir: dir.to_path_buf(), main_name, files, file_names: names, uuid, base, size, max_slide, maps, images, symbols_file, local_symbols, missing })
     }
 
     /// The name of this cache's index folder ([`index_name`]).
@@ -330,26 +360,18 @@ impl Cache {
             .as_ref()
             .ok_or_else(|| anyhow!("{}: no {}.symbols file", self.dir.display(), self.main_name))?;
         let cut = || anyhow!("{}.symbols: the local symbols are cut", self.main_name);
-        let local_off = usize::try_from(u64_at(sym, 0x48).ok_or_else(cut)?).map_err(|_| cut())?;
-        let field = |i: usize| u32_at(sym, local_off + 4 * i).map(|v| v as usize).ok_or_else(cut);
-        let (nlist_off, str_off, ent_off, ent_count) = (field(0)?, field(2)?, field(4)?, field(5)?);
+        let local = self.local_symbols.as_ref().ok_or_else(cut)?;
         let wanted = addr.wrapping_sub(self.base);
-        for i in 0..ent_count {
-            let at = local_off + ent_off + 16 * i;
-            if u64_at(sym, at).ok_or_else(cut)? != wanted {
-                continue;
-            }
-            let start = u32_at(sym, at + 8).ok_or_else(cut)? as usize;
-            let count = u32_at(sym, at + 12).ok_or_else(cut)? as usize;
+        if let Some(&(start, count)) = local.entries.get(&wanted) {
+            out.reserve(count);
             for k in start..start + count {
-                let entry = local_off + nlist_off + 16 * k;
+                let entry = local.local_off + local.nlist_off + 16 * k;
                 let strx = u32_at(sym, entry).ok_or_else(cut)? as usize;
                 let value = u64_at(sym, entry + 8).ok_or_else(cut)?;
                 if value != 0 {
-                    out.push((value, cstr_at(sym, local_off + str_off + strx)));
+                    out.push((value, cstr_at(sym, local.local_off + local.str_off + strx)));
                 }
             }
-            break;
         }
         Ok(out)
     }

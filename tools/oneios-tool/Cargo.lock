@@ -1241,7 +1241,6 @@ dependencies = [
  "anyhow",
  "libc",
  "memmap2",
- "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1265,7 +1264,6 @@ dependencies = [
  "apk-info-zip",
  "clap",
  "oneios-common",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1403,7 +1401,6 @@ dependencies = [
  "memmap2",
  "object",
  "oneios-common",
- "rayon",
  "serde",
  "serde_json",
 ]

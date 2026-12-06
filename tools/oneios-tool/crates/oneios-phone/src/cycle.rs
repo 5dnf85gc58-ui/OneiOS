@@ -9,7 +9,6 @@ use crate::adb::{last_lines, Adb, STAGE};
 use crate::log::{catch_stop, sleep_or_stop, stopped, Mark, Markers};
 use crate::{app, phone, pull};
 use anyhow::{anyhow, bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::io::AsRawFd;
@@ -124,10 +123,7 @@ pub fn local_date_time() -> (String, String) {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path).with_context(|| path.display().to_string())?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).with_context(|| path.display().to_string())?;
-    Ok(oneios_common::hex(&h.finalize()))
+    Ok(oneios_common::sha256_file(path)?.1)
 }
 
 fn newer(a: &Path, b: &Path) -> bool {
@@ -401,7 +397,7 @@ impl Cycle<'_> {
         if let Some(dir) = &self.runtime_dir {
             let raw = fs::read(dir.join("runtime.json")).with_context(|| format!("{} has no runtime.json", dir.display()))?;
             let j: serde_json::Value = serde_json::from_slice(&raw).context("runtime.json")?;
-            runtime = phone.get("runtime/runtime.json") != Some(&oneios_common::hex(&Sha256::digest(&raw)));
+            runtime = phone.get("runtime/runtime.json") != Some(&oneios_common::sha256_hex(&raw));
             for f in j.get("files").and_then(|f| f.as_array()).into_iter().flatten() {
                 if let (Some(path), Some(sha)) = (f.get("path").and_then(|p| p.as_str()), f.get("sha256").and_then(|s| s.as_str())) {
                     runtime |= phone.get(&format!("runtime/{path}")).map(String::as_str) != Some(sha);
