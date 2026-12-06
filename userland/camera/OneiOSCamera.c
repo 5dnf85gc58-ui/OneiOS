@@ -414,6 +414,47 @@ oneios_camera_disable_pocket_detection(void)
 	oneios_camera_say("pocket: no CMSuppressionManager%s: pocket detection %s", mgr == NULL ? " class" : " (not available)",
 	    m != NULL ? "off (isPocketDetectionSupported -> NO)" : "left (isPocketDetectionSupported not found)");
 }
+
+/*
+ * Responsive Shutter off: its ring of compressed Bayer frames needs Apple's ISP (Boot 15f, 2026-12-06). With the
+ * camera page open, every graph build of the front camera failed -16401 (the format hook's lines): the source's
+ * sensor-raw output ('bgg4', SensorRawPixelFormat) meets the Still Image Coordinator, a passthrough, whose consumer
+ * is the BWCompressedShotBufferNode, and that node takes only 'bxc8'/'bvc8' (CMCapture's regrouped Bayer layouts
+ * that CMPhoto compresses: FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat). Our camera is a software ISP
+ * that makes NV12 and never writes those. -[FigCapturePhotonicEngineSinkPipeline _buildStillImageSinkPipeline...]
+ * adds the node only when the configuration's responsiveShutterSupported and fastCapturePrioritizationEnabled are
+ * both YES, so responsiveShutterSupported answers NO on both still-image pipeline configurations: no node, no
+ * compressed-format requirement, and the still path takes the coordinator's own buffers as on an iPhone without
+ * Responsive Shutter.
+ */
+void
+oneios_camera_disable_responsive_shutter(void)
+{
+	static const char *const classes[] = {
+		"FigCapturePhotonicEngineSinkPipelineConfiguration",
+		"FigCaptureStillImageUnifiedBracketingSinkPipelineConfiguration",
+	};
+	static bool done;
+	void *sel, *c, *m;
+	int set = 0;
+
+	if (done || oneios_camera_off() || objc.get_class == NULL || objc.sel == NULL || objc.instance_method == NULL ||
+	    objc.set_imp == NULL) {
+		return;
+	}
+	done = true;
+	sel = objc.sel("responsiveShutterSupported");
+	for (size_t i = 0; sel != NULL && i < sizeof(classes) / sizeof(classes[0]); i++) {
+		c = objc.get_class(classes[i]);
+		m = c != NULL ? objc.instance_method(c, sel) : NULL;
+		if (m != NULL) {
+			(void)objc.set_imp(m, (oneios_objc_imp_t)oneios_ret_false_bool);
+			set++;
+		}
+	}
+	oneios_camera_say("shutter: responsiveShutterSupported -> NO on %d of 2 still pipeline configurations (no "
+	    "compressed shot buffer: it takes only bxc8/bvc8 raw, which a software ISP does not write)", set);
+}
 __attribute__((constructor))
 static void
 oneios_camera_load(void)
@@ -422,4 +463,5 @@ oneios_camera_load(void)
 	oneios_camera_disable_ane_smartstyle();
 	oneios_camera_name_format_failures();
 	oneios_camera_disable_pocket_detection();
+	oneios_camera_disable_responsive_shutter();
 }

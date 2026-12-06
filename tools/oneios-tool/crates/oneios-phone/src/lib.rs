@@ -163,6 +163,12 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
     },
+    /// Only during a session: a touch written into the touch screen's evdev node (sendevent), as a finger would give
+    /// it: tap X Y or swipe X1 Y1 X2 Y2, in percent of the screen (x across, y down). For driving iOS from the computer
+    Inject {
+        #[command(subcommand)]
+        command: InjectCommand,
+    },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
         #[command(subcommand)]
@@ -421,6 +427,24 @@ pub enum SimCommand {
 }
 
 #[derive(clap::Subcommand)]
+pub enum InjectCommand {
+    /// One tap at X Y (percent of the screen)
+    Tap { x: f64, y: f64 },
+    /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
+    /// flick, as a page swipe needs; a slow drag that the page takes back is --ms 1500)
+    Swipe {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[arg(long, default_value_t = 12)]
+        steps: u32,
+        #[arg(long, default_value_t = 200)]
+        ms: u32,
+    },
+}
+
+#[derive(clap::Subcommand)]
 pub enum BacklightCommand {
     /// The level, max_brightness, and One UI's own value that the return writes back (read only)
     Status,
@@ -586,6 +610,13 @@ pub fn main(cli: Cli) -> i32 {
             } else {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
+        }
+        Command::Inject { command } => {
+            let g = match command {
+                InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
+                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => session::Gesture::Swipe { x1, y1, x2, y2, steps, ms },
+            };
+            Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Backlight { command: BacklightCommand::Status } => Adb::connect(serial).and_then(|adb| session::backlight_status(&adb)),
         Command::Backlight { command: BacklightCommand::Set { level } } => Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level)),

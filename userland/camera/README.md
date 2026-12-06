@@ -444,6 +444,32 @@ Built 2026-12-06 (CDHash `5626e2f9`), host tests pass, staged as `out/boot15f-st
 lines: `pocket: no CMSuppressionManager ...: pocket detection off`, no `pocketDetectionNode` assert, no cameracaptured
 crash, and `format: connection 1 ...` naming the -16401 connection.
 
+**Boot 15f (booted 2026-12-06):** the pocket gate works (`pocket: no CMSuppressionManager (not available): pocket
+detection off`), no -12780, no crash. The Camera at boot is only a dasd prewarm (suspended a second later); the session
+runs once the Cover Sheet's camera page stays open (`oneios-tool phone inject swipe 75 50 10 50`: a slow drag snaps
+back, and the page's client is then refused as backgrounded, interruption -16403). Then every graph build failed
+-16401, named by the format hook:
+
+```text
+format: connection 1 of this process found no common format (graph -16401): media vide
+format: from [1/1] <BWMultiStreamCameraSourceNode> 'FrontSuperWide Camera'
+format: to [1/1] <BWStillImageCoordinatorNode> 'Still Image Coordinator'
+format: output requires ... HeightAlignment = 16, bgg4, ... BPRAlignment = 64, PlaneAlignment = 64
+format: unmet together ( "... bgg4 ...", "... WidthAlignment = 16, HeightAlignment = 16, [bxc8, bvc8], ... BPRAlignment = 64" )
+```
+
+The coordinator's sensor-raw input takes any format (an empty `BWVideoFormatRequirements`, passthrough); the `bxc8`/
+`bvc8` demand is its consumer's, the BWCompressedShotBufferNode (Responsive Shutter's ring of CMPhoto-compressed raw
+frames: `sym imm --image CMCapture 0x62786338` finds both FourCCs in it and in
+`FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat`). `-[FigCapturePhotonicEngineSinkPipeline
+_buildStillImageSinkPipelineWithConfiguration:...]` builds that node only when the configuration's
+`responsiveShutterSupported` and `fastCapturePrioritizationEnabled` are YES. A software ISP never writes Apple's
+regrouped Bayer, so `oneios_camera_disable_responsive_shutter()` makes `responsiveShutterSupported` answer NO on
+`FigCapturePhotonicEngineSinkPipelineConfiguration` and `FigCaptureStillImageUnifiedBracketingSinkPipelineConfiguration`
+(load line `shutter: responsiveShutterSupported -> NO on 2 of 2 still pipeline configurations ...`). Built (CDHash
+`a77ddd74`), host tests pass, staged as `out/boot15g-stage/kernel.kc.gpuaddon`. Proof lines: that load line, no
+`format: connection` line, `transitionToSessionStatus: ... Starting Running -> Running`.
+
 ## What the next session's logs must show
 
 Kernel log (`xnuhost.log`):

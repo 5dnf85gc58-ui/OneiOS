@@ -124,6 +124,10 @@ fn build_cache(dir: &Path) {
     // whose selector text is the image table's first path (adrp x1 a page back, add x1, x1, #0x500, b).
     put32(&mut main, 0x1300, 0x5280_ae67);
     put32(&mut main, 0x1304, 0x9280_0022);
+    // and a FourCC built in two halves: movz w3, #0x6338; nop; movk w3, #0x6278, lsl #16 ('bxc8')
+    put32(&mut main, 0x1308, 0x528c_6703);
+    put32(&mut main, 0x130c, 0xd503_201f);
+    put32(&mut main, 0x1310, 0x72ac_4f03);
     put32(&mut main, 0x1380, 0xf0ff_ffe1);
     put32(&mut main, 0x1384, 0x9114_0021);
     put32(&mut main, 0x1388, 0x1400_0010);
@@ -648,6 +652,12 @@ fn immediates_and_objc_stubs() {
          0x180001304  libalpha.dylib  _z_local_same + 0x104  mov x2, #0xfffffffffffffffe (18446744073709551614)\n"
     );
     // --image keeps one image's text; a name no image has is refused
+    // movz then a movk to the same register a word later: reported at the movz with the whole value
+    let (status, out, _) = f.run(&["imm", "0x62786338"]);
+    assert_eq!((status, out.as_str()), (0, "0x180001308  libalpha.dylib  _z_local_same + 0x108  mov w3, #0x62786338 (1652056888)\n"));
+    use oneios_sym::cache::movk;
+    assert_eq!(movk(0x72ac_4f03), Some((3, false, 16, 0x6278)));
+    assert_eq!(movk(0x528c_6703), None);
     let (status, out, _) = f.run(&["imm", "--image", "Beta", "1395"]);
     assert_eq!((status, out.as_str()), (1, "0x573: no movz or movn loads it\n"));
     let (status, _, err) = f.run(&["imm", "--image", "Gamma", "1395"]);

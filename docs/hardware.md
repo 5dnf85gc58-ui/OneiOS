@@ -4159,7 +4159,14 @@ single remaining graph-build blocker (188/188 failures):
   nodes and unmet requirements on a failure (`format: ...` lines; userland/camera/README.md "The graph's format
   resolution, named"). Boot 15e: the log itself crashed cameracaptured (mediaType is a FourCharCode; fixed), and the
   Cover Sheet camera failed -12780 on pocket detection (no CMSuppressionManager; now off where unavailable). Built
-  (CDHash `5626e2f9`), staged as `out/boot15f-stage/kernel.kc.gpuaddon`; not booted.
+  (CDHash `5626e2f9`), booted in Boot 15f: `pocket: ... pocket detection off`, no -12780, no crash.
+- Boot 15f, the camera page opened with `oneios-tool phone inject swipe 75 50 10 50` (the session ran `Idle -> Starting
+  Running`): every build of the front camera's graph failed -16401 at the connection `FrontSuperWide Camera` ->
+  `Still Image Coordinator`: the source's sensor raw is `bgg4`, the coordinator (a passthrough) feeds the
+  BWCompressedShotBufferNode, which takes only `bxc8`/`bvc8` (Apple ISP's compressed regrouped Bayer). That node is
+  built only for `responsiveShutterSupported` and `fastCapturePrioritizationEnabled`; the plug-in now answers
+  `responsiveShutterSupported` NO on both still pipeline configurations (load line `shutter: ...`). Built (CDHash
+  `a77ddd74`), staged as `out/boot15g-stage/kernel.kc.gpuaddon`, Boot 15g.
 
 ### Missing, unknown
 

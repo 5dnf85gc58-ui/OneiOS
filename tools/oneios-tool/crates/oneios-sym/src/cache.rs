@@ -455,9 +455,26 @@ pub fn mov_imm(word: u32) -> Option<(u32, bool, u64)> {
     Some((word & 31, wide, value))
 }
 
+/// `movk` (keeps the other halves): (register, 64-bit?, shift, 16-bit immediate).
+pub fn movk(word: u32) -> Option<(u32, bool, u32, u64)> {
+    if word & 0x7f80_0000 != 0x7280_0000 {
+        return None; // opc 11, bits 28..23 100101
+    }
+    let wide = word >> 31 == 1;
+    let hw = (word >> 21) & 3;
+    if !wide && hw > 1 {
+        return None;
+    }
+    Some((word & 31, wide, 16 * hw, u64::from((word >> 5) & 0xffff)))
+}
+
+/// How far after a `movz`/`movn` its `movk`s are followed (compilers put them next to it or a few words on).
+const MOVK_WINDOW: usize = 6;
+
 impl Cache {
-    /// Every `movz`/`movn` in an image's `__TEXT` that puts one of `values` in a register (a 32-bit register matches
-    /// a value's low 32 bits): (site, register, 64-bit?, value), sorted by site. `only` keeps the images whose index
+    /// Every `movz`/`movn` in an image's `__TEXT` that puts one of `values` in a register, alone or with the `movk`s
+    /// to the same register in the MOVK_WINDOW words after it (a FourCC, a 32-bit error code), reported at the
+    /// `movz`/`movn` (a 32-bit register matches a value's low 32 bits): (site, register, 64-bit?, value), sorted by site. `only` keeps the images whose index
     /// it holds (all when None). `sym imm`: an assert's line number, an error code, a property's tag.
     pub fn imms(&self, values: &[u64], only: Option<&std::collections::HashSet<u32>>) -> Result<Vec<(u64, u32, bool, u64)>> {
         use rayon::prelude::*;
@@ -475,15 +492,31 @@ impl Cache {
                     if bytes.len() < 4 {
                         break;
                     }
-                    for (k, w) in bytes.chunks_exact(4).enumerate() {
-                        let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                        if let Some((reg, wide, value)) = mov_imm(word) {
-                            if if wide { want.contains(&value) } else { want32.contains(&value) } {
+                    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                    let last = va + 4 * words.len() as u64 >= r.end;
+                    // the next read starts MOVK_WINDOW words back, so a movz at a chunk's end still sees its movks
+                    let scan = if last { words.len() } else { words.len().saturating_sub(MOVK_WINDOW) };
+                    let hit = |wide: bool, v: u64| if wide { want.contains(&v) } else { want32.contains(&v) };
+                    for k in 0..scan {
+                        let Some((reg, wide, mut value)) = mov_imm(words[k]) else { continue };
+                        if hit(wide, value) {
+                            found.push((va + 4 * k as u64, reg, wide, value));
+                        }
+                        for &w in words.iter().skip(k + 1).take(MOVK_WINDOW) {
+                            let Some((r2, w2, shift, imm)) = movk(w) else { continue };
+                            if r2 != reg || w2 != wide {
+                                continue;
+                            }
+                            value = (value & !(0xffff << shift)) | imm << shift;
+                            if hit(wide, value) {
                                 found.push((va + 4 * k as u64, reg, wide, value));
                             }
                         }
                     }
-                    va += (bytes.len() & !3) as u64;
+                    if last || scan == 0 {
+                        break;
+                    }
+                    va += 4 * scan as u64;
                 }
                 found
             })
