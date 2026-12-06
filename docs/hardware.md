@@ -466,8 +466,11 @@ Tap / cell route (`wifi=tap` and `wifi=cell`): `runtime/bridges/net/net.rs` + `k
 in the bridge: `192.168.77.2/24`, opt-in `DnsRelay` over xnuhost's own socket asking the uplink gateway first, IPv4/L4
 checksum repair on tap RX, and `net: 60 s:` frame/ICMP/DNS counters) and `runtime/bridges/net/oneios-net.sh` (selector-safe
 policy rules at priorities `16010`/`16020` never touching netd's `16000`, `gateway:` output for `DnsRelay`, `ONEIOS_NET_UPLINK`,
-and stateless `follow` run each minute by xnuhost to track Wi-Fi <-> mobile-data uplink changes; `ONEIOS_WIFI_CELL_IF_NO_WIFI=1`
-opts into falling back from `wifi=auto` to `wifi=cell` when One UI has mobile data and no Wi-Fi, off by default).
+and stateless `follow` run each minute by xnuhost to track Wi-Fi <-> mobile-data uplink changes; `wifi-cell-if-no-wifi=1`
+in `xnuhost.conf` (`phone conf set`; else the host row's `ONEIOS_WIFI_CELL_IF_NO_WIFI=1`) opts into falling back from
+`wifi=auto` to `wifi=cell` when One UI has mobile data and no Wi-Fi, off by default on the S24 Ultra; without it xnuhost
+logs `wifi: One UI had no Wi-Fi connection but mobile data on rmnet_dataN: iOS gets the Wi-Fi chip ...`;
+[cellular.md](cellular.md) 4).
 
 ### Tested
 

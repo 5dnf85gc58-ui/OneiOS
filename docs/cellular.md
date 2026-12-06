@@ -24,6 +24,31 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
    `isSIMPresentForSlot:`, `isDualSIMEnabled`, `carrierBundleInfoForSlot:`, `signalStrengthChanged:info:`, etc.) remain
    present in `24B156` (section 2).
 
+**Why cellular and eSIM do not work in iOS on the owner's phone (traced 2026-12-06, read-only, beside a running
+session) [F]:**
+1. **No line to carry data.** `oneios-tool phone sim` in the session: `SIM1 absent; SIM2 absent (dsds)` from
+   `gsm.sim.state`, the same as beside One UI on 2026-12-05 (section 1: 6 eSIM profiles stored, **none enabled**).
+   With no SIM and no enabled eSIM profile the modem has nothing to register, so no path (ours or Android's) has mobile
+   data. Fix on the phone, not in code: enable a SIM or an eSIM profile and Mobile data in One UI before the switch.
+2. **The S24 Ultra never took the mobile-data uplink.** The session runs `wifi=auto` (the Wi-Fi chip). The fallback to
+   `wifi=cell` when One UI has mobile data and no Wi-Fi existed only behind `ONEIOS_WIFI_CELL_IF_NO_WIFI=1`, an
+   environment variable set by the S25 Ultra's host row: no `xnuhost.conf` key, so on this phone a switch made on mobile
+   data left iOS with no network and no line saying why. **Fixed:** `wifi-cell-if-no-wifi=0|1` and `cell-iradio=0|1`
+   are `xnuhost.conf` keys (`phone conf set`, no image staging; over the environment), and `wifi=auto` with a mobile
+   address and no Wi-Fi one now logs `wifi: One UI had no Wi-Fi connection but mobile data on rmnet_dataN: iOS gets the
+   Wi-Fi chip ...` when the key is off. The default stays off (no unbooted S24 Ultra default flip).
+3. **The IRadio client asked the wrong slot.** `ONEIOS_CELL_IRADIO=1` opened slot 1 unless `ONEIOS_CELL_SLOT=2`; on this
+   dual-SIM phone the active line (an eSIM, `persist.radio.esim.slotswitch=tsds2`) can be slot 2. **Fixed:** xnuhost
+   opens the slot whose SIM is READY in `gsm.sim.state` (`Snapshot::data_slot`), `ONEIOS_CELL_SLOT` over it.
+4. **`phone sim` claimed `0 active eSIM / 0 stored` in a session**, where `dumpsys isub` is gone with zygote and the
+   counts are unknown. **Fixed:** it says `eSIM profile counts unknown (no dumpsys isub ...)` (`Subs::known`), and its
+   hint names `wifi-cell-if-no-wifi=1`.
+5. **SIM/eSIM state in iOS: by design not yet.** iOS's log (`out/boot15f/ioslog.txt`, 24B156) shows the
+   `CommCenter-noncellular` of section 2 as expected: `Could not find SubscriberSimInterface for getSIMStatus`,
+   `Baseband not booted in correct state for kOnline; waiting`, `ddb.mgr no active personality!`. Without an Apple
+   baseband CommCenter has no SIM to show, and the eSIM pane (`CellularPlanDaemon.xpc`) is not loaded: on-iOS eSIM is
+   not feasible (section 6); a status-bar SIM/operator/bars display is stage 4 (not built).
+
 **Phone vs host status:** Samsung `rild`'s live AIDL v2 versions and interface hashes were read-only verified on the
 owner's SM-S928B (2026-12-06); `wifi=cell`, `phone sim`, `cellctl`, and the `IRadio*` client are host-tested only
 (**not booted** in a cellular `wifi=cell` session yet).
@@ -185,6 +210,9 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
 
 Host tests (2026-12-06):
+- (2026-12-06, the cellular fixes) `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse -p oneios-switches -p xnuhost`
+  (`session_detail_says_esim_counts_unknown`, `iradio_slot_is_the_ready_sims`, `conf_key_over_env`, the config keys) and
+  `cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone sim`
 - `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse` (snapshot, session-mode, privacy, AIDL v2
   wire round-trips, callback dispatcher lifecycle, ACK_EXP handling, malformed parcel rejection)
 - `cargo test --manifest-path runtime/Cargo.toml -p xnuhost` (includes `cell_startup_line` test in `session/bridges.rs`)
@@ -192,7 +220,13 @@ Host tests (2026-12-06):
 
 Phone proof commands (when ready for a cellular session on SM-S928B):
 - Beside One UI (read-only): `oneios-tool phone sim` / `oneios-tool phone sim esim` / `oneios-tool phone sim probe --binary <path-to-cellctl>`
-- In a `wifi=cell` session: verify `cell: ... wifi=cell: over mobile data (rmnet_dataN, SIM1 ...)` and `oneios-net: up: oneios0 192.168.77.1/24 -> rmnet_dataN` in `xnuhost.log`, and optionally `ONEIOS_CELL_IRADIO=1` for live `cell: iradio SIM1: ...` lines.
+- The first mobile-data session (not booted yet): in One UI enable a SIM or eSIM profile and Mobile data, turn Wi-Fi
+  off, `oneios-tool phone conf set wifi-cell-if-no-wifi=1` (and `cell-iradio=1` for the IRadio lines), then switch.
+  Proof lines in `xnuhost.log`: `net: the phone's IPv4 interfaces at the start: ... rmnet_dataN ...`, `wifi: One UI had
+  no Wi-Fi connection and mobile data on rmnet_dataN: iOS gets the made-up network over it (wifi=cell;
+  wifi-cell-if-no-wifi=1)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, SIMn ...)`, `oneios-net: up:
+  oneios0 192.168.77.1/24 -> rmnet_dataN`, and with `cell-iradio=1` `cell: iradio SIMn: ...` on the READY slot. Take
+  the keys out again with `phone conf unset` if the session shows a fault.
 
 ## 10. Risks and rules
 

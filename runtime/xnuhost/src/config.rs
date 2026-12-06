@@ -548,6 +548,8 @@ const GIVEN_KEYS: &[&str] = &[
     "cpu-pin",
     "cpu-fast-first",
     "cpu-pin-core-ctl",
+    "wifi-cell-if-no-wifi",
+    "cell-iradio",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -802,6 +804,11 @@ pub struct Config {
     pub cpu_fast_first: Option<bool>,
     /// cpu-pin-core-ctl=0|1: keep 1:1 core pins even when Qualcomm core_ctl is present (None: ONEIOS_CPU_PIN_CORE_CTL env decides).
     pub cpu_pin_core_ctl: Option<bool>,
+    /// wifi-cell-if-no-wifi=0|1: wifi=auto gives iOS the made-up network over mobile data (wifi=cell) when One UI had
+    /// no Wi-Fi address but a mobile one at the switch (None: ONEIOS_WIFI_CELL_IF_NO_WIFI env decides; docs/cellular.md 4).
+    pub wifi_cell_if_no_wifi: Option<bool>,
+    /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
+    pub cell_iradio: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1217,6 +1224,8 @@ impl Config {
             cpu_pin: CpuPin::On,
             cpu_fast_first: None,
             cpu_pin_core_ctl: None,
+            wifi_cell_if_no_wifi: None,
+            cell_iradio: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1471,6 +1480,8 @@ impl Config {
             }
             "cpu-fast-first" => self.cpu_fast_first = Some(flag(value)?),
             "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
+            "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
+            "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -1918,6 +1929,8 @@ impl Config {
         take!(self, image, "cpu-pin", cpu_pin);
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
+        take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
+        take!(self, image, "cell-iradio", cell_iradio);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {

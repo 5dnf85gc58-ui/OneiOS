@@ -245,6 +245,11 @@ fn command_line_and_image_set() {
     assert_eq!(run(&["--image", &image, "--set", "wifi=off"]).unwrap().wifi, Wifi::Off);
     assert_eq!(run(&["--image", &image, "--set", "wifi=sim"]).unwrap().wifi, Wifi::Sim);
     assert_eq!(run(&["--image", &image, "--set", "wifi=cell"]).unwrap().wifi, Wifi::Cell);
+    // mobile data for wifi=auto and the IRadio client: unset (the environment decides) until xnuhost.conf says
+    assert_eq!(Config::new().wifi_cell_if_no_wifi, None);
+    let c = run(&["--image", &image, "--set", "wifi-cell-if-no-wifi=1", "--set", "cell-iradio=0"]).unwrap();
+    assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio), (Some(true), Some(false)));
+    assert!(args(&mut Config::new(), &["--image", &image, "--set", "wifi-cell-if-no-wifi=maybe"]).is_err());
     // refused
     assert!(args(&mut Config::new(), &["--image", &image, "--set", "wifi=nat"]).is_err());
     assert!(args(&mut Config::new(), &["--image", &image, "--bluetooth", "usb"]).is_err());

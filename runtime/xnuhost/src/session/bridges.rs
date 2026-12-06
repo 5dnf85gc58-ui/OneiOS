@@ -550,13 +550,14 @@ fn mobile_instead_of_wifi(ipv4: &[(String, String)]) -> Option<String> {
 
 /// Builds the lasting `cell:` startup line for `wifi=cell` from `getprop` and `ip -4 route get 1.1.1.1`
 /// (both work when zygote/system_server is stopped in a session).
+#[cfg(test)]
 fn cell_startup_line(getprop: &str, route_get: &str) -> String {
     onecell::Snapshot::parse_session(getprop, route_get).summary()
 }
 
 /// Logs the phone's cellular / uplink summary at `wifi=cell` startup (never invokes `dumpsys`, since zygote
-/// is stopped in a session).
-fn log_cell_startup() {
+/// is stopped in a session) and gives the 0-based slot whose SIM is READY (else has a card), from `gsm.sim.state`.
+fn log_cell_startup() -> Option<usize> {
     let getprop = std::process::Command::new("getprop")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -566,7 +567,14 @@ fn log_cell_startup() {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    logi!("{}", cell_startup_line(&getprop, &route));
+    let snap = onecell::Snapshot::parse_session(&getprop, &route);
+    logi!("{}", snap.summary());
+    snap.data_slot()
+}
+
+/// A `key=0|1` of xnuhost.conf when given, else the environment variable NAME (`1`: on), else off.
+fn env_or_conf(conf: Option<bool>, name: &str) -> bool {
+    conf.unwrap_or_else(|| std::env::var(name).is_ok_and(|v| v == "1"))
 }
 
 /// `oneios-net.sh`'s gateway text as an address: `A.B.C.D`, or None (`none`, anything else).
@@ -1056,14 +1064,24 @@ impl Bridges {
             }
         );
         let mut wifi = config.wifi;
-        if wifi == Wifi::Auto && std::env::var("ONEIOS_WIFI_CELL_IF_NO_WIFI").is_ok_and(|v| v == "1") {
+        // wifi-cell-if-no-wifi=1 in xnuhost.conf (`phone conf set`), else ONEIOS_WIFI_CELL_IF_NO_WIFI=1 (a host row's).
+        // Without either, the S24 Ultra's wifi=auto always gave iOS the Wi-Fi chip, so a switch made on mobile data
+        // alone left iOS with no network and no line saying why (docs/cellular.md 4).
+        if wifi == Wifi::Auto {
             if let Some(mobile) = mobile_instead_of_wifi(&ipv4) {
-                logi!(
-                    "wifi: One UI had no Wi-Fi connection and mobile data on {mobile}: iOS gets the made-up network over \
-                     it (wifi=cell; ONEIOS_WIFI_CELL_IF_NO_WIFI=1); with Wi-Fi connected before the switch, the Wi-Fi chip"
-                );
-                std::env::set_var("ONEIOS_NET_UPLINK", &mobile); // oneios-net.sh routes the tap there
-                wifi = Wifi::Cell;
+                if env_or_conf(config.wifi_cell_if_no_wifi, "ONEIOS_WIFI_CELL_IF_NO_WIFI") {
+                    logi!(
+                        "wifi: One UI had no Wi-Fi connection and mobile data on {mobile}: iOS gets the made-up network \
+                         over it (wifi=cell; wifi-cell-if-no-wifi=1); with Wi-Fi connected before the switch, the Wi-Fi chip"
+                    );
+                    std::env::set_var("ONEIOS_NET_UPLINK", &mobile); // oneios-net.sh routes the tap there
+                    wifi = Wifi::Cell;
+                } else {
+                    logi!(
+                        "wifi: One UI had no Wi-Fi connection but mobile data on {mobile}: iOS gets the Wi-Fi chip and no \
+                         data until it joins a network; wifi-cell-if-no-wifi=1 (phone conf set) gives it the mobile data"
+                    );
+                }
             }
         }
         match wifi {
@@ -1078,10 +1096,14 @@ impl Bridges {
                 // The phone's uplink as a made-up, already-joined network with no 802.11 (wifi::cell): iOS's
                 // configd leases an address from the bridge and its frames go to the tap and oneios-net.sh's NAT,
                 // so data works over mobile data when there is no Wi-Fi.
-                log_cell_startup();
-                if std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1") {
+                let data_slot = log_cell_startup();
+                if env_or_conf(config.cell_iradio, "ONEIOS_CELL_IRADIO") {
+                    // The slot whose SIM is READY at the switch (gsm.sim.state; on this dual-SIM phone the active
+                    // line, an eSIM often, can be slot 2, and slot 1 was hard-wired), ONEIOS_CELL_SLOT=1|2 over it.
                     let slot = match std::env::var("ONEIOS_CELL_SLOT").ok().as_deref() {
                         Some("2") => onecell::iradio::RadioSlot::Slot2,
+                        Some("1") => onecell::iradio::RadioSlot::Slot1,
+                        _ if data_slot == Some(1) => onecell::iradio::RadioSlot::Slot2,
                         _ => onecell::iradio::RadioSlot::Slot1,
                     };
                     match onecell::client::RadioClient::open(None, slot) {
@@ -1457,6 +1479,28 @@ mod uplink_tests {
         let nosim = "[gsm.sim.state]: [ABSENT,ABSENT]\n[persist.radio.multisim.config]: [dsds]\n";
         let none = cell_startup_line(nosim, "RTNETLINK answers: Network is unreachable\n");
         assert!(none.contains("wifi=cell: no uplink: no SIM"), "{none}");
+    }
+
+    // The IRadio client's slot: the READY SIM's (an eSIM active in slot 2 was asked on slot 1 before).
+    #[test]
+    fn iradio_slot_is_the_ready_sims() {
+        let slot = |gp: &str| onecell::Snapshot::parse_session(gp, "").data_slot();
+        assert_eq!(slot("[gsm.sim.state]: [ABSENT,READY]\n"), Some(1));
+        assert_eq!(slot("[gsm.sim.state]: [READY,READY]\n"), Some(0));
+        assert_eq!(slot("[gsm.sim.state]: [PIN_REQUIRED,ABSENT]\n"), Some(0));
+        assert_eq!(slot("[gsm.sim.state]: [ABSENT,ABSENT]\n"), None);
+    }
+
+    // xnuhost.conf's key wins over the host row's environment, both ways.
+    #[test]
+    fn conf_key_over_env() {
+        let name = "ONEIOS_TEST_ENV_OR_CONF";
+        std::env::set_var(name, "1");
+        assert!(super::env_or_conf(None, name));
+        assert!(!super::env_or_conf(Some(false), name));
+        std::env::remove_var(name);
+        assert!(!super::env_or_conf(None, name));
+        assert!(super::env_or_conf(Some(true), name));
     }
 
     // `ip -4 -o addr show` as toybox prints it on the phone; Wi-Fi connected at the switch keeps the Wi-Fi chip.

@@ -163,3 +163,14 @@ fn detail_lines_include_esim_and_slotswitch() {
     assert!(joined.contains("eSIM/eUICC: enabled; slot-switch tsds2; 0 active eSIM / 3 stored eSIM profiles"));
     assert!(joined.contains("RIL: Samsung RIL Preload"));
 }
+
+// In a session (no dumpsys isub) the eSIM counts are unknown, not "0 active / 0 stored" (phone sim, 2026-12-06).
+#[test]
+fn session_detail_says_esim_counts_unknown() {
+    let s = Snapshot::parse_session(&fixture("s24u-nosim.getprop"), "");
+    assert!(!s.subs.known());
+    let joined = s.detail_lines().join("\n");
+    assert!(joined.contains("eSIM profile counts unknown"), "{joined}");
+    assert!(!joined.contains("0 active eSIM"), "{joined}");
+    assert!(snap("s24u-nosim", "s24u-wifi.route").subs.known());
+}

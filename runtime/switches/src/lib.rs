@@ -967,6 +967,8 @@ pub const KEYS: &[Key] = &[
     Key { also: &["2"], ..flag("cpu-pin") },
     flag("cpu-fast-first"),
     flag("cpu-pin-core-ctl"),
+    flag("wifi-cell-if-no-wifi"),
+    flag("cell-iradio"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),

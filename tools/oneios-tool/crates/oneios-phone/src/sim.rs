@@ -190,7 +190,7 @@ pub fn format_status_report(sec: &RawSections, session_open: bool, detail: bool)
     }
     if !matches!(snap.cell_uplink(), CellUplink::MobileData { .. }) {
         lines.push(
-            "  hint: for mobile data in iOS (`wifi=cell`), enable a SIM/eSIM and Mobile data in One UI, turn Wi-Fi off, then switch."
+            "  hint: for mobile data in iOS, enable a SIM/eSIM and Mobile data in One UI, turn Wi-Fi off, and `phone conf set wifi-cell-if-no-wifi=1` (or `wifi=cell`), then switch (docs/cellular.md 4)."
                 .into(),
         );
     }
@@ -212,12 +212,19 @@ pub fn format_esim_report(sec: &RawSections, session_open: bool) -> String {
     lines.push(snap.summary());
     let euicc_state = snap.subs.euicc_enabled.or(ec.enabled).map_or("unknown", |b| if b { "enabled" } else { "disabled" });
     lines.push(format!(
-        "esim: eUICC {euicc_state}; slot-switch={}; active={} eSIM ({} total active); stored={} eSIM ({} total stored)",
+        "esim: eUICC {euicc_state}; slot-switch={}; {}",
         snap.props.esim_slotswitch.as_deref().unwrap_or("unknown"),
-        snap.subs.active_embedded(),
-        snap.subs.active.len(),
-        snap.subs.stored_embedded,
-        snap.subs.stored,
+        if snap.subs.known() {
+            format!(
+                "active={} eSIM ({} total active); stored={} eSIM ({} total stored)",
+                snap.subs.active_embedded(),
+                snap.subs.active.len(),
+                snap.subs.stored_embedded,
+                snap.subs.stored
+            )
+        } else {
+            snap.subs.esim_counts()
+        }
     ));
     if !ec.lpa_packages.is_empty() {
         lines.push(format!("esim: LPA services: {}", ec.lpa_packages.join(", ")));

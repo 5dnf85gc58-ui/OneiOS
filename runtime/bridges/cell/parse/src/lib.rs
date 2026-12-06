@@ -91,6 +91,13 @@ impl Snapshot {
         self.props.operator_alpha.get(i).map(|s| s.trim()).filter(|s| !s.is_empty())
     }
 
+    /// The slot (0-based) whose SIM carries data by `gsm.sim.state`: the first READY one, else the first with a card
+    /// (PIN-locked, ...), else None. Works in a session (getprop only): xnuhost opens its IRadio client on this slot.
+    pub fn data_slot(&self) -> Option<usize> {
+        let sim = &self.props.sim;
+        sim.iter().position(|s| matches!(s, props::SimState::Ready)).or_else(|| sim.iter().position(|s| s.present()))
+    }
+
     /// The verdict for `wifi=cell`.
     pub fn cell_uplink(&self) -> CellUplink {
         if let Some(up) = &self.uplink {
@@ -98,13 +105,7 @@ impl Snapshot {
                 Kind::Cellular => {
                     if self.registry.slots.is_empty() {
                         // In a session (zygote stopped) or without dumpsys: infer active slot and RAT from getprop.
-                        let ready_slot = self
-                            .props
-                            .sim
-                            .iter()
-                            .position(|s| matches!(s, props::SimState::Ready))
-                            .or_else(|| self.props.sim.iter().position(|s| s.present()))
-                            .unwrap_or(0);
+                        let ready_slot = self.data_slot().unwrap_or(0);
                         let rat = self.prop_rat(ready_slot);
                         CellUplink::MobileData { dev: up.dev.clone(), slot: ready_slot as u32, rat }
                     } else {
@@ -264,10 +265,8 @@ impl Snapshot {
         };
         let slot_switch = self.props.esim_slotswitch.as_deref().unwrap_or("unknown");
         lines.push(format!(
-            "  eSIM/eUICC: {euicc}; slot-switch {slot_switch}; {} active eSIM / {} stored eSIM profiles ({} total stored)",
-            self.subs.active_embedded(),
-            self.subs.stored_embedded,
-            self.subs.stored
+            "  eSIM/eUICC: {euicc}; slot-switch {slot_switch}; {}",
+            self.subs.esim_counts()
         ));
         if let Some(u) = &self.uplink {
             let tbl = u.table.as_deref().unwrap_or("-");
