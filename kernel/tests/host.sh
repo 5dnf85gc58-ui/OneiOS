@@ -565,4 +565,15 @@ postmodload_short_circuit "${hosted_files[@]}" ||
   fail "a hosted source short-circuits OSMetaClass::postModLoad behind || or && (leaks global class-loading lock)"
 ok "hosted sources always call OSMetaClass::postModLoad unconditionally (no short-circuit lock leak)"
 
+reusable=kernel/patches/oneios-hosted/0126-reusable-keep-mapped.patch
+grep -qFx '0126-reusable-keep-mapped.patch' kernel/patches/oneios-hosted/series || fail "0126: missing from series"
+grep -qF '+TUNABLE(uint32_t, hosted_reusable_keep, "oneios-reusable-keep", 0);' "$reusable" ||
+  fail "0126: reusable mapping retention must be opt-in"
+grep -qF 'hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE)' "$reusable" &&
+  grep -qF 'ppattr_pa_set_bits(pa, PP_ATTR_MODIFIED);' "$reusable" &&
+  grep -qF 'arm_force_fast_fault_with_flush_range(pn, VM_PROT_ALL, options, flush_range)' "$reusable" &&
+  grep -qF 'hosted_reusable_keep != 1 && hosted_madv_reusable_skip != 0' "$reusable" &&
+  grep -qF 'hosted_madv_should_skip(ctx->vmlc_map, end - start, true)' "$reusable" ||
+  fail "0126: keeps reusable accounting and dirty state, or leaves 0116 in charge"
+ok "0126: reusable mapping retention preserves dirty accounting and leaves stock advice as the default"
 echo "all $pass tests passed"
