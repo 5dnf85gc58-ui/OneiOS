@@ -160,18 +160,14 @@ fn socket(domain: i32, kind: i32, protocol: i32) -> Result<OwnedFd, i32> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Waits up to `ms` (-1: for ever) for any of `fds` to be readable: their revents, None on an error but EINTR (then
-/// all zero).
-fn poll(fds: &[RawFd], ms: i32) -> Result<Vec<i16>, i32> {
-    let mut p: Vec<libc::pollfd> =
-        fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-    // SAFETY: our pollfds.
-    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
-    if n < 0 {
-        let rc = last_errno();
-        return if rc == -libc::EINTR { Ok(vec![0; fds.len()]) } else { Err(rc) };
+/// Waits up to `ms` (-1: for ever) for any of `fds` to be readable: their revents, or all-zero on EINTR.
+fn poll<const N: usize>(fds: [RawFd; N], ms: i32) -> Result<[i16; N], i32> {
+    let mut p = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    match xh_core::fd::poll_slice(&mut p, ms, false) {
+        Ok(_) => Ok(p.map(|x| x.revents)),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok([0; N]),
+        Err(e) => Err(-e.raw_os_error().unwrap_or(libc::EIO)),
     }
-    Ok(p.iter().map(|p| p.revents).collect())
 }
 
 fn recv(fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize, i32> {
@@ -291,7 +287,7 @@ impl Nl80211 {
     /// attributes.
     fn replies(&mut self, mut each: impl FnMut(&[u8])) -> Result<(), i32> {
         loop {
-            if poll(&[self.genl.as_raw_fd()], 3000)?[0] == 0 {
+            if poll([self.genl.as_raw_fd()], 3000)?[0] == 0 {
                 return Err(-libc::ETIMEDOUT);
             }
             let got = match recv(self.genl.as_raw_fd(), &mut self.buffer, 0) {
@@ -759,7 +755,7 @@ impl Wlan {
     fn events_loop(&self) {
         let mut buffer = vec![0u8; 8192];
         while self.running.load(Ordering::Acquire) {
-            let Ok(r) = poll(&[self.events.as_raw_fd(), self.wake.0.as_raw_fd()], -1) else { break };
+            let Ok(r) = poll([self.events.as_raw_fd(), self.wake.0.as_raw_fd()], -1) else { break };
             if r[1] != 0 {
                 break;
             }
@@ -822,13 +818,10 @@ impl Wlan {
                 libc::pollfd { fd: self.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.kick.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
-            // SAFETY: our pollfds.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 3, uplink::poll_ms(Instant::now(), deadline)) };
-            if n < 0 {
-                if last_errno() == -libc::EINTR {
-                    continue;
-                }
-                break;
+            match xh_core::fd::poll_slice(&mut fds, uplink::poll_ms(Instant::now(), deadline), false) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
             if fds[1].revents != 0 {
                 break;
@@ -1477,13 +1470,7 @@ impl NetBackend for WlanNet {
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd), i32> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: pipe2 writes two fds, owned below.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: two new fds of ours.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    xh_core::fd::pipe(libc::O_CLOEXEC).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))
 }
 
 /// The phone's Wi-Fi as the virtio-net device's back end: wlan0 is iOS's for the session. Takes the interface
@@ -1668,7 +1655,7 @@ pub fn scan_once(ifname: &str, wait_ms: u32, each: impl FnMut(&OwBss, &[u8])) ->
             let until = Instant::now() + Duration::from_millis(u64::from(wait_ms));
             let mut done = false;
             while !done && Instant::now() < until {
-                if poll(&[events.as_raw_fd()], 250).map_or(true, |r| r[0] == 0) {
+                if poll([events.as_raw_fd()], 250).map_or(true, |r| r[0] == 0) {
                     continue;
                 }
                 let Ok(got) = recv(events.as_raw_fd(), &mut buffer, libc::MSG_DONTWAIT) else { continue };
@@ -1816,7 +1803,7 @@ impl WonderOps for PhoneWonder {
     }
 
     fn receive(&mut self, handle: i32, buffer: &mut [u8], wait_ms: u32) -> Result<usize, i32> {
-        if wait_ms > 0 && poll(&[handle], wait_ms as i32)?[0] == 0 {
+        if wait_ms > 0 && poll([handle], wait_ms as i32)?[0] == 0 {
             return Ok(0);
         }
         recv(handle, buffer, libc::MSG_DONTWAIT)

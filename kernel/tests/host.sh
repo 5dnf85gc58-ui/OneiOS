@@ -611,4 +611,27 @@ else
   echo "skipped: 0125's list (no ${CC:-cc})"
 fi
 
+# OSMetaClass::preModLoad() takes the global class-loading lock until OSMetaClass::postModLoad() releases it.
+# Short-circuiting postModLoad behind `||` or `&&` leaves the global lock held forever on a link mismatch.
+postmodload_short_circuit() {
+  awk '
+    /(\|\||&&)[[:space:]]*OSMetaClass::postModLoad[[:space:]]*\(/ {
+      print FILENAME ":" FNR ": " $0; bad = 1
+    }
+    END { exit bad }' "$@"
+}
+t=$(mktemp -d)
+printf '%s\n' 'if (!linked || OSMetaClass::postModLoad(module)) return false;' > "$t/or.cpp"
+printf '%s\n' 'if (linked && OSMetaClass::postModLoad(module)) return false;' > "$t/and.cpp"
+printf '%s\n' 'const OSReturn status = OSMetaClass::postModLoad(module);' 'if (!linked || status != kOSReturnSuccess) return false;' > "$t/ok.cpp"
+! postmodload_short_circuit "$t/or.cpp" > /dev/null || fail "postModLoad check: took || short-circuit"
+! postmodload_short_circuit "$t/and.cpp" > /dev/null || fail "postModLoad check: took && short-circuit"
+postmodload_short_circuit "$t/ok.cpp" || fail "postModLoad check: refused unconditional call"
+rm -rf "$t"
+hosted_files=()
+while IFS= read -r f; do hosted_files+=("$f"); done < <(find kernel/patches/oneios-hosted -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' -o -name '*.patch' \))
+postmodload_short_circuit "${hosted_files[@]}" ||
+  fail "a hosted source short-circuits OSMetaClass::postModLoad behind || or && (leaks global class-loading lock)"
+ok "hosted sources always call OSMetaClass::postModLoad unconditionally (no short-circuit lock leak)"
+
 echo "all $pass tests passed"

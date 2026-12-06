@@ -54,7 +54,6 @@ pub struct Signer {
     context: u64,
     hardware: Vec<u8>,
     closed: bool,
-    home_override: Option<std::path::PathBuf>,
 }
 
 impl Signer {
@@ -67,7 +66,7 @@ impl Signer {
         let certificate = protocol.certificate(&config.certificate_url)?;
 
         let bundle = assets::load(home_override.as_deref())?;
-        let mut machine = Machine::open(&bundle)?;
+        let mut machine = Machine::open_owned(bundle)?;
         let context = machine.initialize(&config.hardware_id)?;
 
         let (request, state) = machine.exchange(config.version, &config.hardware_id, context, &certificate)?;
@@ -88,7 +87,6 @@ impl Signer {
             context,
             hardware: config.hardware_id.clone(),
             closed: false,
-            home_override,
         })
     }
 

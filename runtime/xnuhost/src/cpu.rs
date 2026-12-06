@@ -902,11 +902,13 @@ mod machine {
     }
 
     // ---- the interrupt line ----------------------------------------------------------------------------------------
-    /// The interrupt line of a CPU (the GIC's notify). Lowering is done only by the CPU itself, by recomputing:
-    /// `pending` is the GIC's answer (the GIC passes its own, under its lock).
-    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) {
+    /// Updates the interrupt line of CPU `index` under the caller's GIC lock (preserving the `SeqCst` publication
+    /// invariant before any wake). Lowering is done only by the CPU itself, by recomputing: `pending` is the GIC's
+    /// answer (the GIC passes its own, under its lock). Returns `true` when the caller must call [`wake_irq(index)`]
+    /// AFTER dropping the GIC lock.
+    pub fn line_with(index: usize, line: bool, pending: impl FnOnce() -> bool) -> bool {
         if index >= ncpu() {
-            return;
+            return false;
         }
         let v = &VCPUS[index];
         let me = current();
@@ -920,7 +922,7 @@ mod machine {
                     v.cpu.irq_pending.store(1, Release);
                 }
             }
-            return;
+            return false;
         }
         // A line that is up already was signalled when it rose (host-overhead, 2026-11-15). The GIC tells every CPU
         // its line at each change (an ack, an EOI, an SGI on any vCPU), so a vCPU with an interrupt pending while it
@@ -933,12 +935,20 @@ mod machine {
             if let Some(m) = me {
                 m.perf.count(crate::perf::Count::KicksSkipped, 1);
             }
-            return;
+            return false;
         }
         v.cpu.irq_pending.store(1, SeqCst);
-        if is_me || !v.started.load(Acquire) {
+        !(is_me || !v.started.load(Acquire))
+    }
+
+    /// Wakes CPU `index` after [`line_with`] raised its interrupt line. Must be called AFTER dropping the GIC lock so
+    /// `futex`/`tgkill`/`task::kick` never execute under `GIC`.
+    pub fn wake_irq(index: usize) {
+        if index >= ncpu() {
             return;
         }
+        let v = &VCPUS[index];
+        let me = current();
         if let Some(m) = me {
             m.perf.count(crate::perf::Count::Kicks, 1);
         }
@@ -956,7 +966,9 @@ mod machine {
 
     /// `xh_cpu_line`: from outside the GIC (host calls, the timer): a lowering asks the GIC.
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || gic::pending(index))
+        if line_with(index, line, || gic::pending(index)) {
+            wake_irq(index);
+        }
     }
 
     fn settime(v: &Vcpu, spec: &libc::itimerspec) -> bool {
@@ -1895,13 +1907,17 @@ mod machine {
         None
     }
     pub fn line(index: usize, line: bool) {
-        line_with(index, line, || false)
+        if line_with(index, line, || false) {
+            wake_irq(index);
+        }
     }
-    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) {
+    pub fn line_with(index: usize, line: bool, _pending: impl FnOnce() -> bool) -> bool {
         if index < ncpu() {
             VCPUS[index].cpu.irq_pending.store(line as u32, Relaxed);
         }
+        false
     }
+    pub fn wake_irq(_index: usize) {}
     pub fn timer_set(v: &Vcpu, deadline: u64) {
         v.timer_armed.store(deadline != u64::MAX, Relaxed);
         v.timer_deadline.store(deadline, Relaxed);

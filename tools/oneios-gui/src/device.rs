@@ -68,13 +68,7 @@ pub struct PhoneLogFile {
 
 impl PhoneLogFile {
     pub fn human_size(&self) -> String {
-        if self.size_bytes >= 1024 * 1024 {
-            format!("{:.1} MiB", self.size_bytes as f64 / (1024.0 * 1024.0))
-        } else if self.size_bytes >= 1024 {
-            format!("{:.1} KiB", self.size_bytes as f64 / 1024.0)
-        } else {
-            format!("{} B", self.size_bytes)
-        }
+        crate::runner::byte_size(self.size_bytes as f64)
     }
 }
 
