@@ -209,6 +209,10 @@ const uint8_t kZeroIV[AES_BLOCK_SIZE] = {};
 
 volatile uint32_t gSelectorCount[kMaxSelector];
 volatile uint32_t gSelectorLogged[kMaxSelector];                  // 1 the first call was logged, 2 its first failure too
+constexpr uint32_t kMaxHighSelectorLogs = 64;
+volatile uint32_t gHighSelectorLogged;
+char gModel[kDeviceTypeModelLen];
+bool gModelValid;
 
 // The software device identity this service signs with. `storeKeyed`: the root came from the Data store's
 // identity (true) or the constant fallback (false); `keyed` is set when makeIdentity succeeded.
@@ -716,18 +720,14 @@ IOReturn fairplayDeviceType(IOExternalMethodArguments *args)
     uint8_t out[kDeviceTypeWireSize];
     memset(out, 0, sizeof out);
     *(uint32_t *)out = kOneiOSDeviceType;
-    char model[kDeviceTypeModelLen];
-    memset(model, 0, sizeof model);
-    deviceModel(model);                          // absent -> zeros: the model prefix stays empty, the code stands
     const size_t outLen = outCap >= (IOByteCount)kDeviceTypeWireSize
         ? kDeviceTypeWireSize
         : kDeviceTypeCodeSize;
-    memcpy(out + kDeviceTypeCodeSize, model, outLen - kDeviceTypeCodeSize);
+    if (gModelValid) memcpy(out + kDeviceTypeCodeSize, gModel, outLen - kDeviceTypeCodeSize);
     rc = writeOutput(args, out, outLen);
     if (rc == kIOReturnSuccess) __atomic_add_fetch(&oneios_fairplay_types, 1, __ATOMIC_RELAXED);
     memset(in, 0, sizeof in);
     memset(out, 0, sizeof out);
-    memset(model, 0, sizeof model);
     return rc;
 }
 
@@ -752,12 +752,8 @@ IOReturn fairplayHwInfo(IOExternalMethodArguments *args)
     }
     if (kind < kHwInfoKindMin || kind > kHwInfoKindMax) return kIOReturnBadArgument;  // outside the AMS-valid band
     __atomic_add_fetch(&oneios_fairplay_hwinfo, 1, __ATOMIC_RELAXED);   // kind 16's count includes this call
-    char model[kDeviceTypeModelLen];
-    memset(model, 0, sizeof model);
-    const bool modelPresent = deviceModel(model);
-    memset(model, 0, sizeof model);
     HwInfoBlob out;
-    fillHwInfoKind(kind, modelPresent, &out);
+    fillHwInfoKind(kind, gModelValid, &out);
     rc = writeOutput(args, (const uint8_t *)&out, sizeof out);
     memset(&out, 0, sizeof out);
     return rc;
@@ -810,7 +806,12 @@ extern "C" void native_fairplay_call(uint32_t selector, int32_t result)
     const char *name = fairplaySelectorName(selector);
     const bool known = name[0] != '\0';
     if (selector >= kMaxSelector) {
-        IOLog("oneios-fairplay: selector %u%s%s%s: 0x%x\n", selector, known ? " (" : "", known ? name : "", known ? ")" : "", (uint32_t)result);
+        const uint32_t n = __atomic_fetch_add(&gHighSelectorLogged, 1, __ATOMIC_RELAXED);
+        if (n < kMaxHighSelectorLogs) {
+            IOLog("oneios-fairplay: selector %u%s%s%s: 0x%x\n", selector, known ? " (" : "", known ? name : "", known ? ")" : "", (uint32_t)result);
+        } else if (n == kMaxHighSelectorLogs) {
+            IOLog("oneios-fairplay: further selector >= %u logs suppressed\n", kMaxSelector);
+        }
         return;
     }
     __atomic_add_fetch(&gSelectorCount[selector], 1, __ATOMIC_RELAXED);
@@ -998,6 +999,8 @@ void oneios_fairplay_start(void)
         return;
     }
     gDevice.keyed = true;
+    memset(gModel, 0, sizeof gModel);
+    gModelValid = deviceModel(gModel);
     oneios_fairplay_stage = 2;
     IOService *resources = IOService::getResourceService();
     IOService *service = native_fairplay_allocate();
@@ -1021,9 +1024,7 @@ void oneios_fairplay_start(void)
     service->setProperty("OneiOSFairPlayDeviceId", idHex);
     service->setProperty("OneiOSFairPlaySelfSigned", true);
     service->setProperty("OneiOSFairPlayRootStoreKeyed", gDevice.storeKeyed);
-    char model[kDeviceTypeModelLen];
-    const bool modelKeyed = deviceModel(model);
-    service->setProperty("OneiOSFairPlayDeviceTypeModel", modelKeyed ? model : "oneios-xnuhost");
+    service->setProperty("OneiOSFairPlayDeviceTypeModel", gModelValid ? gModel : "oneios-xnuhost");
     service->setProperty("OneiOSFairPlayDeviceType", kOneiOSDeviceType);
     // The three entitled user-client spellings (the main one above is what opens by default); readable so a
     // boot's ioreg row shows the alias registration without opening anything.

@@ -94,7 +94,8 @@ private:
 	void logRequest(OSDictionary *d, uint32_t level, uint32_t ms, bool linear);
 	/* Whether the next request is logged: the first 64, then every 64th (a slider drag sends some 550 a second). */
 	bool logged() const { uint32_t n = fRequests + 1; return n <= 64 || n % 64 == 0; }
-	int32_t displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw, size_t rawSize);
+	int32_t displayBrightness(OSObject *value, uint32_t *fadeMs);
+	void describeDisplayBrightness(OSObject *value, char *raw, size_t rawSize) const;
 };
 
 /* What an OSObject holds, for the log (DisplayBrightness): its type and its value as the kernel received it. */
@@ -363,29 +364,19 @@ OneiOSBacklight::logRequest(OSDictionary *d, uint32_t level, uint32_t ms, bool l
  * was received, for the log.
  */
 int32_t
-OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw, size_t rawSize)
+OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs)
 {
 	OSDictionary *dict = OSDynamicCast(OSDictionary, value);
 	OSObject *position = value;
-	size_t used = 0;
 	if (dict != NULL) {
 		position = dict->getObject("Brightness");
 		OSNumber *period = OSDynamicCast(OSNumber, dict->getObject("Period"));
-		used += (size_t)scnprintf(raw + used, rawSize - used, "dictionary: Brightness ");
-		used += obl_describe(position, raw + used, rawSize - used);
 		if (period != NULL) {
 			int32_t ms = obl_period_ms(period->unsigned64BitValue(), period->numberOfBits());
-			used += (size_t)scnprintf(raw + used, rawSize - used, ", Period 0x%llx (%d ms)", period->unsigned64BitValue(), ms);
 			if (ms >= 0) {
 				*fadeMs = (uint32_t)ms;
 			}
 		}
-		OSBoolean *commit = OSDynamicCast(OSBoolean, dict->getObject("Commit"));
-		if (commit != NULL) {
-			(void)scnprintf(raw + used, rawSize - used, ", Commit %s", commit->isTrue() ? "true" : "false");
-		}
-	} else {
-		(void)obl_describe(value, raw, rawSize);
 	}
 	OSNumber *n = OSDynamicCast(OSNumber, position);
 	OSData *data = OSDynamicCast(OSData, position);
@@ -400,6 +391,30 @@ OneiOSBacklight::displayBrightness(OSObject *value, uint32_t *fadeMs, char *raw,
 		return obl_string_fraction(str->getCStringNoCopy());
 	}
 	return OBL_NOT_A_NUMBER;
+}
+
+void
+OneiOSBacklight::describeDisplayBrightness(OSObject *value, char *raw, size_t rawSize) const
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, value);
+	size_t used = 0;
+	raw[0] = 0;
+	if (dict != NULL) {
+		OSObject *position = dict->getObject("Brightness");
+		OSNumber *period = OSDynamicCast(OSNumber, dict->getObject("Period"));
+		used += (size_t)scnprintf(raw + used, rawSize - used, "dictionary: Brightness ");
+		used += obl_describe(position, raw + used, rawSize - used);
+		if (period != NULL) {
+			int32_t ms = obl_period_ms(period->unsigned64BitValue(), period->numberOfBits());
+			used += (size_t)scnprintf(raw + used, rawSize - used, ", Period 0x%llx (%d ms)", period->unsigned64BitValue(), ms);
+		}
+		OSBoolean *commit = OSDynamicCast(OSBoolean, dict->getObject("Commit"));
+		if (commit != NULL) {
+			(void)scnprintf(raw + used, rawSize - used, ", Commit %s", commit->isTrue() ? "true" : "false");
+		}
+	} else {
+		(void)obl_describe(value, raw, rawSize);
+	}
 }
 
 IOReturn
@@ -495,10 +510,10 @@ OneiOSBacklight::setProperties(OSObject *properties)
 	}
 	OSObject *db = d != NULL ? d->getObject("DisplayBrightness") : NULL;
 	if (db != NULL) {
-		char raw[160];
-		raw[0] = 0;
-		int32_t fraction = displayBrightness(db, &set.fade_ms, raw, sizeof(raw));
+		int32_t fraction = displayBrightness(db, &set.fade_ms);
 		if (fraction >= 0) {
+			char raw[160];
+			describeDisplayBrightness(db, raw, sizeof(raw));
 			/* The slider's position: as `brightness` (of the slider; the host's curve squares it). */
 			set.level = (uint32_t)fraction * OBL_FULL / OBL_FRACTION_FULL;
 			set.flags = 0;
@@ -509,10 +524,12 @@ OneiOSBacklight::setProperties(OSObject *properties)
 			publish(value, nits16For(value));
 			return kIOReturnSuccess;
 		}
-		OSDictionary *dict = OSDynamicCast(OSDictionary, db);
-		OSNumber *position = OSDynamicCast(OSNumber, dict != NULL ? dict->getObject("Brightness") : db);
-		bool lost = position != NULL && obl_number_was_float(position->numberOfBits());
 		if (logged()) {
+			char raw[160];
+			describeDisplayBrightness(db, raw, sizeof(raw));
+			OSDictionary *dict = OSDynamicCast(OSDictionary, db);
+			OSNumber *position = OSDynamicCast(OSNumber, dict != NULL ? dict->getObject("Brightness") : db);
+			bool lost = position != NULL && obl_number_was_float(position->numberOfBits());
 			logRequest(d, OBL_FULL + 1, 0, false);
 			IOLog("ONEIOS BACKLIGHT: DisplayBrightness %s: %s, nothing sent\n", raw,
 			    lost ? "a float IOKit truncated to an integer on the way (31 bits: Float32, 63: Float64); the position comes as "

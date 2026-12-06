@@ -919,7 +919,8 @@ oneios_hid_register(void)
 		}
 		linked = linked && head->superClassLink == bound;
 	}
-	if (!linked || OSMetaClass::postModLoad(module)) {
+	const OSReturn postStatus = OSMetaClass::postModLoad(module); // always: ends the class-loading lock preModLoad took
+	if (!linked || postStatus != kOSReturnSuccess) {
 		oneios_hid_stage = 0x82;
 		IOLog("oneios-hid: the classes did not register below IOHIDDevice (%p)\n", bound);
 		return false;
