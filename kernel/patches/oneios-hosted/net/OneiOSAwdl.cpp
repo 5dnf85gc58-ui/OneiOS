@@ -676,9 +676,20 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
     if (rq.req_len > kMaxRequest || (set && rq.req_len && !rq.req_data))
         return EINVAL;
     const uint32_t capacity = rq.req_len;
-    uint8_t *data = capacity ? static_cast<uint8_t *>(IOMallocZeroData(capacity)) : nullptr;
-    if (capacity && !data)
-        return ENOMEM;
+    uint8_t stackBuf[512];
+    uint8_t *heapBuf = nullptr;
+    uint8_t *data = nullptr;
+    if (capacity > 0) {
+        if (capacity <= sizeof stackBuf) {
+            memset(stackBuf, 0, capacity);
+            data = stackBuf;
+        } else {
+            heapBuf = static_cast<uint8_t *>(IOMallocZeroData(capacity));
+            if (!heapBuf)
+                return ENOMEM;
+            data = heapBuf;
+        }
+    }
     int e = 0;
     if (set && capacity && rq.req_data)
         e = copyin(rq.req_data, data, capacity);
@@ -702,8 +713,8 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         e = copyout(data, rq.req_data, length);
     if (!e && !set)
         rq.req_len = length;
-    if (data)
-        IOFreeData(data, capacity);
+    if (heapBuf)
+        IOFreeData(heapBuf, capacity);
     drain();
     return e;
 }
@@ -1075,7 +1086,13 @@ void publishService()
         s->setProperty("IOMACAddress", mac);
         mac->release();
     }
-    if (!s->attach(platform) || !s->start(platform)) {
+    if (!s->attach(platform)) {
+        s->release();
+        IOLog("ONEIOS AWDL: registry entry for %s did not attach\n", gName);
+        return;
+    }
+    if (!s->start(platform)) {
+        s->detach(platform);
         s->release();
         IOLog("ONEIOS AWDL: registry entry for %s did not start\n", gName);
         return;
@@ -1233,24 +1250,20 @@ bool allocateStack()
     if (gStackReady)
         return true;
     gLock = IOLockAlloc();
-    if (!gLock)
+    gSend = gLock ? IOLockAlloc() : nullptr;
+    gCore = gSend ? static_cast<awdl_core *>(IOMallocZero(awdl_core_size())) : nullptr;
+    gTimer = gCore ? thread_call_allocate_with_priority(timerFired, nullptr, THREAD_CALL_PRIORITY_HIGH) : nullptr;
+    gDeferred = gTimer ? thread_call_allocate_with_options(deferredWork, nullptr, THREAD_CALL_PRIORITY_HIGH,
+                                                           THREAD_CALL_OPTIONS_ONCE) : nullptr;
+    gCreate = gDeferred ? thread_call_allocate(createInterface, nullptr) : nullptr;
+    if (!gCreate) {
+        if (gDeferred) { thread_call_free(gDeferred); gDeferred = nullptr; }
+        if (gTimer) { thread_call_free(gTimer); gTimer = nullptr; }
+        if (gCore) { IOFree(gCore, awdl_core_size()); gCore = nullptr; }
+        if (gSend) { IOLockFree(gSend); gSend = nullptr; }
+        if (gLock) { IOLockFree(gLock); gLock = nullptr; }
         return false;
-    gSend = IOLockAlloc();
-    if (!gSend)
-        return false;
-    gCore = static_cast<awdl_core *>(IOMallocZero(awdl_core_size()));
-    if (!gCore)
-        return false;
-    gTimer = thread_call_allocate_with_priority(timerFired, nullptr, THREAD_CALL_PRIORITY_HIGH);
-    if (!gTimer)
-        return false;
-    gDeferred = thread_call_allocate_with_options(deferredWork, nullptr, THREAD_CALL_PRIORITY_HIGH,
-                                                  THREAD_CALL_OPTIONS_ONCE);
-    if (!gDeferred)
-        return false;
-    gCreate = thread_call_allocate(createInterface, nullptr);
-    if (!gCreate)
-        return false;
+    }
     gStackReady = true;
     return true;
 }

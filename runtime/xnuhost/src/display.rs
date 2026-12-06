@@ -821,7 +821,7 @@ pub fn post(
     }
     let mut over = Taken::new();
     let mut dropped_helper = false;
-    let posted = post_locked(
+    let (posted, acked_now) = post_locked(
         d,
         &mut client(d),
         entries,
@@ -836,6 +836,9 @@ pub fn post(
         &mut dropped_helper,
     );
     over.answer();
+    if acked_now {
+        done(seq);
+    }
     if dropped_helper {
         crate::gpu3d_kgsl::quiesce();
     }
@@ -862,12 +865,12 @@ fn post_locked(
     done: &Done,
     over: &mut Taken,
     dropped_helper: &mut bool,
-) -> bool {
+) -> (bool, bool) {
     if d.backend != DisplayBackend::Shm || c.fd.is_none() || !c.direct || !c.memory {
-        return false;
+        return (false, false);
     }
     let (ram_phys, ram_size) = (c.ram_phys, c.ram_size);
-    let Some(table) = c.table.as_mut() else { return false };
+    let Some(table) = c.table.as_mut() else { return (false, false) };
     let at = (seq % DIRECT_SLOTS as u64) as usize * DIRECT_SLOT_BYTES;
     let slot_bytes = &mut table.map.bytes_mut()[at..at + DIRECT_SLOT_BYTES];
     let (head, segs) = slot_bytes.split_at_mut(Slot::BYTES);
@@ -876,7 +879,7 @@ fn post_locked(
     for e in entries {
         let (pa, len) = (e.addr, e.length as u64);
         if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
-            return false; // not RAM: the copy here instead
+            return (false, false); // not RAM: the copy here instead
         }
         let at = pa - ram_phys;
         if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
@@ -885,7 +888,7 @@ fn post_locked(
             continue;
         }
         if count == DIRECT_SEGS {
-            return false;
+            return (false, false);
         }
         let s = Seg { offset: at, length: len };
         segs[count * Seg::BYTES..(count + 1) * Seg::BYTES].copy_from_slice(&s.encode());
@@ -915,7 +918,7 @@ fn post_locked(
             d.headless.store(true, Ordering::Release);
             *dropped_helper = true;
         }
-        return false;
+        return (false, false);
     }
     // display-ack=send: while the helper is at most `DIRECT_SLOTS - 1` frames behind (the slot table's recycle
     // distance: this frame's slot is rewritten by the one `DIRECT_SLOTS` seqs later), the guest's flush is answered
@@ -925,11 +928,10 @@ fn post_locked(
     if d.ack_send && c.out.len() < DIRECT_SLOTS as usize - 1 {
         crate::frame_path::answered((now_us() - sent) as u64);
         c.stats.acks += 1;
-        done(seq);
         acked = true;
     }
     c.out.push(Outstanding { seq, posted_us: sent, acked, done: done.clone() });
-    true
+    (true, acked)
 }
 
 /// One per helper: reads its messages (the late panel report that says it is direct, the frames it has shown),
@@ -945,8 +947,8 @@ fn reader_main(fd: OwnedFd, gen: u64) {
         if !current {
             break;
         }
-        let ready = match dsys::poll(&[(fd.as_fd(), libc::POLLIN)], if waiting { 10 } else { 200 }, false) {
-            Ok((n, _)) => n,
+        let ready = match dsys::poll_one(fd.as_fd(), libc::POLLIN, if waiting { 10 } else { 200 }, false) {
+            Ok(r) => usize::from(r != 0),
             Err(Errno(libc::EINTR)) => 0,
             Err(_) => break,
         };
@@ -1106,7 +1108,7 @@ fn accept_main() {
 }
 
 fn wait_readable(fd: BorrowedFd<'_>, timeout_ms: i32) -> usize {
-    dsys::poll(&[(fd, libc::POLLIN)], timeout_ms, true).map_or(0, |(n, _)| n)
+    dsys::poll_one(fd, libc::POLLIN, timeout_ms, true).map_or(0, |r| usize::from(r != 0))
 }
 
 // The mode surfaceflinger runs the panel in, from the helper the fork's switch starts beside xnuhost. Bounded: a

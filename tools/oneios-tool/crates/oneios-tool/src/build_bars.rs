@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::build_progress::{format_duration, human_bytes, is_bytes, Record as ProgressRecord};
+
 const REDRAW_INTERVAL: Duration = Duration::from_millis(120);
 const BAR_WIDTH: usize = 24;
 
@@ -31,64 +33,6 @@ struct Lane {
     record: ProgressRecord,
     started: Instant,
     finished: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct ProgressRecord {
-    phase: String,
-    done: Option<u64>,
-    total: Option<u64>,
-    unit: Option<String>,
-    rate: Option<f64>,
-    eta_secs: Option<u64>,
-    elapsed_secs: Option<u64>,
-}
-
-impl ProgressRecord {
-    fn parse(lane: &str, value: &Value) -> Self {
-        let full_phase = value
-            .get("phase")
-            .and_then(Value::as_str)
-            .filter(|phase| !phase.is_empty())
-            .unwrap_or("working");
-        let phase = full_phase
-            .strip_prefix(lane)
-            .and_then(|phase| phase.strip_prefix(": "))
-            .unwrap_or(full_phase)
-            .to_owned();
-        Self {
-            phase,
-            done: value.get("done").and_then(Value::as_u64),
-            total: value
-                .get("total")
-                .and_then(Value::as_u64)
-                .filter(|total| *total > 0),
-            unit: value
-                .get("unit")
-                .and_then(Value::as_str)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_owned),
-            rate: value
-                .get("rate")
-                .and_then(Value::as_f64)
-                .filter(|rate| rate.is_finite() && *rate >= 0.0),
-            eta_secs: value.get("eta_secs").and_then(Value::as_u64),
-            elapsed_secs: value.get("elapsed_secs").and_then(Value::as_u64),
-        }
-    }
-
-    fn eta(&self) -> Option<u64> {
-        self.eta_secs.or_else(|| {
-            let done = self.done?;
-            let total = self.total?;
-            let rate = self.rate.filter(|rate| *rate > 0.0)?;
-            if done >= total {
-                return Some(0);
-            }
-            let eta = ((total - done) as f64 / rate).ceil();
-            eta.is_finite().then_some(eta as u64)
-        })
-    }
 }
 
 impl State {
@@ -139,11 +83,6 @@ impl Bars {
                 last_draw: None,
             }),
         }
-    }
-
-    /// Whether this renderer draws ANSI progress bars on this terminal.
-    pub fn is_active(&self) -> bool {
-        self.active
     }
 
     /// Report a transformed `@@BUILD_PROGRESS` JSON value for one lane.
@@ -360,39 +299,6 @@ fn format_rate(rate: f64, unit: Option<&str>) -> String {
         format!("{}/s", human_bytes(rate))
     } else {
         format!("{rate:.1} {unit}/s")
-    }
-}
-
-fn is_bytes(unit: &str) -> bool {
-    matches!(unit, "B" | "byte" | "bytes")
-}
-
-fn human_bytes(mut amount: f64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut unit = 0;
-    while amount >= 1024.0 && unit + 1 < UNITS.len() {
-        amount /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{amount:.0} B")
-    } else {
-        format!("{amount:.1} {}", UNITS[unit])
-    }
-}
-
-fn format_duration(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m{:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!(
-            "{}h{:02}m{:02}s",
-            seconds / 3600,
-            seconds % 3600 / 60,
-            seconds % 60
-        )
     }
 }
 

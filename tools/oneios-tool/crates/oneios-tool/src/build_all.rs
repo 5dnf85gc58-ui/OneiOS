@@ -16,9 +16,8 @@ use oneios_common::job;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::build_progress::Mode;
+use crate::build_progress::{self, Mode, PREFIX as PROGRESS};
 
-const PROGRESS: &str = "@@BUILD_PROGRESS ";
 const DEFAULT_VERSION: &str = "0.0.0-dev";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -394,25 +393,20 @@ fn transformed_progress(lane: &str, line: &str) -> Option<Value> {
 }
 
 fn text_progress(value: &Value) -> String {
-    let phase = value
-        .get("phase")
-        .and_then(Value::as_str)
-        .unwrap_or("working");
-    let mut line = phase.to_owned();
-    let done = value.get("done").and_then(Value::as_u64);
-    let total = value.get("total").and_then(Value::as_u64);
-    if let Some(done) = done {
+    let rec = build_progress::Record::parse("", value);
+    let mut line = rec.phase;
+    if let Some(done) = rec.done {
         line.push_str(&format!("  {done}"));
-        if let Some(total) = total.filter(|total| *total > 0) {
+        if let Some(total) = rec.total {
             line.push_str(&format!(" / {total}"));
         }
-        if let Some(unit) = value.get("unit").and_then(Value::as_str) {
+        if let Some(unit) = rec.unit.as_deref() {
             line.push(' ');
             line.push_str(unit);
         }
     }
-    if let Some(eta) = value.get("eta_secs").and_then(Value::as_u64) {
-        line.push_str(&format!("  ETA {eta}s"));
+    if let Some(eta) = rec.eta_secs {
+        line.push_str(&format!("  ETA {}", build_progress::format_duration(eta)));
     }
     line
 }
@@ -601,13 +595,21 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         plan.profile.clone(),
     ];
     let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
     for path in files {
         let path = if path.is_absolute() { path } else { root.join(path) };
         hash.update(path.to_string_lossy().as_bytes());
-        hash.update(
-            fs::read(&path)
-                .map_err(|error| format!("fingerprint input {}: {error}", path.display()))?,
-        );
+        let mut file = fs::File::open(&path)
+            .map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|error| format!("fingerprint input {}: {error}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
     }
     Ok(oneios_common::hex(&hash.finalize()))
 }

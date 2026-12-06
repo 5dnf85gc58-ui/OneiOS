@@ -179,12 +179,14 @@ fn viewer(s: &Studio, p: &Pal) -> El {
         .child(btn(p, "bug-report", "Bug report", ButtonVariant::Contrast, Some(&ic::FILE_DOCUMENT)).on_press_tx(|s: &mut Studio, tx: &mut Tx| {
             let analyzer = s.analyzer.text();
             let q = s.logs.view.query_lower().to_string();
+            let device = s.active_device().cloned();
+            let entries = s.logs.entries.make_contiguous();
             let md = format_bug_report(&BugReportContext {
-                device: s.active_device(),
+                device: device.as_ref(),
                 log_source: &s.logs.source,
                 active_filter: s.logs.filter,
                 search_query: &q,
-                entries: &s.logs.entries,
+                entries,
                 analyzer_summary: (!analyzer.is_empty()).then_some(analyzer.as_str()),
             });
             s.copy(md, "Markdown bug report", tx)
@@ -328,7 +330,7 @@ fn viewport(s: &Studio, p: &Pal) -> El {
             l.view.indices.len(),
             CODE_ROW_H,
             |s: &Studio, i| {
-                let no = s.logs.view.indices.get(i).and_then(|&e| s.logs.entries.get(e)).map_or(0, |e| e.line_no);
+                let no = s.logs.view.entry_index(i).and_then(|e| s.logs.entries.get(e)).map_or(0, |e| e.line_no);
                 Cow::Owned(no.to_string())
             },
             log_row,
@@ -343,7 +345,7 @@ fn viewport(s: &Studio, p: &Pal) -> El {
 /// One visible log line: a 2 pt severity bar (a diff's changed-line bar), its number and its text.
 fn log_row(s: &Studio, i: usize) -> El {
     let p = s.pal();
-    let Some(e) = s.logs.view.indices.get(i).and_then(|&idx| s.logs.entries.get(idx)) else { return row() };
+    let Some(e) = s.logs.view.entry_index(i).and_then(|idx| s.logs.entries.get(idx)) else { return row() };
     let no = e.line_no;
     let selected = s.logs.selected.contains(&no);
     let (ink, bar_c, fill) = match e.severity {

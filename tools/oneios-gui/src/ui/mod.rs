@@ -16,9 +16,9 @@ pub mod shell;
 pub mod treble;
 pub mod widgets;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 use rune::{Chord, KeyEvent, TextEdit, Tx, Waker};
 
@@ -123,7 +123,7 @@ pub struct Console {
     pub preview: String,
     /// Lines with their stream (true: stderr) and a running number, so rows keep stable keys
     /// while the oldest lines are dropped.
-    pub lines: Vec<(u64, bool, String)>,
+    pub lines: VecDeque<(u64, bool, String)>,
     pub next_no: u64,
     pub status: RunStatus,
     pub progress: Option<BuildProgress>,
@@ -140,7 +140,7 @@ impl Default for Console {
         Console {
             title: "Console".into(),
             preview: String::new(),
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             next_no: 1,
             status: RunStatus::Idle,
             progress: None,
@@ -175,7 +175,7 @@ impl Console {
             self.lines.drain(..500);
             self.version += 1;
         }
-        self.lines.push((self.next_no, is_err, text));
+        self.lines.push_back((self.next_no, is_err, text));
         self.next_no += 1;
     }
 
@@ -307,7 +307,7 @@ impl Default for Inputs {
 
 /// The log workbench: the buffer, its cached filtered view, the source and the selection.
 pub struct LogState {
-    pub entries: Vec<LogEntry>,
+    pub entries: VecDeque<LogEntry>,
     pub view: LogView,
     pub filter: LogFilter,
     /// Bumped whenever the shown rows are replaced or reordered (not on appends), so the
@@ -333,7 +333,7 @@ pub struct LogState {
 impl Default for LogState {
     fn default() -> Self {
         LogState {
-            entries: Vec::new(),
+            entries: VecDeque::new(),
             view: LogView::default(),
             filter: LogFilter::All,
             version: 0,
@@ -486,6 +486,16 @@ pub enum Shortcut {
     Escape,
 }
 
+fn parsed_shortcuts() -> &'static [(Chord, Shortcut)] {
+    static PARSED: OnceLock<Vec<(Chord, Shortcut)>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        SHORTCUTS
+            .iter()
+            .filter_map(|(chord, action)| Chord::parse(chord).ok().map(|c| (c, *action)))
+            .collect()
+    })
+}
+
 /// `AppSpec::on_key`: the shortcuts, then the palette's arrows and Enter.
 pub fn on_key(s: &mut Studio, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette_open {
@@ -505,8 +515,7 @@ pub fn on_key(s: &mut Studio, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    for (chord, action) in SHORTCUTS {
-        let Ok(c) = Chord::parse(chord) else { continue };
+    for (c, action) in parsed_shortcuts() {
         if c.matches_tx(ev, tx) {
             s.shortcut(*action, tx);
             return true;
@@ -907,7 +916,7 @@ impl Studio {
             return false;
         }
         let q = q.clone();
-        self.logs.view.rebuild(&self.logs.entries, self.logs.filter, &q);
+        self.logs.view.rebuild_deque(&self.logs.entries, self.logs.filter, &q);
         self.logs.version += 1;
         true
     }
@@ -918,9 +927,9 @@ impl Studio {
     }
 
     fn replace_log_entries(&mut self, entries: Vec<LogEntry>) {
-        self.logs.entries = entries;
+        self.logs.entries = VecDeque::from(entries);
         let q = self.logs.view.query_lower().to_string();
-        self.logs.view.rebuild(&self.logs.entries, self.logs.filter, &q);
+        self.logs.view.rebuild_deque(&self.logs.entries, self.logs.filter, &q);
         self.logs.version += 1;
         self.logs.selected.clear();
         self.logs.anchor = None;
@@ -942,20 +951,20 @@ impl Studio {
         if l.entries.len() + incoming > MAX_LIVE_LINES {
             let excess = l.entries.len() + incoming - MAX_LIVE_LINES;
             let drop_n = excess.div_ceil(DROP_BLOCK).saturating_mul(DROP_BLOCK).min(l.entries.len());
-            l.view.drop_front(&l.entries[..drop_n]);
             if let Some(last) = l.entries.get(drop_n.saturating_sub(1)) {
                 l.selected = l.selected.split_off(&(last.line_no + 1));
             }
+            l.view.drop_front_iter(l.entries.range(..drop_n));
             l.entries.drain(..drop_n);
             l.version += 1;
         }
-        let first = l.entries.last().map(|e| e.line_no + 1).unwrap_or(1);
+        let first = l.entries.back().map(|e| e.line_no + 1).unwrap_or(1);
         for (no, e) in (first..).zip(lines.iter_mut()) {
             e.line_no = no;
         }
         let start = l.entries.len();
-        l.entries.append(&mut lines);
-        l.view.append(&l.entries, start);
+        l.entries.extend(lines);
+        l.view.append_deque(&l.entries, start);
     }
 
     pub fn stop_live(&mut self) {
@@ -1057,7 +1066,7 @@ impl Studio {
             .unwrap_or_else(|| self.logs.live_kind.clone());
         let stem = format!("live-{stem}");
         let root = self.paths.root.clone();
-        let entries = self.logs.entries.clone();
+        let entries: Vec<LogEntry> = self.logs.entries.iter().cloned().collect();
         self.out.spawn(move || Msg::Snapshot(save_entries_snapshot(&root, &stem, &entries)));
     }
 
@@ -1076,7 +1085,7 @@ impl Studio {
         let l = &mut self.logs;
         if shift && let Some(anchor) = l.anchor {
             let (lo, hi) = if anchor <= line_no { (anchor, line_no) } else { (line_no, anchor) };
-            for &i in &l.view.indices {
+            for i in l.view.entry_indices() {
                 if let Some(e) = l.entries.get(i)
                     && (lo..=hi).contains(&e.line_no)
                 {
@@ -1094,7 +1103,7 @@ impl Studio {
     }
 
     pub fn shown_text(&self) -> String {
-        join(self.logs.view.indices.iter().filter_map(|&i| self.logs.entries.get(i)).map(|e| &*e.text))
+        join(self.logs.view.entry_indices().filter_map(|i| self.logs.entries.get(i)).map(|e| &*e.text))
     }
 
     pub fn full_text(&self) -> String {
@@ -1134,11 +1143,11 @@ mod tests {
         }
         assert!(s.logs.entries.len() <= MAX_LIVE_LINES);
         let mut full = LogView::default();
-        full.rebuild(&s.logs.entries, s.logs.filter, "");
-        assert_eq!(full.indices, s.logs.view.indices);
+        full.rebuild_deque(&s.logs.entries, s.logs.filter, "");
+        assert_eq!(full.entry_indices().collect::<Vec<_>>(), s.logs.view.entry_indices().collect::<Vec<_>>());
         assert_eq!(full.counts, s.logs.view.counts);
         // Line numbers keep counting across drops.
-        assert_eq!(s.logs.entries.last().unwrap().line_no, 40_000);
+        assert_eq!(s.logs.entries.back().unwrap().line_no, 40_000);
     }
 
     #[test]
@@ -1148,7 +1157,7 @@ mod tests {
         s.inputs.log_search = TextEdit::new("touch");
         assert!(s.sync_log_view());
         assert!(!s.sync_log_view(), "no change, no rebuild");
-        assert_eq!(s.logs.view.indices, vec![0]);
+        assert_eq!(s.logs.view.entry_indices().collect::<Vec<_>>(), vec![0]);
     }
 
     #[test]

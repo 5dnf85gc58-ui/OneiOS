@@ -1136,10 +1136,9 @@ fn pack_error(error: pack::Stop) -> Failure {
 }
 
 fn sha256(path: &Path) -> Result<String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| Failure::new(format!("{}: path is not UTF-8", path.display())))?;
-    oneios_image::sha256_of(text).map_err(|error| Failure::new(error.to_string()))
+    oneios_common::sha256_file(path)
+        .map(|(_, hash)| hash)
+        .map_err(|error| Failure::new(format!("{error:#}")))
 }
 
 fn write_sum(out: &Path, name: &str) -> Result<String> {

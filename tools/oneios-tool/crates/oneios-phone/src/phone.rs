@@ -5,7 +5,6 @@ use crate::adb::{last_lines, plain, Adb, BUSYBOX, STAGE};
 use crate::sparse;
 use anyhow::{anyhow, bail, Context, Result};
 use oneios_common::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::IsTerminal;
@@ -291,7 +290,7 @@ pub fn do_return(adb: &Adb, note: &str, timeout: u64) -> Result<()> {
 // ---------------------------------------------------------------- stage and sums (scripts/phone/stage.sh)
 
 fn sha256_of(bytes: &[u8]) -> String {
-    oneios_common::hex(&Sha256::digest(bytes))
+    oneios_common::sha256_hex(bytes)
 }
 
 fn json_word(v: &serde_json::Value, key: &str) -> Result<String> {
@@ -439,12 +438,7 @@ pub fn image_import_script(dir: &str) -> Result<String> {
         let sha = match listed.get(p) {
             Some(s) => s.clone(),
             None if p == "manifest.json" => sha256_of(&raw),
-            None => {
-                let mut f = fs::File::open(&path).with_context(|| path.clone())?;
-                let mut h = Sha256::new();
-                std::io::copy(&mut f, &mut h).with_context(|| path.clone())?;
-                oneios_common::hex(&h.finalize())
-            }
+            None => oneios_common::sha256_file(&path)?.1,
         };
         script += &format!("$R receive image {p} {size} {sha} 0644 < {TMP}/{p}; rm -f {TMP}/{p}\n");
     }
@@ -772,24 +766,9 @@ fn adopt_entries(manifest: &mut json::Value, own: &json::Value, staged: &[(&str,
 /// The fields of manifest.json that name the set's OS.
 const OS_FIELDS: [&str; 4] = ["os", "version", "build", "device"];
 
-/// A file's size and SHA-256, read in 4 MiB blocks: the OS images are 10 GiB and more (the S24 Ultra's staging
-/// of iOS 27.2.1, 2026-12-04), and are not held in memory.
+/// A file's size and SHA-256, streamed in chunks so 10+ GiB OS images are never held in memory.
 fn hash_file(path: &str) -> Result<(u64, String)> {
-    use std::io::Read;
-    let mut file = fs::File::open(path).with_context(|| path.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 4 << 20];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        total += n as u64;
-    }
-    let digest = hasher.finalize();
-    Ok((total, digest.iter().map(|b| format!("{b:02x}")).collect()))
+    oneios_common::sha256_file(path)
 }
 
 /// DIR's manifest.json when it describes DIR's files as they are on disk and at least one of them is an OS image

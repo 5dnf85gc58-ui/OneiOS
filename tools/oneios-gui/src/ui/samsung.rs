@@ -230,7 +230,10 @@ fn visible_switches(s: &Studio) -> Vec<&SwitchSpec> {
     } else {
         s.switches
             .iter()
-            .filter(|w| w.name.to_ascii_lowercase().contains(&q) || w.help.to_ascii_lowercase().contains(&q))
+            .filter(|w| {
+                crate::logs::contains_ignore_ascii_case(&w.name, &q)
+                    || crate::logs::contains_ignore_ascii_case(&w.help, &q)
+            })
             .take(24)
             .collect()
     };
