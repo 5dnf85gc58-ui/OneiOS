@@ -45,11 +45,17 @@ pub const TABLE: &[HostDevice] = &[
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices",
             "pen=auto",
             "encoder=auto",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+            "ONEIOS_CPU_ALL_P=1",
+        ],
         takeover: false,
     },
     HostDevice {
@@ -367,6 +373,8 @@ mod tests {
         assert_eq!(line(&f), "host: xiaomi-mi-a3 (Xiaomi Mi A3 (laurel_sprout, SM6125)), matched by ro.product.model=Mi A3; defaults: gpu=auto, panel-fallback=720x1560@60, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend=treble, hw-backend-fallback=1, ram-gpu-reserve=1024M, ram-tasks=200, ram-tasks-awake=100, ram-task-cost=2M, ram-session-reserve=512M, sensors-hz=25, ONEIOS_BRIGHT_MAX=2047");
         let f = parse("ro.product.model=SM-S936B\nro.product.device=pa2q\nro.soc.model=SM8750\n");
         assert_eq!(line(&f), "host: galaxy-s25-plus (Galaxy S25+ (SM-S936, SM8750)), matched by ro.product.model=SM-S936B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3");
+        let f = parse("ro.product.model=SM-S938B\nro.product.device=pa3q\nro.soc.model=SM8750\n");
+        assert_eq!(line(&f), "host: galaxy-s25-ultra (Galaxy S25 Ultra (SM-S938, SM8750)), matched by ro.product.model=SM-S938B; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1");
         let f = parse("ro.product.model=SM-S948B\nro.soc.model=SM8850\n");
         assert!(line(&f).ends_with("defaults: ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1"));
         let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");

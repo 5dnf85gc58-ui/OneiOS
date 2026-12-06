@@ -88,6 +88,8 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
                 a.push(Value::String("patches/mesa/turnip-a8xx-no-fs-tex-prefetch.patch".into()));
                 // userland/metal/turnip-a8xx-bindless-invalidate.patch (CHIP >= A8XX): emit SP_{GFX,CS}_BINDLESS_INVALIDATE on descriptor bind / init / r3d.
                 a.push(Value::String("patches/mesa/turnip-a8xx-bindless-invalidate.patch".into()));
+                // userland/metal/turnip-a830-double-pvtmem.patch (Mesa 791d6d0f, QCTDD10982019, a8xx gen1 only): double per-SP size of per-wave private memory layout.
+                a.push(Value::String("patches/mesa/turnip-a830-double-pvtmem.patch".into()));
                 // userland/metal/turnip-gmem-mutable-swap.patch: GMEM swap fixup, linear view->is_mutable, unpadded attachments, lazy BO GMEM preference.
                 a.push(Value::String("patches/mesa/turnip-gmem-mutable-swap.patch".into()));
                 // userland/metal/turnip-darwin-lazy-mappable-and-ro.patch: lazy BLOB_FLAG_MAPPABLE on BoAlloc, "map"/"idl"/"act" GEM_SET_NAME hints, MSM_BO_GPU_READONLY propagation.

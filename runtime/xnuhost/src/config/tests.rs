@@ -1391,19 +1391,30 @@ fn host_device() {
         assert!(c.host.is_none() && c.host_line.contains("unknown phone (read: no property area)"));
         assert_eq!(host_clear(c), off);
     }
-    // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, S Pen, hardware encoder, and the SoC rule on its
-    // own trips and 3 readings (environment defaults, set by the session, not here).
+    // The S25 Ultra: 1440x3120@120 panel fallback, built-in side keys, deferred libmalloc reclaim, background job
+    // disables, S Pen, hardware encoder, and SoC thermal + Oryon CPU placement environment defaults (set by the
+    // session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
-    assert!(c.boot_args.contains("oneios-hid-buttons-builtin=1") && c.boot_args.contains("oneios-button-haptics=1"));
-    assert!(c.host_line.contains(
-        "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3"
-    ));
+    assert!(
+        c.boot_args.contains("oneios-hid-buttons-builtin=1")
+            && c.boot_args.contains("oneios-button-haptics=1")
+            && c.boot_args.contains("oneios-malloc-reclaim=backboardd,SpringBoard")
+            && c.boot_args.contains("oneios-disable-jobs-add=com.apple.mediaanalysisd,")
+    );
+    assert!(
+        c.host_line.contains(
+            "; defaults: panel-fallback=1440x3120@120, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices, pen=auto, encoder=auto, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_CPU_ALL_P=1"
+        ),
+        "{}",
+        c.host_line
+    );
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
+    assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
     c.pen = Pen::Off;
@@ -3002,5 +3013,62 @@ fn identity_profile_from_the_session_config() {
     assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
     assert!(line.contains("model MXYZ3HN/A"), "{line}");
     assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wifi_and_gpu_level_device_defaults() {
+    for key in ["wifi", "gpu-level"] {
+        assert!(device_key(key), "{key} must be accepted by device_key()");
+    }
+    // Synthetic device layer supplying wifi=cell and gpu-level=hold.
+    let mut device = Config::new();
+    device.set("wifi", "cell").unwrap();
+    device.set("gpu-level", "hold").unwrap();
+
+    // 1. Device defaults apply when neither CLI nor image gives them.
+    let mut c = Config::new();
+    let empty_image = Config::new();
+    assert!(!c.given_above(&empty_image, &HwSettings::default(), "wifi", "cell"));
+    assert!(!c.given_above(&empty_image, &HwSettings::default(), "gpu-level", "hold"));
+    c.apply_device_wifi_gpu_level(&empty_image, &device);
+    assert_eq!(c.wifi, Wifi::Cell);
+    assert_eq!(c.gpu_level, GpuLevel::Hold);
+
+    // 2. Image conf overrides device defaults.
+    let mut image = Config::new();
+    image.set("wifi", "tap").unwrap();
+    image.set("gpu-level", "deadline").unwrap();
+    let mut c = Config::new();
+    c.wifi = image.wifi;
+    c.gpu_level = image.gpu_level;
+    assert!(c.given_above(&image, &HwSettings::default(), "wifi", "cell"));
+    assert!(c.given_above(&image, &HwSettings::default(), "gpu-level", "hold"));
+    c.apply_device_wifi_gpu_level(&image, &device);
+    assert_eq!(c.wifi, Wifi::Tap);
+    assert_eq!(c.gpu_level, GpuLevel::Deadline);
+
+    // 3. CLI overrides both image conf and device defaults.
+    let mut c = Config::new();
+    c.set("wifi", "off").unwrap();
+    c.set("gpu-level", "deadline").unwrap();
+    assert!(c.given_above(&empty_image, &HwSettings::default(), "wifi", "cell"));
+    assert!(c.given_above(&empty_image, &HwSettings::default(), "gpu-level", "hold"));
+    c.apply_device_wifi_gpu_level(&empty_image, &device);
+    assert_eq!(c.wifi, Wifi::Off);
+    assert_eq!(c.gpu_level, GpuLevel::Deadline);
+
+    // 4. Galaxy S24 Ultra host row keeps Wifi::Auto and GpuLevel::Deadline unchanged.
+    let dir = testdir("wifi-gpu-level-s24u");
+    let img = image_set(&dir, "image");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let rig = HostRig { image: img, meminfo: meminfo.to_str().unwrap().into(), root: root.to_str().unwrap().into() };
+    let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
+    let s24 = rig.finish(Some(&props), None, None).unwrap();
+    assert_eq!(s24.wifi, Wifi::Auto);
+    assert_eq!(s24.gpu_level, GpuLevel::Deadline);
     let _ = fs::remove_dir_all(&dir);
 }

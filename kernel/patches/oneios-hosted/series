@@ -717,3 +717,8 @@
 # permit read + file-map-executable. Gate checked before any image field read. Inert without sapd. README.md, "0124".
 # Booted 2026-12-06 on S24 Ultra (Weather forecasts, App Store Today/catalog, and Music browse signed live via sapd).
 0124-sapd-dyld-inject.patch
+# 0125 (2026-12-06, ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf's 0116): oneios-disable-jobs-add=LABEL[,...]
+# adds labels to 0053's disable list (the default, 0096's loops-only list, or an explicit oneios-disable-jobs=) instead
+# of replacing it: the default is 0.6 KiB, too long to repeat in a boot-arg beside the others. Default off (absent or
+# empty: nothing added). README.md, "0125". Not booted.
+0125-disable-jobs-add.patch

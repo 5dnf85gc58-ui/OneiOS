@@ -4013,6 +4013,15 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
     let mut first_flags = 0;
     let (panel, reported, known) = if let Some(d) = drm.as_ref() {
         (Some(PanelMode { width: d.w, height: d.h, hz: kms::mode_hz(&d.mode) }), false, true)
+    } else if session && pinned && backend == DisplayBackend::Shm {
+        // The configured mode needs no panel, but the session still waits for the helper (bounded, as below): that wait
+        // is the time Android takes to free what the switch stopped, and session.rs refreshes ram=auto right after
+        // this. Without it the refresh came 0.5 s too early on the S25 Ultra's 832x1802 row (0.1.53-s25u.19: the
+        // guest kept 3584 MiB, where every session that waited got 5376-5632 MiB) and iOS ran out of memory.
+        if let Some((_, flags)) = helper_report(listen.as_ref(), &mut first_client) {
+            first_flags = flags;
+        }
+        (None, false, false)
     } else if session && !pinned {
         let report =
             if backend == DisplayBackend::Shm { helper_report(listen.as_ref(), &mut first_client) } else { None };

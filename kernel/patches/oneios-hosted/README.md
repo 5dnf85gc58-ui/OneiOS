@@ -3074,3 +3074,19 @@ to the kernel console (`xnuhost.log`). Host-tested (`kernel/tests/host.sh`, `one
 phone-verified on S24 Ultra (2026-12-06, 24B156): `liboneios-fairplay.dylib` stayed resident in `fairplayd.H2`,
 `libhakios-mescal.dylib` signed live through `sapd` (501-byte signatures), Weather loaded forecasts, and App Store
 loaded Today/catalog with zero crashes.
+
+## 0125-disable-jobs-add.patch (2026-12-06, ported from S25 Ultra `2c07baaf`)
+
+**Why.** `oneios-disable-jobs=` replaces 0053's disable list, whose default (the loops and the telemetry group) is about
+0.6 KiB: a phone's host row cannot repeat it beside the other boot-args (1024 bytes in all), so it could not turn off
+a job of its own without turning the default's back on.
+
+**What.** `oneios-disable-jobs-add=LABEL[,LABEL...]` (512 bytes) is appended to whichever list 0053 took (the default,
+0096's loops-only one, or an explicit `oneios-disable-jobs=`); `-` or an empty list takes the added labels alone; empty
+names are skipped; a label that would not fit whole is left out with the rest (`oneios_jobs_list_add`). Absent or empty
+(the default): nothing is added. One console line: `oneios-jobs: oneios-disable-jobs-add: N labels added to the disable
+list (...)`, then 0053's usual `oneios-jobs: LABEL: disabled in disabled.plist` lines. The S25 Ultra's host row adds
+mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices.
+
+**Tested:** `kernel/tests/host.sh` builds `oneios_jobs_list_add` from the patch with `tests/test_jobs_add.c` (7 cases)
+and `git apply --check` applies cleanly on top of 0001-0124. **Not booted.**
