@@ -636,7 +636,7 @@ pub struct Looper {
 impl Looper {
     pub fn start(binder: Arc<Binder>, handler: Arc<dyn Handler>) -> io::Result<Looper> {
         let (read, wake) = xh_core::fd::pipe(libc::O_CLOEXEC)?;
-        let thread = std::thread::Builder::new().spawn(move || {
+        let thread = xh_core::thread::spawn("xh-binder-loop", move || {
             binder.enter_looper();
             let mut fds = [
                 libc::pollfd { fd: binder.fd(), events: libc::POLLIN, revents: 0 },

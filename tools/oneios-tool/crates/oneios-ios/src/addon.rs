@@ -20,8 +20,9 @@ const FILE_MAX: u64 = i32::MAX as u64;
 /// A file of a sidecar: its name below `/private/var/ngpu`, its mode and its bytes.
 pub type AddonFile = (String, u32, Vec<u8>);
 
-/// The only executable a service addon may add outside sapd's own payload directory.
+/// The executables a service addon may place under `oneios/bin/`.
 pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
+pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
 
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
@@ -62,9 +63,9 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
         if mode != 0o644 || size != 0 {
             bail!("{name}: an enabled marker must be empty mode 0644");
         }
-    } else if relative == "bin/oneios-init" {
+    } else if relative == "bin/oneios-init" || relative == "bin/oneios-oslog" {
         if mode != 0o755 || size == 0 {
-            bail!("{name}: the service manager must be non-empty mode 0755");
+            bail!("{name}: a service binary under oneios/bin/ must be non-empty mode 0755");
         }
     } else if let Some(payload) = relative.strip_prefix("sapd/") {
         if payload.is_empty() || !payload.split('/').all(payload_part) {
@@ -74,16 +75,17 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
             bail!("{name}: sapd payload mode must be 0644 or 0755");
         }
     } else {
-        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd and oneios/bin/oneios-init are service addon paths");
+        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd, oneios/bin/oneios-init and oneios/bin/oneios-oslog are service addon paths");
     }
     Ok(())
 }
 
-/// Validate a service file's bytes as well as its path and metadata. In particular, the manager is not an arbitrary
-/// executable slot: every slice must be a signed arm64e Mach-O, whose CDHash [`cdhashes`] then emits for owner trust.
+/// Validate a service file's bytes as well as its path and metadata. In particular, binaries under `oneios/bin/` are
+/// not arbitrary executable slots: every slice must be a signed arm64e Mach-O, whose CDHash [`cdhashes`] then emits
+/// for owner trust.
 pub fn validate_service_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
     validate_service_file(name, mode, data.len() as u64)?;
-    if name == SERVICE_MANAGER {
+    if name == SERVICE_MANAGER || name == SERVICE_OSLOG {
         let slices = oneios_tweaks::macho::describe(data)
             .map_err(|e| anyhow!("{name}: not a signed arm64e Mach-O: {e}"))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.arch != "arm64e") {
@@ -322,6 +324,23 @@ pub fn merge(existing: &[AddonFile], added: &[AddonFile]) -> Result<Vec<AddonFil
     Ok(files)
 }
 
+/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, and with
+/// `whole_camera` every `camera/` file (hosted 0090's folder holds only the capture plug-in, so a rebuilt plug-in
+/// replaces all of it, stale names included). The names dropped, in order. Used to rebuild one component of a staged
+/// addon (Boot 15, 2026-12-06: a camera fix over the Metal + camera + sapd sidecar) without assembling it again.
+pub fn replace(existing: &mut Vec<AddonFile>, added: &[AddonFile], whole_camera: bool) -> Vec<String> {
+    let new: BTreeSet<&str> = added.iter().map(|(name, _, _)| name.as_str()).collect();
+    let mut dropped = Vec::new();
+    existing.retain(|(name, _, _)| {
+        let out = new.contains(name.as_str()) || (whole_camera && name.starts_with("camera/"));
+        if out {
+            dropped.push(name.clone());
+        }
+        !out
+    });
+    dropped
+}
+
 /// Read a service tree laid out as `TREE/oneios/{services.d,enabled,sapd,bin}` into sidecar files. Symlinks and every
 /// path outside the service namespaces (including any `bin` file other than `oneios-init`) are refused.
 pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
@@ -459,6 +478,9 @@ mod tests {
         validate_service_file(SERVICE_MANAGER, 0o755, 1).unwrap();
         assert!(validate_service_file(SERVICE_MANAGER, 0o644, 1).is_err());
         assert!(validate_service_file(SERVICE_MANAGER, 0o755, 0).is_err());
+        validate_service_file(SERVICE_OSLOG, 0o755, 1).unwrap();
+        assert!(validate_service_file(SERVICE_OSLOG, 0o644, 1).is_err());
+        assert!(validate_service_file(SERVICE_OSLOG, 0o755, 0).is_err());
     }
 
     #[test]
@@ -485,6 +507,28 @@ mod tests {
         let blob = pack(&files).unwrap();
         assert_eq!(read(&blob).unwrap(), files);
         assert!(merge(&[gpu.clone()], &[gpu]).is_err());
+    }
+
+    #[test]
+    fn replace_swaps_one_component_and_keeps_the_rest() {
+        let gpu = file("addons/NativeAdrenoMetal.publish", b"1\n");
+        let inject = file("addons/libhakios-mescal.dylib", b"hook");
+        let old_camera = file("camera/MediaCapture/H9ISP.mediacapture", b"old");
+        let stale = file("camera/MediaCapture/Old.plist", b"stale");
+        let service = file("oneios/enabled/sapd", b"");
+        let new_camera = file("camera/MediaCapture/H9ISP.mediacapture", b"new");
+        let mut files = vec![gpu.clone(), inject.clone(), old_camera, stale, service.clone()];
+        // a new camera: all of camera/ goes, Metal, the inject dylib and the services stay
+        let dropped = replace(&mut files, std::slice::from_ref(&new_camera), true);
+        assert_eq!(dropped, ["camera/MediaCapture/H9ISP.mediacapture", "camera/MediaCapture/Old.plist"]);
+        files.push(new_camera.clone());
+        let files = merge(&[], &files).unwrap();
+        assert_eq!(files, [gpu.clone(), inject.clone(), service.clone(), new_camera]);
+        // a path-for-path replacement (no camera given) touches only the paths it brings
+        let mut files = vec![gpu, inject.clone(), service];
+        let new_gpu = file("addons/NativeAdrenoMetal.publish", b"2\n");
+        assert_eq!(replace(&mut files, &[new_gpu], false), ["addons/NativeAdrenoMetal.publish"]);
+        assert!(files.contains(&inject) && files.len() == 2);
     }
 
     #[test]

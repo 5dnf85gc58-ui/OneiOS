@@ -22,6 +22,7 @@ pub mod pull;
 pub mod pulllog;
 pub mod qrtr;
 pub mod session;
+pub mod sim;
 pub mod sparse;
 pub mod wifi;
 
@@ -49,6 +50,8 @@ pub enum Command {
     },
     /// The session's logs by name: print, filter, follow live, save (runs beside a session: read only)
     Log(LogArgs),
+    /// Live iOS os_log stream (alias for `phone log --file ioslog`): print, filter, follow live, save (runs beside a session: read only)
+    Ioslog(IoslogArgs),
     /// Start a session: `oneios_root.sh switch <the app's versionCode> 1`
     Switch {
         /// Instead of the installed app's versionCode
@@ -116,6 +119,12 @@ pub enum Command {
         #[command(subcommand)]
         command: WifiCommand,
     },
+    /// Read-only SIM, eSIM, mobile data uplink (`wifi=cell` verdict), and Samsung `rild` AIDL `IRadio*` v2 inspection
+    /// (docs/cellular.md): never prints ICCID, IMSI, EID, phone numbers, or cell identities
+    Sim {
+        #[command(subcommand)]
+        command: Option<SimCommand>,
+    },
     /// Whether a root process beside One UI reaches the sensor hub (SSC) over Linux's QRTR, read only: the runtime's
     /// `sensorctl qrtr` lists the QRTR nodes and services and asks the SNS service (400) one lookup; `--sensors` also
     /// each data type's SUIDs and attributes (runtime/bridges/sensors/README.md). Settles whether sensors=auto can work
@@ -153,6 +162,12 @@ pub enum Command {
         /// Read FILE (the output of --raw) and not a phone
         #[arg(long, value_name = "FILE")]
         from: Option<String>,
+    },
+    /// Only during a session: a touch written into the touch screen's evdev node (sendevent), as a finger would give
+    /// it: tap X Y or swipe X1 Y1 X2 Y2, in percent of the screen (x across, y down). For driving iOS from the computer
+    Inject {
+        #[command(subcommand)]
+        command: InjectCommand,
     },
     /// Only during a session: the panel's level (/sys/class/backlight/panel0-backlight/brightness)
     Backlight {
@@ -250,7 +265,7 @@ pub enum Command {
     /// iOS's own log of one boot without copying the Data store: the runtime's oneios-tool reads the staged store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
-    /// open session (its newest checkpoint)
+    /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)
     PullLog {
         out_dir: String,
         /// The boot: last, or the start of a boot UUID (`ioslog boots`)
@@ -259,6 +274,9 @@ pub enum Command {
         /// Keep the gzipped text on the phone (STAGE/logs/pull-log.txt.gz)
         #[arg(long)]
         keep: bool,
+        /// Pull the live os_log stream (session/ioslog.log or logs/ioslog.log) directly without reading data.img
+        #[arg(long)]
+        live: bool,
     },
     /// stdin to OUT with zero runs as holes (no phone needed)
     SparseWrite {
@@ -376,6 +394,57 @@ pub enum WifiCommand {
 }
 
 #[derive(clap::Subcommand)]
+pub enum SimCommand {
+    /// SIM1/SIM2 state, active/stored eSIM counts, default network and `wifi=cell` verdict (default when omitted)
+    Status {
+        /// Include per-slot and eUICC/RIL breakdown lines
+        #[arg(long)]
+        detail: bool,
+        /// Also write the privacy-safe report to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+    /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
+    Esim,
+    /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
+    Probe {
+        /// Restrict to slot 1 or 2 (default: both slots)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: Option<u8>,
+        /// Push this local `cellctl` binary to `/data/local/tmp`, run it, and remove it afterwards
+        #[arg(long, value_name = "FILE")]
+        binary: Option<String>,
+        /// Run `cellctl status` (live callback query — only inside a session when `com.android.phone` is stopped)
+        #[arg(long)]
+        live: bool,
+        /// Callback wait timeout in milliseconds for `--live` (default 2500)
+        #[arg(long, default_value_t = 2500)]
+        timeout_ms: u64,
+        /// Also write what the phone printed to FILE
+        #[arg(long, value_name = "FILE")]
+        save: Option<String>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum InjectCommand {
+    /// One tap at X Y (percent of the screen)
+    Tap { x: f64, y: f64 },
+    /// A swipe from X1 Y1 to X2 Y2 (percent) in STEPS moves over MS milliseconds (defaults 12 and 200: a quick
+    /// flick, as a page swipe needs; a slow drag that the page takes back is --ms 1500)
+    Swipe {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        #[arg(long, default_value_t = 12)]
+        steps: u32,
+        #[arg(long, default_value_t = 200)]
+        ms: u32,
+    },
+}
+
+#[derive(clap::Subcommand)]
 pub enum BacklightCommand {
     /// The level, max_brightness, and One UI's own value that the return writes back (read only)
     Status,
@@ -385,7 +454,7 @@ pub enum BacklightCommand {
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// Which log: xnuhost (default, session/ or Treble logs/), treble-init, switch, return, outcome, display, bootui, watchdog, usb, or logs/xnuhost-<epoch>.log
+    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, watchdog, usb, or logs/xnuhost-<epoch>.log
     #[arg(long, default_value = "xnuhost")]
     file: String,
     /// The named logs with their sizes, and the earlier sessions' (the fork's `oneios_root.sh logs`)
@@ -433,6 +502,46 @@ pub struct LogArgs {
     analyze: bool,
 }
 
+#[derive(clap::Args)]
+pub struct IoslogArgs {
+    /// Only the last N lines (with --follow: start N lines before the end)
+    #[arg(long)]
+    tail: Option<u64>,
+    /// Keep reading as the live iOS os_log stream grows (tail -F), connecting again when adb drops; Ctrl-C ends it
+    #[arg(long, short = 'f')]
+    follow: bool,
+    /// Also write every line read (not only the ones printed) to PATH
+    #[arg(long)]
+    save: Option<String>,
+    /// --save to out/session-logs/DATE/live-HHMMSS.log
+    #[arg(long)]
+    save_auto: bool,
+    /// Print only lines matching REGEX (repeatable)
+    #[arg(long)]
+    grep: Vec<String>,
+    /// Only lines at or after this UTC time ("YYYY-MM-DD HH:MM:SS" / RFC3339) or log second
+    #[arg(long, value_name = "TIME")]
+    since: Option<String>,
+}
+
+fn phone_ioslog(serial: Option<&str>, a: IoslogArgs) -> anyhow::Result<()> {
+    let adb = Adb::connect(serial)?;
+    let (since_secs, since_utc) = match a.since.as_deref() {
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(secs) => (Some(secs), None),
+            Err(_) => (None, Some(raw)),
+        },
+        None => (None, None),
+    };
+    let filter = log::Filter::new(&a.grep, &[], false, since_secs)?.with_since_utc(since_utc)?;
+    let save = match (a.save, a.save_auto) {
+        (Some(path), _) => Some(path),
+        (None, true) => Some(log::auto_save_path(&cycle::repo_root().unwrap_or_else(|_| std::path::PathBuf::from(".")))),
+        (None, false) => None,
+    };
+    log::log(&adb, &log::Options { file: "ioslog".to_string(), tail: a.tail, follow: a.follow, save, analyze: false }, filter)
+}
+
 fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
     let adb = Adb::connect(serial)?;
     if a.list {
@@ -469,6 +578,7 @@ pub fn main(cli: Cli) -> i32 {
             }
         }),
         Command::Log(args) => phone_log(serial, args),
+        Command::Ioslog(args) => phone_ioslog(serial, args),
         Command::Switch { version_code } => Adb::connect(serial).and_then(|adb| phone::switch(&adb, version_code).map(|_| ())),
         Command::Return { timeout, note } => Adb::connect(serial).and_then(|adb| phone::do_return(&adb, &note, timeout)),
         Command::DisplayRestart { lib, dex, timeout, kill_after } => {
@@ -484,6 +594,14 @@ pub fn main(cli: Cli) -> i32 {
         Command::Wifi { command: WifiCommand::Wonder { seconds, freq, country, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::wonder(&adb, &wifi::Wonder { seconds, freq, country, save }))
         }
+        Command::Sim { command } => Adb::connect(serial).and_then(|adb| match command {
+            None => sim::status(&adb, true, &None),
+            Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
+            Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
+                sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
+            }
+        }),
         Command::Qrtr { sensors, binary, save } => Adb::connect(serial).and_then(|adb| qrtr::qrtr(&adb, sensors, binary.as_deref(), &save)),
         Command::Procs { seconds, sort, top, kernel, raw, from } => {
             let o = procs::Options { seconds, sort, top, kernel, raw, from };
@@ -492,6 +610,13 @@ pub fn main(cli: Cli) -> i32 {
             } else {
                 Adb::connect(serial).and_then(|adb| procs::procs(Some(&adb), &o))
             }
+        }
+        Command::Inject { command } => {
+            let g = match command {
+                InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
+                InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => session::Gesture::Swipe { x1, y1, x2, y2, steps, ms },
+            };
+            Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Backlight { command: BacklightCommand::Status } => Adb::connect(serial).and_then(|adb| session::backlight_status(&adb)),
         Command::Backlight { command: BacklightCommand::Set { level } } => Adb::connect(serial).and_then(|adb| session::backlight_set(&adb, level)),
@@ -535,7 +660,7 @@ pub fn main(cli: Cli) -> i32 {
             (false, None, Some(f)) => phone::addon_cmd(&adb, &f, cdhashes.as_deref()),
             (false, None, None) => Err(anyhow::anyhow!("phone addon FILE, --backup DIR or --remove")),
         }),
-        Command::PullLog { out_dir, boot, keep } => Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep)),
+        Command::PullLog { out_dir, boot, keep, live } => Adb::connect(serial).and_then(|adb| pulllog::pull_log(&adb, &out_dir, &boot, keep, live)),
         Command::PullData { out, chunk, retries, backoff, stall, verify, restart, ioslog } => Adb::connect(serial).and_then(|adb| {
             // Ctrl-C ends the chunk that is being copied and says how to go on; the chunks done stay
             log::catch_stop();
@@ -634,5 +759,89 @@ pub fn app_main(cli: AppCli) -> i32 {
             eprintln!("oneios-tool app: {e:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestPhoneCli {
+        #[command(flatten)]
+        cli: Cli,
+    }
+
+    #[test]
+    fn phone_ioslog_and_pull_log_live_args_parse() {
+        let parsed = TestPhoneCli::try_parse_from([
+            "phone",
+            "ioslog",
+            "-f",
+            "--tail",
+            "200",
+            "--grep",
+            "SpringBoard",
+            "--grep",
+            "HangTracer",
+            "--save",
+            "/tmp/ioslog.txt",
+            "--since",
+            "2026-12-06T03:15:00Z",
+        ])
+        .unwrap();
+        match parsed.cli.command {
+            Command::Ioslog(a) => {
+                assert!(a.follow);
+                assert_eq!(a.tail, Some(200));
+                assert_eq!(a.grep, vec!["SpringBoard", "HangTracer"]);
+                assert_eq!(a.save.as_deref(), Some("/tmp/ioslog.txt"));
+                assert_eq!(a.since.as_deref(), Some("2026-12-06T03:15:00Z"));
+            }
+            _ => panic!("expected Command::Ioslog"),
+        }
+
+        let pull_live = TestPhoneCli::try_parse_from(["phone", "pull-log", "out/live", "--live", "--keep"]).unwrap();
+        match pull_live.cli.command {
+            Command::PullLog { out_dir, boot, keep, live } => {
+                assert_eq!(out_dir, "out/live");
+                assert_eq!(boot, "last");
+                assert!(keep);
+                assert!(live);
+            }
+            _ => panic!("expected Command::PullLog"),
+        }
+    }
+
+    #[test]
+    fn phone_sim_subcommands_parse() {
+        let bare = TestPhoneCli::try_parse_from(["phone", "sim"]).unwrap();
+        assert!(matches!(bare.cli.command, Command::Sim { command: None }));
+
+        let st = TestPhoneCli::try_parse_from(["phone", "sim", "status", "--detail", "--save", "/tmp/sim.txt"]).unwrap();
+        match st.cli.command {
+            Command::Sim { command: Some(SimCommand::Status { detail, save }) } => {
+                assert!(detail);
+                assert_eq!(save.as_deref(), Some("/tmp/sim.txt"));
+            }
+            _ => panic!("expected Command::Sim Status"),
+        }
+
+        let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
+        assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+
+        let probe = TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"]).unwrap();
+        match probe.cli.command {
+            Command::Sim { command: Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) } => {
+                assert_eq!(slot, Some(1));
+                assert_eq!(binary, None);
+                assert!(live);
+                assert_eq!(timeout_ms, 1500);
+                assert_eq!(save, None);
+            }
+            _ => panic!("expected Command::Sim Probe"),
+        }
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "3"]).is_err());
     }
 }

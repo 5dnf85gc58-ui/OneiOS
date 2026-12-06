@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8367,6 +8367,20 @@
+@@ -8367,6 +8367,21 @@
   */
  static volatile int oneios_addon_metal_files = 0;
  static volatile int oneios_addon_camera_files = 0;
@@ -18,10 +18,11 @@
 +static volatile int oneios_service_payload_files = 0;
 +static char oneios_service_conf_name[56];
 +static char oneios_service_enabled_name[48];
++static char oneios_service_bin_name[32];
  #endif
  volatile int native_gpu_addon_written = 0;
  volatile int native_gpu_addon_same = 0;
-@@ -8458,6 +8471,116 @@
+@@ -8458,6 +8472,116 @@
  	}
  	return 0;
  }
@@ -60,7 +61,7 @@
 +		const char *leaf = relative + sizeof("enabled/") - 1;
 +		return oneios_service_leaf(leaf, strlen(leaf)) && mode == 0644 && size == 0;
 +	}
-+	if (!strcmp(relative, "bin/oneios-init")) {
++	if (!strcmp(relative, "bin/oneios-init") || !strcmp(relative, "bin/oneios-oslog")) {
 +		return mode == 0755 && size != 0;
 +	}
 +
@@ -138,7 +139,7 @@
  static void
  native_gpu_addon_install(proc_t p, user_addr_t scratch)
  {
-@@ -8499,6 +8622,17 @@
+@@ -8499,6 +8623,17 @@
  			native_gpu_addon_error = EINVAL;
  			return;
  		}
@@ -156,7 +157,7 @@
  		for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
  			if (name[k] == '.' && name[k + 1] == '.') {
  				native_gpu_addon_error = EINVAL;
-@@ -8526,12 +8660,26 @@
+@@ -8526,12 +8661,26 @@
  		const char *name = (const char *)(addon + at);
  		at += (name_bytes + 7) & ~7ULL;
  		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
@@ -183,7 +184,7 @@
  			}
  		}
  		if (data) {
-@@ -8551,6 +8699,25 @@
+@@ -8551,6 +8700,28 @@
  		} else if (error <= 0 && !strncmp(name, "camera/", 7)) {
  			oneios_addon_camera_files++;          /* 0090 */
  		}
@@ -200,8 +201,11 @@
 +				if (!oneios_service_enabled_name[0]) {
 +					strlcpy(oneios_service_enabled_name, name + 15, sizeof(oneios_service_enabled_name));
 +				}
-+			} else if (!strcmp(name, "oneios/bin/oneios-init")) {
++			} else if (!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog")) {
 +				oneios_service_manager_files++;
++				if (!oneios_service_bin_name[0]) {
++					strlcpy(oneios_service_bin_name, name + 11, sizeof(oneios_service_bin_name));
++				}
 +			} else {
 +				oneios_service_payload_files++;
 +			}
@@ -209,7 +213,7 @@
  #endif
  		at += (packed + 7) & ~7ULL;
  	}
-@@ -10317,6 +10485,158 @@
+@@ -10317,6 +10489,158 @@
  	oneios_disable_allowed_data = NULL;
  }
  #endif /* XNU_HOSTED */
@@ -244,9 +248,9 @@
 +}
 +
 +/*
-+ * OneiOS hosted (0121): a boot addon's oneios/services.d, oneios/enabled, oneios/bin/oneios-init and oneios/sapd
-+ * files reach an existing Data store without replacing data.seed. native_gpu_addon_install wrote them only below
-+ * /private/var/ngpu/oneios after validating the whole sidecar. These read-only unions preserve the seed's other
++ * OneiOS hosted (0121): a boot addon's oneios/services.d, oneios/enabled, oneios/bin/{oneios-init,oneios-oslog} and
++ * oneios/sapd files reach an existing Data store without replacing data.seed. native_gpu_addon_install wrote them only
++ * below /private/var/ngpu/oneios after validating the whole sidecar. These read-only unions preserve the seed's other
 + * service files and binaries beside the addon's. Enabled by default when such an addon is present;
 + * oneios-service-addon=0 suppresses all four mounts. A rejected path or any failed service-file write means no
 + * service mounts at all. Metal (0090's addons/) and camera (camera/) counts and mounts are independent and unchanged.
@@ -355,9 +359,9 @@
 +		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/enabled", "/private/var/oneios/enabled",
 +		    oneios_service_enabled_name, &oneios_service_enabled_stage, &oneios_service_enabled_status);
 +	}
-+	if (oneios_service_manager_files) {
++	if (oneios_service_manager_files && oneios_service_bin_name[0]) {
 +		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/bin", "/private/var/oneios/bin",
-+		    "oneios-init", &oneios_service_manager_stage, &oneios_service_manager_status);
++		    oneios_service_bin_name, &oneios_service_manager_stage, &oneios_service_manager_status);
 +	}
 +	if (oneios_service_payload_files) {
 +		oneios_service_addon_mount_one(p, scratch, "/private/var/ngpu/oneios/sapd", "/private/var/oneios/sapd", "sapd-ios",
@@ -368,7 +372,7 @@
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -10340,6 +10660,7 @@
+@@ -10340,6 +10664,7 @@
  #endif
  	native_gpu_addon_install(p, scratch);
  #if XNU_HOSTED

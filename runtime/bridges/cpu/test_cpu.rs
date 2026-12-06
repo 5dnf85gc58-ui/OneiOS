@@ -120,9 +120,13 @@ fn cpu() {
     assert_eq!(d.read(0x10, 4), 2265600);
     assert!(d.read(7 * CPUFREQ_WINDOW + 0x08, 4) == 3 && d.read(7 * CPUFREQ_WINDOW + 0x14, 4) == 1);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 3398400);
-    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400);
+    assert!(d.requested(7) == 3398400 && d.read(7 * CPUFREQ_WINDOW, 4) == 3398400 && d.requested_util(7) == 1024);
+    d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 1699200);
+    assert_eq!(d.requested_util(7), 512);
     d.write(7 * CPUFREQ_WINDOW + 0x04, 4, 480000); // the lowest entry drops the request
     assert_eq!(d.requested(7), 0);
+    assert_eq!(d.requested_util(7), 0);
+    assert_eq!(d.requested_util(9), 0);
     assert_eq!(d.read(9 * CPUFREQ_WINDOW + 0x08, 4), 0);
     // A VMM that keeps the clamp itself (xnuhost): each change of a request reaches it once, as a uclamp.min.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

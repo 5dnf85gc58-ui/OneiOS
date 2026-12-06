@@ -905,7 +905,8 @@ $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, t
                                    #   (right after a switch it waits for this session's log: the switch replaces it ~40 s in)
 $T phone log --gpu --tail 200      # named filters: --panic --markers --display --gpu --wifi --hid --mem --pen; --grep REGEX; --since SECONDS
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
-$T phone log --list                # the logs by name: xnuhost (session/ or Treble logs/), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone ioslog --follow           # live iOS os_log stream (from guest oneios-oslog -> /dev/oneios-oslog -> session/ioslog.log) without returning to Android
 $T phone log --file usb            # the session's USB watcher: the gadget and adbd, its repairs (oneos/interface.md 6a)
 $T phone log --file bootui         # the OneOS boot-screen renderer (control/bootui/renderer.log)
 $T phone log --grep 'xnuhost I usb: ' # xnuhost's own "usb: state ..., config ..., UDC ..." lines (docs/booter.md 2.9a)
@@ -924,6 +925,9 @@ $T phone pen status                # /sys/class/sec/sec_epen/enabled (the S Pen'
 $T phone pen wake                  # 2,0 then 2,1 to it (One UI's 1,0 leaves it in its screen-off mode), then reads it back
 $T phone backlight status          # the panel's level, max_brightness, and One UI's own value (control/base/backlight)
 $T phone backlight set 5350        # 1..12750; the return writes One UI's own value back
+$T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up from the bottom edge), percent of the screen
+$T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
+$T phone inject tap 50 50             # one tap
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
@@ -942,8 +946,8 @@ $T phone pull-log DIR               # iOS's log only, in seconds and beside an o
                                    #   reads the staged store on the phone (ioslog show), only the gzipped text crosses
                                    #   adb (11 MB for 615713 entries, 9.4 s on 2026-11-22), then DIR/ioslog.txt,
                                    #   ioslog-health.txt, ioslog-keyboard.txt and ioslog-haptics.txt here. Use it, not pull-data, for logs.
-                                   #   An empty boot (beside an open session the newest file may not be in a checkpoint
-                                   #   yet) is an error that lists the store's boots: pull again after the return
+                                   #   Pass `--live` to pull the live `session/ioslog.log` stream directly (also used automatically
+                                   #   as fallback when an open session's APFS checkpoint has no entries for the current boot yet).
 $T phone pull-data OUT --ioslog    # the Data store's copy (no session open), then ioslog boots, checks and health
                                    #   (the health report: ioslog-health.txt beside OUT, its lines printed). In chunks
                                    #   (--chunk 256 MiB), each checked against the phone's sha256 and tried again when its
@@ -970,7 +974,7 @@ $T cycle --only return,collect --name NAME                 # end a session that 
 | `watch` | Reads `session/xnuhost.log`'s new lines every 2 s, and after a switch only once the file changed at or after the phone's second of the switch (until the switch replaces it, about 40 s in, it is the last session's: its first-frame line made the watch say "ready after 0 s", 2026-11-12) and prints each marker once with its time: xnuhost, kernel, darwin, bsd-root, init, launchd, backboardd, SpringBoard, ready (the first frame), PANIC, end. On a panic, when the session ends by itself, or after `--ready-timeout` (300 s) without the first frame: straight to the return, and the cycle's status is 1 |
 | `hold` | `--hold S` seconds, else until Ctrl-C. Ctrl-C returns, unless `--stay`, which leaves the session open (end it with `phone return` or `cycle --only return,collect`). A panic or the session's own end during the hold returns |
 | `return` | `session/return.request`, then waits (180 s) for `One UI restored` in what `return.log` gained |
-| `collect` | `out/session-logs/DATE/NAME/`: `xnuhost.log`, the last 2000 lines of `switch.log` and `return.log`, `return.outcome`, `sums.txt`, and `summary.md` (versions, hashes, each step's time and result, the markers with their times, the panics, the way back). `--pull-data` adds the Data store's copy and `ioslog` (boots, checks, health). **`ioslog-health.txt`** (iOS's own counts of the last boot: hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, stuck idle demotions, encode failures, VirtualAudio's start; `oneios-tool ioslog health`, section 10) is written from the folder's `data.img` (this run's `--pull-data`, or an earlier run's of the same `--name`), else from an `ioslog.txt` in the folder (iOS's log as text, `ioslog show ... -o`); its head and one line per kind are printed and go into `summary.md`; a folder with neither gets a line that says so. The summary's result line names every step its Steps table has as failed (`every step that ran ended well` only when none did), and a failed `collect` ends the cycle with status 1. A run that did not watch (`--only return,collect` after `--only stage,switch,watch` with the same `--name`) reads the markers from the saved `xnuhost.log` (this folder's copy, else the phone's `session/xnuhost.log`) and says so |
+| `collect` | `out/session-logs/DATE/NAME/`: `xnuhost.log`, the last 2000 lines of `switch.log` and `return.log`, `return.outcome`, `sums.txt`, and `summary.md` (versions, hashes, each step's time and result, the markers with their times, the panics, the way back). `--pull-data` adds the Data store's copy and `ioslog` (boots, checks, health). **`ioslog-health.txt`** (iOS's own counts of the last boot: hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, stuck idle demotions, encode failures, VirtualAudio's start, whether CoreMotion and CoreBrightness use the sensors; `oneios-tool ioslog health`, section 10) is written from the folder's `data.img` (this run's `--pull-data`, or an earlier run's of the same `--name`), else from an `ioslog.txt` in the folder (iOS's log as text, `ioslog show ... -o`); its head and one line per kind are printed and go into `summary.md`; a folder with neither gets a line that says so. The summary's result line names every step its Steps table has as failed (`every step that ran ended well` only when none did), and a failed `collect` ends the cycle with status 1. A run that did not watch (`--only return,collect` after `--only stage,switch,watch` with the same `--name`) reads the markers from the saved `xnuhost.log` (this folder's copy, else the phone's `session/xnuhost.log`) and says so |
 
 A cycle takes one phone lock (`out/phone.lock` of the main checkout, also from a worktree) and refuses when
 another cycle holds it. That lock is this tool's own: **the coordinator's `phone-lock.sh` is still the lock between
@@ -1308,6 +1312,7 @@ Python scripts here until 2026-11-21 (`ios-sign.py`, `macho-check.py`, `make-tbd
 scripts/setup/ios-toolchain.sh          # one line: "ios toolchain: ok: SDK ..., <linker>, <clang>, iOS 27 stubs N"
                                         #        or "ios toolchain: missing: A; B" (each with the command that makes it)
 scripts/bg.sh ios-ld scripts/setup/ios-toolchain.sh --ld      # Linux, once: ld64 with .tbd support -> out/ios-toolchain (about 6 min)
+                                        # (its tools find libtapi by $ORIGIN, so out/ios-toolchain survives a moved or removed worktree)
 scripts/setup/ios-toolchain.sh --tbd     # once per image set: the iOS 27 stubs -> out/ios27-tbd (about 5 s)
 scripts/setup/ios-toolchain.sh --test   # builds, signs and checks out/ios-test/hello
 ```
@@ -1658,7 +1663,8 @@ oneios-tool ioslog show data.img --boot last --proc backboardd      # text; -f c
 oneios-tool ioslog checks data.img                                  # counts of the known problems' lines, last boot
 oneios-tool ioslog health data.img [--detail] [-o FILE]             # the last boot's hangs, watchdog kills, XPC timeouts, jetsam
                                                                     #   kills, crashes, stuck idle demotions, encode failures,
-                                                                    #   VirtualAudio's start (audio):
+                                                                    #   VirtualAudio's start (audio), the sensors CoreMotion and
+                                                                    #   CoreBrightness use (sensors):
                                                                     #   one line per kind (count, total, longest, top processes)
 oneios-tool ioslog health                                           # on the phone itself, as root: the staged data/data.img
 oneios-tool ioslog keyboard data.img [--detail] [-o FILE]           # the keyboard's path: key taps by app (downs, ups), hangs,
@@ -1679,7 +1685,9 @@ oneios-tool image udif-raw IN.dmg OUT [--sha256 HEX]               # a UDIF .dmg
 watchdog kills, XPC timeouts per client and service, the kernel's jetsam kills, crashes (the kernel's corpse lines),
 memorystatus' `timed out stuck process`, `CMPhotoCompressionSessionAddImage ... err =`, and (since 2026-11-23) VirtualAudio's
 start in audiomxd: `started` (`Ending Deferred Initialization`; 0 means no sound, volume or haptics all session), its
-webcam subport, the precondition that failed (file:line and text), `VA Init Status` and the calls refused after it. A count is a number of
+webcam subport, the precondition that failed (file:line and text), `VA Init Status` and the calls refused after it; and
+(since 2026-12-06) `sensors`: CoreMotion's `No accelerometer` faults, the HID services it found, CoreBrightness' light
+readings and auto-brightness ramps (docs/hardware.md 7i). A count is a number of
 log lines. `cycle`'s `collect` and `phone pull-data --ioslog` write the report with its details to
 `ioslog-health.txt` and print its lines (section 6). The kinds are one table in
 `tools/oneios-tool/crates/oneios-ioslog/src/health.rs` (`KINDS`): a new kind is a new row. The command, its output,
@@ -1728,6 +1736,9 @@ ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym cstr PrimaryScaler               
 ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym ptrs 0x1f5fdcb7c                    # the words that point at it (selrefs, CFStrings)
 ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym refs 0x256d8f92e                    # the adrp pairs that form it, named
 ONEIOS_DSC_DIR=out/ios27-cache oneios-tool sym dis 0x2ad2b51e4 0x10                 # 16 instructions, with branches, pages and strings named
+ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 1395           # the movs that load an assert's line (BWGraph.m:1395) (2026-12-06)
+ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym imm --image CMCapture 0x62786338     # a FourCC ('bxc8'), built by movz + movk
+ONEIOS_DSC_DIR=out/dsc-24B156 oneios-tool sym stub _resolveFormats:                 # the objc_msgSend$ stub of a selector, for `callers`
 ```
 
 A kernel panic of a session (`panic(cpu N caller 0x...)`, also when the console lost its first letters: `anic(cpu 0 caller 0x...)`, the fault's pc and lr, the `frame 0x...` lines), named in

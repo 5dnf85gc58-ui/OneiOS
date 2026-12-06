@@ -34,6 +34,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "onecell"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "onebridges",
+ "onecell-parse",
+]
+
+[[package]]
+name = "onecell-parse"
+version = "0.1.0"
+
+[[package]]
 name = "oneencoder"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +100,7 @@ dependencies = [
  "libc",
  "onebridges",
  "onecamera",
+ "onecell",
  "oneencoder",
  "oneios-display",
  "oneios-switches",

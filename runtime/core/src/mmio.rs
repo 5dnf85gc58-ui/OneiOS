@@ -81,6 +81,7 @@ pub struct Bus {
 // via `add_lock` and write only to uninitialized slots `>= count` before publishing with `Release`; readers only access
 // immutable slots `< count` observed via `Acquire`.
 unsafe impl Send for Bus {}
+// SAFETY: as for `Send` above: shared readers touch only published, immutable slots; `add` holds `add_lock`.
 unsafe impl Sync for Bus {}
 
 impl Default for Bus {
@@ -93,9 +94,9 @@ impl fmt::Debug for Bus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.count.load(Ordering::Acquire);
         let mut list = f.debug_list();
-        for i in 0..n {
+        for slot in &self.regions[..n] {
             // SAFETY: slots `0..n` were initialized before the Release store to `count` and are immutable until Drop.
-            let r = unsafe { (*self.regions[i].get()).assume_init_ref() };
+            let r = unsafe { (*slot.get()).assume_init_ref() };
             list.entry(r);
         }
         list.finish()
@@ -105,9 +106,9 @@ impl fmt::Debug for Bus {
 impl Drop for Bus {
     fn drop(&mut self) {
         let n = *self.count.get_mut();
-        for i in 0..n {
+        for slot in &mut self.regions[..n] {
             // SAFETY: `&mut self` guarantees exclusive access; slots `0..n` were initialized in `add`.
-            unsafe { self.regions[i].get_mut().assume_init_drop() };
+            unsafe { slot.get_mut().assume_init_drop() };
         }
     }
 }
@@ -137,9 +138,9 @@ impl Bus {
         if n == MAX_REGIONS {
             return Err(AddError::Full);
         }
-        for i in 0..n {
+        for slot in &self.regions[..n] {
             // SAFETY: `add_lock` is held and slots `0..n` are already initialized and immutable.
-            let r = unsafe { (*self.regions[i].get()).assume_init_ref() };
+            let r = unsafe { (*slot.get()).assume_init_ref() };
             if base < r.base.wrapping_add(r.size) && r.base < base.wrapping_add(size) {
                 return Err(AddError::Overlap);
             }
@@ -155,9 +156,9 @@ impl Bus {
     #[inline]
     fn find(&self, pa: u64) -> Option<&Region> {
         let n = self.count.load(Ordering::Acquire);
-        for i in 0..n {
+        for slot in &self.regions[..n] {
             // SAFETY: slots `0..n` were initialized before the Release store to `count` and are immutable until Drop.
-            let r = unsafe { (*self.regions[i].get()).assume_init_ref() };
+            let r = unsafe { (*slot.get()).assume_init_ref() };
             if pa >= r.base && pa - r.base < r.size {
                 return Some(r);
             }

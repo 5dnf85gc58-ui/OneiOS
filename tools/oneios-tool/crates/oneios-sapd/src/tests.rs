@@ -236,10 +236,62 @@ fn kernel_dyld_inject_patch_covers_every_default_proc() {
             "patch 0124 is missing the sapd daemon leaf {leaf:?} (from DEFAULT_PROCS entry {proc:?})"
         );
     }
+    for leaf in ["AppStore", "Weather", "WeatherWidget", "Music", "fairplayd.H2"] {
+        assert!(
+            text.contains(&format!("\"{leaf}\"")),
+            "patch 0124 is missing {leaf:?}"
+        );
+    }
     assert!(
-        text.contains("DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib"),
-        "patch 0124 must inject the Mescal hook dylib the stage installs"
+        text.contains(&format!("DYLD_INSERT_LIBRARIES={MESCAL_GUEST_PATH}")),
+        "patch 0124 must inject the Mescal hook dylib from /System/Library/Extensions/"
+    );
+    assert!(
+        text.contains(&format!("DYLD_INSERT_LIBRARIES={FAIRPLAY_GUEST_PATH}")),
+        "patch 0124 must inject the FairPlay fast-fail stub dylib from /System/Library/Extensions/"
     );
     assert!(text.contains("\"oneios-sapd-inject\""), "patch 0124 must keep the opt-out boot-arg");
     assert!(text.contains("/private/var/oneios/enabled/sapd"), "patch 0124 must gate on the sapd enabled marker");
+}
+
+#[test]
+fn service_addon_stages_dylibs_in_extensions_namespace_and_replaces_on_merge() {
+    let dir = materials("ext-dylibs");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join(MESCAL_DYLIB), b"mescal-v1").unwrap();
+    std::fs::write(dir.join(FAIRPLAY_DYLIB), b"fairplay-v1").unwrap();
+    let files = service_addon_files(&dir, None, None, true, None).unwrap();
+    assert!(files.iter().any(|(n, m, d)| n == MESCAL_ADDON_PATH && *m == 0o755 && d == b"mescal-v1"));
+    assert!(files.iter().any(|(n, m, d)| n == FAIRPLAY_ADDON_PATH && *m == 0o755 && d == b"fairplay-v1"));
+
+    let existing = boot_addon::pack(&files).unwrap();
+    std::fs::write(dir.join(MESCAL_DYLIB), b"mescal-v2").unwrap();
+    std::fs::write(dir.join(FAIRPLAY_DYLIB), b"fairplay-v2").unwrap();
+    let merged = service_addon_files(&dir, None, None, true, Some(&existing)).unwrap();
+    assert_eq!(merged.iter().filter(|(n, _, _)| n == MESCAL_ADDON_PATH).count(), 1);
+    assert_eq!(merged.iter().filter(|(n, _, _)| n == FAIRPLAY_ADDON_PATH).count(), 1);
+    assert!(merged.iter().any(|(n, _, d)| n == MESCAL_ADDON_PATH && d == b"mescal-v2"));
+    assert!(merged.iter().any(|(n, _, d)| n == FAIRPLAY_ADDON_PATH && d == b"fairplay-v2"));
+    assert!(
+        merged.iter().any(|(n, _, d)| n == "oneios/services.d/sapd.conf" && String::from_utf8_lossy(d).contains("bootstrap=1")),
+        "sapd.conf must wait for TASK_BOOTSTRAP_PORT so DNS works reliably"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn oslog_service_requires_bootstrap_port_and_stages_beside_init() {
+    let dir = materials("oslog-stage");
+    let helper = signed_manager();
+    std::fs::write(dir.join("oneios-oslog"), &helper).unwrap();
+    let files = service_addon_files(&dir, Some(&dir.join("oneios-init")), None, true, None).unwrap();
+    assert!(files.iter().any(|(n, m, _)| n == "oneios/bin/oneios-oslog" && *m == 0o755));
+    assert!(files.iter().any(|(n, _, _)| n == "oneios/enabled/oslog"));
+    let conf = files
+        .iter()
+        .find(|(n, _, _)| n == "oneios/services.d/oslog.conf")
+        .map(|(_, _, d)| String::from_utf8_lossy(d).into_owned())
+        .expect("oslog.conf staged");
+    assert!(conf.contains("bootstrap=1"), "oslog.conf must wait for TASK_BOOTSTRAP_PORT: {conf}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

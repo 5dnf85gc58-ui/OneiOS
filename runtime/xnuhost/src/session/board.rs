@@ -855,7 +855,8 @@ impl Session {
         self.bridges.describe_cameras(config, &mut machine);
         // iOS 16.5 (20F66) finds its product by /product product-id (the iPhone X's) and shows the root's serial-number:
         // without them bluetoothd had no chip and crashed every 10 s, and About had no model name and no serial
-        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 reads neither, so its tree is unchanged.
+        // (docs/userland.md, "The iOS 16.5 identity"). iOS 27 compares product-id too (MGIsDeviceOfType: CoreMotion's
+        // platform, the motion sensors): without an identity tree it gets the iPhone18,2's (product-id=auto, 2026-12-06).
         let build = self.image_set.as_ref().map(|s| s.build.as_str());
         if build == Some("20F66") {
             machine.product_id = Some(config::IOS16_PRODUCT_ID);
@@ -864,6 +865,20 @@ impl Session {
                 "ios16: /product product-id {} (the iPhone X's, MobileGestalt's product), serial-number {}",
                 config::IOS16_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 config::IOS16_SERIAL
+            );
+        } else if config.identity.is_empty() {
+            if config.product_id {
+                machine.product_id = Some(config::IOS27_PRODUCT_ID);
+            }
+            // One line that stays on: CoreMotion knows the motion sensors only through this id (docs/hardware.md 7i).
+            logi!(
+                "identity: /product product-id {} (product-id={}; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)",
+                if config.product_id {
+                    config::IOS27_PRODUCT_ID.iter().map(|b| format!("{b:02x}")).collect::<String>() + " (the iPhone18,2's)"
+                } else {
+                    "none: every MGIsDeviceOfType is NO, CoreMotion has no accelerometer".to_string()
+                },
+                if config.product_id { "auto" } else { "off" }
             );
         }
         // The device-identity profile (identity-*; docs/userland.md "The device identity"): what the session config gives,

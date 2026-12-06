@@ -124,6 +124,14 @@ not; mark guesses as guesses.
 - Never end your turn while one of your builds, copies or boots runs: wait for its notice, read the result, commit.
 - **Disk:** check `df -h /System/Volumes/Data` before a kernel build or a copy. Do not keep copies of `data.img` (a
   32 GiB sparse file): read iOS's log with `phone pull-log`. Remove a worktree and its branch once it is merged.
+- **Clean out old builds and logs regularly (owner's rule, 2026-12-06).** At the end of a work block, and before a
+  kernel build when less than 100 GiB is free, run `./clean.sh` (a dry run), then `./clean.sh --yes kernel tests
+  release logs worktrees` (`build` only when no other agent builds or tests). Also remove what `clean.sh` does not
+  know: the dated per-boot folders and logs in `out/` (`out/bootN-*`, `out/*-YYYYMMDD*`) once their findings are in
+  the docs, a superseded `out/kernel-hosted-*` or Metal tree, and worktrees under `~/.t3/worktrees/OneiOS` whose
+  branch is pushed and unused for 2 days. Keep what the phone runs now and the one you can stage back (`phone sums`),
+  the latest boot's logs, `out/dsc-*`, `out/dsc-index`, `inputs/` and `secrets/`. Archive uncommitted work
+  (`git diff`, the untracked files) to `out/worktree-archive-DATE/` before removing a worktree that has any.
 
 ## The phone
 

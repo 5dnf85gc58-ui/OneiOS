@@ -1477,7 +1477,7 @@ pub fn gpuaddon(bundle: &Path, output: &Path, gl: Option<&Path>) -> Result<()> {
 /// OUTPUT.cdhashes, one `CDHASH NAME` line for each Mach-O file in it: the CDHashes the image's owner-trust.json must
 /// list (`oneios-tool phone addon OUTPUT` adds them).
 pub fn addon(output: &Path, metal: Option<&Path>, camera: Option<&Path>, gl: Option<&Path>) -> Result<()> {
-    addon_with(output, metal, camera, gl, None, None)
+    addon_with(output, metal, camera, gl, None, false, None)
 }
 
 /// The composable form of [`addon`]. `merge` keeps an existing sidecar's Metal/camera (or other) files;
@@ -1488,6 +1488,7 @@ pub fn addon_with(
     camera: Option<&Path>,
     gl: Option<&Path>,
     merge: Option<&Path>,
+    replace: bool,
     service_tree: Option<&Path>,
 ) -> Result<()> {
     if metal.is_none() && camera.is_none() && merge.is_none() && service_tree.is_none() {
@@ -1499,20 +1500,30 @@ pub fn addon_with(
     } else {
         Vec::new()
     };
-    let mut metal_additions = Vec::new();
+    let mut added = Vec::new();
     if let Some(bundle) = metal {
-        metal_additions.extend(metal_files(bundle)?);
+        added.extend(metal_files(bundle)?);
     }
     if let Some(bundle) = gl {
-        metal_additions.extend(gl_files(bundle)?);
+        added.extend(gl_files(bundle)?);
     }
-    files.extend(metal_additions);
     if let Some(dir) = camera {
-        files.extend(camera_files(dir)?);
+        added.extend(camera_files(dir)?);
     }
     if let Some(tree) = service_tree {
-        files.extend(boot_addon::service_tree_files(tree)?);
+        added.extend(boot_addon::service_tree_files(tree)?);
     }
+    if replace {
+        let Some(path) = merge else { bail!("ios addon --replace needs --merge ADDON: there is nothing to replace") };
+        let dropped = boot_addon::replace(&mut files, &added, camera.is_some());
+        println!(
+            "addon: --replace: {} of {}'s files left out for the ones given ({})",
+            dropped.len(),
+            path.display(),
+            if dropped.is_empty() { "none matched".to_owned() } else { dropped.join(", ") }
+        );
+    }
+    files.extend(added);
     // Refuse collisions before writing either output. A service addon must never displace a Metal/camera file.
     files = boot_addon::merge(&[], &files)?;
     let (blob, cdhashes) = boot_addon::write(output, &files)?;

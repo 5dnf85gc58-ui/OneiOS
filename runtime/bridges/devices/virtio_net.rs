@@ -99,7 +99,7 @@ impl Device for NetDevice {
         let packet = &mut buf[..size];
         virtio::read_chain(iov, 0, packet);
         if size > NET_HDR {
-            let frame = &packet[NET_HDR..];
+            let frame = &packet[NET_HDR..size];
             if frame.len() > FRAME_MAX && !is_control(frame) {
                 return Some(0); // non-control Ethernet frame larger than MTU: dropped
             }
@@ -122,6 +122,11 @@ impl Device for NetDevice {
             drop(k);
             self.posted.more.notify_all();
         }
+    }
+
+    /// Queue 0 honors the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag so active guest RX polling avoids redundant SPIs.
+    fn quiet_queues(&self) -> u32 {
+        1
     }
 }
 
@@ -159,7 +164,7 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
         let kicks = posted.seq.load(Ordering::Acquire);
         let guard = dev.lock();
         if let Some((head, n)) = dev.pop(0, &mut iov) {
-            break (guard, head, n); // the lock stays for the copy below
+            break (guard, head, n);
         }
         drop(guard);
         let t0 = *started.get_or_insert_with(|| {
@@ -177,12 +182,11 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     if let Some(t0) = started {
         rx.longest_us.fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    let mut hdr = [0u8; NET_HDR];
-    hdr[10] = 1; // num_buffers = 1
-    let h_done = virtio::write_chain(&iov[..n], 0, &hdr);
-    let f_done = if h_done == NET_HDR { virtio::write_chain(&iov[..n], NET_HDR, frame) } else { 0 };
-    let done = h_done + f_done;
-    let ok = done == NET_HDR + frame.len();
+    const HDR: [u8; NET_HDR] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]; // num_buffers = 1
+    let hdr_done = virtio::write_chain(&iov[..n], 0, &HDR);
+    let body_done = if hdr_done == NET_HDR { virtio::write_chain(&iov[..n], NET_HDR, frame) } else { 0 };
+    let done = hdr_done + body_done;
+    let ok = hdr_done == NET_HDR && body_done == frame.len();
     if ok {
         rx.frames.fetch_add(1, Ordering::Relaxed);
     } else {

@@ -434,6 +434,99 @@ impl Cache {
     }
 }
 
+/// A `movz` or `movn` (`mov wN|xN, #imm` is one of them): (register, 64-bit?, the value the register gets; a 32-bit
+/// register's zero-extended). `movk` and `orr #bitmask` are not decoded.
+pub fn mov_imm(word: u32) -> Option<(u32, bool, u64)> {
+    if word & 0x1f80_0000 != 0x1280_0000 {
+        return None; // bits 28..23 are not 100101 (move wide)
+    }
+    let wide = word >> 31 == 1;
+    let hw = (word >> 21) & 3;
+    if !wide && hw > 1 {
+        return None;
+    }
+    let imm = u64::from((word >> 5) & 0xffff) << (16 * hw);
+    let value = match (word >> 29) & 3 {
+        2 => imm,                                // movz
+        0 if wide => !imm,                       // movn, 64-bit
+        0 => u64::from(!(imm as u32)),           // movn, 32-bit
+        _ => return None,                        // movk, or unallocated
+    };
+    Some((word & 31, wide, value))
+}
+
+/// `movk` (keeps the other halves): (register, 64-bit?, shift, 16-bit immediate).
+pub fn movk(word: u32) -> Option<(u32, bool, u32, u64)> {
+    if word & 0x7f80_0000 != 0x7280_0000 {
+        return None; // opc 11, bits 28..23 100101
+    }
+    let wide = word >> 31 == 1;
+    let hw = (word >> 21) & 3;
+    if !wide && hw > 1 {
+        return None;
+    }
+    Some((word & 31, wide, 16 * hw, u64::from((word >> 5) & 0xffff)))
+}
+
+/// How far after a `movz`/`movn` its `movk`s are followed (compilers put them next to it or a few words on).
+const MOVK_WINDOW: usize = 6;
+
+impl Cache {
+    /// Every `movz`/`movn` in an image's `__TEXT` that puts one of `values` in a register, alone or with the `movk`s
+    /// to the same register in the MOVK_WINDOW words after it (a FourCC, a 32-bit error code), reported at the
+    /// `movz`/`movn` (a 32-bit register matches a value's low 32 bits): (site, register, 64-bit?, value), sorted by site. `only` keeps the images whose index
+    /// it holds (all when None). `sym imm`: an assert's line number, an error code, a property's tag.
+    pub fn imms(&self, values: &[u64], only: Option<&std::collections::HashSet<u32>>) -> Result<Vec<(u64, u32, bool, u64)>> {
+        use rayon::prelude::*;
+        let want: std::collections::HashSet<u64> = values.iter().copied().collect();
+        let want32: std::collections::HashSet<u64> = values.iter().map(|&v| v & 0xffff_ffff).collect();
+        let ranges: Vec<TextRange> =
+            self.text_ranges()?.into_iter().filter(|r| only.is_none_or(|o| o.contains(&r.image))).collect();
+        let mut out: Vec<(u64, u32, bool, u64)> = ranges
+            .par_iter()
+            .flat_map_iter(|r| {
+                let mut found = Vec::new();
+                let mut va = r.start & !3;
+                while va < r.end {
+                    let Some(bytes) = self.read(va, (r.end - va).min(1 << 20) as usize) else { break };
+                    if bytes.len() < 4 {
+                        break;
+                    }
+                    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                    let last = va + 4 * words.len() as u64 >= r.end;
+                    // the next read starts MOVK_WINDOW words back, so a movz at a chunk's end still sees its movks
+                    let scan = if last { words.len() } else { words.len().saturating_sub(MOVK_WINDOW) };
+                    let hit = |wide: bool, v: u64| if wide { want.contains(&v) } else { want32.contains(&v) };
+                    for k in 0..scan {
+                        let Some((reg, wide, mut value)) = mov_imm(words[k]) else { continue };
+                        if hit(wide, value) {
+                            found.push((va + 4 * k as u64, reg, wide, value));
+                        }
+                        for &w in words.iter().skip(k + 1).take(MOVK_WINDOW) {
+                            let Some((r2, w2, shift, imm)) = movk(w) else { continue };
+                            if r2 != reg || w2 != wide {
+                                continue;
+                            }
+                            value = (value & !(0xffff << shift)) | imm << shift;
+                            if hit(wide, value) {
+                                found.push((va + 4 * k as u64, reg, wide, value));
+                            }
+                        }
+                    }
+                    if last || scan == 0 {
+                        break;
+                    }
+                    va += 4 * scan as u64;
+                }
+                found
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+}
+
 /// adrp at `va`: (its register, the page it forms).
 pub fn adrp_page(word: u32, va: u64) -> Option<(u32, u64)> {
     if word & 0x9f00_0000 != 0x9000_0000 {
@@ -548,6 +641,76 @@ impl Cache {
         let len = bytes.iter().position(|&b| b == 0)?;
         let s = &bytes[..len];
         (len > 0 && s.iter().all(|&b| (0x20..0x7f).contains(&b))).then(|| String::from_utf8_lossy(s).into_owned())
+    }
+
+    /// Every `objc_msgSend$SELECTOR` stub of the cache's executable mappings whose selector text is at one of
+    /// `selectors` (the stub region past the images too, which `callers` and `refs` do not scan): (stub, selector),
+    /// sorted. `sym stub`; give a stub to `sym callers` for every send of that selector.
+    pub fn objc_stubs(&self, selectors: &[u64]) -> Vec<(u64, u64)> {
+        use rayon::prelude::*;
+        let want: std::collections::HashSet<u64> = selectors.iter().copied().collect();
+        let chunks: Vec<(u64, u64)> = self
+            .effective_maps()
+            .into_iter()
+            .filter(|m| m.init_prot & 4 != 0 || m.max_prot & 4 != 0)
+            .flat_map(|m| {
+                let end = m.addr + m.size;
+                (0..m.size.div_ceil(1 << 20)).map(move |k| (m.addr + (k << 20), (m.addr + ((k + 1) << 20)).min(end)))
+            })
+            .collect();
+        let mut out: Vec<(u64, u64)> = chunks
+            .par_iter()
+            .flat_map_iter(|&(start, end)| {
+                let mut found = Vec::new();
+                // Two words past the chunk so a stub that starts at its end is read whole.
+                let bytes = self.read(start, (end - start + 8) as usize).or_else(|| self.read(start, (end - start) as usize));
+                if let Some(bytes) = bytes {
+                    let n = bytes.len() / 4;
+                    let word = |i: usize| u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
+                    for i in 0..n.saturating_sub(2) {
+                        let va = start + 4 * i as u64;
+                        if va >= end {
+                            break;
+                        }
+                        let w0 = word(i);
+                        if w0 & 0x9f00_001f != 0x9000_0001 {
+                            continue; // not adrp x1
+                        }
+                        let Some((_, page)) = adrp_page(w0, va) else { continue };
+                        let w1 = word(i + 1);
+                        if w1 & 0xff80_03ff != 0x9100_0021 {
+                            continue; // not add x1, x1, #imm (the ldr form names a selector reference: objc_stub_selector)
+                        }
+                        let Some((_, sel)) = page_use(w1, page) else { continue };
+                        if want.contains(&sel) && branch_target(word(i + 2), va + 8).is_some_and(|(_, link)| !link) {
+                            found.push((va, sel));
+                        }
+                    }
+                }
+                found
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The selector of an `objc_msgSend$SELECTOR` stub at `va` (iOS 27 keeps them outside every image's __TEXT, so
+    /// the index has no name there): `adrp x1` + `add x1` (the selector's text) or `ldr x1` (its selector
+    /// reference), then a `b` or `br`. None for anything else.
+    pub fn objc_stub_selector(&self, va: u64) -> Option<String> {
+        let (w0, w1, w2) = (self.word(va)?, self.word(va + 4)?, self.word(va + 8)?);
+        let (1, page) = adrp_page(w0, va)? else { return None };
+        let at = match page_use(w1, page)? {
+            (1, at) if w1 & 0xff00_0000 == 0x9100_0000 && w1 & 31 == 1 => at, // add x1, x1, #off
+            (1, at) if w1 & 0xffc0_0000 == 0xf940_0000 && w1 & 31 == 1 => {
+                pointer_target(self.read(at, 8).and_then(|b| u64_at(b, 0))?) // ldr x1, [x1, #off]
+            }
+            _ => return None,
+        };
+        let jumps = branch_target(w2, va + 8).is_some_and(|(_, link)| !link) || w2 & 0xffff_fc1f == 0xd61f_0000;
+        jumps.then_some(())?;
+        self.string_at(at).map(|sel| format!("objc_msgSend${sel}"))
     }
 }
 

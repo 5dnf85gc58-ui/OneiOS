@@ -185,9 +185,10 @@ named!(
     Mode { Takeover = "takeover", Bench = "bench" }
 );
 named!(
-    /// session-mode=: hosted (the default: the session as before session-mode existed, byte for byte) or takeover (the
-    /// opt-in Android takeover, docs/booter.md 2.9d: mode=takeover, input=1 and a host-table row that allows it; it
-    /// turns the native touchscreen's grab on unless touch-exclusive= was given).
+    /// session-mode=: hosted (built-in default for unknown/other phones: iOS runs beside One UI) or takeover (Android
+    /// takeover, docs/booter.md 2.9d: default on S23/S24/S25/S26 Snapdragon Galaxy flagships when mode=takeover and
+    /// input=1; turns the native touchscreen's grab on unless touch-exclusive= was given; explicit session-mode=hosted
+    /// overrides cleanly).
     SessionMode { Hosted = "hosted", Takeover = "takeover" }
 );
 named!(
@@ -523,6 +524,7 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "sensors-light",
+    "product-id",
     "memory-class",
     "brightness-hold-off",
     "haptic-min-intensity",
@@ -545,6 +547,10 @@ const GIVEN_KEYS: &[&str] = &[
     "spin-host",
     "spin-task",
     "cpu-pin",
+    "cpu-fast-first",
+    "cpu-pin-core-ctl",
+    "wifi-cell-if-no-wifi",
+    "cell-iradio",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -580,6 +586,7 @@ const GIVEN_KEYS: &[&str] = &[
     "non-pac-emu",
     "a64-table",
     "thermal-cap",
+    "thermal-cap-dwell-ms",
     "thermal-cap-uclamp-max",
     "ram-tasks-awake",
     "ram-task-idle-cost",
@@ -752,6 +759,10 @@ pub struct Config {
     pub sensors_hz: u32,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
+    /// product-id=auto|off (auto): /product product-id of an iOS 27 set without an identity tree: the iPhone18,2's
+    /// ([`IOS27_PRODUCT_ID`]; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform and with it the motion sensors);
+    /// off: none, the tree before 2026-12-06 (every MGIsDeviceOfType false: "No accelerometer"). iOS 16.5 keeps its own
+    pub product_id: bool,
     /// memory-class=off|auto|0|1|2|3|4|6|8|9|12|15|16 (off): CoreUI /product device-perf-memory-class (xnuloader)
     pub memory_class: MemoryClass,
     /// brightness-hold-off=0|1 (0): hold non-zero brightness writes while iOS's display is off (brightness bridge)
@@ -794,6 +805,15 @@ pub struct Config {
     pub spin_host: Option<u32>,
     pub spin_task: Option<u32>,
     pub cpu_pin: CpuPin,
+    /// cpu-fast-first=0|1: order P vCPUs fastest host core first (None: ONEIOS_CPU_FAST_FIRST env decides).
+    pub cpu_fast_first: Option<bool>,
+    /// cpu-pin-core-ctl=0|1: keep 1:1 core pins even when Qualcomm core_ctl is present (None: ONEIOS_CPU_PIN_CORE_CTL env decides).
+    pub cpu_pin_core_ctl: Option<bool>,
+    /// wifi-cell-if-no-wifi=0|1: wifi=auto gives iOS the made-up network over mobile data (wifi=cell) when One UI had
+    /// no Wi-Fi address but a mobile one at the switch (None: ONEIOS_WIFI_CELL_IF_NO_WIFI env decides; docs/cellular.md 4).
+    pub wifi_cell_if_no_wifi: Option<bool>,
+    /// cell-iradio=0|1: in wifi=cell, xnuhost becomes rild's IRadio client for the SIM's slot (None: ONEIOS_CELL_IRADIO).
+    pub cell_iradio: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1056,6 +1076,17 @@ fn size_below_tib(value: &str) -> Result<u64, BadSetting> {
     }
 }
 
+/// A RAM headroom (ram-host-floor, ram-session-reserve, ram-gpu-reserve, ram-unlock-below): 0 or 1 MiB to 1 TiB, as
+/// the switches catalog says. A bare number is bytes: `ram-session-reserve=2048` was 2 KiB, which the lock's minimum
+/// raised to 512 MiB, and the 2026-12-06 Boot 15 then locked 6656 MiB until the host swapped and killed xnuhost. Now
+/// it is refused (a warning, and the default stays).
+fn headroom_size(value: &str) -> Result<u64, BadSetting> {
+    match size_below_tib(value)? {
+        v if v == 0 || v >= MIB => Ok(v),
+        _ => Err(BadSetting),
+    }
+}
+
 fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -1175,6 +1206,7 @@ impl Config {
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
+            product_id: true,
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
             haptic_min_intensity: 0,
@@ -1196,6 +1228,10 @@ impl Config {
             spin_host: None,
             spin_task: None,
             cpu_pin: CpuPin::On,
+            cpu_fast_first: None,
+            cpu_pin_core_ctl: None,
+            wifi_cell_if_no_wifi: None,
+            cell_iradio: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1331,7 +1367,7 @@ impl Config {
                 }
             }
             "ram-percent" => self.ram_percent = number(value, 10, 100)?,
-            "ram-host-floor" => self.ram_host_floor = size_below_tib(value)?,
+            "ram-host-floor" => self.ram_host_floor = headroom_size(value)?,
             "ram-meminfo" => self.ram_meminfo = text(value, 256)?,
             "host-mem-log" => self.host_mem_log = number(value, 0, 86400)?,
             "usb-log" => self.usb_log = number(value, 0, 3600)?,
@@ -1339,10 +1375,10 @@ impl Config {
             "ram-ondemand" => self.ram_ondemand = flag(value)?,
             "ram-prefault" => self.ram_prefault = flag(value)?,
             "ram-lock" => self.ram_lock = flag(value)?,
-            "ram-session-reserve" => self.ram_session_reserve = size_below_tib(value)?,
+            "ram-session-reserve" => self.ram_session_reserve = headroom_size(value)?,
             "ram-fit" => self.ram_fit_on = flag(value)?,
             "ram-huge" => self.ram_huge = flag(value)?,
-            "ram-gpu-reserve" => self.ram_gpu_reserve = size_below_tib(value)?,
+            "ram-gpu-reserve" => self.ram_gpu_reserve = headroom_size(value)?,
             "ram-pagetable-percent" => self.ram_pagetable_percent = number(value, 0, 50)?,
             "ram-hold-percent" => self.ram_hold_percent = number(value, 0, 50)?,
             "ram-tasks" => self.ram_tasks = number(value, 0, 4096)?,
@@ -1354,7 +1390,7 @@ impl Config {
                     _ => return Err(SetError::BadValue),
                 }
             }
-            "ram-unlock-below" => self.ram_unlock_below = size_below_tib(value)?,
+            "ram-unlock-below" => self.ram_unlock_below = headroom_size(value)?,
             "return-graceful-ms" => self.return_graceful_ms = number(value, 0, 120000)?,
             "ready-content-wait" => self.ready_content_wait = number(value, 0, 480)?,
             "width" => self.width = parse::atoi(value) as u32,
@@ -1412,6 +1448,10 @@ impl Config {
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
             }
+            "product-id" => {
+                fmt_ok(value == "auto" || value == "off")?;
+                self.product_id = value == "auto";
+            }
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
             "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
@@ -1448,6 +1488,10 @@ impl Config {
                     _ => CpuPin::Off,
                 }
             }
+            "cpu-fast-first" => self.cpu_fast_first = Some(flag(value)?),
+            "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
+            "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
+            "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -1743,6 +1787,7 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "sensors-light", sensors_light);
+        take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
@@ -1776,10 +1821,33 @@ impl Config {
             self.display = image.display;
         }
         take!(self, image, "touch-exclusive", touch_exclusive);
-        // session-mode= of the image set (its overlay/userland/xnuhost.conf) when the command line has none.
+        // session-mode= of the image set / session config when the command line has none.
         take!(self, image, "session-mode", session_mode);
+        if self.selftest {
+            if self.touch_exclusive
+                && self.session_mode != SessionMode::Takeover
+                && (self.mode != Mode::Bench || self.display != DisplayBackend::Shm || !self.input || self.bridges)
+            {
+                return Err(ConfigError::new(
+                    "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
+                ));
+            }
+            return Ok(());
+        }
+        // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
+        let (device, auto_backend) = self.host_device_layer(&image)?;
+        // session-mode= of the host device table (under CLI and image/user xnuhost.conf): a device default of
+        // takeover applies only in a OneOS session with input enabled (mode=takeover, input=1) so bench and
+        // --no-input runs stay hosted unless session-mode=takeover was explicitly requested.
+        if !self.given("session-mode")
+            && !image.given("session-mode")
+            && device.given("session-mode")
+            && (device.session_mode != SessionMode::Takeover || (self.mode == Mode::Takeover && self.input))
+        {
+            self.session_mode = device.session_mode;
+        }
         let takeover_mode = self.session_mode == SessionMode::Takeover;
-        // The touchscreen grab, outside the opt-in Android takeover, is a bounded non-takeover diagnostic only: never let
+        // The touchscreen grab, outside Android takeover, is a bounded non-takeover diagnostic only: never let
         // an input-grabbing guest take control of Android outside a SHM bench.
         if self.touch_exclusive
             && !takeover_mode
@@ -1789,11 +1857,6 @@ impl Config {
                 "touch-exclusive=1 requires session-mode=takeover, or mode=bench, display=shm, input=1, bridges=0",
             ));
         }
-        if self.selftest {
-            return Ok(());
-        }
-        // The host phone's defaults (onebridges::hw), under both: the command line > the image set > the table > built in.
-        let (device, auto_backend) = self.host_device_layer(&image)?;
         // session-mode=takeover (docs/booter.md 2.9d): only in the OneOS session, only where the host table allows it (the
         // switch asked --host-info before it stopped One UI; this is the same rule, for a command line that did not), and
         // with input: it turns the native touchscreen's grab on unless touch-exclusive= was given.
@@ -1875,6 +1938,10 @@ impl Config {
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "thermal-cap-uclamp-max", thermal_cap_uclamp_max);
         take!(self, image, "cpu-pin", cpu_pin);
+        take!(self, image, "cpu-fast-first", cpu_fast_first);
+        take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
+        take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
+        take!(self, image, "cell-iradio", cell_iradio);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -2317,6 +2384,8 @@ impl Config {
             }
             if self.given_above(image, &over, key, value) {
                 taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
+            } else if key == "session-mode" && value == "takeover" && (self.mode != Mode::Takeover || !self.input) {
+                taken.push(format!("{pair} not taken (needs mode=takeover and input=1)"));
             } else {
                 taken.push((*pair).to_owned());
             }
@@ -2414,6 +2483,7 @@ impl Config {
             | "thermal-cap"
             | "pen"
             | "encoder"
+            | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
@@ -2536,6 +2606,7 @@ fn device_key(key: &str) -> bool {
             | "astc"
             | "pen"
             | "encoder"
+            | "session-mode"
             | "wifi"
             | "gpu-level"
             | "ram-gpu-reserve"
@@ -3002,6 +3073,19 @@ pub const IOS16_PRODUCT_ID: [u8; 20] = [
     0xeb,
 ];
 
+/// iOS 27's product (the iPhone18,2, board V54): /product product-id of 24B156's DeviceTree.v54ap (the same 20 bytes in
+/// 24A446's). libMobileGestalt's MGIsDeviceOfType compares a 20-byte id with this property; with none every answer is
+/// NO. CoreMotion picks its platform by a chain of those calls (24B156 CoreMotion 0x1a842e978: this id gives platform
+/// 0xc0), so without it backboardd and SpringBoard logged "No accelerometer; not detecting orientation!" while the
+/// kernel's AppleSPUHIDDevices sent about 1120 reports a minute (S24 Ultra Boot 15e, 2026-12-06); LightSourceSupport
+/// "no deviceMotion available on this device", CMSuppressionManager unavailable. The same id is compared in 15 more
+/// cache images (CoreLocation, CoreBrightness, UIKitCore, QuartzCore, SpringBoard, PowerlogCore, ...): a real
+/// iPhone18,2's answers. Given only without an identity tree (an identity has its own) and with product-id=auto.
+pub const IOS27_PRODUCT_ID: [u8; 20] = [
+    0x19, 0x8f, 0x22, 0x78, 0x00, 0x20, 0xde, 0x24, 0xb0, 0x92, 0xbe, 0xad, 0x66, 0x16, 0xe6, 0xf8, 0x80, 0x85, 0xe3,
+    0x3c,
+];
+
 /// The serial number an iOS 16.5 guest shows (Settings > General > About): OneiOS's own, made up, the same on every
 /// phone; never an Apple serial. 11 characters, the most XNU's IODTPlatformExpert gives from serial-number.
 pub const IOS16_SERIAL: &str = "ONEIOS16A56";
@@ -3149,6 +3233,7 @@ impl Config {
             "sensors" => self.sensors.as_str().to_string(),
             "sensors-hz" => self.sensors_hz.to_string(),
             "sensors-light" => self.sensors_light.map_or("auto".to_string(), |n| n.to_string()),
+            "product-id" => (if self.product_id { "auto" } else { "off" }).to_string(),
             "memory-class" => match self.memory_class {
                 MemoryClass::Off => "off".to_string(),
                 MemoryClass::Auto => "auto".to_string(),

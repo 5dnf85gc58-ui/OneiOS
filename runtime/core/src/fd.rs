@@ -311,6 +311,7 @@ mod tests {
         let (r, w) = pipe(libc::O_CLOEXEC | libc::O_NONBLOCK).unwrap();
         // SAFETY: fcntl F_GETFD / F_GETFL on open descriptors.
         assert_ne!(unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        // SAFETY: fcntl F_GETFL on an open descriptor.
         assert_ne!(unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
         // Nothing written yet -> timeout returns 0 revents.
         assert_eq!(poll_one(r.as_fd(), libc::POLLIN, 0, true).unwrap(), 0);

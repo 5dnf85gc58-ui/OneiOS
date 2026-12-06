@@ -874,6 +874,7 @@ oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # p
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
 oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
 oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE]   # the boot addon with the Metal and/or the capture plug-in (and the A56's OpenGL ES), and OUTPUT.cdhashes (hosted 0090)
+oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
 ```
 
 | Command | Was | Needs | Compared with the script (Linux PC, 2026-11-21) |
@@ -1088,6 +1089,7 @@ The kinds are one table, `KINDS` in `crates/oneios-ioslog/src/health.rs`:
 | `stuck-idle` | `timed out stuck process` (`memorystatus_perform_idle_demotion() timed out stuck process PID [NAME], moving to idle band`) | the process the line names | |
 | `encode-fail` | `CMPhotoCompressionSessionAddImage ... err =` | the process that logged the line | `errors:` what follows `err =`: a name of up to three words with its number (`kCMBaseObjectError_UnsupportedOperation [-12782]`, `unknown error [-12900]`), else one word (`-16993`). Until 2026-11-22 a name of more words was cut to its first (`unknown`) |
 | `audio` | VirtualAudio's start in audiomxd (2026-11-23: no sound, volume or haptics in the v0.1.16 boot): `Ending Deferred Initialization` (`started`; 0: VirtualAudio never started), `Creating subport config for webcam recording` (`webcam`: made only when AVFCapture's AVGestalt answers its webcam key, `docs/hardware.md` 7), `FILE:LINE  PRECONDITION FAILURE` (`failed at`), `Precondition failure: TEXT` (`failed`), `VA Init Status: N` with N not 0 (`status`), `VirtualAudio PlugIn is not initialized yet` (`not ready`: each call refused after a failed start) | the process that logged the line (audiomxd) | `failures:` the file and line of a failed precondition and its text; the line gives each text's count (`texts_in_line`) |
+| `sensors` | whether iOS uses the motion and light sensors (2026-12-06, `docs/hardware.md` 7i): `No accelerometer; not detecting orientation!` (`no accelerometer`: CoreMotion knows no platform, so no rotation; Boot 15e had 4 before `/product product-id`), `no deviceMotion available on this device` (`no deviceMotion`), `Orientation blocking: timeout exceeded!` (`orientation timeout`), `[CLIoHidInterface] Service ref with usage pair {P, U}` (`hid services`: a sensor service CoreMotion found), `trusted Lux` (`lux`: a light reading CoreBrightness took), `[BRT update: ALS]: Begin ramp` (`ramps`: auto-brightness moved the backlight) | the process that logged the line | `usage pairs:` the services found (`{65280, 3}` accelerometer, `{65280, 9}` gyroscope, `{32, 138}` orientation, `{65280, 8}` proximity); the line gives each text's count |
 
 **To add a kind, add a row** (name, what it means, the texts, `By::Logger` or `By::Named`, what the names are, the
 expressions that find a name, the "over" limit, whether the line gives each text's count) and its lines to `tests/ioslog/health.txt` with their numbers in
@@ -1129,7 +1131,7 @@ new). The stand-in suites, `tests/phone/modes.sh` (with origin/main at `fb4ec88`
 ok, no stand-in session left. The ten new phone checks: `pull-data --ioslog` on the stand-in's `data.img`, which
 is no APFS store (it ends at `ioslog boots`, the copy stays, no `ioslog-health.txt`); `ioslog health` without
 SOURCE (the stage's own `data.img` is the one read; a stage without a store is refused by name; on a stage whose
-`data.img` is the hand-written log: the head and eight lines (seven before `audio`, 2026-11-23), the counts per kind and process, nothing on stderr;
+`data.img` is the hand-written log: the head and nine lines (seven before `audio`, 2026-11-23; eight before `sensors`, 2026-12-06), the counts per kind and process, nothing on stderr;
 `--top 1 -o FILE`); beside a stand-in session (it reads, and says on stderr that the store is being written; a pid
 file of a process that is gone is no session). The five new cycle checks: `cycle --only collect` in a folder that
 holds the hand-written log as `ioslog.txt` (the head and seven lines printed; `ioslog-health.txt` with the
@@ -1888,6 +1890,32 @@ to find that the capture stream's output names (`PrimaryScaler`, `SecondaryScale
 AnimationKit's (`docs/s24-fps-heat-camera.md`), and that `+[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]`
 is still a class method. Tests: `tests/synthetic.rs` `strings_pointers_and_page_pairs`.
 
+**`sym imm`, `sym stub`, stub names in `dis`, real names over `<redacted>` (2026-12-06, the camera's graph -16401):**
+for finding which CMCapture function a `Fig assert ... (BWGraph.m:1395)` line comes from, and following an Objective-C
+call chain on iOS 27, without IDA.
+
+```sh
+oneios-tool sym imm [--image NAME] VALUE...      # every movz/movn (and its movks) that loads VALUE (decimal, 0x hex, negative): an assert's line, a FourCC
+oneios-tool sym stub SELECTOR...                 # every objc_msgSend$SELECTOR stub (iOS 27 keeps them past the images)
+oneios-tool sym callers STUB                     # then: every send of SELECTOR, named
+```
+
+`imm` scans every image's `__TEXT` (or only the images whose file name `--image` gives, repeatable) for `mov wN|xN,
+#VALUE` (movz, or movn for a negative value; a 32-bit register matches the low 32 bits), alone or completed by the
+`movk`s to the same register in the 6 words after it (reported at the movz: a FourCC such as `bxc8`, `0x62786338`, is
+built so; since 2026-12-06, found `FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat` and
+`BWCompressedShotBufferNode` in 33 ms); a value nothing loads is said, status 1. Fig's asserts pass the line in `w7` to a cold function next to a reference to the file name, so `imm
+--image CMCapture 1395` plus `refs` of `cstr BWGraph.m` gives the assert, and `callers` of that cold function the
+method that failed. On 24B156 (7.0 GB cache, 20 cores): 20 ms for CMCapture alone, 0.3 s for the whole cache.
+`stub` finds a selector's text (`cstr`) and scans the cache's executable mappings for `adrp x1` + `add x1, x1` + `b`
+stubs that form it (0.2 s, the `cstr` before it 0.9 s); `refs` and `callers` scan images only and never reached them.
+`dis` names a `bl` to such a stub `objc_msgSend$SELECTOR` (the `add x1` and the `ldr x1` selector-reference forms).
+Index format 3: at one address the cache's `<redacted>` placeholder no longer replaces a real name (it sorted after
+`-[` and `+[`, so every Objective-C method was `<redacted>` in `sym`, `callers` and `dis` answers); an older index is
+rebuilt by itself on the first call (1.5 s on 24B156). Used on 24B156 (`ONEIOS_DSC_DIR=out/dsc-24B156`) to trace the
+camera's -16401 to `-[BWGraph commitConfigurationWithID:error:]` -> `_resolveFormats:` -> `-[BWNodeConnection
+resolveCommonBufferFormat]` (userland/camera/README.md). Tests: `tests/synthetic.rs` `immediates_and_objc_stubs`.
+
 ```sh
 ONEIOS_DSC_DIR=<cache folder> tools/oneios-tool/tests/sym/compare-golden.sh
 ```
@@ -2256,8 +2284,10 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
-                                              #   resolves both OneOS (`session/xnuhost.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/treble-init.log`, `logs/display.log`)
-oneios-tool phone log --list                  # the logs by name (including Treble `logs/`), with sizes
+                                              #   resolves both OneOS (`session/xnuhost.log`, `session/ioslog.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/ioslog.log`, `logs/treble-init.log`, `logs/display.log`)
+oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --save-auto] [--since S]
+                                              #   shorthand for `phone log --file ioslog`: streams live iOS os_log from `oneios-oslog` over `/dev/oneios-oslog` (OB_CH_OSLOG) without returning to Android
+oneios-tool phone log --list                  # the logs by name (including `ioslog` and Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs; when DIR's own manifest.json records DIR's OS images as they are on disk, each staged file takes that manifest's whole entry (an image's APFS volumes with it) and the manifest's os, version, build and device too (files are hashed in blocks: the OS images are 10 GiB and more)
@@ -2287,6 +2317,8 @@ oneios-tool phone touch wake                  # 2,0 then 2,1 to that node, then 
 oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled (the S Pen's IC): 1 on, 0 off (read only)
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
+oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
+oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
@@ -2294,6 +2326,12 @@ oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifict
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
                                               # wifictl wonder (docs/hardware.md 4a), its lines as they come (adb exec-out)
+oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
+                                              # read only (docs/cellular.md): SIM1/SIM2 state, active/stored eSIM counts,
+                                              #   default IPv4 uplink, `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe
+                                              #   (never prints ICCID, IMSI, EID, phone numbers, or cell identities; skips
+                                              #   dumpsys gracefully during an open iOS session; `probe --live` queries live
+                                              #   rild callbacks via cellctl inside a session)
 oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]
                                               # read only: can a root process beside One UI reach the sensor hub (SSC) over
                                               #   QRTR: sensorctl qrtr lists the QRTR nodes and services, says whether the SNS
@@ -2304,15 +2342,13 @@ oneios-tool phone procs [--seconds 5] [--sort cpu|mem] [--top N] [--kernel] [--r
                                               # every process with its CPU share and RAM, with or without a session (read only):
                                               #   the session, the fork's watchers, the kernel's threads, and each Android or
                                               #   vendor process that still runs beside iOS ("The process list" below)
-oneios-tool phone pull-log DIR [--boot last|UUID] [--keep]   # iOS's log only: ioslog show runs on the phone (the runtime's
+oneios-tool phone pull-log DIR [--boot last|UUID] [--live] [--keep]   # iOS's log only: ioslog show runs on the phone (the runtime's
                                               #   oneios-tool on the staged store; an open session is fine, its newest
-                                              #   checkpoint is read), only the gzipped text crosses adb; then DIR/ioslog.txt,
+                                              #   checkpoint is read, falling back automatically to the live `session/ioslog.log`
+                                              #   stream when an open session's APFS checkpoint has no entries yet; `--live` pulls
+                                              #   the live stream directly), only the gzipped text crosses adb; then DIR/ioslog.txt,
                                               #   ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt. 2026-11-22: 615713 entries, 11 MB over
                                               #   adb, 9.4 s (pull-data: 0.8-2.8 GB, about 7.5 min, the session ended first).
-                                              #   A boot with no entries in the store as read (2026-11-23 beside an open
-                                              #   session: a 20-byte gzip, nothing said) ends with an error that lists the
-                                              #   store's boots (the phone's ioslog boots) and what to try: after the return,
-                                              #   or --boot with a listed UUID
 oneios-tool phone pull-data OUT [--ioslog]    # data/data.img in chunks, each checked against the phone's sha256, zero runs as holes;
                                               #   run again after a stop and it goes on (OUT.part, OUT.part.progress)
                                               #   [--chunk MIB] [--retries 5] [--backoff 2] [--stall 120] [--verify chunk|end] [--restart]
@@ -2734,6 +2770,14 @@ No glob and no directory walk (`cpu::tests::the_script_reads_named_files_only`).
 report's parsing (2 unit tests); not run on the phone (no phone on the PC). What to read on the phone before and after a
 change: the X4's top and boost, any `CAPPED` domain, xnuhost's cpuset (`allowed 0-7`), the vCPU threads one per CPU,
 and the iOS threads' uclamp.min spread (1024 on the P cores while UI runs, 0 for background).
+
+**`phone inject tap X Y`, `phone inject swipe X1 Y1 X2 Y2 [--steps N] [--ms MS]` (2026-12-06).** Only during a
+session: drives iOS from the computer where screencap hangs, with the logs as the feedback. It finds the touch screen
+by its evdev name (`sec_touchscreen`) and range (`getevent -p`), then writes multitouch protocol B frames (slot 0) to
+that node; xnuhost holds it with EVIOCGRAB, so the frames reach iOS. Each frame is one write by the shell's builtin
+`print` on a descriptor opened once, with `usleep` between moves: a swipe has a known speed (default 12 moves in 200
+ms, a flick). One forked `sendevent` per event made a slow, uneven drag, and the Cover Sheet's camera page snapped back
+from it (Boot 15f). Points are percents (x across, y down).
 
 **`phone backlight status`, `phone backlight set N`.** `status` prints
 `/sys/class/backlight/panel0-backlight/brightness`, `max_brightness` beside it, and One UI's own value as the

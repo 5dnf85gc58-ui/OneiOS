@@ -76,11 +76,12 @@ const NONE: &[&str] = &[];
 // The one place that says what differs per host phone. Rules (docs/hardware.md, "The host device"):
 //   - an entry holds only settings that already exist as options: an xnuhost setting that the config merges as a device
 //     default (gpu, panel-fallback, hz, width/height/scale (one frame), return-graceful-ms, astc, pen, encoder,
-//     ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or an
-//     environment variable a bridge reads;
-//   - the home device (the S24 Ultra) has only pen=auto and encoder=auto (its S Pen and its hardware codecs, 2026-11-28);
-//   - takeover: true allows session-mode=takeover there (the opt-in Android takeover, docs/booter.md 2.9d): only on a
-//     phone where that mode ran (the S26 Ultra, YMGPwcca's experiment) or that is the owner's (the S24 Ultra);
+//     session-mode, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve, hw-backend*), or
+//     an environment variable a bridge reads;
+//   - the home device (the S24 Ultra) defaults pen=auto, encoder=auto, session-mode=takeover, ONEIOS_CPU_FAST_FIRST=1,
+//     and ONEIOS_CPU_PIN_CORE_CTL=1 (Boot11 A/B-proved 2026-12-06);
+//   - takeover: true allows session-mode=takeover on S23/S24/S25/S26 Snapdragon Galaxy flagships (docs/booter.md 2.9d);
+//     explicit session-mode=hosted still opts out cleanly, and non-matching/unknown/Treble/Exynos rows keep hosted;
 //   - a value the docs mark unverified on that phone is not set (today's default is the conservative one) and is said
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
@@ -96,12 +97,12 @@ static TABLE: [HostDevice; 10] = [
     // matched by its own ro.product.model. e3q and SM8650 on the U, U1, W, N and 0 [I] (one hardware family; only the B
     // has booted iOS). The Japanese ones (SC-52E, SCG26) are not SM-S928 and their codename is [U]: they
     // get this entry by their SoC (SM8650, the SoC's entry), which has no defaults either.
-    // takeover: session-mode=takeover is allowed (the owner's phone, 2026-11-23: the opt-in Android takeover, ported from
-    // YMGPwcca/OneOS's S26 experiment; docs/booter.md 2.9d). Not run on the phone yet.
-    // config (2026-11-28): pen=auto and encoder=auto, the phone's S Pen (sec_e-pen, read only, never grabbed) and its
-    // MediaCodec encoder and decoder (the virtio-media device: VideoToolbox's hardware H.264/HEVC/VP9/AV1). Both had
-    // been only in the image set's xnuhost.conf, which a rebuilt image (27.2.1 24B156) lost: no pen and software video.
-    // The command line and the image set still win (pen=off, encoder=off).
+    // takeover: session-mode=takeover is allowed and default on S24 Ultra (docs/booter.md 2.9d; explicit
+    // session-mode=hosted still overrides cleanly, and bench / --no-input runs stay hosted).
+    // config (2026-11-28, updated 2026-12-06): pen=auto, encoder=auto, and session-mode=takeover.
+    // env (2026-12-06, Boot11 S24 Ultra A/B proof): ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 dropped first
+    // frame 79 s -> 44 s (-44%), host IRQ CPU 47-64% -> 12-25%, active scroll hit 45-49 fps (p50 10.5 ms), touch read
+    // avg 48-86 us, Wi-Fi ring-full drops 4 -> 0. Explicit cpu-fast-first=0 / cpu-pin-core-ctl=0 or =0 env wins.
     HostDevice {
         name: "galaxy-s24-ultra",
         label: "Galaxy S24 Ultra (SM-S928, SM8650)",
@@ -109,8 +110,8 @@ static TABLE: [HostDevice; 10] = [
         devices: &["e3q"],
         socs: &["SM8650"],
         platforms: &["pineapple"],
-        config: &["pen=auto", "encoder=auto"],
-        env: NONE,
+        config: &["pen=auto", "encoder=auto", "session-mode=takeover"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: true,
     },
     // docs/s25.md "Galaxy S25 Ultra", profiles/host-galaxy-s25-ultra-sm8750.toml. [F] SM-S938, pa3q, SM8750, platform sun
@@ -152,6 +153,7 @@ static TABLE: [HostDevice; 10] = [
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.PerfPowerServices",
             "pen=auto",
             "encoder=auto",
+            "session-mode=takeover",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
@@ -160,7 +162,7 @@ static TABLE: [HostDevice; 10] = [
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",
         ],
-        takeover: false,
+        takeover: true,
     },
     // docs/s25.md: [F] SM-S931B, pa1q, SM8750. panel-fallback=1080x2340@120 [F] (xaxaapple/s25ver's device profile and
     // xnuhost.h: a 1080x2340 panel): only the mode assumed where the panel cannot be read (the display helper's report
@@ -184,9 +186,15 @@ static TABLE: [HostDevice; 10] = [
             // Case temperature from the stock android.hardware.thermal HAL (SKIN), with files as fallback (NoNameBuilder/OneiOS 9bed1282).
             "hw-backend-thermal=treble",
             "hw-backend-fallback=1",
+            "session-mode=takeover",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // docs/s25.md "Galaxy S25+", profiles/host-galaxy-s25-plus-sm8750.toml. [F] SM-S936B, pa2q, SM8750; platform sun [I]
     // (Clysmic590/OneIOS-s25plus: the fork's S25+ and the OneOS app's S_PLUS_8750 profile, SM-S936* + pa2q + SM8750;
@@ -215,9 +223,15 @@ static TABLE: [HostDevice; 10] = [
             "panel-fallback=1440x3120@120",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1",
             "encoder=auto",
+            "session-mode=takeover",
         ],
-        env: &["ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        env: &[
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // docs/s26.md, profiles/host-galaxy-s26-ultra-sm8850.toml, the port-sm8850 commits. [F] SM-S948B, m3q, SM8850, platform
     // canoe (YMGPwcca/OneiOS: the fork's SM-S948B, S948BXXS4BZIG, measured 2026-11-16; port-sm8850-s26, 2026-11-23).
@@ -240,8 +254,13 @@ static TABLE: [HostDevice; 10] = [
         devices: &["m3q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: NONE,
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_AUDIO_PROBE_PREFILL=1"],
+        config: &["session-mode=takeover"],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_AUDIO_PROBE_PREFILL=1",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
         takeover: true,
     },
     // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1).
@@ -256,12 +275,19 @@ static TABLE: [HostDevice; 10] = [
         devices: &["m1q"],
         socs: &["SM8850"],
         platforms: &["canoe"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: &["ONEIOS_BRIGHT_MAX=2300", "ONEIOS_THERMAL_SOC_TRIPS=1", "ONEIOS_THERMAL_SOC_SAMPLES=3"],
-        takeover: false,
+        config: &["panel-fallback=1080x2340@120", "session-mode=takeover"],
+        env: &[
+            "ONEIOS_BRIGHT_MAX=2300",
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+        ],
+        takeover: true,
     },
     // Galaxy S26 (base model, Exynos 2600 / s5e9965, m1s; burugou05-wq/OneiOS e85405f1). No KGSL on Exynos
     // (Xclipse 960 on amdgpu), so gpu=2d and FHD+ 1080x2340@120 panel fallback until an m1s unit is captured and verified.
+    // Asymmetric prime/big Exynos cluster gets ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos); takeover stays false.
     HostDevice {
         name: "galaxy-s26-exynos",
         label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
@@ -270,7 +296,7 @@ static TABLE: [HostDevice; 10] = [
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
         config: &["gpu=2d", "panel-fallback=1080x2340@120"],
-        env: NONE,
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
     // docs/a56.md, profiles/ios-*-a56.toml, docs/a56-oneos-fork.md. [F] SM-A566E, a56x, s5e8855 (the fork's gate:
@@ -370,7 +396,8 @@ static TABLE: [HostDevice; 10] = [
     // off. No per-device cpufreq class mask needed (a normal big.LITTLE).
     // Not set (all [U] until an S23 runs): the SoC thermal rule's trips (the SM8750s' 105/125 C are not assumed),
     // pen (the S23 has no S Pen), a backlight cap, the corner radius, encoder=auto's codec path, the Bluetooth
-    // HAL and the touch/thermal node names. takeover: false.
+    // HAL and the touch/thermal node names. Flagship Snapdragon Galaxy S-series defaults: session-mode=takeover
+    // (takeover: true), ONEIOS_CPU_FAST_FIRST=1 (X3 prime first), and ONEIOS_CPU_PIN_CORE_CTL=1 (Qualcomm core_ctl).
     HostDevice {
         name: "galaxy-s23",
         label: "Galaxy S23 (SM-S911, SM8550)",
@@ -378,9 +405,9 @@ static TABLE: [HostDevice; 10] = [
         devices: &["dm1q"],
         socs: &["SM8550"],
         platforms: &["kalama"],
-        config: &["panel-fallback=1080x2340@120"],
-        env: NONE,
-        takeover: false,
+        config: &["panel-fallback=1080x2340@120", "session-mode=takeover"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: true,
     },
 ];
 

@@ -35,7 +35,8 @@ pub fn kind_of(dev: &str, data_prefix: Option<&str>) -> Kind {
     } || dev.starts_with("rmnet")
         || dev.starts_with("ccmni")
         || dev.starts_with("seth_")
-        || dev.starts_with("v4-rmnet");
+        || dev.starts_with("v4-rmnet")
+        || dev.starts_with("v4-ccmni");
     if cellular {
         Kind::Cellular
     } else if dev.starts_with("wlan") {

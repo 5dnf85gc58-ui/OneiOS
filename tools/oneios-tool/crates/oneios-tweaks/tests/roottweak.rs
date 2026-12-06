@@ -536,6 +536,8 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
         sb.get("FBLaunchWatchdogExceptions").unwrap(),
         &d(vec![
             ("com.apple.MercuryPoster", P::Real(100.0)),
+            ("com.apple.NanoUniverse.AegirProxyApp.AegirPoster", P::Real(100.0)),
+            ("com.apple.Posters.WeatherPosterApp.WeatherPoster", P::Real(100.0)),
             ("com.apple.WallpaperKit.CollectionsPoster", P::Real(100.0)),
             ("com.apple.purplebuddy", P::Real(100.0)),
         ]),
@@ -544,10 +546,16 @@ fn sealed_preferences_are_seeded_with_owners_and_the_build() {
         let p = read_plist(&c.data, &format!("{prefs}{domain}"));
         assert!(matches!(p.get("BKNoWatchdogs"), Some(P::Bool(true))), "{domain}");
         assert!(matches!(p.get("FBLaunchWatchdogScale"), Some(P::Real(f)) if *f == 4.0), "{domain}");
-        assert!(
-            matches!(p.get("FBLaunchWatchdogExceptions").and_then(|e| e.get("com.apple.WallpaperKit.CollectionsPoster")), Some(P::Real(f)) if *f == 100.0),
-            "{domain}"
-        );
+        for bundle in [
+            "com.apple.WallpaperKit.CollectionsPoster",
+            "com.apple.NanoUniverse.AegirProxyApp.AegirPoster",
+            "com.apple.Posters.WeatherPosterApp.WeatherPoster",
+        ] {
+            assert!(
+                matches!(p.get("FBLaunchWatchdogExceptions").and_then(|e| e.get(bundle)), Some(P::Real(f)) if *f == 100.0),
+                "{domain}: {bundle}"
+            );
+        }
     }
     for path in [format!("{prefs}com.apple.backboardd.plist"), format!("{prefs}.GlobalPreferences.plist"), "root/Library/Preferences/com.apple.backboardd.plist".into(), "preferences/.GlobalPreferences.plist".into()] {
         assert!(matches!(read_plist(&c.data, &path).get("CAEnableDeepFramebuffer"), Some(P::Bool(false))), "{path}");

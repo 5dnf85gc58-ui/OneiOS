@@ -125,6 +125,116 @@ plug-in` at every boot) and its `-12780` gap is closed - no more `an output not 
   `oneios-camera-notify` is on), kernel `reading frames through AppleH9CamIn`, nonzero cameracaptured surfaces in
   `oneios-gpu-pixels`, and finally a viewfinder with content.
 
+**2026-12-06 (S24 Ultra boot12, `out/boot12-pulled-ioslog/ioslog.txt`, `out/boot12-camera-xnuhost.log`, iOS 27.2.1
+`24B156`, `H9ISP.mediacapture` CDHash `be0ddf8b...`): both rear and front cameras still showed a black viewfinder while
+`cameracaptured[62]` spun at 155–161% CPU and `Camera[427]` at 51–56% CPU.**
+- **Root causes (verified in 24B156 `CMCapture` via `oneios-tool sym`):**
+  1. **Fatal `-12780` at `BWMultiStreamCameraSourceNode.m:1781`:** `_retrieveCameraCharacterizationDataForCameraIntrinsicMatrixDelivery`
+     does NOT cause `:1781`; `configure:` (`0x1b063dbac`) calls `_updateOutputRequirements` (`0x1b06456f4`), which in Photo
+     mode (`sensorRawStillImageOutputEnabled = YES`, both Back and Front) maps `StillImageRaw` (`0x1b064b604`) and checks
+     `[[format[@"SupportedOutputs"] allKeys] containsObject:@"StillImageRaw"]` (`0x1b06459ec..0x1b0645ac4`), jumping
+     straight to `mov w20, #-12780` (`0x1b06462f8`) with no inner assert because `StillImageRaw` was absent from
+     `SupportedOutputs`. Immediately after that passes, `_supportedPixelFormatsForOutputID:` (`0x1b064fc64..0x1b064fd34`)
+     calls `-[BWFigVideoCaptureDevice sensorRawPixelFormat]` (`0x1b0651ae4`), which queries
+     `SensorRawOutputBufferPoolRequirements` (`0x1b0651c38`) and validates all 6 CoreVideo keys
+     (`MinimumBufferCount`, `Width`, `Height`, `BytesPerRowAlignment`, `PlaneAlignment`, `PixelFormatType`).
+  2. **`FigMotionProcessingUtilities.c:1860` (`err=-12783`):** `_FigMotionGetCameraCharacterizationData` (`0x1b063e0d8..0x1b063e184`)
+     requires `ModuleFocusID != 0 && ModuleActuatorID != 0` to enter `_GetFocalLengthParametersFromArrayUsingModuleInfo`
+     (which matches V54 `CameraSetup.plist` cleanly via entry `[0]`). Leaving `ModuleFocusID = 0` forced the legacy
+     fixed-focus `_GetFocalLengthParametersFromArrayUsingModuleLensID` (`0x1b0a09960`) -> line `1860` assert.
+- **Fix (`OneiOSCaptureDevice.c`, built + host-tested, NOT yet phone-booted):**
+  - Advertise `"StillImageRaw"`, `"Raw"`, `"StillImageQuadra"` (Bayer raw `'bgg4'`/`'rgg4'`/`'gbr4'`/`'grb4'`/`'bgp2'`/`'bp16'` +
+    `'420f'`/`'420v'`, omitting `'btp2'` ProRes RAW), `"HueMap"` (`'L008'` + video), `"FrontEndPyramidScale0"`,
+    `"FrontEndPyramidScale1"`, and `"SecureSurfaces"` in `SupportedOutputs` on every stream format, plus
+    `"SensorRawPixelFormat"` = `'bgg4'`.
+  - Serve `"SensorRawOutputBufferPoolRequirements"` (all 6 CoreVideo keys + `IOSurfaceProperties`, sized from the active
+    format, `'bgg4'`) and read/write `"SensorRawOutputBufferPool"`, `"SensorRawOutputBufferPools"`,
+    `"SensorRawOutputRetainedBufferCount"`, `"SensorRawOutputRetainedBufferCounts"`, and
+    `"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"`.
+  - Keep all passive outputs in `passive_output()` / `extra_handlers` / `extra_configs` / `extra_enabled`; set
+    `ModuleFocusID = 1` in `ModuleInfo`; fix `say_once` truncation with `CFStringGetBytes`.
+- **Build & live S24 Ultra boot13 verification (`out/boot13-camera-ioslog.log`):** `332855f9...` **completely
+  eliminated** both `FigMotionProcessingUtilities.c:1860 (-12783)` and `BWMultiStreamCameraSourceNode.m:1781 (-12780)` on
+  both Back (`format 19`) and Front (`format 34`) cameras.
+
+**2026-12-06 (S24 Ultra boot13, `out/boot13-camera-ioslog.log`, iOS 27.2.1 `24B156`, `H9ISP.mediacapture` CDHash
+`332855f9...`): graph progressed past `BWMultiStreamCameraSourceNode` and hit a single remaining ANE-only graph-build
+blocker in `BWSmartStyleLearningNode` (188/188 failures across Back and Front).**
+- **Root causes (verified in `out/boot13-camera-ioslog.log` + 24B156 `CMCapture` via `oneios-tool sym`):**
+  1. **Fatal `-12786` at `FigCaptureCameraSourcePipeline.m:8833` (`BWSmartStyleLearningNode.m:476`, `-12780`,
+     `preparationStatus=-31701`):** V54's sealed `AVCaptureSession.plist` sets `SmartStyleRenderingVersion = 1` and
+     `SmartStyleRenderingSupported = true` (with no `FigCaptureStream`/`FigCaptureDevice` property override).
+     `_captureSession_buildGraphWithConfiguration` (`0x1b05f8b68`) passes `[parsedConfig smartStyleRenderingEnabled]` to
+     `_captureSession_createCameraSourcePipelineConfigurationFromParsedConfiguration` (`0x1b06253f0..0x1b06255b0`), which
+     sets `config->smartStyleLearningEnabled = YES` (`[config, #332] = 1`). `FigCaptureCameraSourcePipeline`
+     (`0x1b065cb4c`, `0x1b0b7d008`) then attaches `BWSmartStyleLearningNode` (`0x1b066060c`), whose
+     `_initVMRefinerInference` tries to add `BWInferenceTypeVMRefiner` to `BWInferenceEngine` and fails with
+     `preparationStatus=-31701` because Galaxy S24 Ultra has no Apple Neural Engine (`ANEServicesDeviceOpen failed: 0x8`).
+  2. **Non-fatal `-12787` at `BWFigVideoCaptureDevice.m:8658` / `8523` (97 Front + 91 Back = 188/188):**
+     `-[BWFigVideoCaptureDevice _copySensorRawBufferPoolRequirements:]` (`0x1b0651c30..0x1b0651cf8`) queries
+     `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` on single-stream `BWFigCaptureStream`
+     (validating the same 6 CoreVideo keys as `SensorRawOutputBufferPoolRequirements`).
+- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, built + host-tested, NOT yet phone-booted):**
+  - `oneios_camera_disable_ane_smartstyle()` (run at `dlopen` constructor time and idempotently in
+    `H9ISPCaptureDeviceCreate`, using `dlsym` on `libobjc.A.dylib` with arm64e `paciza`-signed IMPs; opt-out via
+    `oneios-camera-smartstyle=1` in `kern.bootargs`) overrides the ANE-gated SmartStyle/TextureStyle getters in
+    `CMCapture` (`FigCaptureSourceCommonSettings.smartStyleRenderingVersion` / `textureStyleRenderingVersion` -> `0`,
+    `FigCaptureSourceVideoFormat.isSmartStyleRenderingSupported` / `isTextureStyleSupported` -> `NO`, and
+    `FigCaptureSessionConfiguration` / `FigCaptureSessionParsedConfiguration` `smartStyleRenderingEnabled` /
+    `smartStyleReversibilityEnabled` / `textureStyleEnabled` -> `NO`). This causes `CMCapture` to leave
+    `smartStyleLearningEnabled = NO` and cleanly skip `BWSmartStyleLearningNode`, `BWSmartStyleApplyNode`, and
+    PhotonicEngine SmartStyle renderers on both rear and front cameras while keeping Photo/Video preview and still
+    capture intact.
+  - Advertise and answer `"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements"` with
+    `raw_pool_requirements(s)` in `OneiOSCaptureDevice.c`.
+- **Build & live S24 Ultra boot14 verification (`out/boot14-pulled-ioslog/ioslog.txt`):** `9a085acf...` fired
+  `smartstyle: disabled ANE-only SmartStyle/TextureStyle on no-ANE host (8/10 methods)` cleanly and **completely
+  eliminated** `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements (-12787)` and
+  `BWSmartStyleLearningNode (-31701 / -12780)` / `FigCaptureCameraSourcePipeline (-12786)`.
+
+**2026-12-06 (S24 Ultra boot14, `out/boot14-pulled-ioslog/ioslog.txt`, iOS 27.2.1 `24B156`, `H9ISP.mediacapture` CDHash
+`9a085acf...`): `cameracaptured` crashed with `SIGABRT` (`NSInvalidArgumentException`) 10 ms after `set VideoOutputHandlers`.**
+- **Root cause (verified via `ReportCrashService` ASI + `oneios-tool sym` on 24B156 `CMCapture`, slide `0xa890000`):**
+  - Uncaught exception: `-[__NSCFConstantString objectForKeyedSubscript:]: unrecognized selector sent to instance 0x1eff3b4b8`
+    at `0x1b0651f78` (`-[BWFigVideoCaptureDevice _copyActiveNondisruptiveSwitchingSensorRawBufferPoolRequirements]`,
+    called by `0x1b0651d1c` -> `sensorRawPixelFormat` `0x1b0651b00` -> `_updateOutputRequirements` `0x1b0645afc`).
+  - `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` expects a **`CFArrayRef` of requirement
+    `CFDictionaryRef`s** (`NSArray<NSDictionary *>`), NOT a single flat `CFDictionaryRef` (unlike
+    `SensorRawOutputBufferPoolRequirements`). Fast-enumerating the bare dict yielded its string keys and crashed when
+    subscripting them with the 6 CoreVideo keys.
+- **Fix (`OneiOSCaptureDevice.c`, `OneiOSCamera.c`, `tests/test_device_mac.m`, built + host-tested, NOT yet phone-booted):**
+  - Return a 1-element `CFArrayRef` wrapping `raw_pool_requirements(s)` for
+    `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` (keeping bare `CFDictionaryRef` for
+    `SensorRawOutputBufferPoolRequirements`), and preserve arbitrary `CFTypeRef` (array or dict) for
+    `SensorRawOutputBufferPools` and `SensorRawOutputRetainedBufferCounts`.
+  - Cache `EPERM`/`EACCES` on `/private/var/oneios/log/camera.log` in `oneios_camera_say()` to stop repeated sandbox
+    violation log spam.
+- **Build & host checks:** `oneios-tool build guest camera --build 24B156` (arm64e, 4 KiB pages, CDHash
+  `74dd384370ae7d3acaa27ec104869d63c72079c4`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
+  `userland/camera/tests/host.sh` PASS (28 reader + 126 formats/scalers/pool checks, 0 failed),
+  `.github/scripts/check-invariants.sh` PASS. Remember to repack the **COMBINED** `.gpuaddon` (Metal + camera +
+  sapd/FairPlay) and update `owner-trust.json`/manifest before boot15!
+
+**2026-12-06 (S24 Ultra Boot 15h/15i/15j/15l, iOS 27.2.1 `24B156`): graph builds cleanly (`-16401` resolved via `'bvc8'`
+sensor raw), then hits `-12780` at `BWMultiStreamCameraSourceNode.m:15630` (`_verifyColorSpacePropertiesForAllOutputs`).**
+- **Root cause (`24B156` `CMCapture`):**
+  - `_verifyColorSpacePropertiesForAllOutputs` reads `VideoOutputsColorInfo` from the stream and compares each output's
+    dictionary against `+[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:]` of the node's colour-space
+    properties. Because `CMCapture` never sets `VideoOutputsColorInfo` on our stream, our empty dictionary failed every
+    session start with `-12780`.
+  - `_verifyColorSpacePropertiesForOutputID:matchVideoOutputsColorInfo:`, `_colorSpacePropertiesForOuputID:`, and
+    `_bringStreamUpToDate` are compiled `objc_direct` (Boot 15i/15l: `class_respondsToSelector` returned `NO` for
+    `_colorSpacePropertiesForOuputID:`).
+- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, built + host-tested as CDHash
+  `dd503111c64dea78aab828c2f82f8130c0002a12`, NOT yet phone-booted):**
+  - Wrap `-[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:]` (standard `objc_msgSend`) to
+    capture the active source node on the calling thread, and query the **public** ObjC getter
+    `-[BWMultiStreamCameraSourceNode colorSpaceProperties]` (plus `configuration` still-image 10-bit rule) inside
+    `oneios_camera_node_colour_info()` to report `VideoOutputsColorInfo` and tag delivered `CVPixelBuffer`s via
+    `tag_learned_colour()`.
+  - Host-tested (`userland/camera/tests/host.sh`: 154/154 passed; `oneios-tool build guest camera --build 24B156`
+    succeeded and packed into `out/boot15m-stage/kernel.kc.gpuaddon`). Not booted yet.
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:
@@ -289,6 +399,112 @@ oneios-tool build guest camera --camera-out out/userland/camera
 - The kernel must have AppleH9CamIn and hosted 0056 (one kernel build has both).
 - Off without a rebuild: the boot argument `oneios-camera-plugin=0` (no AppleH9CamIn, no mount), or the file
   `/private/var/oneios/camera/off` (the plug-in makes no device).
+
+## The still-image graph and SceneClassifierVersion (Boot 15, 2026-12-06)
+
+Boot 15 was the first boot past Boot 14's `cameracaptured` SIGABRT (the raw pool requirements array). The session then
+built its graph and failed every time with FigCaptureSession **-16401** (`BWGraph.m:1395` "! error", AVFoundation
+-11800, the viewfinder closed with `RuntimeError`), 71 times in one session. Just before each failure the still-image
+setup set the stream's `SceneClassifierVersion` (to 1282) with requireSupported, and BWFigCaptureStream answered
+**-12787** itself because the name was not in the stream's `SupportedPropertiesDictionary`. The line never appears in a
+boot without the graph failure. The other lines next to it are not the cause: `apsMode does not match` and `Could not
+find sync group` were in Boot 13 189 times with no graph failure. The stream now lists `SceneClassifierVersion`
+(Number, ReadWrite), keeps what is set and reads it back (`tests/test_device_mac.m` checks both). Built 2026-12-06
+(CDHash `3d5638c7`), staged over the Boot 15 addon with `ios addon --merge ... --camera ... --replace`. **Not booted
+yet** when written. Proof: no `failed to set SceneClassifierVersion`, no `(-16401)`, and the viewfinder open.
+
+**Booted 2026-12-06 (Boot 15d, `out/boot15d/ioslog.txt`):** `failed to set SceneClassifierVersion` is gone (the stream
+logs `set (kept, no scene classifier) SceneClassifierVersion = 1282`), but the graph still failed **-16401** at the
+same `BWGraph.m:1395`, 116 times in one Camera session, viewfinder closed with `RuntimeError`. So the property was one
+cause, not the last one.
+
+## The graph's format resolution, named (Boot 15d, 2026-12-06)
+
+Where `BWGraph.m:1395` is, read with `oneios-tool sym` on 24B156's cache (`sym imm --image CMCapture 1395`, `sym
+callers`, `sym stub`; tools/oneios-tool/README.md): the assert is in `-[BWGraph commitConfigurationWithID:error:]`,
+taken when `-[BWGraph _resolveFormats:]` returns an error. `_resolveFormats:` walks every node's outputs and fails when
+one `-[BWNodeConnection resolveCommonBufferFormat]` answers NO: `+[BWVideoFormat formatByResolvingRequirements:
+printErrors:]` found no format that both ends of the connection accept (pixel formats, sizes, alignments). CMCapture
+logs nothing about which connection. The step before it in the log is `-[BWPhotonicEngineNode
+_setupProcessorControllerConfigurations]` (the still-image graph); `BWPhotonicEngineNode`'s video input takes 8- or
+10-bit 4:2:0 (`inputIs10Bit`) plus `FigCaptureSupportedCompressedPixelFormatsForSettings` with its own width, height
+and row alignments, and a second input for sensor raw stills.
+
+`OneiOSCamera.c` (`oneios_camera_name_format_failures`, run at load) now wraps those two methods, leaving their answers
+unchanged. When a connection finds no common format it logs, at most 8 times a process:
+
+```
+ONEIOS CAMERA: ios: cameracaptured[N]: format: connection 1 of this process found no common format (graph -16401): media vide
+ONEIOS CAMERA: ios: cameracaptured[N]: format: from [1/k] <the output's node>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: to [1/k] <the input's node>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: output requires / input requires [i/k] <their format requirements>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: unmet together [i/k] <the requirements formatByResolvingRequirements could not meet>
+```
+
+and at load `format: graph format failures are named (resolveCommonBufferFormat wrapped, formatByResolvingRequirements
+wrapped)`. A lasting log (only on a failure), so the next mismatch is named in one boot. Built 2026-12-06 (CDHash
+`c1cbeb46`), merged over Boot 15c's addon with `ios addon --merge ... --camera ... --replace` (`out/boot15e-stage`).
+**Not booted** when written.
+
+**Booted 2026-12-06 (Boot 15e, `out/boot15e/ioslog.txt`; the Camera opened by injected touches, Cover Sheet then a
+left swipe):** the wrappers loaded (`format: graph format failures are named (... wrapped, ... wrapped)`), and two
+faults followed:
+
+- **cameracaptured crashed** (`service has crashed 1 times`, 17:22:55) right after `_setupProcessorControllerConfigurations`:
+  the first format failure reached the wrapper's log, which sent `description` to `-[BWNodeOutput mediaType]`'s
+  answer, a FourCharCode (`'vide'`), not an object. Fixed: `fourcc()` reads it as a number. This also shows the
+  -16401 format failure is real on this path too.
+- **Cover Sheet camera: -12780 every build** (`FigCapturePreviewSinkPipeline.m:1092` `"pocketDetectionNode"` after
+  `BWCoreMotionSuppressionStateMonitor.m:51` `"[CMSuppressionManager isAvailable]"`): a camera opened from the Cover
+  Sheet or lock screen gets pocket detection, which needs CoreMotion's suppression manager, absent here. Fixed:
+  `oneios_camera_disable_pocket_detection()` makes `-[FigCaptureSourceVideoFormat isPocketDetectionSupported]` answer
+  NO, only when `[CMSuppressionManager isAvailable]` is not YES (load line `pocket: ...`).
+
+Built 2026-12-06 (CDHash `5626e2f9`), host tests pass, staged as `out/boot15f-stage/kernel.kc.gpuaddon`. Proof
+lines: `pocket: no CMSuppressionManager ...: pocket detection off`, no `pocketDetectionNode` assert, no cameracaptured
+crash, and `format: connection 1 ...` naming the -16401 connection.
+
+**Boot 15f (booted 2026-12-06):** the pocket gate works (`pocket: no CMSuppressionManager (not available): pocket
+detection off`), no -12780, no crash. The Camera at boot is only a dasd prewarm (suspended a second later); the session
+runs once the Cover Sheet's camera page stays open (`oneios-tool phone inject swipe 75 50 10 50`: a slow drag snaps
+back, and the page's client is then refused as backgrounded, interruption -16403). Then every graph build failed
+-16401, named by the format hook:
+
+```text
+format: connection 1 of this process found no common format (graph -16401): media vide
+format: from [1/1] <BWMultiStreamCameraSourceNode> 'FrontSuperWide Camera'
+format: to [1/1] <BWStillImageCoordinatorNode> 'Still Image Coordinator'
+format: output requires ... HeightAlignment = 16, bgg4, ... BPRAlignment = 64, PlaneAlignment = 64
+format: unmet together ( "... bgg4 ...", "... WidthAlignment = 16, HeightAlignment = 16, [bxc8, bvc8], ... BPRAlignment = 64" )
+```
+
+The coordinator's sensor-raw input takes any format (an empty `BWVideoFormatRequirements`, passthrough); the `bxc8`/
+`bvc8` demand is its consumer's, the BWCompressedShotBufferNode (Responsive Shutter's ring of CMPhoto-compressed raw
+frames: `sym imm --image CMCapture 0x62786338` finds both FourCCs in it and in
+`FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat`). `-[FigCapturePhotonicEngineSinkPipeline
+_buildStillImageSinkPipelineWithConfiguration:...]` builds that node only when the configuration's
+`responsiveShutterSupported` and `fastCapturePrioritizationEnabled` are YES. A software ISP never writes Apple's
+regrouped Bayer, so `oneios_camera_disable_responsive_shutter()` makes `responsiveShutterSupported` answer NO on
+`FigCapturePhotonicEngineSinkPipelineConfiguration` and `FigCaptureStillImageUnifiedBracketingSinkPipelineConfiguration`
+(load line `shutter: responsiveShutterSupported -> NO on 2 of 2 still pipeline configurations ...`). Built (CDHash
+`a77ddd74`), host tests pass, staged as `out/boot15g-stage/kernel.kc.gpuaddon`. Proof lines: that load line, no
+`format: connection` line, `transitionToSessionStatus: ... Starting Running -> Running`.
+
+**Boot 15g (booted 2026-12-06): the shutter gate was not the cause; Boot 15h: the stream reports `bvc8` sensor raw.**
+15g loaded the gate (`shutter: ... 2 of 2`), the Cover Sheet flick opened the camera page and the session started,
+and every graph build still failed -16401 (about 12 a second) with the same unmet pair: the source's `bgg4` and
+`[bxc8, bvc8], WidthAlignment = 16`. Reading the code again (`sym dis`) showed the BWCompressedShotBufferNode's input
+is an empty requirement in passthrough: it never asked for `bxc8`. The cause is ours: the stream reported
+`SensorRawPixelFormat` `bgg4`, which no iPhone18,2 ISP hands out. Apple's `H16ISP::getCVPixelFormat` gives `bvc8`
+for sensor raw and CoreVideo registers it (`_pixelFormatDictionaryInit`), and the still pipeline's raw consumer takes
+only `bxc8`/`bvc8`. `OneiOSCaptureDevice.c` now reports `PF_SENSOR_RAW` = `bvc8` in `SensorRawPixelFormat`,
+`SensorRawOutputBufferPoolRequirements` and the raw outputs' configurations, and lists `bvc8`/`bxc8` first among
+the raw outputs' formats (`bgg4` and the others stay). The raw outputs stay passive (the software ISP never writes
+them). The Responsive Shutter gate stays: that node would compress raw frames we never write. The format hook
+now also follows a passthrough "to" node's outputs (`format: downstream D <node>` and its `input requires`, 4
+deep), so the next mismatch names the node that asks. Host tests pass (126). Staged as
+`out/boot15h-stage/kernel.kc.gpuaddon`, Boot 15h. Proof lines: no `format: connection` line,
+`transitionToSessionStatus: ... Starting Running -> Running`.
 
 ## What the next session's logs must show
 

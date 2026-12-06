@@ -14,6 +14,19 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 use xh_core::sys::{errno, strerror};
 
+/// How long a START or STOP waits for room in a full helper socket (send_control) before it is logged as lost.
+const CONTROL_WAIT_MS: u64 = 50;
+
+fn control_name(h: &AuHeader) -> String {
+    let what = match h.kind {
+        AU_START => "START",
+        AU_STOP => "STOP",
+        AU_PROBE => "PROBE",
+        _ => "control packet",
+    };
+    format!("{what} of the {}", if h.output != 0 { "speaker" } else { "microphone" })
+}
+
 /// PCM sink and source for the guest's virtio-snd card: 48 kHz S16LE, stereo out, mono in. Errors are positive errnos.
 pub trait AudioBackend: Send + Sync {
     fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32>;
@@ -89,6 +102,12 @@ impl AudioHelper {
         None
     }
 
+    /// A helper whose other end is `fd` (tests: a fake helper on the other end of a socket pair).
+    #[cfg(test)]
+    pub(crate) fn from_fd(fd: OwnedFd) -> AudioHelper {
+        AudioHelper { fd, pid: 0 }
+    }
+
     /// The helper's process id.
     pub fn pid(&self) -> libc::pid_t {
         self.pid
@@ -136,6 +155,35 @@ impl AudioHelper {
             } else {
                 Ok(())
             }
+        }
+    }
+
+    /// A control packet (START, STOP): never dropped silently (fix-mic-open-thread, 2026-12-06). S24 Ultra Boot 15b:
+    /// the helper's main loop sat 5 s in AAudio's microphone open, the speaker's periods filled the socket, and the
+    /// microphone's STOP went out with MSG_DONTWAIT into the full socket and was lost: the helper kept the microphone
+    /// running for 4500 s. A full socket now gets up to 50 ms for the helper to read, then a logged error.
+    fn send_control(&self, header: AuHeader) -> Result<(), i32> {
+        let deadline = Instant::now() + Duration::from_millis(CONTROL_WAIT_MS);
+        loop {
+            match self.send(header, &[]) {
+                Err(libc::EAGAIN) => {}
+                Err(e) => {
+                    crate::br_error!("audio: helper: {} lost: {}", control_name(&header), strerror(e));
+                    return Err(e);
+                }
+                ok => return ok,
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                crate::br_error!(
+                    "audio: helper: {} lost: its socket stayed full {CONTROL_WAIT_MS} ms (the helper is not reading)",
+                    control_name(&header)
+                );
+                return Err(libc::EAGAIN);
+            }
+            let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut p, 1, left.as_micros().div_ceil(1000) as i32) };
         }
     }
 
@@ -214,9 +262,13 @@ fn spawn_with_fd3(path: &str, fd: &OwnedFd) -> Result<libc::pid_t, i32> {
 impl AudioBackend for AudioHelper {
     fn start(&self, output: bool, rate: u32, channels: u32) -> Result<(), i32> {
         if !output {
-            // What the last recording left in the socket (and the helper's reports) is old: drop it.
+            // What the last recording left in the socket is old: drop it (still surface any error state).
             let mut buf = [0u8; RECV_BUF];
-            while let Ok(Some(_)) = self.recv(&mut buf) {}
+            while let Ok(Some((hdr, _))) = self.recv(&mut buf) {
+                if hdr.kind == AU_STATE && hdr.value != 0 {
+                    AudioHelper::state_line(&hdr);
+                }
+            }
         }
         let header = AuHeader {
             kind: AU_START,
@@ -225,11 +277,11 @@ impl AudioBackend for AudioHelper {
             value: rate,
             ..Default::default()
         };
-        self.send(header, &[])
+        self.send_control(header)
     }
 
     fn stop(&self, output: bool) -> Result<(), i32> {
-        self.send(AuHeader { kind: AU_STOP, output: output.into(), ..Default::default() }, &[])
+        self.send_control(AuHeader { kind: AU_STOP, output: output.into(), ..Default::default() })
     }
 
     fn write(&self, pcm: &[i16]) -> usize {
@@ -272,7 +324,7 @@ impl AudioBackend for AudioHelper {
     }
 
     fn probe_latency(&self, timeout_ms: u32) -> Result<u32, i32> {
-        self.send(AuHeader { kind: AU_PROBE, output: 1, ..Default::default() }, &[])?;
+        self.send_control(AuHeader { kind: AU_PROBE, output: 1, ..Default::default() })?;
         let t0 = Instant::now();
         let mut buf = [0u8; RECV_BUF];
         loop {
@@ -320,5 +372,40 @@ mod tests {
         let mut buf = [0u8; RECV_BUF];
         let (got, body_len) = rx.recv(&mut buf).unwrap().unwrap();
         assert_eq!((got.kind, got.output, body_len), (AU_STOP, 1, 0));
+    }
+
+    /// fix-mic-open-thread (2026-12-06): a STOP into a full socket waits for the helper to read (Boot 15b lost it to
+    /// MSG_DONTWAIT, and the microphone ran on for 4500 s); with nobody reading it fails after CONTROL_WAIT_MS, logged.
+    #[test]
+    fn control_packets_wait_for_room_in_a_full_socket() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let tx = AudioHelper { fd: a, pid: 0 };
+        let rx = AudioHelper { fd: b, pid: 0 };
+        let pcm = [0i16; AU_MAX_FRAMES as usize * 2];
+        let mut periods = 0;
+        while tx.write(&pcm) != 0 {
+            periods += 1;
+        }
+        assert!(periods > 0);
+        let t0 = Instant::now();
+        assert_eq!(tx.stop(false), Err(libc::EAGAIN), "nobody reads: lost after the wait, not at once");
+        assert!(t0.elapsed() >= Duration::from_millis(CONTROL_WAIT_MS));
+        // The helper reads again 10 ms after the STOP goes out: the STOP gets through.
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut buf = [0u8; RECV_BUF];
+            let mut kinds = Vec::new();
+            while rx.wait(200) {
+                match rx.recv(&mut buf) {
+                    Ok(Some((h, _))) => kinds.push((h.kind, h.output)),
+                    _ => break,
+                }
+            }
+            kinds
+        });
+        assert_eq!(tx.stop(false), Ok(()));
+        drop(tx);
+        let kinds = reader.join().unwrap();
+        assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
     }
 }

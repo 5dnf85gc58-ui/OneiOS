@@ -120,6 +120,17 @@ fn build_cache(dir: &Path) {
     put32(&mut main, 0x1204, BL);
     put32(&mut main, 0x1404, BL);
     put32(&mut main, 0x1504, BLR);
+    // sym imm: mov w7, #1395 (an assert's line) and mov x2, #-2 (movn); sym dis's stub names: an objc_msgSend$ stub
+    // whose selector text is the image table's first path (adrp x1 a page back, add x1, x1, #0x500, b).
+    put32(&mut main, 0x1300, 0x5280_ae67);
+    put32(&mut main, 0x1304, 0x9280_0022);
+    // and a FourCC built in two halves: movz w3, #0x6338; nop; movk w3, #0x6278, lsl #16 ('bxc8')
+    put32(&mut main, 0x1308, 0x528c_6703);
+    put32(&mut main, 0x130c, 0xd503_201f);
+    put32(&mut main, 0x1310, 0x72ac_4f03);
+    put32(&mut main, 0x1380, 0xf0ff_ffe1);
+    put32(&mut main, 0x1384, 0x9114_0021);
+    put32(&mut main, 0x1388, 0x1400_0010);
     // An unaligned call: the bytes at A + 0x701 .. A + 0x705 read as a bl.
     put32(&mut main, 0x1700, 0);
     put32(&mut main, 0x1704, 0x0000_0094);
@@ -626,4 +637,44 @@ fn bench_sym_raw_symbols_and_index() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn immediates_and_objc_stubs() {
+    let f = fixture("imm");
+    // imm: decimal (as a source line number reads) or hex, negative through movn; a value nothing loads is said
+    let (status, out, _) = f.run(&["imm", "1395", "0x573", "-2", "77"]);
+    assert_eq!(status, 1);
+    assert_eq!(
+        out,
+        "0x4d: no movz or movn loads it\n\
+         0x180001300  libalpha.dylib  _z_local_same + 0x100  mov w7, #0x573 (1395)\n\
+         0x180001304  libalpha.dylib  _z_local_same + 0x104  mov x2, #0xfffffffffffffffe (18446744073709551614)\n"
+    );
+    // --image keeps one image's text; a name no image has is refused
+    // movz then a movk to the same register a word later: reported at the movz with the whole value
+    let (status, out, _) = f.run(&["imm", "0x62786338"]);
+    assert_eq!((status, out.as_str()), (0, "0x180001308  libalpha.dylib  _z_local_same + 0x108  mov w3, #0x62786338 (1652056888)\n"));
+    use oneios_sym::cache::movk;
+    assert_eq!(movk(0x72ac_4f03), Some((3, false, 16, 0x6278)));
+    assert_eq!(movk(0x528c_6703), None);
+    let (status, out, _) = f.run(&["imm", "--image", "Beta", "1395"]);
+    assert_eq!((status, out.as_str()), (1, "0x573: no movz or movn loads it\n"));
+    let (status, _, err) = f.run(&["imm", "--image", "Gamma", "1395"]);
+    assert!(status == 1 && err.contains("no image of the cache is named"), "{err}");
+    let (status, _, err) = f.run(&["imm", "12x"]);
+    assert!(status == 1 && err.contains("invalid value"), "{err}");
+    // the decoder: movz w/x with a shift, movn w/x, and not movk or an add
+    use oneios_sym::cache::mov_imm;
+    assert_eq!(mov_imm(0x5280_ae67), Some((7, false, 1395)));
+    assert_eq!(mov_imm(0xd2a0_0020), Some((0, true, 0x1_0000))); // mov x0, #0x10000
+    assert_eq!(mov_imm(0x1280_0000), Some((0, false, 0xffff_ffff))); // mov w0, #-1
+    assert_eq!(mov_imm(0x9280_0022), Some((2, true, (-2i64) as u64)));
+    assert_eq!(mov_imm(0x72a0_0020), None); // movk
+    assert_eq!(mov_imm(0x9100_4021), None);
+    // a stub's selector: adrp x1 + add x1 + b, read from the cache
+    let cache = Cache::open(&f.dsc).unwrap();
+    assert_eq!(cache.objc_stub_selector(A + 0x380).as_deref(), Some("objc_msgSend$/usr/lib/libalpha.dylib"));
+    assert_eq!(cache.objc_stub_selector(A + 0x384), None);
+    assert_eq!(cache.objc_stub_selector(A + 0x300), None);
 }

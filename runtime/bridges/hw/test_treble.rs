@@ -756,8 +756,8 @@ fn synthetic_xiaomi_mi_a3_laurel_sprout_treble_integration() {
         ..HostFacts::default()
     };
     assert_eq!(resolve_auto_backend(&s24_facts, Some(s24)), Backend::Samsung);
-    assert_eq!(s24.config, ["pen=auto", "encoder=auto"]);
-    assert!(s24.env.is_empty());
+    assert_eq!(s24.config, ["pen=auto", "encoder=auto", "session-mode=takeover"]);
+    assert_eq!(s24.env, ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Build the small guest helpers and optionally the pinned debug-shell programs.
 //!
-//! The five repo-owned C helpers are compiled and signed here. zsh and dropbear retain their
+//! The repo-owned C and Objective-C helpers are compiled and signed here. zsh and dropbear retain their
 //! pinned upstream configure/make entry points; this module only selects them, supplies the
 //! current tool and bounded job count, and can run the independent builds together.
 use std::env;
@@ -18,6 +18,7 @@ const CORE: &[&str] = &[
     "oneios-seed",
     "oneios-mg",
     "oneios-thermal",
+    "oneios-oslog",
 ];
 const HOST: &[&str] = &[
     "oneios-init",
@@ -165,13 +166,21 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
         command
             .current_dir(root)
             .args(["-target", &target, "-O2", "-Wall", "-Wextra", "-Werror"]);
-        command.arg(root.join("userland/helpers").join(format!("{name}.c")));
+        let source = if name == "oneios-oslog" {
+            root.join("userland/helpers").join(format!("{name}.m"))
+        } else {
+            root.join("userland/helpers").join(format!("{name}.c"))
+        };
+        command.arg(source);
         match name {
             "oneios-mg" => {
                 command.args(["-framework", "CoreFoundation"]);
             }
             "oneios-thermal" => {
                 command.args(["-framework", "IOKit", "-framework", "CoreFoundation"]);
+            }
+            "oneios-oslog" => {
+                command.args(["-fobjc-arc", "-framework", "Foundation"]);
             }
             _ => {}
         }
@@ -219,10 +228,22 @@ fn compile_core(root: &Path, out: &Path, jobs: usize) -> Result<()> {
         let text = path
             .to_str()
             .ok_or_else(|| format!("{}: path is not UTF-8", path.display()))?;
+        let custom_entitlements = if *name == "oneios-oslog" {
+            let ent_path = root.join("userland/helpers/oneios-oslog.entitlements");
+            Some(
+                fs::read(&ent_path)
+                    .map_err(|error| format!("{}: {error}", ent_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let ent_bytes = custom_entitlements
+            .as_deref()
+            .unwrap_or(ENTITLEMENTS.as_bytes());
         let signed = sign::sign(
             text,
             &format!("com.oneios.{name}"),
-            Some(ENTITLEMENTS.as_bytes()),
+            Some(ent_bytes),
             &allocate,
         )
         .map_err(|error| format!("{text}: {error:#}"))?;

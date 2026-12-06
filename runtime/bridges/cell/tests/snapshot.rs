@@ -80,10 +80,7 @@ fn esim_on_mobile_data() {
     assert_eq!(s.subs.active.len(), 1);
     assert_eq!((s.subs.active[0].slot, s.subs.active[0].embedded), (0, true));
     assert_eq!((s.subs.stored, s.subs.stored_embedded, s.subs.active_embedded()), (3, 2, 1));
-    assert_eq!(
-        s.cell_uplink(),
-        CellUplink::MobileData { dev: "rmnet_data2".into(), slot: 0, rat: Some("LTE".into()) }
-    );
+    assert_eq!(s.cell_uplink(), CellUplink::MobileData { dev: "rmnet_data2".into(), slot: 0, rat: Some("LTE".into()) });
     assert_eq!(
         s.summary(),
         "cell: SIM1 ready, LTE in service (ExMo), data connected; SIM2 absent (dsds); radio on; \
@@ -106,7 +103,10 @@ fn reasons_most_basic_first() {
         CellUplink::None { reason } => reason,
         other => panic!("{other:?}"),
     };
-    assert_eq!(why(base("[persist.radio.airplane_mode_on]: [1]\n[gsm.sim.state]: [READY]\n", &reg_on(true))), "airplane mode is on");
+    assert_eq!(
+        why(base("[persist.radio.airplane_mode_on]: [1]\n[gsm.sim.state]: [READY]\n", &reg_on(true))),
+        "airplane mode is on"
+    );
     assert_eq!(why(base("[gsm.sim.state]: [PIN_REQUIRED,ABSENT]\n", &reg_on(true))), "SIM1 is pin required");
     assert_eq!(why(base("[gsm.sim.state]: [READY]\n", &reg_on(false))), "mobile data is switched off in One UI");
     assert_eq!(
@@ -135,9 +135,42 @@ fn no_identifier_is_kept() {
     // The isub fixtures carry made-up ICCIDs, IMSIs and numbers in the dump's own layout: none reaches the result.
     for prefix in ["s24u-nosim", "esim-data"] {
         let s = snap(prefix, "esim-data.route");
-        let all = format!("{s:?} {}", s.summary());
+        let all = format!("{s:?} {} {}", s.summary(), s.detail_lines().join("\n"));
         for secret in ["8900000000", "001010000", "+1000", "Carrier", "iccId", "imsi"] {
             assert!(!all.contains(secret), "{prefix}: {secret} in {all}");
         }
     }
+}
+
+#[test]
+fn session_snapshot_without_dumpsys_reports_mobile_data_uplink() {
+    // Inside a session (zygote stopped), xnuhost reads only getprop + `ip -4 route get 1.1.1.1`.
+    let s = Snapshot::parse_session(&fixture("esim-data.getprop"), &fixture("esim-data.route"));
+    assert_eq!(s.cell_uplink(), CellUplink::MobileData { dev: "rmnet_data2".into(), slot: 0, rat: Some("LTE".into()) });
+    assert_eq!(
+        s.summary(),
+        "cell: SIM1 ready, LTE; SIM2 absent (dsds); default network rmnet_data2; \
+         wifi=cell: over mobile data (rmnet_data2, SIM1 LTE); baseband S928BXXS6EZJ1"
+    );
+}
+
+#[test]
+fn detail_lines_include_esim_and_slotswitch() {
+    let s = snap("s24u-nosim", "s24u-wifi.route");
+    assert_eq!(s.props.esim_slotswitch.as_deref(), Some("tsds2"));
+    assert_eq!(s.props.ril_impl.as_deref(), Some("Samsung RIL Preload"));
+    let joined = s.detail_lines().join("\n");
+    assert!(joined.contains("eSIM/eUICC: enabled; slot-switch tsds2; 0 active eSIM / 3 stored eSIM profiles"));
+    assert!(joined.contains("RIL: Samsung RIL Preload"));
+}
+
+// In a session (no dumpsys isub) the eSIM counts are unknown, not "0 active / 0 stored" (phone sim, 2026-12-06).
+#[test]
+fn session_detail_says_esim_counts_unknown() {
+    let s = Snapshot::parse_session(&fixture("s24u-nosim.getprop"), "");
+    assert!(!s.subs.known());
+    let joined = s.detail_lines().join("\n");
+    assert!(joined.contains("eSIM profile counts unknown"), "{joined}");
+    assert!(!joined.contains("0 active eSIM"), "{joined}");
+    assert!(snap("s24u-nosim", "s24u-wifi.route").subs.known());
 }

@@ -1,6 +1,7 @@
 //! `ioslog health`: the counts of a boot that tell lag and heat apart, from iOS's own log (the owner's request,
 //! 2026-11-15): HangTracer's hangs, watchdog kills, XPC timeouts, jetsam kills, crashes, memorystatus' stuck idle
-//! demotions, CMPhoto encode failures and (2026-11-23) VirtualAudio's start in audiomxd. One line per kind: its count,
+//! demotions, CMPhoto encode failures, (2026-11-23) VirtualAudio's start in audiomxd and (2026-12-06) whether CoreMotion and
+//! CoreBrightness use the sensors. One line per kind: its count,
 //! where the lines carry seconds their total and the longest, and the top processes.
 //!
 //! **A count is a number of log lines.** One event may be logged more than once (RunningBoard's exit status is
@@ -156,6 +157,23 @@ pub const KINDS: &[Kind] = &[
         ],
         by: By::Logger,
         names: "failures",
+        who: &[],
+        over: 0.0,
+        texts_in_line: true,
+    },
+    Kind {
+        name: "sensors",
+        what: "whether iOS uses the motion and light sensors (2026-12-06, docs/hardware.md 7i): `no accelerometer` CoreMotion's `No accelerometer; not detecting orientation!` (backboardd's and SpringBoard's orientation: no rotation; CoreMotion knows no platform, as with no /product product-id), `no deviceMotion` LightSourceSupport's `no deviceMotion available on this device`, `orientation timeout` CoreMotion's `Orientation blocking: timeout exceeded!`, `hid services` CoreMotion's `[CLIoHidInterface] Service ref with usage pair {page, usage}` (a sensor service it found; the pairs as the names: {65280, 3} accelerometer, {65280, 9} gyroscope, {32, 138} orientation, {65280, 8} proximity), `lux` CoreBrightness' `trusted Lux` (a light reading auto-brightness took), `ramps` its `[BRT update: ALS]: Begin ramp` (auto-brightness moved the backlight); by the process that logged the line",
+        texts: &[
+            ("no accelerometer", r"No accelerometer; not detecting orientation"),
+            ("no deviceMotion", r"no deviceMotion available on this device"),
+            ("orientation timeout", r"Orientation blocking: timeout exceeded"),
+            ("hid services", r"\[CLIoHidInterface\] Service ref with usage pair (?P<who>\{\d+, \d+\})"),
+            ("lux", r"trusted Lux: "),
+            ("ramps", r"\[BRT update: ALS\]: Begin ramp"),
+        ],
+        by: By::Logger,
+        names: "usage pairs",
         who: &[],
         over: 0.0,
         texts_in_line: true,

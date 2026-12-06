@@ -37,7 +37,8 @@ pub const OB_CH_BRIGHTNESS: u16 = 4;
 pub const OB_CH_BATTERY: u16 = 5;
 pub const OB_CH_THERMAL: u16 = 6;
 pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in helper
-pub const OB_CH_COUNT: u16 = 8;
+pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
+pub const OB_CH_COUNT: u16 = 9;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -100,6 +101,8 @@ pub const OB_BRIGHT_QUERY: u16 = 2; // guest -> host: no payload; the host answe
 pub const OB_BRIGHT_STATE: u16 = 3; // host -> guest: struct ob_bright_state
 pub const OB_BRIGHT_ALS: u16 = 4; // host -> guest: struct ob_bright_als, when the light changes and every 2 s
 pub const OB_BRIGHT_POWER: u16 = 5; // guest -> host: struct ob_bright_power, iOS's display on or off
+pub const OB_BRIGHT_PROXIMITY: u16 = 6;
+pub const OB_BRIGHT_PRESSURE: u16 = 7;
 pub const OB_BRIGHT_LINEAR: u32 = 1; // ob_bright_set.flags: the level is a fraction of the light, not of the slider
 pub const OB_BRIGHT_HAS_PANEL: u32 = 1; // ob_bright_state.flags
 pub const OB_BRIGHT_HAS_ALS: u32 = 2;
@@ -209,6 +212,10 @@ pub fn message(channel: u16, kind: u16, payload: &[u8]) -> Vec<u8> {
 
 pub const OB_KEYSTORE_REQUEST: u16 = 1;
 pub const OB_KEYSTORE_REPLY: u16 = 2;
+
+// ---- live os_log stream (guest -> host) -------------------------------------------------------
+pub const OB_OSLOG_DATA: u16 = 1;
+pub const OB_OSLOG_MAX_CHUNK: usize = 3840;
 
 pub const KEYSTORE_READY: &[u8; 4] = b"OKS\x01";
 pub const KEYSTORE_MAX_KEY: usize = 512;

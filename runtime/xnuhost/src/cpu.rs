@@ -543,7 +543,9 @@ pub fn own_uclamp(v: &Vcpu, lo: u32) {
     if UCLAMP_ALL.load(Relaxed) {
         return; // uclamp-rule=all: the cpufreq device and drm2kgsl set the vCPU thread's clamp, as before 03d85ac
     }
-    let lo = quantize_uclamp(lo);
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let lo = quantize_uclamp(clamped).min(hi);
     if v.own_uclamp.load(Relaxed) == lo {
         return;
     }
@@ -562,7 +564,9 @@ pub fn own_uclamp_active(v: &Vcpu, lo: u32, now_ticks: u64) {
     if UCLAMP_ALL.load(Relaxed) {
         return;
     }
-    let want = quantize_uclamp(lo);
+    let hi = THERMAL_UCLAMP_MAX.load(Relaxed);
+    let (clamped, _) = thread_clamp(lo, hi);
+    let want = quantize_uclamp(clamped).min(hi);
     let cur = v.own_uclamp.load(Relaxed);
     if want == cur {
         if want != 0 {

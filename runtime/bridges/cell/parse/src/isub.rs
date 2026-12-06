@@ -47,6 +47,25 @@ enum Section {
 }
 
 impl Subs {
+    /// False when no `dumpsys isub` was read (an iOS session: zygote is stopped, the service is gone): the counts are
+    /// then unknown, not zero.
+    pub fn known(&self) -> bool {
+        self.modems.is_some() || self.euicc_enabled.is_some() || self.stored > 0 || !self.active.is_empty()
+    }
+
+    /// `N active eSIM / N stored eSIM profiles (N total stored)`, or why the counts are unknown.
+    pub fn esim_counts(&self) -> String {
+        if !self.known() {
+            return "eSIM profile counts unknown (no dumpsys isub: Android's telephony is stopped in an iOS session; `phone sim esim` beside One UI counts them)".into();
+        }
+        format!(
+            "{} active eSIM / {} stored eSIM profiles ({} total stored)",
+            self.active_embedded(),
+            self.stored_embedded,
+            self.stored
+        )
+    }
+
     pub fn parse(text: &str) -> Subs {
         let mut subs = Subs::default();
         let mut section = Section::Head;
