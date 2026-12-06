@@ -738,25 +738,26 @@ oneios_hid_personalities(void)
 	// device's one pair is Generic Desktop / Keyboard (1, 6), never page 12. A page-12 personality did not match it; the
 	// candidates were Apple's deferred "HID Keyboard Driver", then the DriverKit driver, and the side keys reached
 	// backboardd only after the DriverKit driver's 120 s (phone, 2026-11-12: +256 s into the boot).
-	// sensors-als, 2026-11-25: the motion devices (DroidVMMotionHid.inc: every descriptor ends with an empty {0xff0c, 3}
-	// application collection, the pair of IOHIDFamily's "HID Sensor" personality) and the SPU light sensor {0xff00, 4}, both on
-	// the SPU transport. A higher score does not keep Apple's personalities of the same pairs from being tried: probeCandidates
-	// loads the kext of every candidate that passes matchPassive (IOCatalogue::isModuleLoaded) before it starts the best one.
-	// v0.1.29 (2026-11-25) panicked so: com.apple.driver.AppleSPU's AppleSPUGestureDriver ({0xff0c, 3}, Transport SPU) matched
-	// the motion devices, the kext loaded, and its AppleSPUHIDDevice was a duplicate of the one registered here. AppleSPU and the
-	// kexts that link it are left out of the collection since (prelink roots, FORCE_OUT), and oneios_motion_register refuses
-	// a collection that still has it.
+	// sensors-als, 2026-11-25 / Boot 15k, 2026-12-06: the motion devices (staged DroidVMMotionHid.inc strips the
+	// upstream iPad-only trailing {0xff0c, 3} collection because on iPhone18,2 CoreMotion's CMWakeGestureManager /
+	// CLGestureService opens {0xff0c, 3} and aborts in +[CMWakeGestureManager toPropertyC:] when it receives the
+	// orientation device's 8-byte vendor timestamp report) and the SPU light/prox/barometer devices, all on SPU.
+	// Registering each exact primary usage pair binds IOHIDEventDriver directly at score 100000 without advertising
+	// {0xff0c, 3}. AppleSPU and the kexts that link it remain out of the collection (prelink roots, FORCE_OUT).
 	static const struct { const char *transport; uint32_t page, usage; } devices[] = {
 		{"SPI", 0x0d, 0},        // the touch screen (NativeHidInput::newTransportString): Digitizer, any usage
 		{"Virtual", 0x01, 0x06}, // the buttons: Generic Desktop / Keyboard
-		{"SPU", 0xff0c, 0x03},   // the motion devices
+		{"SPU", 0xff00, 0x03},   // the accelerometer (DroidVMMotionHid.inc)
+		{"SPU", 0xff00, 0x09},   // the gyroscope
+		{"SPU", 0x0020, 0x008a}, // the device orientation
+		{"SPU", 0xff00, 0x0a},   // the compass
 		{"SPU", 0xff00, 0x04},   // the SPU light sensor (oneios-als-spu=1)
 		{"SPU", 0xff00, 0x08},   // the SPU proximity sensor (oneios-prox=1)
 		{"SPU", 0x0020, 0x0031}, // the SPU barometer (oneios-baro=1)
 	};
 	uint32_t driverkit = 0;
 	PE_parse_boot_argn("oneios-hid-driverkit", &driverkit, sizeof(driverkit));
-	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(6);
+	OSArray *drivers = driverkit ? nullptr : OSArray::withCapacity(9);
 	if (!drivers) {
 		IOLog("oneios-hid: no personalities added: the collection's own order (DriverKit first) decides the event driver\n");
 		return;

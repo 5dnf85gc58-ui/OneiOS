@@ -5510,20 +5510,15 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
 - Motion (`oneios-motion=MASK`): UniXNU-droidvm's `AppleSPUHIDDevice`s (proven on iPadOS 27 24A446 there: locationd and
   CoreMotion, backboardd's autorotation) for the accelerometer `{0xff00, 3}`, gyroscope `{0xff00, 9}`, device orientation
   `{0x20, 0x8a}` and, ours, the compass `{0xff00, 0x0a}`; their SPU command channel `AppleSPUHIDDeviceUserClient`.
-  Apple's `com.apple.driver.AppleSPU` has classes of the same names, and it was in both collections until 2026-11-25:
-  v0.1.29 panicked at kernel start (S24 Ultra, 24B156: "Kext com.apple.driver.AppleSPU class AppleSPUHIDDevice is a
-  duplicate"). The archive's IOHIDEventDriver personality for `{0xff0c, 3}` on Transport SPU (score 100000) wins the
-  match, but does not keep Apple's `AppleSPUGestureDriver` (the same pair and transport) from being tried:
-  `IOService::probeCandidates` loads the kext of every personality that passes `matchPassive`
-  (`IOCatalogue::isModuleLoaded`), whatever its score, before it starts the best one [F xnu-12377 IOService.cpp,
-  IOCatalogue.cpp]. So `prelink roots` leaves AppleSPU out of both collections, with the kexts that link it and
-  would bring it back as a dependency (AppleALSColorSensor, whose `AppleSPUCT7xx` match the SPU light sensor's
-  `{0xff00, 4}`, AppleEmbeddedLightSensor, AOPTouchKext, AppleHIDTransportSCMCommon; `kernel/prelink/README.md`), as
-  UniXNU-droidvm's iPad kernelcache has no AppleSPU [F kernelcache 24A446 and 24B156]. Two guards for a collection
-  prelinked before: xnuhost gives no motion device when the collection has a `com.apple.driver.AppleSPU` member, and
-  the kernel registers no motion class when that kext has an OSKext (`oneios_motion_register`). Its line names whose
-  classes are in use: `oneios-hid: motion: AppleSPUHIDDevice registered below IOHIDDevice, ...; the kernel's classes:
-  com.apple.driver.AppleSPU is not in the collection`.
+  **Boot 15j (S24 Ultra, 2026-12-06):** once `product-id=auto` gave CoreMotion the `iPhone18,2` platform (`hwType=192`),
+  SpringBoard's `CMWakeGestureManager` (`CLGestureService`) opened `{0xff0c, 3}` (upstream's trailing iPad-only "HID
+  Sensor" collection on every motion descriptor), decoded the orientation device's 8-byte `mach_absolute_time()` vendor
+  clear report as a Wake Gesture struct (`IsSuppressionActive:192`), and aborted SpringBoard 3× in
+  `+[CMWakeGestureManager toPropertyC:]` (`CMWakeGesturePhone.mm:591`), triggering a launchd recovery reboot.
+  **Fix (`staged/hid_motion.rs`, `OneiOSHidInput.cpp`):** strip `{0xff0c, 3}` from all four staged motion descriptors and
+  register exact `IOHIDEventDriver` personalities (`{"SPU", 0xff00, 3|9|0xa}` and `{"SPU", 0x20, 0x8a}`, score 100000)
+  directly. `prelink roots` still leaves `com.apple.driver.AppleSPU` and the four kexts that link it out of both
+  collections (`kernel/prelink/README.md`), and xnuhost / `oneios_motion_register` keep their AppleSPU clash guards.
 - Light (`oneios-als-spu=1`): the light sensor as an iPhone's SPU ALS `{0xff00, 4}` (Transport SPU, Built-In, VendorID
   0x5ac, `ALSCurveInfo`: Jesvi-iOS's reading of CoreBrightness), wrapped via `OneiOSALSEvents.cpp` to emit
   `kIOHIDEventTypeAmbientLightSensor` (12) with `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance
@@ -5533,8 +5528,8 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
   `IOHIDDevice` metaclass (`OneiOSSensorRole`) over `OB_CH_BRIGHT` (`OB_BRIGHT_PROXIMITY=6`, `OB_BRIGHT_PRESSURE=7`),
   matching `IOHIDEventDriver` personalities `{"SPU", 0xff00, 0x08}` (Placement=1 top, `kIOHIDEventTypeProximity` mask
   `0x42`) and `{"SPU", 0x0020, 0x0031}` (`kIOHIDEventTypeAtmosphericPressure` (31), kPa 16.16 `IOFixed` + sequence for
-  `CMAltimeter`). Host-tested (`kernel/tests/host.sh` + `cargo test -p onebridges sensors::`); needs small `xnuhost` /
-  `brightness` / `oneios_bridge_proto.h` wiring and a Boot 15 phone test before enabling by default.
+  `CMAltimeter`). Wired end-to-end in `xnuhost` (`Hub::start_with` -> `bridge_dev::send_sensor`) and verified streaming
+  in Boot 15h/15j (`barometer 59 samples, last 964.59 hPa; proximity 2 events (near)`; guest `ONEIOS BARO: 60 readings`).
 
 ### Proof lines (Boot 13 verified motion/ALS; Boot 15 targets barometer/proximity/SPU ALS)
 
