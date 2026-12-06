@@ -423,16 +423,6 @@ impl std::fmt::Debug for Net {
     }
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: a valid array of two descriptors for pipe2 to fill.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 gave two descriptors that nothing else owns.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
 /// Seconds between two `net:` lines (a line only when something moved).
 const COUNTS_PERIOD_S: u64 = 60;
 
@@ -453,11 +443,7 @@ fn receiver(fd: Arc<OwnedFd>, wake: OwnedFd, running: Arc<AtomicBool>, rx: RxFn,
             }
             since = std::time::Instant::now();
         }
-        // SAFETY: a valid array of two pollfds. The timeout is the next line's (no busy loop: one wake a minute).
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, (COUNTS_PERIOD_S * 1000) as i32) } < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
+        if xh_core::fd::poll_slice(&mut fds, (COUNTS_PERIOD_S * 1000) as i32, true).is_err() {
             break;
         }
         if fds[1].revents != 0 {
@@ -547,7 +533,7 @@ impl DnsRelay {
         }
         // SAFETY: a descriptor socket(2) just gave and nothing else owns.
         let sock = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
-        let (wake_rx, wake_tx) = pipe().ok()?;
+        let (wake_rx, wake_tx) = xh_core::fd::pipe(libc::O_CLOEXEC).ok()?;
         let pending = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
         let thread = {
@@ -741,7 +727,7 @@ fn relay_receiver(
 impl Net {
     /// A backend over a descriptor that carries one frame per read/write (tests: a socketpair).
     pub fn open_fd(c: &NetConfig, fd: OwnedFd, rx: RxFn) -> io::Result<Net> {
-        let (wake_rx, wake_tx) = pipe()?;
+        let (wake_rx, wake_tx) = xh_core::fd::pipe(libc::O_CLOEXEC)?;
         let fd = Arc::new(fd);
         let running = Arc::new(AtomicBool::new(true));
         let counts = Arc::new(Counts::default());
