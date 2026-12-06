@@ -216,8 +216,9 @@ pub struct Machine {
     /// /product product-id when there is no identity tree: the 20 bytes iOS 16's MobileGestalt finds its product by
     /// (libMobileGestalt 20F66 copies IODeviceTree:/product product-id and looks it up in its table of 363 products; with
     /// none, MGGetProductType is -1, every MGIsDeviceOneOfType is false and bluetoothd's chip factory finds no chip).
-    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity"); iOS 27 reads
-    /// none. With it, /product product-description is product-name too. None: no property, as before.
+    /// xnuhost gives the iPhone X's for an iOS 16.5 image set (docs/userland.md, "The iOS 16.5 identity") and, since
+    /// 2026-12-06, the iPhone18,2's for iOS 27 (its MGIsDeviceOfType compares it too: CoreMotion's platform, the motion
+    /// sensors; xnuhost's product-id=). With it, /product product-description is product-name too. None: no property.
     pub product_id: Option<[u8; 20]>,
     /// The root's serial-number, as text: 32 bytes, the serial NUL-padded, as Apple's `syscfg/SrNm/0x20` fills it. On
     /// ARM XNU's IOPlatformExpertDevice::configureDefaults (pe_init.c's ConfigureIOKit, before any platform expert)
@@ -943,9 +944,9 @@ impl Machine {
             }
         } else {
             product.put_str("product-name", "OneiOS guest");
-            // iOS 16's product (xnuhost, an iOS 16.5 image set): MobileGestalt finds it by product-id and reads the
-            // marketing name and the description from /product (product-name, product-description); iOS 27 reads no
-            // product-id, so its tree stays as it was.
+            // The product (xnuhost: the iPhone X's for an iOS 16.5 image set, the iPhone18,2's for iOS 27): MobileGestalt
+            // finds it by product-id (MGIsDeviceOfType compares it) and reads the marketing name and the description from
+            // /product (product-name, product-description).
             if let Some(id) = &self.product_id {
                 product.put("product-id", id);
                 product.put_str("product-description", "OneiOS guest");

@@ -412,6 +412,14 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     text(
+        conf("product-id", Kind::Choice(&["auto", "off"]), "auto", Some("off")),
+        "Sensors",
+        "iPhone product id",
+        "auto: an iOS 27 image set without an identity tree gets the iPhone18,2's /product product-id, so MobileGestalt \
+         knows the product and CoreMotion finds its accelerometer, gyroscope and orientation (rotation). off: none, as \
+         before (CoreMotion: no accelerometer).",
+    ),
+    text(
         conf(
             "memory-class",
             Kind::Choice(&["off", "auto", "0", "1", "2", "3", "4", "6", "8", "9", "12", "15", "16"]),

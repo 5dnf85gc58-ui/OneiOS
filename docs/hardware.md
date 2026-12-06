@@ -34,7 +34,7 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 | Audio | `DroidVMVirtioSnd.c` + `DroidVMAudio.cpp`: the hosted kernel's audio archive since 2026-11-12 (before: not built, no device in iOS) | `devices/virtio_snd.rs`, `audio/aaudio_helper.rs` (`oneios-audio`) | helper run on the phone beside One UI (plays and records, 0 underruns, about 130 ms); host-tested against a fake AAudio; in sessions iOS's I/O thread failed for large buffers (system sounds 3 s late or lost): hosted 0052, not yet run; no volume (audiomxd threw at every volume set: no hardware volume control on the Speaker) and the host at One UI's media volume: the control and the host at full scale, 2026-11-22, not yet on the phone (section 6, "Volume") |
 | Camera | `drivers/camera`: the `oneios,camera` transport, `/dev/oneios-camera`; `userland/camera`: the capture plug-in (`H9ISPCaptureDeviceCreate`) — Samsung-side sensor/CCIs and provider inventory for this device: `docs/s24u-firmware-mining.md` §3 (HP2 on CCI-0, IMX854 shared slot-6 on CCI-2, UniHAL gate `vendor.camera.unihal.enable=true`) | `runtime/bridges/camera`: helper `oneios-camera` (provider HAL in a session, Camera2 NDK with One UI), ring, device, `camctl` | host and kernel sides built and host-tested; in iOS (2026-11-22) the plug-in makes its device, CMCapture made no source (no `/product unique-model`: fixed with the camera nodes, not run yet, section 7); one phone run (2026-11-11): cameraserver lists 4 cameras and opens one for a root client, no frame arrived (no binder threads in the process: fixed, the fix not yet run on the phone); the HAL back end never run (section 7) |
 | Backlight and light sensor | `drivers/brightness`: the backlight service (port of iOSPlus10's `AppleARMBacklight`), the light readings; the HID light sensor device, built into the hosted kernel's HID archive | `runtime/bridges/brightness`: the backlight sysfs node, `als_rear` by evdev, `brightctl` | both built; host tested; in a PC boot the HID device starts and Apple's `AppleUSBALSService` attaches to it; on the phone backboardd finds the service; the slider reached no request because CoreBrightness ran VMBLControl (fixed 2026-11-12 in backboardd through the Metal plug-in, not yet run; section 7a) |
-| Motion sensors and the front light (2026-11-25; on by default since the merge into main: xnuhost `sensors=auto`, `sensors=off` turns it off; the motion half was off in v0.1.30: its kernel class `AppleSPUHIDDevice` clashed with `com.apple.driver.AppleSPU`'s and v0.1.29 panicked at kernel start on the S24 Ultra; on again on fix/motion-spu-clash, where `prelink roots` leaves AppleSPU and the kexts that link it out of both collections and xnuhost gives the motion device only to a collection without it; the front light sensor stays either way) | the HID archive: UniXNU-droidvm's `AppleSPUHIDDevice`s (accelerometer, gyroscope, orientation) and a compass (`oneios-motion=MASK`); the light sensor as an iPhone's SPU ALS (`oneios-als-spu=1`) | `runtime/bridges/sensors`: the sensor hub (SSC) over QRTR (QMI 400, ported from ios-redfin), xnuhost's motion device `/arm-io/input-N`; `sensorctl`, `oneios-tool phone qrtr` | host-tested and built. On the S24 Ultra (v0.1.29, 2026-11-25 05:05) the hub answered a root process (`sensors: on: ssc (sensors=auto): service 400 ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light`), then the kernel panicked on the AppleSPU clash; the fix (fix/motion-spu-clash) is not booted (section 7i) |
+| Motion sensors and the front light (2026-11-25; on by default since the merge into main: xnuhost `sensors=auto`, `sensors=off` turns it off; the motion half was off in v0.1.30: its kernel class `AppleSPUHIDDevice` clashed with `com.apple.driver.AppleSPU`'s and v0.1.29 panicked at kernel start on the S24 Ultra; on again on fix/motion-spu-clash, where `prelink roots` leaves AppleSPU and the kexts that link it out of both collections and xnuhost gives the motion device only to a collection without it; the front light sensor stays either way) | the HID archive: UniXNU-droidvm's `AppleSPUHIDDevice`s (accelerometer, gyroscope, orientation) and a compass (`oneios-motion=MASK`); the light sensor as an iPhone's SPU ALS (`oneios-als-spu=1`) | `runtime/bridges/sensors`: the sensor hub (SSC) over QRTR (QMI 400, ported from ios-redfin), xnuhost's motion device `/arm-io/input-N`; `sensorctl`, `oneios-tool phone qrtr` | host-tested and built. On the S24 Ultra (v0.1.29, 2026-11-25 05:05) the hub answered a root process (`sensors: on: ssc (sensors=auto): service 400 ...`, `sensors: streaming: accelerometer, gyroscope, magnetometer, light`), then the kernel panicked on the AppleSPU clash; On Boot 15e (2026-12-06) the kernel's motion devices sent about 1120 reports a minute and CoreBrightness ramped on the front light, but CoreMotion said `No accelerometer`: the tree had no `/product product-id`, so every `MGIsDeviceOfType` was NO and CoreMotion knew no platform (no rotation, no CMMotionManager, CMSuppressionManager unavailable); xnuhost gives the iPhone18,2's since (`product-id=auto`), not booted (section 7i, "iOS did not use the motion sensors") |
 | Battery | `drivers/battery`: an `IOPMPowerSource` powerd reads | `runtime/bridges/battery`: Android's `power_supply` nodes, polled, changes sent over the bridge channel; `batteryctl` | both built; host tested with a fake sysfs; one phone session (2026-11-12 23:45, on the charger): published, and a "plugged in" sound before the lock screen (the startup chime: section 7c) |
 | Thermal | `drivers/thermal`: `OneiOSThermal` (the readings and the level in the registry); `userland/helpers/oneios-thermal` sets iOS's `com.apple.system.thermalpressurelevel` from it — Samsung's stock thermistor→cap ladder and the 144→120→90→60 fps gates: `docs/s24u-firmware-mining.md` §2 (cluster caps, GPU DVFS floor 155 MHz, powerhint thermistors) | `runtime/bridges/thermal`: the thermal zones, Samsung's thermistors, the battery's sensors; a level on iOS's scale; xnuhost's CPU step when hot; `thermalctl` | host built and tested; the bridge and `thermalctl` run on the phone (2026-11-12); the step, the driver and the helper not yet run; an idle session's heat traced to the guest's idle cache flush (xnuhost's `setway-skip`: -40% CPU) (section 7d) |
 | Hardware backends (2026-11-15) | - | `runtime/bridges/hw`, `hal`: `hw-backend=samsung\|treble` (default samsung, unchanged), per bridge `hw-backend-<bridge>`; treble = the AIDL HALs through servicemanager, evdev by capabilities, standard sysfs classes by named paths | treble done for the backlight, battery, thermal sensors and vibrator (host and stand-in phone tests, both backends); touch and keys share one capability lookup; the light sensor, Wi-Fi, Bluetooth, display next; not run on a phone (section 7e, the audit table) |
@@ -5355,6 +5355,71 @@ The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
   - `ak0991x` streamed at 50 Hz (3000 samples/min) because asking for 25 Hz forced the hardware up to its next rate above
     25 Hz; `pick_rate()` in `sns.rs` now picks the highest supported rate `<= target` (20 Hz on `ak0991x`).
   - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
+
+### iOS did not use the motion sensors: no `/product product-id` (fix/storefront-service-startup, 2026-12-06; built, not booted)
+
+**The fault (S24 Ultra Boot 15e, 2026-12-06, `out/boot15e-live-ioslog.txt`; the session of 2026-12-06 23:19 had the
+same xnuhost and kernel lines).** Every layer below iOS's frameworks worked: xnuhost `sensors: on: ssc ... oneios-motion=15
+oneios-als-spu=1` and `sensors: streaming: accelerometer, gyroscope, magnetometer, light, barometer, proximity`; the
+kernel `oneios-hid: motion: AppleSPUHIDDevice accelerometer, gyroscope, orientation, compass published`, the four opened
+by `IOHIDEventDriver`, and `oneios-hid: motion: 60 s: 1121 frames from the host, reports: accelerometer 1121, gyroscope
+1121, orientation 29, compass 1121`. Yet backboardd and SpringBoard logged, right after CoreMotion's `hwType,1,formFactor,0`
+and `[CLIoHidInterface] Adding new Device with usage pair {32, 138}`, the fault `No accelerometer; not detecting
+orientation!`, then `Orientation blocking: timeout exceeded!` (no rotation); LightSourceSupport `no deviceMotion available
+on this device`; locationd never looked up the accelerometer `{65280, 3}` or gyroscope `{65280, 9}` services (only the
+proximity's `{65280, 8}` was found); CMCapture's pocket detection had no `[CMSuppressionManager isAvailable]` (the camera
+plug-in turns it off since 211d9ff4).
+
+**The cause [F, 24B156's cache read with `oneios-tool sym cstr|refs|dis|callers`].** CoreMotion decides which motion
+hardware a device has from its platform, and finds the platform by a chain of `MGIsDeviceOfType(id)` calls, one 20-byte
+id per product (the chain around 0x1a842e978; V54's id there gives platform 0xc0; a device none matches is logged by its
+`HWModelStr`). `MGIsDeviceOfType` compares the id with `IODeviceTree:/product product-id` (`drivers/brightness/README.md`
+"Who tells the sliders", the same in 24A446). xnuhost's tree without an identity tree (the phone's image set has none)
+had no `product-id` (it was given only to iOS 16.5, docs/userland.md "The iOS 16.5 identity"), so every check was NO, the
+platform unknown, and CoreMotion reported no accelerometer, gyroscope or device motion: no autorotation, no
+CMMotionManager data for apps, no CMSuppressionManager. bluetoothd's own `oneios-iokit: bluetoothd[N] property
+"product-id" ... of IOPlatformDevice "product" -> not found` in the same boot is the same missing property.
+
+Not the cause, checked: the board name. iOS's `HWModelStr` (and `hw.model`) is `oneios,xnuhost` (the root's first
+`compatible`), not `V54AP`; UniXNU-droidvm fixed its iPad by the board name first, but there iPadOS's checks went through
+it too. Changing it here would move every per-board table, among them audio's: hosted 0078/0086 keep the haptics chain in
+`/Library/Audio/Tunings/oneios,xnuhost` (section 5, "The Actuator played silence"), so the board name stays.
+
+**The fix.** xnuhost gives an iOS 27 image set without an identity tree the iPhone18,2's `/product product-id`
+(`IOS27_PRODUCT_ID` in `runtime/xnuhost/src/config.rs`: the 20 bytes of 24B156's `DeviceTree.v54ap`, the same as
+24A446's; the loader writes it with `product-description` as for iOS 16.5). The switch `product-id=auto|off` (default
+auto; off: the tree before) is in `docs/switches.md`. One line stays on: `identity: /product product-id 198f2278...
+(the iPhone18,2's) (product-id=auto; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)`. The tree changes, so
+`/chosen oneios-identity` changes and hosted 0084 has MobileGestalt's cache made again once.
+
+What else follows the id [F: the same 20 bytes are in 16 images of the cache]: CoreLocation, CoreBrightness
+(`-[CBSBIM initialiseLimits:]`), UIKitCore, QuartzCore, SpringBoard, SpringBoardUIServices, SettingsFoundation,
+PowerLog/PowerlogCore, ActionButtonSelector, VoiceMemos, CoreGPSTest and libMobileGestalt's own product table: the
+answers a real iPhone18,2 gets. Bluetooth keeps its virtual chip: bluetoothd's chip factory takes the VM's
+`APPLE_VIRTUAL` before it looks at the product (section 4). [U] whether CMSuppressionManager becomes available: if it
+does, the camera plug-in's pocket-detection guard (211d9ff4) lets Cover Sheet capture build `BWPocketDetectionNode`
+again; watch `cameracaptured` for -12780 with `pocketDetectionNode`. The S24 Ultra rule for defaults applies: an A/B
+phone boot (`product-id=auto` and `off`, `frame:`, `touch:`, `thermal:` lines) before a tagged release.
+
+**The lasting tool.** `oneios-tool ioslog health` has a `sensors` line (tools/oneios-tool/README.md): Boot 15e's log
+gives `sensors 33  no accelerometer 4, no deviceMotion 2, orientation timeout 2, hid services 2, lux 19, ramps 4; ...;
+usage pairs: {65280, 8} 2`.
+
+**The proof lines (not booted).** xnuhost: `identity: /product product-id 198f22780020de24b092bead6616e6f88085e33c
+(the iPhone18,2's) (product-id=auto; ...)`; the kernel: `oneios-mg-cache: identity ... ` with a new marker (the cache
+made again). iOS (`phone pull-log DIR`, then `ioslog health`): `sensors ... no accelerometer 0, no deviceMotion 0,
+orientation timeout 0, hid services N, ...; usage pairs: {65280, 3} ..., {65280, 9} ..., {32, 138} ...`; no
+`hwType,1,formFactor,0` followed by `No accelerometer`; backboardd's orientation updates following the phone turned
+(autorotation in an app that rotates); the kernel's `oneios-hid: motion: 60 s: ... SPU channel opens N, commands N`
+with N above 0 (locationd opening the SPU channel).
+
+**The light sensor in the same boot works**: CoreBrightness took the hub's readings (`trusted Lux: 4` ... `18`, 19 lines)
+and ramped the backlight (`[BRT update: ALS]: Begin ramp: L_target=94.6 ... 102.0`, the kernel's `ONEIOS BACKLIGHT:
+request N from backboardd {brightness-nits} -> level L`). Its range is narrow: `No AAB curve present in EDT. Creating
+Default curves.` (`curve E1: 0.00 L1: 97.37 E2: 600.00 L2: 150.00`), because our tree's backlight has none of V54's
+`/backlight` limits (`aab-constraint-e2` 600, `-l2` 220, `-l0b` 135, `-emax` 5000, `-lmax` 1060 nits, `aab-cap-e`,
+`aab-cap-l`: `AAB Capping Curve loading failed due to size mismatch (4 != 0 != 0)`). Left: give the backlight those
+limits scaled to the host panel's 500 nits; a brightness default, so with an A/B boot, not done here.
 
 ### The host (`runtime/bridges/sensors`, xnuhost `motion.rs`; `sensors=auto|ssc`, default auto since 2026-11-25)
 

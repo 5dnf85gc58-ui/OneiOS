@@ -340,6 +340,11 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   And it appends `config::ios16_fixups` to `/chosen text-fixups` (after the image's own): `+[CIContext
   internalGLContextWithOptions:]` answers no context (docs/gpu.md, "iOS 16.5 without a Metal device"); line `ios16: 1
   text fixup(s) added: ...`. `--set ios16-fixup=0` (or `ios16-fixup=0` in the image's `xnuhost.conf`) leaves it out.
+- iOS 27's product (2026-12-06, `product-id=auto|off`, default auto): any other build without an identity tree gets
+  `Machine::product_id` = `IOS27_PRODUCT_ID` (the iPhone18,2's `/product product-id`, 24B156's `DeviceTree.v54ap`):
+  MobileGestalt's `MGIsDeviceOfType` compares it, and CoreMotion finds its platform and motion sensors only through it
+  (docs/hardware.md 7i). Line: `identity: /product product-id 198f2278... (the iPhone18,2's) (product-id=auto;
+  MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)`, or with `off` `none: every MGIsDeviceOfType is NO, ...`.
   With the A56's OpenGL ES (since 2026-11-25: xnuhost found `OneiOSRadeonGL.bundle` in the gpuaddon of the amdgpu
   renderer it picked, and the boot arguments' first `oneios-gpu-amd-gl=` word is `=1`: `config::ios16_gl_driver`) the
   fixup is left out, because the bundle answers CoreImage's EAGLContext. Line: `ios16: CoreImage's GL fallback fixup

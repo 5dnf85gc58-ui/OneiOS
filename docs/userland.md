@@ -572,7 +572,7 @@ on the phone yet. A new Data seed carries no cache (the root tweaks remove it) a
 MobileGestalt (20F66, read in `libMobileGestalt.dylib` of its cache on the build laptop) does not take the product
 from the root's `model`: `MGGetProductType` and `MGIsDeviceOfType` copy `IODeviceTree:/product product-id` (a 20-byte
 value) and look it up in a table of 363 products (20 bytes, flags, the product type). The tree xnuhost made for
-iOS 27 has no `product-id` (24A446 does not read it), so on 20F66 the product type was -1:
+iOS 27 had no `product-id` (it was thought 24A446 did not read it; 24A446 and 24B156 do: below), so on 20F66 the product type was -1:
 
 - bluetoothd (`/usr/sbin/bluetoothd` of 20F66) picks its chip in one function (0x10029aa14) by `getenv("BT_CHIP")`
   (only `ACI BT`) and then dozens of `MGIsDeviceOneOfType` lists of these ids; none matched, it logged "Unknown
@@ -595,7 +595,11 @@ made-up serial `ONEIOS16A56` (never an Apple serial; since 2026-12-05 the plain 
 XNU's `IOPlatformExpertDevice::configureDefaults` reads it: the Mac layout written before showed `A56`, section 4c). The root's `model` (iPhone18,2) and `target-type` (V54) stay as they are, so the jetsam
 properties and every per-board table follow what they followed before; whether 16.5 wants D22's there too is open.
 The tree changes, so `/chosen oneios-identity` changes and MobileGestalt's cache is made again once (hosted 0084).
-iOS 27 (any other build): no `product-id`, no `product-description`, no `serial-number`; its tree is the same bytes.
+iOS 27 (any other build) without an identity tree: since 2026-12-06 the iPhone18,2's `product-id`
+(`198f22780020de24b092bead6616e6f88085e33c`, `IOS27_PRODUCT_ID`, from 24B156's `DeviceTree.v54ap`) and the same
+`product-description`, no `serial-number` (`product-id=auto`; `off` gives the tree before). iOS 27's `MGIsDeviceOfType`
+compares it too, and CoreMotion finds its platform (and so its accelerometer and gyroscope) only that way: without it
+`No accelerometer; not detecting orientation!` (docs/hardware.md 7i).
 **The proof on the A56** (not booted here): xnuhost's `ios16: /product product-id fd079b29... serial-number
 ONEIOS16A56`; `oneios-iokit: bluetoothd[N] property "product-id" ... -> found`; no `trap ... far 0x260` and no
 `crashed: bluetoothd`; About shows a Model Name and Serial Number `ONEIOS16A56`. What bluetoothd does after the chip

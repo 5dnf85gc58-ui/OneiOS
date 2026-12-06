@@ -524,6 +524,7 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "sensors-light",
+    "product-id",
     "memory-class",
     "brightness-hold-off",
     "haptic-min-intensity",
@@ -758,6 +759,10 @@ pub struct Config {
     pub sensors_hz: u32,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
+    /// product-id=auto|off (auto): /product product-id of an iOS 27 set without an identity tree: the iPhone18,2's
+    /// ([`IOS27_PRODUCT_ID`]; MobileGestalt's MGIsDeviceOfType, CoreMotion's platform and with it the motion sensors);
+    /// off: none, the tree before 2026-12-06 (every MGIsDeviceOfType false: "No accelerometer"). iOS 16.5 keeps its own
+    pub product_id: bool,
     /// memory-class=off|auto|0|1|2|3|4|6|8|9|12|15|16 (off): CoreUI /product device-perf-memory-class (xnuloader)
     pub memory_class: MemoryClass,
     /// brightness-hold-off=0|1 (0): hold non-zero brightness writes while iOS's display is off (brightness bridge)
@@ -1201,6 +1206,7 @@ impl Config {
             sensors: Sensors::Auto, // on by default since 2026-11-25 (the owner: every new fix on); off: no socket opened
             sensors_hz: 50,
             sensors_light: None,
+            product_id: true,
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
             haptic_min_intensity: 0,
@@ -1441,6 +1447,10 @@ impl Config {
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
+            }
+            "product-id" => {
+                fmt_ok(value == "auto" || value == "off")?;
+                self.product_id = value == "auto";
             }
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
@@ -1777,6 +1787,7 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "sensors-light", sensors_light);
+        take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
@@ -3062,6 +3073,19 @@ pub const IOS16_PRODUCT_ID: [u8; 20] = [
     0xeb,
 ];
 
+/// iOS 27's product (the iPhone18,2, board V54): /product product-id of 24B156's DeviceTree.v54ap (the same 20 bytes in
+/// 24A446's). libMobileGestalt's MGIsDeviceOfType compares a 20-byte id with this property; with none every answer is
+/// NO. CoreMotion picks its platform by a chain of those calls (24B156 CoreMotion 0x1a842e978: this id gives platform
+/// 0xc0), so without it backboardd and SpringBoard logged "No accelerometer; not detecting orientation!" while the
+/// kernel's AppleSPUHIDDevices sent about 1120 reports a minute (S24 Ultra Boot 15e, 2026-12-06); LightSourceSupport
+/// "no deviceMotion available on this device", CMSuppressionManager unavailable. The same id is compared in 15 more
+/// cache images (CoreLocation, CoreBrightness, UIKitCore, QuartzCore, SpringBoard, PowerlogCore, ...): a real
+/// iPhone18,2's answers. Given only without an identity tree (an identity has its own) and with product-id=auto.
+pub const IOS27_PRODUCT_ID: [u8; 20] = [
+    0x19, 0x8f, 0x22, 0x78, 0x00, 0x20, 0xde, 0x24, 0xb0, 0x92, 0xbe, 0xad, 0x66, 0x16, 0xe6, 0xf8, 0x80, 0x85, 0xe3,
+    0x3c,
+];
+
 /// The serial number an iOS 16.5 guest shows (Settings > General > About): OneiOS's own, made up, the same on every
 /// phone; never an Apple serial. 11 characters, the most XNU's IODTPlatformExpert gives from serial-number.
 pub const IOS16_SERIAL: &str = "ONEIOS16A56";
@@ -3209,6 +3233,7 @@ impl Config {
             "sensors" => self.sensors.as_str().to_string(),
             "sensors-hz" => self.sensors_hz.to_string(),
             "sensors-light" => self.sensors_light.map_or("auto".to_string(), |n| n.to_string()),
+            "product-id" => (if self.product_id { "auto" } else { "off" }).to_string(),
             "memory-class" => match self.memory_class {
                 MemoryClass::Off => "off".to_string(),
                 MemoryClass::Auto => "auto".to_string(),

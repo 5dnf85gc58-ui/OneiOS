@@ -18,6 +18,13 @@ plus the raw reading over the brightness channel. The hub requests these streams
 Barometer (`pressure`), proximity (`proximity`), `pick_rate` (prevents `ak0991x` jumping to 50 Hz when asked for 25 Hz),
 and SEE error-name decoding are host-tested here and await Boot 15 phone verification.
 
+**iOS (Boot 15e, 2026-12-06):** this bridge, the kernel's motion devices and the light path all ran (about 1120 motion
+frames a minute reached the kernel; CoreBrightness ramped on the light readings), but CoreMotion logged `No accelerometer;
+not detecting orientation!` (no rotation, no CMMotionManager): the guest's tree had no `/product product-id`, so
+MobileGestalt's `MGIsDeviceOfType` answered NO for every product and CoreMotion knew no platform. xnuhost now gives the
+iPhone18,2's id (`product-id=auto`; not booted). The cause, the fix and the proof lines: `docs/hardware.md` 7i, "iOS did
+not use the motion sensors"; `oneios-tool ioslog health`'s `sensors` line says whether iOS uses the sensors.
+
 Marks: [F] read in a file or a source named here, [I] inference, [U] unknown until the phone runs it.
 
 ## Files

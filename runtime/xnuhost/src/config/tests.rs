@@ -1060,6 +1060,17 @@ fn boot_argument_helpers() {
     assert!(c.set("camera-model", "OneiOSAP").is_ok() && c.camera_model == "OneiOSAP");
     assert!(c.set("camera-model", "V54").is_err() && c.set("camera-model", "AP").is_err());
     assert!(c.set("camera-model", "../V54AP").is_err() && c.set("camera-model", "One iOSAP").is_err());
+    // product-id= (iOS 27's /product product-id without an identity tree): auto by default, off; nothing else. The id
+    // is V54's 20 bytes (MGIsDeviceOfType compares all 20; CoreMotion's check has them, 0x1a842e978 of 24B156)
+    let mut c = Config::new();
+    assert!(c.product_id && c.switch_value("product-id").as_deref() == Some("auto"));
+    assert!(
+        c.set("product-id", "off").is_ok() && !c.product_id && c.switch_value("product-id").as_deref() == Some("off")
+    );
+    assert!(c.set("product-id", "auto").is_ok() && c.product_id);
+    assert!(c.set("product-id", "1").is_err() && c.set("product-id", "v54").is_err());
+    assert_eq!(IOS27_PRODUCT_ID.len(), 20);
+    assert_eq!(&IOS27_PRODUCT_ID[16..], &0x3ce3_8580u32.to_le_bytes());
     assert!(c.set("camera-model", "ABCDEFGHIJKLMAP").is_ok() && c.set("camera-model", "ABCDEFGHIJKLMNAP").is_err());
     assert_eq!(c.camera_model, "ABCDEFGHIJKLMAP");
     // bt-transport-override read as bluetoothd reads it: any word that contains the name, the value after its '=',
@@ -2069,13 +2080,13 @@ fn the_switches() {
     // sensors-als (2026-11-25): the hub's switches after decoder-codecs, then the opt-in conf switches, then the guest's two before oneios-wifi-rssi
     let mut s = Config::default();
     assert!(s.switches_line().contains(
-        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
+        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
     ));
     assert!(s.set("sensors", "ssc").is_ok() && s.set("sensors-light", "1").is_ok());
     s.boot_args = "oneios-motion=15 oneios-als-spu=1".into();
     let line = s.switches_line();
     assert!(
-        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
+        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
         "{line}"
     );
     assert!(line.ends_with("not at the default: sensors sensors-light oneios-motion oneios-als-spu"), "{line}");
