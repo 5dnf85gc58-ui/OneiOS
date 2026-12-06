@@ -37,7 +37,8 @@ pub const OB_CH_BRIGHTNESS: u16 = 4;
 pub const OB_CH_BATTERY: u16 = 5;
 pub const OB_CH_THERMAL: u16 = 6;
 pub const OB_CH_KEYSTORE: u16 = 7; // advertised only for a ready, opted-in helper
-pub const OB_CH_COUNT: u16 = 8;
+pub const OB_CH_OSLOG: u16 = 8; // guest -> host: live iOS os_log text chunks
+pub const OB_CH_COUNT: u16 = 9;
 
 // ---- control ----------------------------------------------------------------------------------
 // guest -> host OB_CTL_HELLO { u32 version }; host -> guest OB_CTL_HELLO { u32 version, u32 channels } where bit n of
@@ -209,6 +210,10 @@ pub fn message(channel: u16, kind: u16, payload: &[u8]) -> Vec<u8> {
 
 pub const OB_KEYSTORE_REQUEST: u16 = 1;
 pub const OB_KEYSTORE_REPLY: u16 = 2;
+
+// ---- live os_log stream (guest -> host) -------------------------------------------------------
+pub const OB_OSLOG_DATA: u16 = 1;
+pub const OB_OSLOG_MAX_CHUNK: usize = 3840;
 
 pub const KEYSTORE_READY: &[u8; 4] = b"OKS\x01";
 pub const KEYSTORE_MAX_KEY: usize = 512;

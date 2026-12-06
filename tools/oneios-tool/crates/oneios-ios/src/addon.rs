@@ -20,8 +20,9 @@ const FILE_MAX: u64 = i32::MAX as u64;
 /// A file of a sidecar: its name below `/private/var/ngpu`, its mode and its bytes.
 pub type AddonFile = (String, u32, Vec<u8>);
 
-/// The only executable a service addon may add outside sapd's own payload directory.
+/// The executables a service addon may place under `oneios/bin/`.
 pub const SERVICE_MANAGER: &str = "oneios/bin/oneios-init";
+pub const SERVICE_OSLOG: &str = "oneios/bin/oneios-oslog";
 
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
@@ -62,9 +63,9 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
         if mode != 0o644 || size != 0 {
             bail!("{name}: an enabled marker must be empty mode 0644");
         }
-    } else if relative == "bin/oneios-init" {
+    } else if relative == "bin/oneios-init" || relative == "bin/oneios-oslog" {
         if mode != 0o755 || size == 0 {
-            bail!("{name}: the service manager must be non-empty mode 0755");
+            bail!("{name}: a service binary under oneios/bin/ must be non-empty mode 0755");
         }
     } else if let Some(payload) = relative.strip_prefix("sapd/") {
         if payload.is_empty() || !payload.split('/').all(payload_part) {
@@ -74,16 +75,17 @@ pub fn validate_service_file(name: &str, mode: u32, size: u64) -> Result<()> {
             bail!("{name}: sapd payload mode must be 0644 or 0755");
         }
     } else {
-        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd and oneios/bin/oneios-init are service addon paths");
+        bail!("{name}: only oneios/services.d, oneios/enabled, oneios/sapd, oneios/bin/oneios-init and oneios/bin/oneios-oslog are service addon paths");
     }
     Ok(())
 }
 
-/// Validate a service file's bytes as well as its path and metadata. In particular, the manager is not an arbitrary
-/// executable slot: every slice must be a signed arm64e Mach-O, whose CDHash [`cdhashes`] then emits for owner trust.
+/// Validate a service file's bytes as well as its path and metadata. In particular, binaries under `oneios/bin/` are
+/// not arbitrary executable slots: every slice must be a signed arm64e Mach-O, whose CDHash [`cdhashes`] then emits
+/// for owner trust.
 pub fn validate_service_data(name: &str, mode: u32, data: &[u8]) -> Result<()> {
     validate_service_file(name, mode, data.len() as u64)?;
-    if name == SERVICE_MANAGER {
+    if name == SERVICE_MANAGER || name == SERVICE_OSLOG {
         let slices = oneios_tweaks::macho::describe(data)
             .map_err(|e| anyhow!("{name}: not a signed arm64e Mach-O: {e}"))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.arch != "arm64e") {
@@ -459,6 +461,9 @@ mod tests {
         validate_service_file(SERVICE_MANAGER, 0o755, 1).unwrap();
         assert!(validate_service_file(SERVICE_MANAGER, 0o644, 1).is_err());
         assert!(validate_service_file(SERVICE_MANAGER, 0o755, 0).is_err());
+        validate_service_file(SERVICE_OSLOG, 0o755, 1).unwrap();
+        assert!(validate_service_file(SERVICE_OSLOG, 0o644, 1).is_err());
+        assert!(validate_service_file(SERVICE_OSLOG, 0o755, 0).is_err());
     }
 
     #[test]

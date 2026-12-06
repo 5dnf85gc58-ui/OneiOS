@@ -532,6 +532,38 @@ fn bridge_device(slots: &mut Slots, config: BridgeConfig) -> bool {
     ok
 }
 
+fn resolve_oslog_path_from(env_val: Option<&str>, session_dir: &str, logs_dir_exists: bool) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(trimmed));
+    }
+    if !session_dir.is_empty() {
+        return Some(std::path::PathBuf::from(session_dir).join("ioslog.log"));
+    }
+    if logs_dir_exists {
+        return Some(std::path::PathBuf::from("logs/ioslog.log"));
+    }
+    None
+}
+
+fn open_oslog_sink(session_dir: &str) -> Option<Arc<bridge_dev::OsLogSink>> {
+    let env_val = std::env::var("ONEIOS_OSLOG_FILE").ok();
+    let path = resolve_oslog_path_from(env_val.as_deref(), session_dir, std::path::Path::new("logs").is_dir())?;
+    match bridge_dev::OsLogSink::open(&path, bridge_dev::OSLOG_MAX_BYTES) {
+        Ok(sink) => {
+            logi!("oslog: streaming live iOS os_log to {}", path.display());
+            Some(Arc::new(sink))
+        }
+        Err(e) => {
+            loge!("oslog: {}: {}: live iOS os_log stream disabled", path.display(), xh_core::sys::error_text(&e));
+            None
+        }
+    }
+}
+
 /// The phone's Wi-Fi or a tap or the stand-in radio as the guest's en0.
 fn net_device(slots: &mut Slots, net: &NetConfig, open: onebridges::net::NetOpen) -> bool {
     let (base, spi) = slots.next();
@@ -604,7 +636,13 @@ impl Bridges {
             }
             let factory: Option<devices::HciFactory> =
                 bt_sim.then(|| Box::new(hci_sim::open_sim) as devices::HciFactory);
-            let bridge = BridgeConfig { haptic: self.haptic.clone(), hci_factory: factory, ..BridgeConfig::default() };
+            let oslog = open_oslog_sink(&config.session);
+            let bridge = BridgeConfig {
+                haptic: self.haptic.clone(),
+                hci_factory: factory,
+                oslog,
+                ..BridgeConfig::default()
+            };
             if bridge_device(slots, bridge) {
                 if bt_sim {
                     bt_sim_on(machine);
@@ -733,6 +771,7 @@ impl Bridges {
         } else {
             None
         };
+        let oslog = open_oslog_sink(&config.session);
         let bridge = BridgeConfig {
             haptic: self.haptic.clone(),
             hci_factory: factory,
@@ -741,6 +780,7 @@ impl Bridges {
             battery: self.battery.clone(),
             thermal: self.thermal.clone(),
             keystore: self.keystore.as_ref().map(super::keystore::Keystore::endpoint),
+            oslog,
         };
         let have_bridge = bridge_device(slots, bridge);
         if self.keystore.is_some() && !have_bridge {
@@ -1059,4 +1099,28 @@ fn runtime_path(runtime: &str, name: &str) -> Option<String> {
 /// Whether a bridge's request for the guest to shut down could be sent (the return's graceful path).
 pub fn request_shutdown() -> bool {
     devices::request_shutdown()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_oslog_path_from;
+    use std::path::PathBuf;
+
+    #[test]
+    fn oslog_path_resolution() {
+        assert_eq!(
+            resolve_oslog_path_from(Some("/tmp/custom.log"), "/data/local/tmp/oneios/session", true),
+            Some(PathBuf::from("/tmp/custom.log"))
+        );
+        assert_eq!(resolve_oslog_path_from(Some(""), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("0"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("off"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(resolve_oslog_path_from(Some("OFF"), "/data/local/tmp/oneios/session", true), None);
+        assert_eq!(
+            resolve_oslog_path_from(None, "/data/local/tmp/oneios/session", true),
+            Some(PathBuf::from("/data/local/tmp/oneios/session/ioslog.log"))
+        );
+        assert_eq!(resolve_oslog_path_from(None, "", true), Some(PathBuf::from("logs/ioslog.log")));
+        assert_eq!(resolve_oslog_path_from(None, "", false), None);
+    }
 }

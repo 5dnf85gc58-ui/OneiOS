@@ -562,9 +562,12 @@ pub fn phone_log_follow(
         && matches!(
             rel,
             "session/xnuhost.log"
+                | "session/ioslog.log"
                 | "logs/xnuhost.log"
                 | "logs/xnuhost.prev.log"
                 | "logs/xnuhost-prev.log"
+                | "logs/ioslog.log"
+                | "logs/ioslog.prev.log"
                 | "logs/treble-init.log"
                 | "logs/display.log"
                 | "logs/display-prev.log"
@@ -575,6 +578,7 @@ pub fn phone_log_follow(
     {
         let file_arg = match rel {
             "session/xnuhost.log" => "xnuhost",
+            "session/ioslog.log" => "ioslog",
             "logs/treble-init.log" => "treble-init",
             "control/display.log" => "display",
             "switch.log" => "switch",
@@ -780,6 +784,43 @@ mod tests {
         assert_eq!(treble_init.program, "/repo/bin/oneios-tool");
         assert!(treble_init.args.contains(&"treble-init".to_string()));
         assert!(treble_init.args.contains(&"--follow".to_string()));
+
+        let ioslog_session = phone_log_follow(
+            &paths,
+            Some("R5C1"),
+            "/data/local/tmp/oneios/session/ioslog.log",
+            300,
+        );
+        assert_eq!(ioslog_session.program, "/repo/bin/oneios-tool");
+        assert_eq!(
+            ioslog_session.args,
+            vec!["phone", "-s", "R5C1", "log", "--file", "ioslog", "--tail", "300", "--follow"]
+        );
+
+        let ioslog_treble = phone_log_follow(
+            &paths,
+            Some("514dc63dc64d"),
+            "/data/local/tmp/oneios/logs/ioslog.log",
+            250,
+        );
+        assert_eq!(ioslog_treble.program, "/repo/bin/oneios-tool");
+        assert!(ioslog_treble.args.contains(&"logs/ioslog.log".to_string()));
+        assert!(ioslog_treble.args.contains(&"--follow".to_string()));
+
+        let ioslog_prev = phone_log_follow(
+            &paths,
+            Some("514dc63dc64d"),
+            "/data/local/tmp/oneios/logs/ioslog.prev.log",
+            250,
+        );
+        assert_eq!(ioslog_prev.program, "/repo/bin/oneios-tool");
+        assert!(ioslog_prev.args.contains(&"logs/ioslog.prev.log".to_string()));
+
+        let ioslog_kind = phone_log_follow(&paths, Some("R5C1"), "ioslog", 400);
+        assert_eq!(
+            ioslog_kind.args,
+            vec!["phone", "-s", "R5C1", "log", "--file", "ioslog", "--tail", "400", "--follow"]
+        );
 
         let arbitrary = phone_log_follow(
             &paths,

@@ -29,7 +29,7 @@ pub fn page(s: &Studio, p: &Pal) -> El {
 fn files(s: &Studio, p: &Pal) -> El {
     let following = s.logs.live.is_some();
     let phone = s.active_device().map(|d| d.phone_logs.clone()).unwrap_or_default();
-    let quick = ["xnuhost", "dmesg", "display", "treble-init"].iter().fold(row().key("quick").w_full().px(8.0).gap(4.0).flex_wrap(), |r, k| {
+    let quick = ["xnuhost", "ioslog", "dmesg", "display", "treble-init"].iter().fold(row().key("quick").w_full().px(8.0).gap(4.0).flex_wrap(), |r, k| {
         let on = following && s.logs.remote.is_none() && s.logs.live_kind == *k;
         r.child(
             btn(p, &format!("quick-{k}"), *k, if on { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted }, None)
@@ -279,6 +279,7 @@ fn analyzers(s: &Studio, p: &Pal) -> El {
         btn(p, "ioslog-toggle", "iOS log", if s.logs.show_ioslog { ButtonVariant::Neutral } else { ButtonVariant::GhostMuted }, Some(&ic::CHEVRON_DOWN))
             .on_press(|s: &mut Studio| s.logs.show_ioslog = !s.logs.show_ioslog),
     );
+    let live_ioslog = s.logs.live.is_some() && s.logs.remote.is_none() && s.logs.live_kind == "ioslog";
     let ioslog = s.logs.show_ioslog.then(|| {
         ["health", "keyboard", "haptics"].iter().fold(
             row()
@@ -294,7 +295,17 @@ fn analyzers(s: &Studio, p: &Pal) -> El {
                     let out = s.inputs.ioslog_target.text.clone();
                     let spec = commands::phone_pull_log(&s.paths, s.serial().as_deref(), &out);
                     s.run_analyzer(spec)
-                })),
+                }))
+                .child(
+                    btn(
+                        p,
+                        "ioslog-live",
+                        "Live iOS log",
+                        if live_ioslog { ButtonVariant::Contrast } else { ButtonVariant::Neutral },
+                        None,
+                    )
+                    .on_press(|s: &mut Studio| s.follow_kind("ioslog")),
+                ),
             |r, sub| {
                 r.child(btn(p, &format!("ioslog-{sub}"), format!("ioslog {sub}"), ButtonVariant::GhostMuted, None).on_press(move |s: &mut Studio| {
                     let target = s.inputs.ioslog_target.text.clone();

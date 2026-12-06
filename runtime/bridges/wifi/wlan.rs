@@ -105,7 +105,10 @@ const ETH_P_ALL: u16 = 3;
 const SOL_PACKET: i32 = 263;
 const PACKET_ADD_MEMBERSHIP: i32 = 1;
 const PACKET_VNET_HDR: i32 = 15;
+const PACKET_QDISC_BYPASS: i32 = 20;
 const PACKET_IGNORE_OUTGOING: i32 = 23;
+const RX_BATCH: usize = 32;
+const RX_SLOT_LEN: usize = VNET_HDR + 65536;
 const PACKET_MR_ALLMULTI: u16 = 2;
 const VNET_HDR: usize = 10; // struct virtio_net_hdr
 const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
@@ -140,7 +143,7 @@ const PACKET_RCVBUF: i32 = 4 << 20;
 /// about 200 KiB) held about 100 of them: the phone's session of 2026-11-23 19:40 had 1624 such sends a minute while
 /// a download ran. 1 MiB asked (the kernel doubles it) holds about 1000; a frame that still finds it full waits
 /// (wifi::uplink).
-const PACKET_SNDBUF: i32 = 1 << 20;
+const PACKET_SNDBUF: i32 = 2 << 20;
 /// Scans iOS asks while joined are answered from the last scan's networks for this long after it (station.rs,
 /// [`Radio::joined_scan_reuse`]): wifid asks one about every 35 s while joined, and each takes the radio off the
 /// network's channel for about 5 s on this phone, whose driver takes neither low-priority flag (2026-11-23 19:40:
@@ -800,7 +803,17 @@ impl Wlan {
     /// wlan0's frames to the guest, and the guest's frames that wait for the socket's send buffer (wifi::uplink):
     /// while any waits, the poll also watches POLLOUT and ends at the oldest one's bound.
     fn frames_loop(&self) {
-        let mut buffer = vec![0u8; VNET_HDR + 65536];
+        let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
+        let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|i| libc::iovec {
+            iov_base: unsafe { buffers.as_mut_ptr().add(i * RX_SLOT_LEN).cast() },
+            iov_len: RX_SLOT_LEN,
+        });
+        // SAFETY: zeroed mmsghdr array populated with each slot's iovec below.
+        let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
+        for i in 0..RX_BATCH {
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
         while self.running.load(Ordering::Acquire) {
             let deadline = self.uplink.deadline();
             let out = if deadline.is_some() { libc::POLLOUT } else { 0 };
@@ -834,73 +847,95 @@ impl Wlan {
             // POLLERR too: a recv takes the socket's error (ENETDOWN when wlan0 went down), or poll would answer at
             // once again and again
             if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                self.receive(&mut buffer);
+                self.receive(&buffers, &mut msgs);
             }
         }
     }
 
-    /// One frame of wlan0's for the guest (cut when the kernel coalesced it), then a full drain of the socket: the
-    /// 2026-12-04 session peaked at 8687 frames/60 s with one recv per poll cycle — each round trip through poll and
-    /// one MSG_DONTWAIT read costs a syscall pair per frame, and the frames that pile up behind a burst serve with
-    /// added latency. Draining until EAGAIN pumps a burst in one wake-up (each frame still goes to the guest through
-    /// [`Self::deliver`], whose used-ring raise already coalesces while iOS has not read the ISR).
-    fn receive(&self, buffer: &mut [u8]) {
+    /// Drains wlan0's AF_PACKET socket in batches of up to `RX_BATCH` frames via `recvmmsg` (up to 32x fewer host
+    /// syscalls on 5 GHz bursts), continuing past non-guest frames and single-frame `EINVAL` FISA UDP errors instead
+    /// of exiting the drain loop prematurely.
+    fn receive(&self, buffers: &[u8], msgs: &mut [libc::mmsghdr; RX_BATCH]) {
         loop {
-            let got = match recv(self.packet.as_raw_fd(), buffer, libc::MSG_DONTWAIT) {
-                Ok(n) if n >= VNET_HDR + 14 => n,
-                Ok(_) => continue,
-                Err(rc) if rc == -libc::EAGAIN || rc == -libc::EINTR => return,
-                Err(rc) => {
-                    // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr and the frame is
-                    // lost: One UI's 6.1 kernel writes one only for TCP (virtio_net_hdr_from_skb; UDP_L4 came in
-                    // 6.2), and GRO is off on wlan0 (no TCP frame came coalesced in the session of 2026-11-23 19:40:
-                    // `0 cut`), so these are UDP frames the driver itself joined [I: Qualcomm's FISA, the driver's
-                    // own UDP aggregation, which ethtool's GRO switch does not turn off; QUIC]. Counted for the 60 s
-                    // line.
-                    Traffic::add(&self.traffic.rx_errors, 1);
-                    self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+            // SAFETY: msgs points into `buffers` (fixed for the thread's lifetime) with RX_SLOT_LEN per slot.
+            let got_msgs = unsafe {
+                libc::recvmmsg(
+                    self.packet.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    RX_BATCH as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if got_msgs < 0 {
+                let rc = last_errno();
+                if rc == -libc::EAGAIN || rc == -libc::EINTR {
                     return;
                 }
-            };
-            let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
-            let frame = &buffer[VNET_HDR..got];
-            if !frames::to_guest(frame, &self.mac) {
+                // EINVAL: the kernel could not describe a coalesced frame in a virtio_net_hdr (Linux 6.1 FISA UDP
+                // aggregation; UDP_L4 came in 6.2). Count it and keep draining queued frames instead of stopping.
+                Traffic::add(&self.traffic.rx_errors, 1);
+                self.traffic.rx_last_errno.store(-rc, Ordering::Relaxed);
+                if rc == -libc::EINVAL {
+                    continue;
+                }
                 return;
             }
-            self.say_dhcp(frame, false);
-            // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
-            let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
-            let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
-            let (mut taken, mut bytes, mut full) = (0u64, 0u64, 0u64);
-            let mut take = |f: &[u8]| {
-                if self.deliver(f) {
-                    taken += 1;
-                    bytes += f.len() as u64;
-                } else {
-                    full += 1;
-                }
-            };
-            // A UDP flow the receive path aggregated (UDP_L4: a kernel of 6.2 or later, UDP GRO or the Wi-Fi driver's own
-            // flow aggregation) goes as its datagrams. One UI's 6.1 kernel never hands one up (the EINVAL above).
-            let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
-            let n = if udp {
-                frames::segment_udp(frame, gso_size, &mut take)
-            } else {
-                let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
-                frames::segment(frame, mss, coalesced, &mut take)
-            };
+            if got_msgs == 0 {
+                return;
+            }
+            let count = (got_msgs as usize).min(RX_BATCH);
             let t = &self.traffic;
-            if n == 0 {
-                self.dropped(frame, flags, gso_type, gso_size);
-            } else if n > 1 {
-                Traffic::add(&t.rx_cut, 1);
-                if udp {
-                    Traffic::add(&t.rx_udp_cut, 1);
+            let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
+            for i in 0..count {
+                let got = msgs[i].msg_len as usize;
+                if got < VNET_HDR + 14 || got > RX_SLOT_LEN {
+                    continue;
+                }
+                let buffer = &buffers[i * RX_SLOT_LEN..i * RX_SLOT_LEN + got];
+                let (flags, gso_type, gso_size) = (buffer[0], buffer[1], u16::from_ne_bytes([buffer[4], buffer[5]]));
+                let frame = &buffer[VNET_HDR..got];
+                if !frames::to_guest(frame, &self.mac) {
+                    continue;
+                }
+                self.say_dhcp(frame, false);
+                // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
+                let gso = gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+                let coalesced = gso != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0;
+                let mut take = |f: &[u8]| {
+                    if self.deliver(f) {
+                        total_taken += 1;
+                        total_bytes += f.len() as u64;
+                    } else {
+                        total_full += 1;
+                    }
+                };
+                let udp = gso == VIRTIO_NET_HDR_GSO_UDP_L4;
+                let n = if udp {
+                    frames::segment_udp(frame, gso_size, &mut take)
+                } else {
+                    let mss = if gso != VIRTIO_NET_HDR_GSO_NONE { gso_size } else { 1448 };
+                    frames::segment(frame, mss, coalesced, &mut take)
+                };
+                if n == 0 {
+                    self.dropped(frame, flags, gso_type, gso_size);
+                } else if n > 1 {
+                    Traffic::add(&t.rx_cut, 1);
+                    if udp {
+                        Traffic::add(&t.rx_udp_cut, 1);
+                    }
                 }
             }
-            Traffic::add(&t.rx_frames, taken);
-            Traffic::add(&t.rx_bytes, bytes);
-            Traffic::add(&t.rx_ring_full, full);
+            if total_taken > 0 {
+                Traffic::add(&t.rx_frames, total_taken);
+                Traffic::add(&t.rx_bytes, total_bytes);
+            }
+            if total_full > 0 {
+                Traffic::add(&t.rx_ring_full, total_full);
+            }
+            if count < RX_BATCH {
+                return;
+            }
         }
     }
 
@@ -1340,6 +1375,9 @@ fn packet_open(ifname: &str, ifindex: u32) -> Result<OwnedFd, i32> {
             return Err(last_errno());
         }
     }
+    // Best-effort: bypass host qdisc queueing on outgoing guest frames/ACKs for lower 5 GHz TX latency.
+    // SAFETY: an int option of our socket.
+    let _ = unsafe { libc::setsockopt(fd.as_raw_fd(), SOL_PACKET, PACKET_QDISC_BYPASS, (&on as *const i32).cast(), 4) };
     bind_packet(&fd, ifindex)?;
     // Deep buffers (PACKET_RCVBUF, PACKET_SNDBUF): SO_RCVBUFFORCE and SO_SNDBUFFORCE as root, past rmem_max and
     // wmem_max; SO_RCVBUF and SO_SNDBUF (capped) otherwise. What the kernel gave is logged.

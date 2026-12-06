@@ -66,10 +66,6 @@ thread_local! {
     /// Set while the device hands a guest's frame to the backend (on the vCPU): a frame for the guest made there
     /// does not wait for buffers.
     static IN_SEND: Cell<bool> = const { Cell::new(false) };
-    /// The per-frame packet buffer of this backend thread (12-byte virtio_net_hdr + frame), reused: the receive
-    /// path's drain (wifi::wlan's `receive`) walks bursts frame by frame, and a heap allocation per frame showed in
-    /// the 2026-12-04 session's pump (8687 frames/60 s, a malloc and a free among every ~70 us of hostcalls).
-    static PACKET: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The device's state.
@@ -97,10 +93,10 @@ impl Device for NetDevice {
         if size > NET_HDR + CONTROL_FRAME_MAX {
             return Some(0); // larger than even a jumbo AWDL control frame: dropped
         }
-        let mut packet = vec![0u8; size];
-        virtio::read_chain(iov, 0, &mut packet);
+        let mut packet = [0u8; NET_HDR + CONTROL_FRAME_MAX];
+        virtio::read_chain(iov, 0, &mut packet[..size]);
         if size > NET_HDR {
-            let frame = &packet[NET_HDR..];
+            let frame = &packet[NET_HDR..size];
             if frame.len() > FRAME_MAX && !is_control(frame) {
                 return Some(0); // non-control Ethernet frame larger than MTU: dropped
             }
@@ -120,6 +116,11 @@ impl Device for NetDevice {
             *self.posted.kicks.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             self.posted.more.notify_all();
         }
+    }
+
+    /// Queue 0 honors the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` flag so active guest RX polling avoids redundant SPIs.
+    fn quiet_queues(&self) -> u32 {
+        1
     }
 }
 
@@ -152,38 +153,43 @@ fn to_guest(dev: &Virtio<NetDevice>, posted: &Posted, rx: &RxCounts, frame: &[u8
     };
     let mut iov = [Viov::EMPTY; 4];
     let mut started: Option<Instant> = None;
-    let (guard, head, n) = loop {
-        // The count before the look: a kick between the look and the wait ends the wait at once.
-        let kicks = *posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
+    let (guard, head, n) = {
+        // Fast path: avoid locking `posted.kicks` when the guest RX ring already has a buffer (the common case).
         let guard = dev.lock();
         if let Some((head, n)) = dev.pop(0, &mut iov) {
-            break (guard, head, n); // the lock stays for the copy below
+            (guard, head, n)
+        } else {
+            drop(guard);
+            loop {
+                // Capture kick count before re-checking `dev.pop` so a kick between the look and the wait is never missed.
+                let kicks = *posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
+                let guard = dev.lock();
+                if let Some((head, n)) = dev.pop(0, &mut iov) {
+                    break (guard, head, n);
+                }
+                drop(guard);
+                let t0 = *started.get_or_insert_with(|| {
+                    rx.waited.fetch_add(1, Ordering::Relaxed);
+                    Instant::now()
+                });
+                let left = wait.saturating_sub(t0.elapsed());
+                if left.is_zero() {
+                    rx.dropped.fetch_add(1, Ordering::Relaxed); // the guest gave no buffer back in time: as a full NIC ring
+                    return false;
+                }
+                let k = posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = posted.more.wait_timeout_while(k, left, |k| *k == kicks).unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        drop(guard);
-        let t0 = *started.get_or_insert_with(|| {
-            rx.waited.fetch_add(1, Ordering::Relaxed);
-            Instant::now()
-        });
-        let left = wait.saturating_sub(t0.elapsed());
-        if left.is_zero() {
-            rx.dropped.fetch_add(1, Ordering::Relaxed); // the guest gave no buffer back in time: as a full NIC ring
-            return false;
-        }
-        let k = posted.kicks.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = posted.more.wait_timeout_while(k, left, |k| *k == kicks).unwrap_or_else(PoisonError::into_inner);
     };
     if let Some(t0) = started {
         rx.longest_us.fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
-    let packet_len = NET_HDR + frame.len();
-    let (ok, done) = PACKET.with_borrow_mut(|packet| {
-        packet.clear();
-        packet.resize(packet_len, 0);
-        packet[10] = 1; // num_buffers = 1
-        packet[NET_HDR..].copy_from_slice(frame);
-        let done = virtio::write_chain(&iov[..n], 0, packet);
-        (done == packet_len, done)
-    });
+    const HDR: [u8; NET_HDR] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]; // num_buffers = 1
+    let hdr_done = virtio::write_chain(&iov[..n], 0, &HDR);
+    let body_done = if hdr_done == NET_HDR { virtio::write_chain(&iov[..n], NET_HDR, frame) } else { 0 };
+    let done = hdr_done + body_done;
+    let ok = hdr_done == NET_HDR && body_done == frame.len();
     if ok {
         rx.frames.fetch_add(1, Ordering::Relaxed);
     } else {

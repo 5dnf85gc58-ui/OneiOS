@@ -128,20 +128,30 @@ other seed services remain visible and Apple's launchd cache is untouched. Servi
 (`oneios-service-addon=0` disables them), and `--disable-sapd` stages sapd without its enabled marker. The phone
 boot must prove the mounts, signatures, and listener; this migration was host-tested only.
 
-**Loading the Mescal hook on the addon path (hosted patch 0124).** The addon path never edits Apple's launchd
-cache, so the usual step that adds `DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib`
-to the store/AMS daemons (the `edit_launchd_cache` step, used only with `--os-root`) is deliberately skipped.
-Without it the daemons never load the hook and never call sapd — the 2026-12-05 boot had no `hakios:` line.
-Hosted patch **0124** adds the insert in the kernel instead: at the exec of a daemon whose executable leaf is
-one of the fixed sapd daemon names (oneios-sapd's `DEFAULT_PROCS`: `appstored amsaccountsd accountsd
-itunesstored itunescloudd jetpackassetd weatherd weatherservicesd`), and only when sapd is installed and
-enabled (0121's `/private/var/oneios/enabled/sapd` marker), it appends the `DYLD_INSERT_LIBRARIES` env string
-and marks that image `get-task-allow` (clearing `CS_RESTRICT`) so dyld honours the insert for the platform
-binary. The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out). On a store
-without sapd the marker is absent and the patch is inert — no S24 Ultra default changes for a non-sapd boot.
-Each gated exec logs `OneiOS sapd-inject: <leaf> gets the Mescal hook via DYLD_INSERT_LIBRARIES` to
-xnuhost.log. This is host-tested only (`kernel/tests/host.sh`, the oneios-sapd crate test); the phone boot is
-the proof — see "What a staged boot on the phone must show" below.
+**Loading the Mescal hook and FairPlay fast-fail stub on the addon path (hosted patch 0124).** The addon path
+never edits Apple's launchd cache, so hosted patch **0124** adds `DYLD_INSERT_LIBRARIES` at exec time in the
+kernel instead and marks the gated image `CS_GET_TASK_ALLOW` (clearing `CS_RESTRICT`) so dyld honours the
+insert for Apple's platform binaries. Both dylibs are staged in the addon's `addons/` directory so hosted 0031
+union-mounts them at `/System/Library/Extensions/` (where Apple's Sandbox and System Policy permit
+`file-read-*` and `file-map-executable`, and `owner-trust.json` supplies their CDHashes):
+
+- `/System/Library/Extensions/libhakios-mescal.dylib` -> the store/AMS/Weather/media daemons and apps
+  (`appstored`, `amsaccountsd`, `accountsd`, `itunesstored`, `itunescloudd`, `jetpackassetd`, `weatherd`,
+  `weatherservicesd`, `com.apple.weatherkit.authservice`, `storekitd`, `storekitagent`, `gamed`, `musicd`,
+  `videosubscriptionsd`, `bookassetd`, `bookdatastored`, `promotedcontentd`, `sportsd`, `watchlistd`,
+  `newsd`, `networkserviceproxy`, `AppStore`, `MobileStore`, `Music`, `Books`, `News`, `Podcasts`, `Weather`,
+  `WeatherWidget` — `locationd` is excluded because the constructor deadlocks it).
+- `/System/Library/Extensions/liboneios-fairplay.dylib` (`tools/sapd/fairplay_serve.c`, patterned after
+  hakios's `inject_fairplay.c` serve mode) -> `fairplayd.H2`: checks in to `com.apple.fairplayd` and
+  `com.apple.fairplayd.versioned` (direct per-port `mach_msg` worker threads, avoiding Protobox's Mach trap 20
+  denial) and answers every MIG routine with `KERN_FAILURE`, plus rejects peers on `com.apple.fairplayd.xpc`
+  via `dlsym`-resolved XPC APIs, so `fairplayd.H2` stays resident (stopping its 10 s exit(0) loop) and AMS
+  FairPlay calls fail fast instead of hanging forever in `AMSURLRequestEncoder`.
+
+The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-out) plus 0121's
+`/private/var/oneios/enabled/sapd` marker. On a store without sapd the marker is absent and the patch is
+inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
+`OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/...` to `xnuhost.log`.
 
 ### Reading sapd's output
 
@@ -196,20 +206,28 @@ loaded the hook into the daemon. If the inject lines appear for the daemons but 
 dyld pruned `DYLD_INSERT_LIBRARIES` for the platform binary despite `get-task-allow` — the next step is a
 wider AMFI dyld-policy relaxation for the gated set (see `kernel/patches/oneios-hosted/README.md`, 0124).
 
-**Phone boot 2026-12-05 (S24 Ultra, kernel `0d073864…` with 0124, runtime `xnuhost` rebuilt the same day, merged
-addon: Metal + camera + sapd).** iOS 27.2.1 (24B156) reached its first frame with content about 40 s after the
-guest kernel started. In `xnuhost.log`: `oneios-service-addon` mounted `services.d`, `enabled` and `sapd` (stage 5,
-status 0), `OneiOS sapd-inject: <daemon> gets the Mescal hook via DYLD_INSERT_LIBRARIES` appeared for accountsd,
-amsaccountsd, jetpackassetd, itunescloudd, appstored and itunesstored, and `sapd: listening on 127.0.0.1:8099`
-followed ~100 s after the start; no panic. **Not yet seen:** `sapd: signer ready`, any `sign(N bytes)` line and the
-`hakios:` lines (iOS's own log could not be pulled beside the open session: the store checkpoint was older than its
-newest write), so whether dyld loads the hook in the daemons and whether the App Store signs is still open.
+**Phone boots 2026-12-06 (S24 Ultra, iOS 27.2.1 `24B156`, kernel with 0121 + 0124 + `OB_CH_OSLOG`, merged
+addon).** Verified live on the phone:
+- `oneios-service-addon` mounted `services.d`, `enabled`, `bin`, and `sapd` (`stage 5, status 0`), `sapd.conf`
+  runs with `bootstrap=1` (so `sapd-ios` inherits `TASK_BOOTSTRAP_PORT` for DNS), and `Signer::new()` fetches
+  Apple's setup certificate before initializing Unicorn (so offline retries cost < 1 ms / 0% CPU).
+- `liboneios-fairplay.dylib` stayed resident in `fairplayd.H2`, serving `com.apple.fairplayd`,
+  `com.apple.fairplayd.versioned`, and fast-failing `com.apple.fairplayd.xpc`.
+- `build_sapd.rs` patches hakios's `inject_mescal.m` to replace `dispatch_semaphore_wait` (Mach trap 38, denied
+  by `Autobox`) with `pthread_mutex_t` + `pthread_cond_timedwait` (60 s timeout), hook lazy-loaded
+  `AppleMediaServices`, and fix ARC ownership/parameter typing on `-[AMSMescalFairPlay initWithMescalType:logKey:error:]`
+  (`NSInteger` + `ns_consumed` / `ns_returns_retained`, eliminating the AppStore/`promotedcontentd` SIGSEGV).
+- **Live results:** `sapd: listening on 127.0.0.1:8099`, `sapd: signer ready`, consecutive
+  `sign(N bytes) -> signature 501 bytes` responses, and `hakios: mescal: ... -> sapd 501 bytes, finished promise`
+  all confirmed live. **Weather** loaded live forecasts, **App Store** loaded Today and catalog with zero
+  crashes, and **Music** loaded catalog/browsing via `sapd` (while signed-out subscription/FairPlay Streaming
+  playback stays restricted by Apple's servers and `fairplayd` fast-fail, per "The honest boundary" above).
 
-Before Wi-Fi connects sapd may log `warning: initial signer setup failed (will retry on first request)` —
-normal; the first `/sign` retries setup. After a successful warm-up, requests reuse the same signer held by
-the listener. This avoids a second setup on the first request. The listener binds before starting the
-warm-up so a failed bind does not start a setup exchange. The App Store open on Today with its stories
-and Weather showing a forecast are the acceptance proxies.
+Before Wi-Fi connects sapd retries warm-up up to 90 times (3 s interval) without spinning up Unicorn until the
+certificate fetch succeeds. After a successful warm-up, requests reuse the same signer held by the listener,
+handling concurrent client connections on per-connection worker threads. The listener binds before starting the
+warm-up so a failed bind does not start a setup exchange. The App Store open on Today with its stories and
+Weather showing a forecast are the acceptance proxies.
 
 ## References
 

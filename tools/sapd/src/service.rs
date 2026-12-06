@@ -68,17 +68,36 @@ impl Service {
         signer.sign(body)
     }
 
-    /// The warm-up: build the signer once in the background so the first real
-    /// request is fast. Failing here is fine — the first `/sign` rebuilds it.
+    /// The warm-up: build the signer in the background so the first real
+    /// request is fast. sapd starts early (bootstrap=0), often before Wi-Fi/DNS
+    /// is up, so retry with short backoff until Wi-Fi is ready and the SAP
+    /// setup handshake succeeds.
     fn warm(service: Arc<Self>) {
-        std::thread::spawn(move || match service.get_signer() {
-            Ok(_) => log("sapd: signer ready"),
-            Err(e) => log(&format!("warning: initial signer setup failed (will retry on first request): {e:#}")),
+        std::thread::spawn(move || {
+            for attempt in 1..=90u32 {
+                match service.get_signer() {
+                    Ok(_) => {
+                        log("sapd: signer ready");
+                        return;
+                    }
+                    Err(e) => {
+                        if attempt == 1 || attempt % 10 == 0 {
+                            log(&format!(
+                                "warning: signer warm-up attempt {attempt} failed (will retry): {e:#}"
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                }
+            }
+            log("warning: signer warm-up exhausted retries (will retry on first request)");
         });
     }
 
     /// Serve until the process is stopped. The listener is bound to the
-    /// loopback address; each request is answered on its own connection.
+    /// loopback address; each accepted connection runs on its own thread so
+    /// `/healthz` and concurrent `/sign` clients do not stall behind one
+    /// connection's read/handshake.
     pub fn serve(self) -> crate::Result<()> {
         let listener = TcpListener::bind(LISTEN_ADDR).context("bind 127.0.0.1:8099")?;
         log(&format!("sapd: listening on {LISTEN_ADDR}"));
@@ -87,7 +106,10 @@ impl Service {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let _ = service.handle(stream);
+                    let svc = Arc::clone(&service);
+                    std::thread::spawn(move || {
+                        let _ = svc.handle(stream);
+                    });
                 }
                 Err(e) => log(&format!("sapd: accept error: {e}")),
             }
@@ -96,7 +118,7 @@ impl Service {
     }
 
     fn handle(&self, mut stream: TcpStream) -> crate::Result<()> {
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(35)))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
         let mut request = Vec::new();
         let mut buf = [0u8; 4096];
         // Read until the headers end; then the Content-Length body.

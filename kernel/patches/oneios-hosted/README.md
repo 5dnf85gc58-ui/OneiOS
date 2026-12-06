@@ -2991,14 +2991,14 @@ TREE [--metal BUNDLE] [--camera DIR] [--merge OLD]` composes the same service na
 builder. No phone staging was run for this patch.
 
 Host coverage: `oneios-ios` tests NGPUADD2 round trips, duplicate and malformed records, truncated/trailing bytes,
-service names, refusal of arbitrary bin files, manager architecture/mode/signature validation and CDHash emission, and
-merge preservation; `oneios-sapd` tests manager-less migration, manager trust, default discovery and clear refusal of
-a missing manager, default enablement, `--disable-sapd`, and replacement/preservation during merges. The userland host
-test models both manager-less and existing-manager unions and runs their services beside the seed's.
-`kernel/tests/host.sh` checks the series and hosted-patch invariants. A phone boot still has to prove all four
-`oneios-service-addon:` mounts reach stage 5 status 0, the addon manager starts both the seed's existing services and
-sapd, other seed binaries remain visible, manager and sapd CDHashes are accepted, and a merged Metal/camera boot is
-unchanged. Not phone-booted here.
+service names, refusal of arbitrary bin files (only `oneios/bin/oneios-init` and `oneios/bin/oneios-oslog` are
+accepted), helper architecture/mode/signature validation and CDHash emission, and merge preservation; `oneios-sapd`
+tests manager-less migration, helper trust, default discovery and clear refusal of a missing manager, `oslog` service
+staging (`bootstrap=1`), default enablement, `--disable-sapd`, and replacement/preservation during merges. The
+userland host test models both manager-less and existing-manager unions and runs their services beside the seed's.
+`kernel/tests/host.sh` checks the series and hosted-patch invariants. Phone-verified on S24 Ultra (2026-12-06,
+24B156): all four `oneios-service-addon:` mounts reached `stage 5, status 0`, `oneios-init` started both `sapd` and
+`oneios-oslog` once `TASK_BOOTSTRAP_PORT` arrived, and Metal/camera addon mounts stayed intact.
 
 ## 0122-airfair-migration-deadline.patch (2026-12-04)
 
@@ -3030,35 +3030,47 @@ store booted with mode 2, logged `registration rebuild removed 2 LaunchServices 
 reported successful registration for Safari, Camera, and App Store. Upgrade preparation on a
 pre-upgrade Data store and launching the restored apps still need verification.
 
-## 0124-sapd-dyld-inject.patch (sapd Mescal hook on the addon path, 2026-12-05)
+## 0124-sapd-dyld-inject.patch (sapd Mescal hook + FairPlay fast-fail stub on the addon path, 2026-12-05/06)
 
-The storefront-signing kit (`sapd`, docs/sapd.md) runs on the phone, but nothing called it: on the
-existing-Data addon path (`oneios-tool image sapd-patch --no-launchd --addon`) the step that adds
-`DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib` to the store/AMS/Weather
-daemons is skipped by design, because it would have to rewrite Apple's launchd compiled cache. So the
-2026-12-05 boot had no `hakios:` line and the daemons never reached sapd.
+The storefront-signing kit (`sapd`, docs/sapd.md) runs on the phone, and on the existing-Data addon path
+(`oneios-tool image sapd-patch --no-launchd --addon`) Apple's launchd compiled cache is never rewritten.
+This patch adds `DYLD_INSERT_LIBRARIES` at exec time in the kernel instead, and marks the gated image
+`CS_GET_TASK_ALLOW` (clearing `CS_RESTRICT`) right after its signature is validated so dyld honours the
+insert for Apple's platform binaries. Signature checks are unchanged; this is a deliberate, named
+relaxation for a personal guest, on the same footing as 0032/0047, scoped to the named targets.
 
-This patch adds the insert at the daemons' own exec, in the kernel, instead of in the launchd cache. In
-`exec_extract_strings` it appends the `DYLD_INSERT_LIBRARIES` env string (inside the env region, before the
-`envv[]` NULL, exactly like the user's own env) for an exec whose executable leaf is one of the fixed sapd
-daemon names — `appstored amsaccountsd accountsd itunesstored itunescloudd jetpackassetd weatherd
-weatherservicesd` (oneios-sapd's `DEFAULT_PROCS`, labels reduced to their binary leaf). Because dyld honours
-an inserted library only for a debuggable (get-task-allow) main executable and these are platform binaries,
-the patch also marks exactly those images `CS_GET_TASK_ALLOW` and clears `CS_RESTRICT` right after their
-signature is validated, so dyld loads the hook. Signature checks are unchanged; this is a deliberate, named
-relaxation for a personal guest, on the same footing as 0032/0047, scoped to the named daemons.
+**What the 2026-12-05 phone boot (`0d073864…`, pulled `ioslog.txt`) proved and what changed on 2026-12-06:**
+1. **dyld honoured `DYLD_INSERT_LIBRARIES` 7/7** on the first boot (for `accountsd`, `amsaccountsd`,
+   `jetpackassetd`, `itunescloudd`, `appstored`, `itunesstored`, `weatherd`) — `CS_GET_TASK_ALLOW` +
+   `~CS_RESTRICT` worked without any AMFI dyld-policy patch.
+2. **Sandbox and System Policy blocked `/private/var/oneios/sapd/lib/libhakios-mescal.dylib`** in all 7
+   daemons (`Sandbox: deny(1) file-read-metadata` / `file-read-data` in 5 daemons; `System Policy: deny(1)
+   file-map-executable` in `accountsd` and `itunescloudd`). Both dylibs now ride in the addon's `addons/`
+   directory so 0031 union-mounts them at `/System/Library/Extensions/` (where Sandbox, System Policy, and
+   AMFI trust-cache validation already allow every app and daemon to read and map executables).
+3. **`fairplayd.H2` kept exit(0)-looping** while launchd held its MachService ports, causing every
+   `AMSBagNetworkTask` in `AppStore`, `Weather`, `Music`, `amsaccountsd`, `itunescloudd`, `gamed`,
+   `watchlistd`, and `fitcored` to hang forever in `AMSURLRequestEncoder` (`_AMSFairPlayGetDeviceType`)
+   before sending a single bag request. `fairplayd.H2` now gets
+   `/System/Library/Extensions/liboneios-fairplay.dylib` (`tools/sapd/fairplay_serve.c`, patterned after
+   hakios's `inject_fairplay.c` serve mode): it checks in to `com.apple.fairplayd` and
+   `com.apple.fairplayd.versioned` and answers every MIG call with `KERN_FAILURE` so AMS fails fast instead
+   of blocking forever and launchd stops the 10 s respawn loop.
+4. **In-process apps were missing**: `Weather`, `WeatherWidget`, `AppStore`, and `Music` authenticate and
+   sign in-process (`Weather` logged `This is a weather process so authenticate in process`). The Mescal
+   target list now matches hakios's proven store/AMS/Weather/media daemons and apps (excluding `locationd`,
+   which deadlocks on `libhakios-mescal.dylib`'s constructor).
 
 Gate: `oneios_sapd_inject_target()` checks the boot-arg kill-switch `oneios-sapd-inject` (default on,
-`=0` turns the whole hook off) **before** reading any image field, then matches the executable leaf, then —
-only for a match — does a one-time, positively-cached `vnode_lookup` of `/private/var/oneios/enabled/sapd`
-(0121's enabled marker). A negative lookup is never cached, so an early exec before 0121's mount is up cannot
-latch the hook off for the boot. On a store without sapd the marker is absent and the patch is inert; no S24
-Ultra default changes for a non-sapd boot.
+`=0` turns the whole hook off) **before** reading any image field, then matches the executable leaf
+(returning `1` for the Mescal hook or `2` for `fairplayd.H2`), then — only for a match — does a one-time,
+positively-cached `vnode_lookup` of `/private/var/oneios/enabled/sapd` (0121's enabled marker). A negative
+lookup is never cached, so an early exec before 0121's mount is up cannot latch the hook off for the boot.
+On a store without sapd the marker is absent and the patch is inert; no S24 Ultra default changes for a
+non-sapd boot.
 
-Proof line: each gated exec logs `OneiOS sapd-inject: <leaf> gets the Mescal hook via DYLD_INSERT_LIBRARIES`
-to the kernel console (xnuhost.log). Host-tested (`kernel/tests/host.sh`: the hook gates before any field
-read, keeps the opt-out, and its daemon list matches oneios-sapd's `DEFAULT_PROCS`; the patch applies with
-`git apply`). **Not booted.** The phone boot must show the proof line for the daemons, then `hakios:` lines
-from the Mescal hook and `sign(` lines from sapd (docs/sapd.md "Reading sapd's output"); if the env var is
-present but dyld still prunes it for a platform binary despite get-task-allow, the next step is a wider AMFI
-dyld-policy relaxation for the gated set.
+Proof line: each gated exec logs `OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/...`
+to the kernel console (`xnuhost.log`). Host-tested (`kernel/tests/host.sh`, `oneios-sapd` unit tests) and
+phone-verified on S24 Ultra (2026-12-06, 24B156): `liboneios-fairplay.dylib` stayed resident in `fairplayd.H2`,
+`libhakios-mescal.dylib` signed live through `sapd` (501-byte signatures), Weather loaded forecasts, and App Store
+loaded Today/catalog with zero crashes.

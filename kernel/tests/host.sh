@@ -503,8 +503,16 @@ grep -qF '0124-sapd-dyld-inject.patch' kernel/patches/oneios-hosted/series ||
   fail "0124 must stand in the series"
 grep -qF 'TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1)' "$p0124" ||
   fail "0124 must keep the oneios-sapd-inject opt-out boot-arg (default on)"
-grep -qF 'DYLD_INSERT_LIBRARIES=/private/var/oneios/sapd/lib/libhakios-mescal.dylib' "$p0124" ||
-  fail "0124 must inject the Mescal hook dylib the sapd stage installs"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib' "$p0124" ||
+  fail "0124 must inject the Mescal hook dylib from /System/Library/Extensions/"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-fairplay.dylib' "$p0124" ||
+  fail "0124 must inject the FairPlay fast-fail stub dylib from /System/Library/Extensions/"
+grep -qF '"fairplayd.H2"' "$p0124" ||
+  fail "0124 must cover fairplayd.H2 for the FairPlay fast-fail MIG responder"
+for app in AppStore Weather WeatherWidget Music; do
+  grep -qF "\"$app\"" "$p0124" ||
+    fail "0124 must cover $app for in-process Mescal signing"
+done
 grep -qF '/private/var/oneios/enabled/sapd' "$p0124" ||
   fail "0124 must gate on 0121's sapd enabled marker"
 # The boot-arg kill-switch must be tested before the helper reads imgp->ip_strings (the owner's guard rule).
@@ -525,5 +533,66 @@ awk '
   END { exit bad }
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
 ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
+
+# 0121 + OB_CH_OSLOG: the service boot addon accepts both oneios/bin/oneios-init and oneios/bin/oneios-oslog
+# (mode 0755, non-empty) and tracks the installed bin leaf for the mount probe; drivers/bridge defines OB_CH_OSLOG=8
+# and registers root-only /dev/oneios-oslog (0600, EPERM for non-root, ENXIO when host omits channel, drop on full).
+p0121=kernel/patches/oneios-hosted/0121-oneios-service-boot-addon.patch
+grep -qF '0121-oneios-service-boot-addon.patch' kernel/patches/oneios-hosted/series ||
+  fail "0121 must stand in the series"
+grep -qF '!strcmp(name, "oneios/bin/oneios-init") || !strcmp(name, "oneios/bin/oneios-oslog")' "$p0121" ||
+  fail "0121 must count both oneios/bin/oneios-init and oneios/bin/oneios-oslog in the bin mount"
+grep -qF 'oneios_service_bin_name, &oneios_service_manager_stage' "$p0121" ||
+  fail "0121 must probe the installed bin leaf rather than hardcoding oneios-init"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+oneios_service_leaf\(/ { print substr(prev, 2); copy = 1 }
+       copy && /^\+/ { print substr($0, 2) }
+       /^\+oneios_service_addon_valid\(/ { in_valid = 1 }
+       in_valid && /^\+}$/ { exit }
+       { prev = $0 }' "$p0121" > "$t/addon_valid.c"
+  grep -qF 'oneios_service_addon_valid(' "$t/addon_valid.c" || fail "0121: oneios_service_addon_valid not found"
+  cat > "$t/test_oslog.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "oneios_bridge_proto.h"
+#include "addon_valid.c"
+
+int main(void) {
+    assert(OB_CH_OSLOG == 8);
+    assert(OB_CH_COUNT == 9);
+    assert(OB_OSLOG_DATA == 1);
+    assert(OB_OSLOG_MAX_CHUNK == 3840);
+    assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);
+
+    assert(oneios_service_addon_valid("oneios/bin/oneios-init", 0755, 4096) == 1);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0755, 4096) == 1);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0644, 4096) == 0);
+    assert(oneios_service_addon_valid("oneios/bin/oneios-oslog", 0755, 0) == 0);
+    assert(oneios_service_addon_valid("oneios/bin/other", 0755, 4096) == 0);
+    assert(oneios_service_addon_valid("oneios/services.d/oslog.conf", 0644, 64) == 1);
+    assert(oneios_service_addon_valid("oneios/enabled/oslog", 0644, 0) == 1);
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I drivers/bridge -I "$t" "$t/test_oslog.c" -o "$t/test_oslog" ||
+    fail "0121/OB_CH_OSLOG: build"
+  "$t/test_oslog" || fail "0121/OB_CH_OSLOG: validator or wire constants"
+  rm -rf "$t"
+fi
+bridge_c=drivers/bridge/OneiOSBridge.c
+grep -qF 'kauth_cred_getuid(cred) != 0) return EPERM;' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog open must reject non-root with EPERM"
+grep -qF '0600, "oneios-oslog"' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog must be mode 0600 root-only"
+grep -qF '!(oneios_bridge_channels() & (1u << OB_CH_OSLOG))) return ENXIO;' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog write must return ENXIO if host omits OB_CH_OSLOG"
+grep -qF 'oneios_bridge_send(OB_CH_OSLOG, OB_OSLOG_DATA' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog write must send OB_CH_OSLOG / OB_OSLOG_DATA"
+grep -qF 'ONEIOS BRIDGE: /dev/oneios-oslog ready' "$bridge_c" ||
+  fail "OneiOSBridge.c: /dev/oneios-oslog must log ready on registration"
+ok "0121 + OB_CH_OSLOG: wire constants, root-only /dev/oneios-oslog, and bin/oneios-oslog boot addon validation"
 
 echo "all $pass tests passed"

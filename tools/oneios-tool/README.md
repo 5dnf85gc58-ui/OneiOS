@@ -2256,8 +2256,10 @@ oneios-tool phone stage image DIR             # files of an image set at their p
                                               #   copy removed once received (from YumikoHayamato/OneiOS 1fadd759)
 oneios-tool phone status --watch [SECONDS]    # the same again every 5 s until Ctrl-C
 oneios-tool phone log [--file NAME] [--tail N] [--follow] [--save PATH | --save-auto] [filters] [--since S] [--analyze]
-                                              #   resolves both OneOS (`session/xnuhost.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/treble-init.log`, `logs/display.log`)
-oneios-tool phone log --list                  # the logs by name (including Treble `logs/`), with sizes
+                                              #   resolves both OneOS (`session/xnuhost.log`, `session/ioslog.log`, `control/display.log`) and Treble (`logs/xnuhost.log`, `logs/ioslog.log`, `logs/treble-init.log`, `logs/display.log`)
+oneios-tool phone ioslog [--tail N] [--follow] [--grep REGEX] [--save PATH | --save-auto] [--since S]
+                                              #   shorthand for `phone log --file ioslog`: streams live iOS os_log from `oneios-oslog` over `/dev/oneios-oslog` (OB_CH_OSLOG) without returning to Android
+oneios-tool phone log --list                  # the logs by name (including `ioslog` and Treble `logs/`), with sizes
 oneios-tool phone sums                        # sha256 of the staged kernel.kc, its hash list, manifest.json, data.seed's line, xnuhost.conf, the runtime
 oneios-tool phone image-check                 # the staged manifest.json against the staged files (image.sha256), xnuhost.conf skipped (read only)
 oneios-tool phone manifest DIR [--out FILE] [--stage]   # the phone's manifest.json with DIR's files' entries set to theirs; when DIR's own manifest.json records DIR's OS images as they are on disk, each staged file takes that manifest's whole entry (an image's APFS volumes with it) and the manifest's os, version, build and device too (files are hashed in blocks: the OS images are 10 GiB and more)
@@ -2304,15 +2306,13 @@ oneios-tool phone procs [--seconds 5] [--sort cpu|mem] [--top N] [--kernel] [--r
                                               # every process with its CPU share and RAM, with or without a session (read only):
                                               #   the session, the fork's watchers, the kernel's threads, and each Android or
                                               #   vendor process that still runs beside iOS ("The process list" below)
-oneios-tool phone pull-log DIR [--boot last|UUID] [--keep]   # iOS's log only: ioslog show runs on the phone (the runtime's
+oneios-tool phone pull-log DIR [--boot last|UUID] [--live] [--keep]   # iOS's log only: ioslog show runs on the phone (the runtime's
                                               #   oneios-tool on the staged store; an open session is fine, its newest
-                                              #   checkpoint is read), only the gzipped text crosses adb; then DIR/ioslog.txt,
+                                              #   checkpoint is read, falling back automatically to the live `session/ioslog.log`
+                                              #   stream when an open session's APFS checkpoint has no entries yet; `--live` pulls
+                                              #   the live stream directly), only the gzipped text crosses adb; then DIR/ioslog.txt,
                                               #   ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt. 2026-11-22: 615713 entries, 11 MB over
                                               #   adb, 9.4 s (pull-data: 0.8-2.8 GB, about 7.5 min, the session ended first).
-                                              #   A boot with no entries in the store as read (2026-11-23 beside an open
-                                              #   session: a 20-byte gzip, nothing said) ends with an error that lists the
-                                              #   store's boots (the phone's ioslog boots) and what to try: after the return,
-                                              #   or --boot with a listed UUID
 oneios-tool phone pull-data OUT [--ioslog]    # data/data.img in chunks, each checked against the phone's sha256, zero runs as holes;
                                               #   run again after a stop and it goes on (OUT.part, OUT.part.progress)
                                               #   [--chunk MIB] [--retries 5] [--backoff 2] [--stall 120] [--verify chunk|end] [--restart]

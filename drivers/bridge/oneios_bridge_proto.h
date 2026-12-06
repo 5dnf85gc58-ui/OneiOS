@@ -24,7 +24,7 @@ struct ob_header {
   uint32_t length;                       // payload bytes after the header
 };
 
-enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_COUNT = 8 };
+enum { OB_CH_CONTROL = 0, OB_CH_HAPTIC = 1, OB_CH_HCI = 2, OB_CH_CAMERA = 3, OB_CH_BRIGHTNESS = 4, OB_CH_BATTERY = 5, OB_CH_THERMAL = 6, OB_CH_KEYSTORE = 7, OB_CH_OSLOG = 8, OB_CH_COUNT = 9 };
 
 // ---- Android KeyMint keystore ---------------------------------------------------------------
 // The payload is the helper's complete seqpacket. Channel availability comes from HELLO.
@@ -144,4 +144,10 @@ struct ob_thermal_state {
                                          // 2 on the slowest P cores and the E cores, 3 on the E cores only
   int32_t  case_temp, soc, cpu, gpu, ddr, xo, board, battery;   // tenths of a degree C, or OB_THERMAL_UNKNOWN
 };
+
+// ---- live os_log (guest -> host only: /dev/oneios-oslog in OneiOSBridge.c) --------------------
+// Raw UTF-8 line chunks written by the root-only guest helper (oneios-oslog); the host writes
+// them to its live oslog sink. Each frame stays safely under OB_MAX_PAYLOAD (4088 bytes).
+enum { OB_OSLOG_DATA = 1 };
+enum { OB_OSLOG_MAX_CHUNK = 3840 };
 #endif

@@ -12,6 +12,11 @@ use crate::proto::*;
 use crate::thermal::{self, Thermal};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 use xh_core::virtio::{self, Device, Info, Viov, Virtio};
@@ -19,6 +24,111 @@ use zeroize::Zeroizing;
 
 const BACKLOG: usize = 256;
 const BT_ADDRESS: &str = "/mnt/vendor/efs/bluetooth/bt_addr";
+
+/// Default max size of the live iOS os_log file before rotating to `<path>.1` (64 MiB).
+pub const OSLOG_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+struct OsLogInner {
+    file: Option<File>,
+    written: u64,
+}
+
+/// Host sink for the guest's `OB_CH_OSLOG` channel: writes raw guest text chunks directly to the OS page cache
+/// (unbuffered `File::write_all`) so `tail -F` sees lines immediately, preserving a non-empty previous boot log as
+/// `<stem>.prev.log` and rotating to `<path>.1` when the active file would exceed `max_bytes`.
+pub struct OsLogSink {
+    path: PathBuf,
+    max_bytes: u64,
+    inner: Mutex<OsLogInner>,
+    bytes_written: AtomicU64,
+    chunks: AtomicU64,
+    rotations: AtomicU64,
+}
+
+fn prev_log_path(path: &Path) -> Option<PathBuf> {
+    let mut name = path.file_stem()?.to_os_string();
+    name.push(".prev.log");
+    Some(path.with_file_name(name))
+}
+
+fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+fn open_oslog_file(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(path)?;
+    let _ = file.set_permissions(Permissions::from_mode(0o644));
+    Ok(file)
+}
+
+impl OsLogSink {
+    /// Opens (creating/truncating) `path` with mode 0644. If an existing non-empty file is at `path`, it is renamed to
+    /// `<stem>.prev.log` (best effort) first.
+    pub fn open(path: impl Into<PathBuf>, max_bytes: u64) -> std::io::Result<Self> {
+        let path = path.into();
+        if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            if let Some(prev) = prev_log_path(&path) {
+                let _ = fs::rename(&path, prev);
+            }
+        }
+        let file = open_oslog_file(&path)?;
+        Ok(Self {
+            path,
+            max_bytes,
+            inner: Mutex::new(OsLogInner { file: Some(file), written: 0 }),
+            bytes_written: AtomicU64::new(0),
+            chunks: AtomicU64::new(0),
+            rotations: AtomicU64::new(0),
+        })
+    }
+
+    pub fn write(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.max_bytes > 0 && inner.written > 0 && inner.written.saturating_add(data.len() as u64) > self.max_bytes {
+            inner.file.take();
+            let _ = fs::rename(&self.path, rotated_log_path(&self.path));
+            match open_oslog_file(&self.path) {
+                Ok(file) => {
+                    inner.file = Some(file);
+                    inner.written = 0;
+                    self.rotations.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    inner.written = 0;
+                    return;
+                }
+            }
+        }
+        if let Some(file) = inner.file.as_mut() {
+            if file.write_all(data).is_ok() {
+                inner.written = inner.written.saturating_add(data.len() as u64);
+                self.bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.chunks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub fn chunks(&self) -> u64 {
+        self.chunks.load(Ordering::Relaxed)
+    }
+
+    pub fn rotations(&self) -> u64 {
+        self.rotations.load(Ordering::Relaxed)
+    }
+}
 
 /// What makes the HCI controller when the guest first opens it (bt::hci_hidl::open_hidl on the phone).
 pub type HciFactory = Box<dyn Fn(RxFn, StateFn) -> Option<Arc<Hci>> + Send + Sync>;
@@ -34,6 +144,7 @@ pub struct BridgeConfig {
     pub battery: Option<Arc<Battery>>,
     pub thermal: Option<Arc<Thermal>>,
     pub keystore: Option<Endpoint>,
+    pub oslog: Option<Arc<OsLogSink>>,
 }
 
 /// The device's state.
@@ -173,7 +284,8 @@ impl BridgeDevice {
             | bit(c.brightness.is_some(), OB_CH_BRIGHTNESS)
             | bit(c.battery.is_some(), OB_CH_BATTERY)
             | bit(c.thermal.is_some(), OB_CH_THERMAL)
-            | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE);
+            | bit(c.keystore.as_ref().is_some_and(Endpoint::ready), OB_CH_KEYSTORE)
+            | bit(c.oslog.is_some(), OB_CH_OSLOG);
         let reply = if c.haptic.as_ref().is_some_and(|h| h.impacts_available()) {
             ObCtlHelloExt { version: OB_PROTO_VERSION, channels, features: OB_FEAT_HAPTIC_IMPACT }.to_bytes()
         } else {
@@ -347,6 +459,11 @@ impl BridgeDevice {
                         send(OB_CH_THERMAL, OB_THERMAL_STATE, &thermal_message(s))
                     })));
                     to_guest(dev, OB_CH_THERMAL, OB_THERMAL_STATE, &thermal_message(&state));
+                }
+            }
+            OB_CH_OSLOG if h.kind == OB_OSLOG_DATA => {
+                if let Some(oslog) = &self.config.oslog {
+                    oslog.write(payload);
                 }
             }
             _ => {}

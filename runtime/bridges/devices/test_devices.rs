@@ -797,3 +797,52 @@ fn bridge_advertises_only_a_ready_keystore_and_returns_framing_errors() {
     assert_eq!(guest.reap(OB_QUEUE_RX), Some(16));
     assert_eq!(ObCtlHello::read_from(&guest.body(3, ObCtlHello::SIZE)).channels, 1);
 }
+
+#[test]
+fn bridge_oslog_streams_and_rotates() {
+    use crate::devices::bridge_dev::OsLogSink;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("bridge-oslog");
+    let log_path = tmp.put("ioslog.log", "previous boot line\n");
+    let prev_path = tmp.at("ioslog.prev.log");
+    let rotated_path = format!("{log_path}.1");
+
+    // Opening preserves the non-empty previous boot log as <stem>.prev.log and truncates ioslog.log (0644).
+    drop(OsLogSink::open(&log_path, 32).unwrap());
+    assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o644);
+
+    // Re-opening while ioslog.log is still empty must not overwrite ioslog.prev.log.
+    let sink = Arc::new(OsLogSink::open(&log_path, 32).unwrap());
+    assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
+
+    let dev = bridge_dev::create(0, 43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() })
+        .unwrap();
+    let mut g = Guest::up(dev, 2, 0);
+    g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
+    g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());
+    assert_eq!(g.reap(OB_QUEUE_RX), Some(16));
+    let hello = ObCtlHello::read_from(&g.body(1, ObCtlHello::SIZE));
+    assert_eq!(hello.channels, (1 << OB_CH_CONTROL) | (1 << OB_CH_OSLOG));
+
+    // Chunks on OB_CH_OSLOG / OB_OSLOG_DATA arrive immediately; unknown kind and empty chunks are ignored.
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"line one\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"line two\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA + 1, b"ignored\n");
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "line one\nline two\n");
+    assert_eq!(sink.bytes_written(), 18);
+    assert_eq!(sink.chunks(), 2);
+    assert_eq!(sink.rotations(), 0);
+
+    // Exceeding max_bytes (18 + 20 > 32) rotates ioslog.log -> ioslog.log.1 and opens a fresh 0644 ioslog.log.
+    g.send_message(OB_CH_OSLOG, OB_OSLOG_DATA, b"third line triggers\n");
+    assert_eq!(std::fs::read_to_string(&rotated_path).unwrap(), "line one\nline two\n");
+    assert_eq!(std::fs::read_to_string(&log_path).unwrap(), "third line triggers\n");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(sink.bytes_written(), 38);
+    assert_eq!(sink.chunks(), 3);
+    assert_eq!(sink.rotations(), 1);
+}

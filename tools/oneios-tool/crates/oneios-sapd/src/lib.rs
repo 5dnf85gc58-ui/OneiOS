@@ -33,6 +33,13 @@ pub const SAPD_DAEMON: &str = "sapd-ios";
 pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
+pub const FAIRPLAY_DYLIB: &str = "lib/liboneios-fairplay.dylib";
+/// Addon paths mounted at `/System/Library/Extensions/` via hosted 0031 so Apple's Sandbox and System Policy
+/// allow every sandboxed daemon and app to read and `file-map-executable` them (unlike `/private/var/oneios/`).
+pub const MESCAL_ADDON_PATH: &str = "addons/libhakios-mescal.dylib";
+pub const FAIRPLAY_ADDON_PATH: &str = "addons/liboneios-fairplay.dylib";
+pub const MESCAL_GUEST_PATH: &str = "/System/Library/Extensions/libhakios-mescal.dylib";
+pub const FAIRPLAY_GUEST_PATH: &str = "/System/Library/Extensions/liboneios-fairplay.dylib";
 /// The four pinned Apple files the cache directory must hold (validated by the
 /// build; the stage only checks presence + non-zero size).
 pub const ASSET_NAMES: [&str; 4] = ["CommerceKit", "CommerceCore", "CoreFP", "CoreFP.icxs"];
@@ -58,7 +65,14 @@ const SAPD_SERVICE_CONF: &[u8] =
     b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
 arg=/private/var/oneios/sapd/sapd-ios\n\
 keepalive=1\n\
-throttle=5\n";
+throttle=5\n\
+bootstrap=1\n";
+const OSLOG_SERVICE_CONF: &[u8] =
+    b"# oneios-oslog: live iOS os_log streamer over /dev/oneios-oslog -> session/ioslog.log\n\
+arg=/private/var/oneios/bin/oneios-oslog\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
 
 struct Opts {
     set: PathBuf,
@@ -167,7 +181,7 @@ fn verify_materials(sapd_dir: &Path) -> Result<()> {
             bail!("empty Apple asset {}", f.display());
         }
     }
-    for dylib in [MESCAL_DYLIB, STORE_DYLIB] {
+    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB] {
         if !sapd_dir.join(dylib).is_file() {
             eprintln!("oneios-tool sapd-patch: warning: no {} (the inject library) — the daemons will not be hooked", dylib);
         }
@@ -195,6 +209,7 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
     for (src, dest) in [
         (&sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
         (&sapd_dir.join(STORE_DYLIB), "oneios/sapd/lib/libhakios-store.dylib"),
+        (&sapd_dir.join(FAIRPLAY_DYLIB), "oneios/sapd/lib/liboneios-fairplay.dylib"),
     ] {
         if src.is_file() {
             copy_file(src, &tree.join(dest))?;
@@ -253,6 +268,17 @@ fn service_files(
         }
         push(&mut files, manager, boot_addon::SERVICE_MANAGER.into(), 0o755)
             .with_context(|| format!("service manager {}", manager.display()))?;
+        let oslog_bin = manager.with_file_name("oneios-oslog");
+        if oslog_bin.is_file() {
+            push(&mut files, &oslog_bin, boot_addon::SERVICE_OSLOG.into(), 0o755)
+                .with_context(|| format!("live oslog helper {}", oslog_bin.display()))?;
+            files.push((
+                "oneios/services.d/oslog.conf".into(),
+                0o644,
+                OSLOG_SERVICE_CONF.to_vec(),
+            ));
+            files.push(("oneios/enabled/oslog".into(), 0o644, Vec::new()));
+        }
     }
     let daemon = if sapd_dir.join(SAPD_DAEMON).is_file() {
         sapd_dir.join(SAPD_DAEMON)
@@ -277,9 +303,25 @@ fn service_files(
             sapd_dir.join(STORE_DYLIB),
             "oneios/sapd/lib/libhakios-store.dylib",
         ),
+        (
+            sapd_dir.join(FAIRPLAY_DYLIB),
+            "oneios/sapd/lib/liboneios-fairplay.dylib",
+        ),
     ] {
         if source.is_file() {
             push(&mut files, &source, dest.into(), 0o755)?;
+        }
+    }
+    // Also place the active inject dylibs under addons/ so hosted 0031 union-mounts them at
+    // /System/Library/Extensions/ (allowed by Sandbox + System Policy file-map-executable for all apps/daemons).
+    for (source, dest) in [
+        (sapd_dir.join(MESCAL_DYLIB), MESCAL_ADDON_PATH),
+        (sapd_dir.join(FAIRPLAY_DYLIB), FAIRPLAY_ADDON_PATH),
+    ] {
+        if source.is_file() {
+            let data = std::fs::read(&source).with_context(|| source.display().to_string())?;
+            boot_addon::validate_file(dest, 0o755, data.len() as u64)?;
+            files.push((dest.into(), 0o755, data));
         }
     }
     files.push((
@@ -304,8 +346,13 @@ fn service_files(
 }
 
 fn is_sapd_entry(name: &str) -> bool {
-    matches!(name, "oneios/services.d/sapd.conf" | "oneios/enabled/sapd")
-        || name.starts_with("oneios/sapd/")
+    matches!(
+        name,
+        "oneios/services.d/sapd.conf"
+            | "oneios/enabled/sapd"
+            | MESCAL_ADDON_PATH
+            | FAIRPLAY_ADDON_PATH
+    ) || name.starts_with("oneios/sapd/")
 }
 
 /// Build a service addon, optionally retaining every non-sapd file of an existing sidecar. Replacing only sapd's own
@@ -320,11 +367,20 @@ pub fn service_addon_files(
     existing: Option<&[u8]>,
 ) -> Result<Vec<boot_addon::AddonFile>> {
     let replace_manager = service_manager.is_some();
+    let replace_oslog = service_manager.is_some_and(|m| m.with_file_name("oneios-oslog").is_file());
     let mut files = if let Some(bytes) = existing {
         let old = boot_addon::read(bytes).context("existing boot addon")?;
         old.into_iter()
             .filter(|(name, _, _)| {
-                !is_sapd_entry(name) && !(replace_manager && name == boot_addon::SERVICE_MANAGER)
+                !is_sapd_entry(name)
+                    && !(replace_manager && name == boot_addon::SERVICE_MANAGER)
+                    && !(replace_oslog
+                        && matches!(
+                            name.as_str(),
+                            boot_addon::SERVICE_OSLOG
+                                | "oneios/services.d/oslog.conf"
+                                | "oneios/enabled/oslog"
+                        ))
             })
             .collect()
     } else {
@@ -341,7 +397,7 @@ fn edit_launchd_cache(os_root: &Path, procs: &[String]) -> Result<()> {
     let cache_path = os_root.join("System/Library/xpc/launchd.plist");
     let data = std::fs::read(&cache_path).with_context(|| format!("read {}", cache_path.display()))?;
     let mut cache = oneios_tweaks::plist::loads(&data).map_err(|e| anyhow::anyhow!("cache: {e}"))?;
-    let lib = "/private/var/oneios/sapd/lib/libhakios-mescal.dylib".to_string();
+    let lib = MESCAL_GUEST_PATH.to_string();
 
     let job_paths: Vec<String> = {
         let mut out = Vec::new();

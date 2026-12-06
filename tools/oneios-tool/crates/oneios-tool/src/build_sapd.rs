@@ -357,31 +357,42 @@ impl<'a> SapdBuild<'a> {
             .arg(&optional)
             .status();
 
+        let mescal_src = work.join("inject_mescal.m");
+        stage_mescal_source(&mescal_src)?;
+        let fairplay_src = self.root.join("tools/sapd/fairplay_serve.c");
+        if !fairplay_src.is_file() {
+            return Err(format!("sapd-build: missing {}", fairplay_src.display()).into());
+        }
+
         let mescal = work.join("libhakios-mescal.dylib");
         let store = work.join("libhakios-store.dylib");
+        let fairplay = work.join("liboneios-fairplay.dylib");
         let compile = [
-            ("inject_mescal.m", &mescal, true),
-            ("inject_store.c", &store, false),
+            (mescal_src, &mescal, true, true),
+            (work.join("inject_store.c"), &store, false, true),
+            (fairplay_src, &fairplay, false, false),
         ];
         pool.install(|| {
             compile
                 .par_iter()
-                .try_for_each(|(source, output, objc)| -> Result<()> {
+                .try_for_each(|(source, output, objc, foundation)| -> Result<()> {
                     let mut clang = Command::new(self.root.join("scripts/ios/ios-clang"));
                     clang.arg("-dynamiclib");
                     if *objc {
                         clang.arg("-fobjc-arc");
                     }
-                    clang.arg("-framework").arg("Foundation");
-                    if !objc {
-                        clang.arg("-framework").arg("CoreFoundation");
+                    if *foundation {
+                        clang.arg("-framework").arg("Foundation");
+                        if !objc {
+                            clang.arg("-framework").arg("CoreFoundation");
+                        }
                     }
-                    clang.arg(work.join(source)).arg("-o").arg(output);
+                    clang.arg(source).arg("-o").arg(output);
                     ios.apply(&mut clang);
                     checked(&mut clang, "compile sapd injection dylib")
                 })
         })?;
-        for library in [&mescal, &store] {
+        for library in [&mescal, &store, &fairplay] {
             checked(
                 Command::new(&ldid).arg("-S").arg(library),
                 "sign sapd injection dylib",
@@ -392,12 +403,228 @@ impl<'a> SapdBuild<'a> {
             )?;
         }
         println!(
-            "sapd-build: inject dylibs (hakios {}): {}",
+            "sapd-build: inject dylibs (hakios {} + fairplay_serve.c): {}",
             self.inject_commit,
             self.out.join("lib").display()
         );
         Ok(())
     }
+}
+
+/// Stage small OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
+/// 1. Mirror `say()` to `os_log` as well as `/dev/console` (with `O_NOCTTY`) so sandboxed apps and
+///    daemons still record `hakios: mescal:` in `ioslog.txt`.
+/// 2. Replace `dispatch_semaphore_wait` (Mach trap 38, denied by Apple's `Autobox` sandbox in
+///    `com.apple.weatherkit.authservice`) with `pthread_mutex_t` + `pthread_cond_timedwait`
+///    (BSD `psynch_cvwait`) inside `sapd_sign()`, with a 60 s wait so cold sapd warm-up completes.
+/// 3. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
+///    `mescalType` is an `NSInteger` (typically 1), not `id`; declaring it `id` under `-fobjc-arc`
+///    caused `objc_retain(0x1)` -> SIGSEGV inside AppStore whenever it fell back to AMSMescalFairPlay.
+/// 4. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor.
+fn stage_mescal_source(path: &Path) -> Result<()> {
+    let mut text = fs::read_to_string(path)?;
+    let include_target = "#include <unistd.h>";
+    if !text.contains(include_target) {
+        return Err("sapd-build: inject_mescal.m missing #include <unistd.h>".into());
+    }
+    text = text.replacen(
+        include_target,
+        "#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
+        1,
+    );
+    let console_target = "fd = open(\"/dev/console\", O_WRONLY);";
+    if text.contains(console_target) {
+        text = text.replacen(
+            console_target,
+            "fd = open(\"/dev/console\", O_WRONLY | O_NOCTTY);",
+            1,
+        );
+    }
+    let say_target = "\twrite(2, line, (size_t)n);\n}";
+    if !text.contains(say_target) {
+        return Err("sapd-build: inject_mescal.m missing say() write(2, ...)".into());
+    }
+    text = text.replacen(
+        say_target,
+        "\tos_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, \"%{public}s\", line);\n\twrite(2, line, (size_t)n);\n}",
+        1,
+    );
+    // Avoid Mach trap 38 (semaphore_timedwait_trap) in Autobox-sandboxed XPC services like
+    // com.apple.weatherkit.authservice by waiting on a pthread_cond_t instead of a dispatch_semaphore_t.
+    let sapd_sign_old = concat!(
+        "static NSData *\n",
+        "sapd_sign(NSData *data)\n",
+        "{\n",
+        "\tNSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];\n",
+        "\t__block NSData *signature = nil;\n",
+        "\tdispatch_semaphore_t done = dispatch_semaphore_create(0);\n",
+        "\n",
+        "\trequest.HTTPMethod = @\"POST\";\n",
+        "\trequest.HTTPBody = data;\n",
+        "\t[request setValue:@\"application/octet-stream\" forHTTPHeaderField:@\"Content-Type\"];\n",
+        "\t[[[NSURLSession sharedSession] dataTaskWithRequest:request\n",
+        "\t    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {\n",
+        "\t\t    long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;\n",
+        "\n",
+        "\t\t    if (status == 200 && body.length > 0) {\n",
+        "\t\t\t    signature = body;\n",
+        "\t\t    }\n",
+        "\t\t    dispatch_semaphore_signal(done);\n",
+        "\t    }] resume];\n",
+        "\tdispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));\n",
+        "\treturn signature;\n",
+        "}",
+    );
+    if !text.contains(sapd_sign_old) {
+        return Err("sapd-build: inject_mescal.m missing expected sapd_sign() body".into());
+    }
+    let sapd_sign_new = concat!(
+        "typedef struct {\n",
+        "\tpthread_mutex_t mu;\n",
+        "\tpthread_cond_t cv;\n",
+        "\tbool done;\n",
+        "\tint refs;\n",
+        "} oneios_sapd_wait_t;\n\n",
+        "static void\n",
+        "oneios_sapd_wait_release(oneios_sapd_wait_t *w)\n",
+        "{\n",
+        "\tbool destroy = false;\n",
+        "\tpthread_mutex_lock(&w->mu);\n",
+        "\tif (--w->refs == 0) {\n",
+        "\t\tdestroy = true;\n",
+        "\t}\n",
+        "\tpthread_mutex_unlock(&w->mu);\n",
+        "\tif (destroy) {\n",
+        "\t\tpthread_cond_destroy(&w->cv);\n",
+        "\t\tpthread_mutex_destroy(&w->mu);\n",
+        "\t\tfree(w);\n",
+        "\t}\n",
+        "}\n\n",
+        "static NSData *\n",
+        "sapd_sign(NSData *data)\n",
+        "{\n",
+        "\tNSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@SAPD_URL]];\n",
+        "\t__block NSData *signature = nil;\n",
+        "\toneios_sapd_wait_t *w = (oneios_sapd_wait_t *)calloc(1, sizeof(*w));\n",
+        "\tif (w == NULL) {\n",
+        "\t\treturn nil;\n",
+        "\t}\n",
+        "\tpthread_mutex_init(&w->mu, NULL);\n",
+        "\tpthread_cond_init(&w->cv, NULL);\n",
+        "\tw->refs = 2;\n",
+        "\n",
+        "\trequest.HTTPMethod = @\"POST\";\n",
+        "\trequest.timeoutInterval = 60.0;\n",
+        "\trequest.HTTPBody = data;\n",
+        "\t[request setValue:@\"application/octet-stream\" forHTTPHeaderField:@\"Content-Type\"];\n",
+        "\t[[[NSURLSession sharedSession] dataTaskWithRequest:request\n",
+        "\t    completionHandler:^(NSData *body, NSURLResponse *response, NSError *error) {\n",
+        "\t\t    long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;\n",
+        "\t\t    (void)error;\n",
+        "\n",
+        "\t\t    pthread_mutex_lock(&w->mu);\n",
+        "\t\t    if (status == 200 && body.length > 0) {\n",
+        "\t\t\t    signature = [body copy];\n",
+        "\t\t    }\n",
+        "\t\t    w->done = true;\n",
+        "\t\t    pthread_cond_signal(&w->cv);\n",
+        "\t\t    pthread_mutex_unlock(&w->mu);\n",
+        "\t\t    oneios_sapd_wait_release(w);\n",
+        "\t    }] resume];\n",
+        "\tstruct timeval tv;\n",
+        "\tgettimeofday(&tv, NULL);\n",
+        "\tstruct timespec ts = { tv.tv_sec + 60, tv.tv_usec * 1000 };\n",
+        "\tpthread_mutex_lock(&w->mu);\n",
+        "\twhile (!w->done) {\n",
+        "\t\tif (pthread_cond_timedwait(&w->cv, &w->mu, &ts) != 0) {\n",
+        "\t\t\tbreak;\n",
+        "\t\t}\n",
+        "\t}\n",
+        "\tNSData *out = signature;\n",
+        "\tpthread_mutex_unlock(&w->mu);\n",
+        "\toneios_sapd_wait_release(w);\n",
+        "\treturn out;\n",
+        "}",
+    );
+    text = text.replacen(sapd_sign_old, sapd_sign_new, 1);
+    // Fix ARC in -[AMSMescalFairPlay initWithMescalType:logKey:error:]:
+    // 1. Upstream declared `id type` instead of `NSInteger type` (retaining 0x1 -> SIGSEGV at 0x1).
+    // 2. As a plain C function implementing an `-init...` method under ARC, it must carry
+    //    `ns_consumed` on `self` and `ns_returns_retained` on the return value; otherwise ARC
+    //    autoreleases the returned AMSMescalFairPlay (leaving Swift's caller with a dangling pointer
+    //    that SIGSEGVs on `exchangeData:error:`) and double-releases `self`.
+    let fp_init_decl_old = concat!(
+        "static id (*old_fp_initType)(id, SEL, id, id, NSError **);\n\n",
+        "static id\n",
+        "new_fp_initType(id self, SEL _cmd, id type, id logKey, NSError **error)",
+    );
+    if !text.contains(fp_init_decl_old) {
+        return Err("sapd-build: inject_mescal.m missing expected new_fp_initType signature".into());
+    }
+    let fp_init_decl_new = concat!(
+        "typedef id (*oneios_fp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, id, NSError **) __attribute__((ns_returns_retained));\n",
+        "static oneios_fp_init_fn_t old_fp_initType;\n\n",
+        "static id __attribute__((ns_returns_retained))\n",
+        "new_fp_initType(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey, NSError **error)",
+    );
+    text = text.replacen(fp_init_decl_old, fp_init_decl_new, 1);
+    let fp_init_cast_old =
+        "old_fp_initType = (id (*)(id, SEL, id, id, NSError **))method_getImplementation(im);";
+    if !text.contains(fp_init_cast_old) {
+        return Err("sapd-build: inject_mescal.m missing expected old_fp_initType cast".into());
+    }
+    text = text.replacen(
+        fp_init_cast_old,
+        "old_fp_initType = (oneios_fp_init_fn_t)method_getImplementation(im);",
+        1,
+    );
+    let pat_decl = "static void\npat_image_added(";
+    if !text.contains(pat_decl) {
+        return Err("sapd-build: inject_mescal.m missing pat_image_added".into());
+    }
+    text = text.replacen(
+        pat_decl,
+        "static void hakios_mescal_init(void);\n\nstatic void\npat_image_added(",
+        1,
+    );
+    let pat_guard = "\tif (pat_hooked || header == NULL || header->magic != MH_MAGIC_64) {";
+    if !text.contains(pat_guard) {
+        return Err("sapd-build: inject_mescal.m missing pat_image_added guard".into());
+    }
+    text = text.replacen(
+        pat_guard,
+        "\tif ((pat_hooked && ours) || header == NULL || header->magic != MH_MAGIC_64) {",
+        1,
+    );
+    let pat_check = "\tif (base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}";
+    if !text.contains(pat_check) {
+        return Err("sapd-build: inject_mescal.m missing NetworkServiceProxy check".into());
+    }
+    text = text.replacen(
+        pat_check,
+        "\tif (!pat_hooked && base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}\n\tif (!ours && base != NULL && strcmp(base + 1, \"AppleMediaServices\") == 0) {\n\t\thakios_mescal_init();\n\t}",
+        1,
+    );
+    let end_register = "\t_dyld_register_func_for_add_image(pat_image_added);";
+    if !text.contains(end_register) {
+        return Err("sapd-build: inject_mescal.m missing pat_image_added registration".into());
+    }
+    text = text.replacen(
+        end_register,
+        "\tif (!image_cb_registered) {\n\t\timage_cb_registered = true;\n\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t}",
+        1,
+    );
+    let early_return = "\tif (!ours) {\n\t\treturn;\n\t}";
+    if !text.contains(early_return) {
+        return Err("sapd-build: inject_mescal.m missing early !ours return".into());
+    }
+    text = text.replacen(
+        early_return,
+        "\tstatic bool image_cb_registered;\n\tif (!ours) {\n\t\tif (!image_cb_registered) {\n\t\t\timage_cb_registered = true;\n\t\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t\t}\n\t\treturn;\n\t}",
+        1,
+    );
+    fs::write(path, text)?;
+    Ok(())
 }
 
 /// The complete kit required by `build guest all`: host test/fetch binary, the
