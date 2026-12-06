@@ -136,6 +136,7 @@ const fn text(s: Switch, group: &'static str, title: &'static str, help: &'stati
 
 const BOOL: Kind = Kind::Bool;
 const TIB: u64 = 1 << 40;
+const MIB: u64 = 1 << 20;
 
 /// xnuhost's TAKEOVER_STOPPABLE (config.rs; a test checks they agree).
 pub const TAKEOVER_STOPPABLE: [&str; 8] =
@@ -864,6 +865,12 @@ const fn int(name: &'static str, min: i64, max: i64) -> Key {
 const fn sized(name: &'static str) -> Key {
     key(name, Kind::Size { min: 0, max: TIB - 1 })
 }
+/// A RAM headroom (ram-host-floor, ram-session-reserve, ram-gpu-reserve, ram-unlock-below): 0, or at least 1 MiB. A
+/// bare number is bytes, so `ram-session-reserve=2048` meant 2048 MiB but was 2 KiB, which the lock's minimum turned
+/// into 512 MiB: the 2026-12-06 Boot 15 locked 6656 MiB, the host swapped at 35 MB/s and xnuhost was killed.
+const fn headroom(name: &'static str) -> Key {
+    Key { also: &["0"], ..key(name, Kind::Size { min: MIB, max: TIB - 1 }) }
+}
 /// atoi's keys: any text is a number to xnuhost (0 without digits)
 const fn atoi(name: &'static str) -> Key {
     key(name, Kind::Text { max_len: 0 })
@@ -894,22 +901,22 @@ pub const KEYS: &[Key] = &[
     Key { also: &["auto"], ..key("ram", Kind::Size { min: 1, max: i64::MAX as u64 }) },
     Key { also: &["off", "auto"], ..sized("ram-view") },
     int("ram-percent", 10, 100),
-    sized("ram-host-floor"),
+    headroom("ram-host-floor"),
     key("ram-meminfo", Kind::Text { max_len: 256 }),
     int("host-mem-log", 0, 86400),
     int("usb-log", 0, 3600),
     flag("ram-giveback"),
     flag("ram-prefault"),
     flag("ram-lock"),
-    sized("ram-session-reserve"),
+    headroom("ram-session-reserve"),
     flag("ram-fit"),
     flag("ram-huge"),
-    sized("ram-gpu-reserve"),
+    headroom("ram-gpu-reserve"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
     int("ram-tasks", 0, 4096),
     sized("ram-task-cost"),
-    sized("ram-unlock-below"),
+    headroom("ram-unlock-below"),
     int("return-graceful-ms", 0, 120000),
     int("ready-content-wait", 0, 480),
     atoi("width"),
@@ -1217,6 +1224,20 @@ mod tests {
             let rule = key_named(name).unwrap().rule();
             assert_eq!(check(&rule, &longest), Ok(()), "{name}");
             assert!(check(&rule, &format!("{longest}0")).is_err(), "{name}: one byte more");
+        }
+    }
+
+    #[test]
+    fn a_ram_headroom_is_zero_or_at_least_a_mib() {
+        // Boot 15 (2026-12-06): `ram-session-reserve=2048` (bytes) became a 512 MiB headroom and the host swapped.
+        for name in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below"] {
+            let rule = key_named(name).unwrap().rule();
+            for bad in ["2048", "1023K", "lots"] {
+                assert!(check(&rule, bad).is_err(), "{name}={bad}");
+            }
+            for good in ["0", "1M", "2048M", "2G", "1048576"] {
+                assert_eq!(check(&rule, good), Ok(()), "{name}={good}");
+            }
         }
     }
 

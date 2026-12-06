@@ -74,6 +74,13 @@ fn settings_and_sizes() {
         c.set("ram-giveback", "2").is_err() && c.set("ram-lock", "x").is_err() && c.set("ram-prefault", "").is_err()
     );
     assert!(c.set("ram-session-reserve", "lots").is_err() && c.set("ram-unlock-below", "2T").is_err());
+    // A headroom is 0 or at least 1 MiB: Boot 15's (2026-12-06) bare `ram-session-reserve=2048` was 2 KiB, the lock's
+    // minimum made it 512 MiB, and the guest got 6656 MiB until the host swapped and killed xnuhost. Refused now.
+    for key in ["ram-host-floor", "ram-session-reserve", "ram-gpu-reserve", "ram-unlock-below"] {
+        assert!(c.set(key, "2048").is_err() && c.set(key, "1023K").is_err(), "{key}");
+        assert!(c.set(key, "0").is_ok() && c.set(key, "1M").is_ok() && c.set(key, "1048576").is_ok(), "{key}");
+    }
+    assert!(c.set("ram-session-reserve", "2048M").is_ok() && c.ram_session_reserve == 2048 << 20);
     assert!(c.set("ram-fit", "x").is_err() && c.set("ram-pagetable-percent", "51").is_err());
     assert!(c.set("ram-ondemand", "2").is_err() && c.set("ram-ondemand", "1").is_ok());
     assert!(

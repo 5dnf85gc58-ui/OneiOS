@@ -1064,6 +1064,17 @@ fn size_below_tib(value: &str) -> Result<u64, BadSetting> {
     }
 }
 
+/// A RAM headroom (ram-host-floor, ram-session-reserve, ram-gpu-reserve, ram-unlock-below): 0 or 1 MiB to 1 TiB, as
+/// the switches catalog says. A bare number is bytes: `ram-session-reserve=2048` was 2 KiB, which the lock's minimum
+/// raised to 512 MiB, and the 2026-12-06 Boot 15 then locked 6656 MiB until the host swapped and killed xnuhost. Now
+/// it is refused (a warning, and the default stays).
+fn headroom_size(value: &str) -> Result<u64, BadSetting> {
+    match size_below_tib(value)? {
+        v if v == 0 || v >= MIB => Ok(v),
+        _ => Err(BadSetting),
+    }
+}
+
 fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
@@ -1341,7 +1352,7 @@ impl Config {
                 }
             }
             "ram-percent" => self.ram_percent = number(value, 10, 100)?,
-            "ram-host-floor" => self.ram_host_floor = size_below_tib(value)?,
+            "ram-host-floor" => self.ram_host_floor = headroom_size(value)?,
             "ram-meminfo" => self.ram_meminfo = text(value, 256)?,
             "host-mem-log" => self.host_mem_log = number(value, 0, 86400)?,
             "usb-log" => self.usb_log = number(value, 0, 3600)?,
@@ -1349,10 +1360,10 @@ impl Config {
             "ram-ondemand" => self.ram_ondemand = flag(value)?,
             "ram-prefault" => self.ram_prefault = flag(value)?,
             "ram-lock" => self.ram_lock = flag(value)?,
-            "ram-session-reserve" => self.ram_session_reserve = size_below_tib(value)?,
+            "ram-session-reserve" => self.ram_session_reserve = headroom_size(value)?,
             "ram-fit" => self.ram_fit_on = flag(value)?,
             "ram-huge" => self.ram_huge = flag(value)?,
-            "ram-gpu-reserve" => self.ram_gpu_reserve = size_below_tib(value)?,
+            "ram-gpu-reserve" => self.ram_gpu_reserve = headroom_size(value)?,
             "ram-pagetable-percent" => self.ram_pagetable_percent = number(value, 0, 50)?,
             "ram-hold-percent" => self.ram_hold_percent = number(value, 0, 50)?,
             "ram-tasks" => self.ram_tasks = number(value, 0, 4096)?,
@@ -1364,7 +1375,7 @@ impl Config {
                     _ => return Err(SetError::BadValue),
                 }
             }
-            "ram-unlock-below" => self.ram_unlock_below = size_below_tib(value)?,
+            "ram-unlock-below" => self.ram_unlock_below = headroom_size(value)?,
             "return-graceful-ms" => self.return_graceful_ms = number(value, 0, 120000)?,
             "ready-content-wait" => self.ready_content_wait = number(value, 0, 480)?,
             "width" => self.width = parse::atoi(value) as u32,
