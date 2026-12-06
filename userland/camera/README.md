@@ -393,6 +393,39 @@ find sync group` were in Boot 13 189 times with no graph failure. The stream now
 (CDHash `3d5638c7`), staged over the Boot 15 addon with `ios addon --merge ... --camera ... --replace`. **Not booted
 yet** when written. Proof: no `failed to set SceneClassifierVersion`, no `(-16401)`, and the viewfinder open.
 
+**Booted 2026-12-06 (Boot 15d, `out/boot15d/ioslog.txt`):** `failed to set SceneClassifierVersion` is gone (the stream
+logs `set (kept, no scene classifier) SceneClassifierVersion = 1282`), but the graph still failed **-16401** at the
+same `BWGraph.m:1395`, 116 times in one Camera session, viewfinder closed with `RuntimeError`. So the property was one
+cause, not the last one.
+
+## The graph's format resolution, named (Boot 15d, 2026-12-06)
+
+Where `BWGraph.m:1395` is, read with `oneios-tool sym` on 24B156's cache (`sym imm --image CMCapture 1395`, `sym
+callers`, `sym stub`; tools/oneios-tool/README.md): the assert is in `-[BWGraph commitConfigurationWithID:error:]`,
+taken when `-[BWGraph _resolveFormats:]` returns an error. `_resolveFormats:` walks every node's outputs and fails when
+one `-[BWNodeConnection resolveCommonBufferFormat]` answers NO: `+[BWVideoFormat formatByResolvingRequirements:
+printErrors:]` found no format that both ends of the connection accept (pixel formats, sizes, alignments). CMCapture
+logs nothing about which connection. The step before it in the log is `-[BWPhotonicEngineNode
+_setupProcessorControllerConfigurations]` (the still-image graph); `BWPhotonicEngineNode`'s video input takes 8- or
+10-bit 4:2:0 (`inputIs10Bit`) plus `FigCaptureSupportedCompressedPixelFormatsForSettings` with its own width, height
+and row alignments, and a second input for sensor raw stills.
+
+`OneiOSCamera.c` (`oneios_camera_name_format_failures`, run at load) now wraps those two methods, leaving their answers
+unchanged. When a connection finds no common format it logs, at most 8 times a process:
+
+```
+ONEIOS CAMERA: ios: cameracaptured[N]: format: connection 1 of this process found no common format (graph -16401): media vide
+ONEIOS CAMERA: ios: cameracaptured[N]: format: from [1/k] <the output's node>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: to [1/k] <the input's node>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: output requires / input requires [i/k] <their format requirements>
+ONEIOS CAMERA: ios: cameracaptured[N]: format: unmet together [i/k] <the requirements formatByResolvingRequirements could not meet>
+```
+
+and at load `format: graph format failures are named (resolveCommonBufferFormat wrapped, formatByResolvingRequirements
+wrapped)`. A lasting log (only on a failure), so the next mismatch is named in one boot. Built 2026-12-06 (CDHash
+`c1cbeb46`), merged over Boot 15c's addon with `ios addon --merge ... --camera ... --replace` (`out/boot15e-stage`).
+**Not booted** when written.
+
 ## What the next session's logs must show
 
 Kernel log (`xnuhost.log`):

@@ -183,10 +183,185 @@ oneios_camera_disable_ane_smartstyle(void)
 	}
 }
 
+/*
+ * The graph's format failures, named (a lasting log, only on failure). Boot 15c: once the stream listed
+ * SceneClassifierVersion, every graph build still failed -16401 at BWGraph.m:1395, which is -[BWGraph
+ * commitConfigurationWithID:error:] after -[BWGraph _resolveFormats:]: one -[BWNodeConnection
+ * resolveCommonBufferFormat] answered NO (no format both of its ends accept) and CMCapture logs nothing about which.
+ * The wrappers below keep CMCapture's answers unchanged; when a connection fails they log its two nodes, its media
+ * type and, from +[BWVideoFormat formatByResolvingRequirements:printErrors:] calls inside it that came back nil, the
+ * requirements that could not be met (pixel formats, sizes, alignments). At most FORMAT_FAILURE_LOGS failures per
+ * process: the camera app retries a failed graph about 100 times a session.
+ */
+#define FORMAT_FAILURE_LOGS 8
+#define DESCRIPTION_MAX 1400
+
+struct objc_fns {
+	void *(*get_class)(const char *);
+	void *(*sel)(const char *);
+	void *(*instance_method)(void *, void *);
+	void *(*class_method)(void *, void *);
+	oneios_objc_imp_t (*set_imp)(void *, oneios_objc_imp_t);
+	bool (*responds)(void *, void *);
+	void *(*object_class)(void *);
+	void *(*pool_push)(void);
+	void (*pool_pop)(void *);
+	void *msg_send;
+};
+
+static struct objc_fns objc;
+static bool (*orig_resolve_common)(void *, void *);
+static void *(*orig_format_by_resolving)(void *, void *, void *, bool);
+static _Thread_local int resolving_depth;
+static _Thread_local char unmet[DESCRIPTION_MAX];
+static int format_failures;
+
+/* [obj sel], or NULL when obj is nil or does not answer sel. */
+static void *
+send0(void *obj, const char *sel_name)
+{
+	void *sel = objc.sel(sel_name);
+
+	if (obj == NULL || sel == NULL || !objc.responds(objc.object_class(obj), sel)) {
+		return NULL;
+	}
+	return ((void *(*)(void *, void *))objc.msg_send)(obj, sel);
+}
+
+/* [[obj description] UTF8String] (or [obj sel] first) copied into out, "nil" for none; whitespace runs folded. */
+static const char *
+describe(void *obj, const char *sel_name, char *out, size_t size)
+{
+	void *value = sel_name != NULL ? send0(obj, sel_name) : obj;
+	void *text = send0(value, "description");
+	const char *utf8 = send0(text, "UTF8String");
+	size_t n = 0;
+	bool space = false;
+
+	if (size == 0) {
+		return out;
+	}
+	if (utf8 == NULL) {
+		utf8 = value == NULL ? "nil" : "?";
+	}
+	for (; *utf8 != 0 && n + 1 < size; utf8++) {
+		bool ws = *utf8 == ' ' || *utf8 == '\n' || *utf8 == '\t';
+
+		if (ws && space) {
+			continue;
+		}
+		out[n++] = ws ? ' ' : *utf8;
+		space = ws;
+	}
+	out[n] = 0;
+	return out;
+}
+
+/* A long text over several lines of the log (oneios_camera_say keeps 512 bytes a line). */
+static void
+say_long(const char *label, const char *text)
+{
+	const size_t piece = 360;
+	size_t len = strlen(text);
+	size_t parts = len == 0 ? 1 : (len + piece - 1) / piece;
+
+	for (size_t part = 0; part < parts; part++) {
+		size_t at = part * piece;
+		size_t n = len - at < piece ? len - at : piece;
+
+		oneios_camera_say("format: %s [%zu/%zu] %.*s", label, part + 1, parts, (int)n, text + at);
+	}
+}
+
+static void *
+hook_format_by_resolving(void *cls, void *cmd, void *requirements, bool print_errors)
+{
+	void *format = orig_format_by_resolving(cls, cmd, requirements, print_errors);
+
+	if (format == NULL && resolving_depth > 0) {
+		describe(requirements, NULL, unmet, sizeof(unmet));
+	}
+	return format;
+}
+
+static bool
+hook_resolve_common(void *self, void *cmd)
+{
+	bool ok;
+
+	resolving_depth++;
+	if (resolving_depth == 1) {
+		unmet[0] = 0;
+	}
+	ok = orig_resolve_common(self, cmd);
+	resolving_depth--;
+	if (!ok && resolving_depth == 0 && format_failures < FORMAT_FAILURE_LOGS) {
+		void *pool = objc.pool_push != NULL ? objc.pool_push() : NULL;
+		char from[DESCRIPTION_MAX], to[DESCRIPTION_MAX], media[64];
+		void *output = send0(self, "output");
+		void *input = send0(self, "input");
+
+		format_failures++;
+		oneios_camera_say("format: connection %d of this process found no common format (graph -16401): media %s",
+		    format_failures, describe(output, "mediaType", media, sizeof(media)));
+		say_long("from", describe(send0(output, "node"), NULL, from, sizeof(from)));
+		say_long("to", describe(send0(input, "node"), NULL, to, sizeof(to)));
+		say_long("output requires", describe(output, "formatRequirements", from, sizeof(from)));
+		say_long("input requires", describe(input, "formatRequirements", to, sizeof(to)));
+		if (unmet[0] != 0) {
+			say_long("unmet together", unmet);
+		}
+		if (pool != NULL) {
+			objc.pool_pop(pool);
+		}
+	}
+	return ok;
+}
+
+void
+oneios_camera_name_format_failures(void)
+{
+	static bool done;
+	void *cls, *m;
+
+	if (done || oneios_camera_off()) {
+		return;
+	}
+	objc.get_class = dlsym(RTLD_DEFAULT, "objc_getClass");
+	objc.sel = dlsym(RTLD_DEFAULT, "sel_registerName");
+	objc.instance_method = dlsym(RTLD_DEFAULT, "class_getInstanceMethod");
+	objc.class_method = dlsym(RTLD_DEFAULT, "class_getClassMethod");
+	objc.set_imp = dlsym(RTLD_DEFAULT, "method_setImplementation");
+	objc.responds = dlsym(RTLD_DEFAULT, "class_respondsToSelector");
+	objc.object_class = dlsym(RTLD_DEFAULT, "object_getClass");
+	objc.pool_push = dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
+	objc.pool_pop = dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
+	objc.msg_send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+	if (objc.get_class == NULL || objc.sel == NULL || objc.instance_method == NULL || objc.class_method == NULL ||
+	    objc.set_imp == NULL || objc.responds == NULL || objc.object_class == NULL || objc.msg_send == NULL ||
+	    (objc.pool_push == NULL) != (objc.pool_pop == NULL)) {
+		return;
+	}
+	done = true;
+	cls = objc.get_class("BWVideoFormat");
+	m = cls != NULL ? objc.class_method(cls, objc.sel("formatByResolvingRequirements:printErrors:")) : NULL;
+	if (m != NULL) {
+		orig_format_by_resolving = (void *(*)(void *, void *, void *, bool))objc.set_imp(m, (oneios_objc_imp_t)hook_format_by_resolving);
+	}
+	cls = objc.get_class("BWNodeConnection");
+	m = cls != NULL ? objc.instance_method(cls, objc.sel("resolveCommonBufferFormat")) : NULL;
+	if (m != NULL) {
+		orig_resolve_common = (bool (*)(void *, void *))objc.set_imp(m, (oneios_objc_imp_t)hook_resolve_common);
+	}
+	oneios_camera_say("format: graph format failures are named (resolveCommonBufferFormat %s, formatByResolvingRequirements %s)",
+	    orig_resolve_common != NULL ? "wrapped" : "not found", orig_format_by_resolving != NULL ? "wrapped" : "not found");
+}
+
 __attribute__((constructor))
 static void
 oneios_camera_load(void)
 {
 	oneios_camera_say("loaded (H9ISPCaptureDeviceCreate for CMCapture's vendor)%s", access(OFF_FILE, F_OK) == 0 ? "; off" : "");
 	oneios_camera_disable_ane_smartstyle();
+	oneios_camera_name_format_failures();
 }

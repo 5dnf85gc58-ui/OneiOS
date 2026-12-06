@@ -19,6 +19,9 @@ bool oneios_camera_off(void);
 /* Disable ANE-only SmartStyle / TextureStyle capability getters in CMCapture when the host has no Apple Neural Engine
  * (safe no-op if CMCapture classes are not loaded or oneios-camera-smartstyle=1 is in kern.bootargs). */
 void oneios_camera_disable_ane_smartstyle(void);
+/* Wrap -[BWNodeConnection resolveCommonBufferFormat] and +[BWVideoFormat formatByResolvingRequirements:printErrors:]
+ * (answers unchanged) so a connection with no common format logs its nodes and requirements ("format: ..."). */
+void oneios_camera_name_format_failures(void);
 
 /* Scales a frame's NV12 picture into a two-plane 4:2:0 buffer of any size (nearest pixel; video_range: 420v's
  * 16-235/240 levels), into a two-plane 10-bit buffer ('x420'/'xf20' 4:2:0, or 'x422'/'xf22' 4:2:2 with chroma_422;

@@ -4148,6 +4148,17 @@ single remaining graph-build blocker (188/188 failures):
   `reading frames through AppleH9CamIn`, `the first frame:`, and `PrimaryScaler: the first picture given` with live
   rear and front viewfinder frames.
 
+### Boot 15: the still-image graph's -16401 (SceneClassifierVersion, then format resolution; 2026-12-06)
+
+- Boot 15b: every graph build failed -16401 (`BWGraph.m:1395`) after the stream refused `SceneClassifierVersion`
+  (-12787). The stream now lists it (23899595); booted in Boot 15d: that failure is gone, the -16401 is not (116 times
+  in one Camera session, viewfinder closed).
+- Traced with `oneios-tool sym imm`/`stub`/`callers` (new, tools/oneios-tool/README.md) to `-[BWGraph
+  commitConfigurationWithID:error:]` -> `_resolveFormats:` -> a `-[BWNodeConnection resolveCommonBufferFormat]` with no
+  common format, which CMCapture does not log. The plug-in now wraps it (answers unchanged) and logs the connection's
+  nodes and unmet requirements on a failure (`format: ...` lines; userland/camera/README.md "The graph's format
+  resolution, named"). Built (CDHash `c1cbeb46`), staged as `out/boot15e-stage/kernel.kc.gpuaddon`; not booted.
+
 ### Missing, unknown
 
 - **The first session with the sensor IDs, the resolved formats and the two Metal fixes** (the phone check:
