@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAGIC: &[u8; 8] = b"ONEIOSDX";
-pub const VERSION: u32 = 2;
+/// 3 (2026-12-06): at one address a real name wins over the cache's `<redacted>` placeholder.
+pub const VERSION: u32 = 3;
 const HEADER: usize = 128;
 /// dsc.py's slide step, and the page size the call bitmap is laid out by.
 pub const SLIDE_STEP: u64 = 0x4000;
@@ -429,6 +430,9 @@ fn build_calls(cache: &Cache) -> Result<(u64, u64, usize, Vec<AtomicU64>)> {
     Ok((page_base, pages, row_words, words))
 }
 
+/// The name the cache gives a symbol whose name it removed.
+const REDACTED: &[u8] = b"<redacted>";
+
 struct ImageSyms {
     /// (value, offset in `names`).
     entries: Vec<(u64, u32)>,
@@ -443,7 +447,9 @@ fn image_syms(cache: &Cache, index: usize, text: Option<(u64, u64)>) -> Result<I
     let mut raw = cache.raw_symbols(index)?;
     out.read = raw.len();
     raw.retain(|&(value, _)| value < text_end);
-    // dsc.py sorts (value, name) with the names decoded; equal values keep their last name.
+    // dsc.py sorts (value, name) with the names decoded; equal values keep their last name, except that the
+    // cache's `<redacted>` placeholder never replaces a real name (it sorts after `-[` and `+[`, so ObjC methods
+    // were named `<redacted>` in every answer before index format 3).
     raw.sort_by(|a, b| {
         a.0.cmp(&b.0).then_with(|| {
             if a.1 == b.1 {
@@ -458,7 +464,11 @@ fn image_syms(cache: &Cache, index: usize, text: Option<(u64, u64)>) -> Result<I
     let mut kept: Vec<(u64, &[u8])> = Vec::with_capacity(raw.len());
     for entry in raw {
         match kept.last_mut() {
-            Some(last) if last.0 == entry.0 => *last = entry,
+            Some(last) if last.0 == entry.0 => {
+                if entry.1 != REDACTED || last.1 == REDACTED {
+                    *last = entry;
+                }
+            }
             _ => kept.push(entry),
         }
     }

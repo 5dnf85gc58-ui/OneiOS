@@ -1889,6 +1889,30 @@ to find that the capture stream's output names (`PrimaryScaler`, `SecondaryScale
 AnimationKit's (`docs/s24-fps-heat-camera.md`), and that `+[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]`
 is still a class method. Tests: `tests/synthetic.rs` `strings_pointers_and_page_pairs`.
 
+**`sym imm`, `sym stub`, stub names in `dis`, real names over `<redacted>` (2026-12-06, the camera's graph -16401):**
+for finding which CMCapture function a `Fig assert ... (BWGraph.m:1395)` line comes from, and following an Objective-C
+call chain on iOS 27, without IDA.
+
+```sh
+oneios-tool sym imm [--image NAME] VALUE...      # every movz/movn that loads VALUE (decimal, or 0x hex; negative too): an assert's line
+oneios-tool sym stub SELECTOR...                 # every objc_msgSend$SELECTOR stub (iOS 27 keeps them past the images)
+oneios-tool sym callers STUB                     # then: every send of SELECTOR, named
+```
+
+`imm` scans every image's `__TEXT` (or only the images whose file name `--image` gives, repeatable) for `mov wN|xN,
+#VALUE` (movz, or movn for a negative value; a 32-bit register matches the low 32 bits); a value nothing loads is
+said, status 1. Fig's asserts pass the line in `w7` to a cold function next to a reference to the file name, so `imm
+--image CMCapture 1395` plus `refs` of `cstr BWGraph.m` gives the assert, and `callers` of that cold function the
+method that failed. On 24B156 (7.0 GB cache, 20 cores): 20 ms for CMCapture alone, 0.3 s for the whole cache.
+`stub` finds a selector's text (`cstr`) and scans the cache's executable mappings for `adrp x1` + `add x1, x1` + `b`
+stubs that form it (0.2 s, the `cstr` before it 0.9 s); `refs` and `callers` scan images only and never reached them.
+`dis` names a `bl` to such a stub `objc_msgSend$SELECTOR` (the `add x1` and the `ldr x1` selector-reference forms).
+Index format 3: at one address the cache's `<redacted>` placeholder no longer replaces a real name (it sorted after
+`-[` and `+[`, so every Objective-C method was `<redacted>` in `sym`, `callers` and `dis` answers); an older index is
+rebuilt by itself on the first call (1.5 s on 24B156). Used on 24B156 (`ONEIOS_DSC_DIR=out/dsc-24B156`) to trace the
+camera's -16401 to `-[BWGraph commitConfigurationWithID:error:]` -> `_resolveFormats:` -> `-[BWNodeConnection
+resolveCommonBufferFormat]` (userland/camera/README.md). Tests: `tests/synthetic.rs` `immediates_and_objc_stubs`.
+
 ```sh
 ONEIOS_DSC_DIR=<cache folder> tools/oneios-tool/tests/sym/compare-golden.sh
 ```
