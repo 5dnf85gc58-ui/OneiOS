@@ -264,10 +264,7 @@ impl Snapshot {
             None => "unknown (dumpsys isub unavailable)",
         };
         let slot_switch = self.props.esim_slotswitch.as_deref().unwrap_or("unknown");
-        lines.push(format!(
-            "  eSIM/eUICC: {euicc}; slot-switch {slot_switch}; {}",
-            self.subs.esim_counts()
-        ));
+        lines.push(format!("  eSIM/eUICC: {euicc}; slot-switch {slot_switch}; {}", self.subs.esim_counts()));
         if let Some(u) = &self.uplink {
             let tbl = u.table.as_deref().unwrap_or("-");
             lines.push(format!("  uplink: dev {} (table {tbl}, kind {:?})", u.dev, u.kind));

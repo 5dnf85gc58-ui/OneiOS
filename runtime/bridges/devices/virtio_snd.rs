@@ -676,8 +676,8 @@ mod tests {
     #[test]
     fn helper_capture_reaches_the_guest_and_stop_reaches_the_helper() {
         use crate::audio::proto::{au_message, AuHeader, AU_HEADER, AU_PCM, AU_START, AU_STOP};
-        use crate::proto::wire::Wire;
         use crate::audio::AudioHelper;
+        use crate::proto::wire::Wire;
         use std::os::fd::AsRawFd;
 
         install();
@@ -707,13 +707,20 @@ mod tests {
                         }
                     }
                     if capturing {
-                        let pcm: Vec<i16> = (0..240).map(|_| { n = n.wrapping_add(1); n }).collect();
+                        let pcm: Vec<i16> = (0..240)
+                            .map(|_| {
+                                n = n.wrapping_add(1);
+                                n
+                            })
+                            .collect();
                         let pkt = au_message(
                             AuHeader { kind: AU_PCM, output: 0, channels: 1, value: 240, ..Default::default() },
                             &pcm,
                         );
                         // SAFETY: a valid buffer of its length on an open socket.
-                        let r = unsafe { libc::send(fd, pkt.as_ptr().cast(), pkt.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+                        let r = unsafe {
+                            libc::send(fd, pkt.as_ptr().cast(), pkt.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+                        };
                         if r > 0 {
                             sent.fetch_add(1, Ordering::Relaxed);
                         }
@@ -766,7 +773,11 @@ mod tests {
         }
         assert_eq!(control(&mut drv, &u32s(&[R_PCM_STOP, 1])), S_OK);
         fake.join().unwrap();
-        assert!(periods >= 40, "the guest got {periods} periods of the {} the helper sent", sent.load(Ordering::Relaxed));
+        assert!(
+            periods >= 40,
+            "the guest got {periods} periods of the {} the helper sent",
+            sent.load(Ordering::Relaxed)
+        );
         assert!(stopped.load(Ordering::Acquire), "the helper never got AU_STOP(input)");
     }
 }

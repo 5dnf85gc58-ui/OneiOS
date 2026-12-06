@@ -1006,10 +1006,10 @@ fn audio_helper() {
         (s.target_peak, s.underruns)
     };
     fake.reset_late();
-    p.play(&run, 5.0, 0.0);
+    p.play(&run, 6.0, 0.0);
     let settled = run.helper.ring().target;
     eprintln!(
-        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 5 s on time",
+        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 6 s on time",
         frames_ms(peak),
         frames_ms(settled)
     );
@@ -1188,10 +1188,10 @@ fn audio_helper() {
         (s.target_peak, s.underruns)
     };
     fake.reset_late();
-    p.play(&run, 5.0, 0.0);
+    p.play(&run, 6.0, 0.0);
     let settled = run.helper.ring().target;
     eprintln!(
-        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 5 s on time",
+        "   {late_underruns} underruns while late; the target up to {} ms, {} ms after 6 s on time",
         frames_ms(peak),
         frames_ms(settled)
     );

@@ -1929,7 +1929,9 @@ impl Helper {
             if d.is_none() {
                 if let Some(t) = locked(&self.in_thread).take() {
                     if !t.is_finished() {
-                        eprintln!("oneios-audio: microphone stopped while it opened: closed when AAudio's open returns");
+                        eprintln!(
+                            "oneios-audio: microphone stopped while it opened: closed when AAudio's open returns"
+                        );
                     }
                 }
             }
@@ -2100,7 +2102,9 @@ impl Helper {
                 drop(inp);
                 d.stream.request_stop();
                 d.stream.close();
-                eprintln!("oneios-audio: microphone: opened and started in {took_ms} ms, after the guest's STOP: closed");
+                eprintln!(
+                    "oneios-audio: microphone: opened and started in {took_ms} ms, after the guest's STOP: closed"
+                );
                 return;
             }
             *inp = Some(Arc::clone(&d));
