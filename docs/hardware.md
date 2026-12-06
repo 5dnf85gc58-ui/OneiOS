@@ -4220,6 +4220,11 @@ single remaining graph-build blocker (188/188 failures):
   built only for `responsiveShutterSupported` and `fastCapturePrioritizationEnabled`; the plug-in now answers
   `responsiveShutterSupported` NO on both still pipeline configurations (load line `shutter: ...`). Built (CDHash
   `a77ddd74`), staged as `out/boot15g-stage/kernel.kc.gpuaddon`, Boot 15g.
+- Boot 15g: the gate loaded and -16401 stayed: the compressed shot buffer's input takes any format (passthrough), so
+  it was not the node asking for `[bxc8, bvc8]`. The cause was the stream's `SensorRawPixelFormat` `bgg4`; a real
+  iPhone18,2 ISP hands out `bvc8` (`H16ISP::getCVPixelFormat`, registered by CoreVideo). The capture device now
+  reports `bvc8` (`PF_SENSOR_RAW`, `OneiOSCaptureDevice.c`), the format hook names the downstream nodes of a
+  passthrough (`format: downstream D ...`). Host tests pass; staged as `out/boot15h-stage/kernel.kc.gpuaddon`, Boot 15h.
 
 ### Missing, unknown
 

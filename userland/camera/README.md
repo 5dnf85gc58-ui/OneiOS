@@ -470,6 +470,22 @@ regrouped Bayer, so `oneios_camera_disable_responsive_shutter()` makes `responsi
 `a77ddd74`), host tests pass, staged as `out/boot15g-stage/kernel.kc.gpuaddon`. Proof lines: that load line, no
 `format: connection` line, `transitionToSessionStatus: ... Starting Running -> Running`.
 
+**Boot 15g (booted 2026-12-06): the shutter gate was not the cause; Boot 15h: the stream reports `bvc8` sensor raw.**
+15g loaded the gate (`shutter: ... 2 of 2`), the Cover Sheet flick opened the camera page and the session started,
+and every graph build still failed -16401 (about 12 a second) with the same unmet pair: the source's `bgg4` and
+`[bxc8, bvc8], WidthAlignment = 16`. Reading the code again (`sym dis`) showed the BWCompressedShotBufferNode's input
+is an empty requirement in passthrough: it never asked for `bxc8`. The cause is ours: the stream reported
+`SensorRawPixelFormat` `bgg4`, which no iPhone18,2 ISP hands out. Apple's `H16ISP::getCVPixelFormat` gives `bvc8`
+for sensor raw and CoreVideo registers it (`_pixelFormatDictionaryInit`), and the still pipeline's raw consumer takes
+only `bxc8`/`bvc8`. `OneiOSCaptureDevice.c` now reports `PF_SENSOR_RAW` = `bvc8` in `SensorRawPixelFormat`,
+`SensorRawOutputBufferPoolRequirements` and the raw outputs' configurations, and lists `bvc8`/`bxc8` first among
+the raw outputs' formats (`bgg4` and the others stay). The raw outputs stay passive (the software ISP never writes
+them). The Responsive Shutter gate stays: that node would compress raw frames we never write. The format hook
+now also follows a passthrough "to" node's outputs (`format: downstream D <node>` and its `input requires`, 4
+deep), so the next mismatch names the node that asks. Host tests pass (126). Staged as
+`out/boot15h-stage/kernel.kc.gpuaddon`, Boot 15h. Proof lines: no `format: connection` line,
+`transitionToSessionStatus: ... Starting Running -> Running`.
+
 ## What the next session's logs must show
 
 Kernel log (`xnuhost.log`):

@@ -294,6 +294,38 @@ say_long(const char *label, const char *text)
 	}
 }
 
+/* The nodes behind a passthrough "to" node, whose input requirements its own input carries (Boot 15g: the Still Image
+ * Coordinator's input said "any" while the unmet set held a [bxc8, bvc8] requirement from further down). Each output
+ * in passthrough mode is followed through its connection to the next node, up to 4 deep and 4 outputs a node:
+ * "format: downstream D <node> input requires ...". Only on a failure, under FORMAT_FAILURE_LOGS. */
+static void
+say_downstream(void *node, int depth)
+{
+	void *outputs = send0(node, "outputs");
+	void *at = objc.sel("objectAtIndex:");
+	size_t count = (size_t)(uintptr_t)send0(outputs, "count");
+	char text[DESCRIPTION_MAX], label[32];
+
+	if (outputs == NULL || at == NULL || depth > 4 || !objc.responds(objc.object_class(outputs), at)) {
+		return;
+	}
+	for (size_t i = 0; i < count && i < 4; i++) {
+		void *output = ((void *(*)(void *, void *, size_t))objc.msg_send)(outputs, at, i);
+		void *config = send0(output, "primaryMediaConfiguration");
+		void *input = send0(send0(output, "connection"), "input");
+		void *next = send0(input, "node");
+
+		if ((int)(intptr_t)send0(config, "passthroughMode") == 0 || next == NULL) {
+			continue;
+		}
+		snprintf(label, sizeof(label), "downstream %d", depth);
+		say_long(label, describe(next, NULL, text, sizeof(text)));
+		snprintf(label, sizeof(label), "downstream %d input requires", depth);
+		say_long(label, describe(input, "formatRequirements", text, sizeof(text)));
+		say_downstream(next, depth + 1);
+	}
+}
+
 static void *
 hook_format_by_resolving(void *cls, void *cmd, void *requirements, bool print_errors)
 {
@@ -332,6 +364,7 @@ hook_resolve_common(void *self, void *cmd)
 		if (unmet[0] != 0) {
 			say_long("unmet together", unmet);
 		}
+		say_downstream(send0(input, "node"), 1);
 		if (pool != NULL) {
 			objc.pool_pop(pool);
 		}
@@ -416,16 +449,14 @@ oneios_camera_disable_pocket_detection(void)
 }
 
 /*
- * Responsive Shutter off: its ring of compressed Bayer frames needs Apple's ISP (Boot 15f, 2026-12-06). With the
- * camera page open, every graph build of the front camera failed -16401 (the format hook's lines): the source's
- * sensor-raw output ('bgg4', SensorRawPixelFormat) meets the Still Image Coordinator, a passthrough, whose consumer
- * is the BWCompressedShotBufferNode, and that node takes only 'bxc8'/'bvc8' (CMCapture's regrouped Bayer layouts
- * that CMPhoto compresses: FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat). Our camera is a software ISP
- * that makes NV12 and never writes those. -[FigCapturePhotonicEngineSinkPipeline _buildStillImageSinkPipeline...]
- * adds the node only when the configuration's responsiveShutterSupported and fastCapturePrioritizationEnabled are
- * both YES, so responsiveShutterSupported answers NO on both still-image pipeline configurations: no node, no
- * compressed-format requirement, and the still path takes the coordinator's own buffers as on an iPhone without
- * Responsive Shutter.
+ * Responsive Shutter off: its ring of compressed raw frames needs Apple's ISP (Boot 15f, 2026-12-06).
+ * -[FigCapturePhotonicEngineSinkPipeline _buildStillImageSinkPipeline...] adds a BWCompressedShotBufferNode when the
+ * configuration's responsiveShutterSupported and fastCapturePrioritizationEnabled are both YES; it keeps a ring of
+ * the source's sensor-raw frames, each compressed by CMPhoto (SlimX). Our camera is a software ISP that makes NV12
+ * and never writes the raw outputs, so that ring would only compress empty buffers. responsiveShutterSupported
+ * answers NO on both still-image pipeline configurations, as on an iPhone without Responsive Shutter.
+ * (Boot 15g showed it was not the cause of the -16401: the shot buffer's input takes any format, in passthrough; the
+ * cause was the stream's bgg4 sensor raw, PF_SENSOR_RAW in OneiOSCaptureDevice.c.)
  */
 void
 oneios_camera_disable_responsive_shutter(void)
@@ -453,7 +484,7 @@ oneios_camera_disable_responsive_shutter(void)
 		}
 	}
 	oneios_camera_say("shutter: responsiveShutterSupported -> NO on %d of 2 still pipeline configurations (no "
-	    "compressed shot buffer: it takes only bxc8/bvc8 raw, which a software ISP does not write)", set);
+	    "compressed shot buffer: it would compress raw frames a software ISP never writes)", set);
 }
 __attribute__((constructor))
 static void

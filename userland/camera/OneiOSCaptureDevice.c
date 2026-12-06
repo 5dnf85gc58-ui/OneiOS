@@ -347,6 +347,14 @@ supported(const struct prop *p, size_t n)
 #define PF_GRB4 0x67726234u     /* 'grb4': kCVPixelFormatType_14Bayer_GRBG */
 #define PF_BGP2 0x62677032u     /* 'bgp2': packed Bayer raw */
 #define PF_BP16 0x62703136u     /* 'bp16': 16-bit packed Bayer raw (H16ISP::getCVPixelFormat) */
+#define PF_BVC8 0x62766338u     /* 'bvc8': regrouped (versatile) Bayer raw, H16ISP::getCVPixelFormat's sensor raw */
+#define PF_BXC8 0x62786338u     /* 'bxc8': its sibling layout (FigCapturePixelFormatEquivalentRegroupedLayoutPixelFormat) */
+/* The sensor-raw format a stream reports (SensorRawPixelFormat, SensorRawOutputBufferPoolRequirements, the raw outputs'
+ * configurations). Boot 15f/15g (2026-12-06): with bgg4 every Photo-mode graph failed -16401, the source's raw output
+ * (bgg4) meeting the still pipeline's raw consumer behind the Still Image Coordinator, which takes only [bxc8, bvc8]
+ * with WidthAlignment 16. A real iPhone18,2 ISP hands out bvc8 (H16ISP::getCVPixelFormat; CoreVideo registers it), so
+ * the stream reports bvc8 too. The raw outputs stay passive: the software ISP never writes them. */
+#define PF_SENSOR_RAW PF_BVC8
 #define MAX_STREAMS 2
 #define OUTPUTS 4
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "IntermediateTap" };
@@ -582,7 +590,7 @@ static CFDictionaryRef
 raw_output_info(int width, int height)
 {
 	static const uint32_t raw_pf[] = {
-		PF_BGG4, PF_RGG4, PF_GBR4, PF_GRB4, PF_BGP2, PF_BP16, PF_420F, PF_420V
+		PF_BVC8, PF_BXC8, PF_BGG4, PF_RGG4, PF_GBR4, PF_GRB4, PF_BGP2, PF_BP16, PF_420F, PF_420V
 	};
 
 	return output_info_for_formats(width, height, raw_pf, sizeof(raw_pf) / sizeof(raw_pf[0]));
@@ -750,7 +758,7 @@ format(CFStringRef name, CFDictionaryRef entry, struct ocf_format *k)
 	put(f, "VideoMinIntegrationTime", number_i(100));
 	put(f, "VideoMaxIntegrationTime", number_i(1000000 / 15));
 	put(f, "VideoRawBitDepth", number_i(10));
-	put(f, "SensorRawPixelFormat", number_i((int64_t)PF_BGG4));
+	put(f, "SensorRawPixelFormat", number_i((int64_t)PF_SENSOR_RAW));
 	put(f, "VideoMaxWidth", number_i(native_w));
 	put(f, "VideoMaxHeight", number_i(native_h));
 	put(f, "ISOBase", number_f(32));
@@ -1175,7 +1183,7 @@ raw_pool_requirements(const struct stream *s)
 	n = number_i(64);
 	CFDictionarySetValue(d, kCVPixelBufferPlaneAlignmentKey, n);
 	CFRelease(n);
-	n = number_i((int64_t)PF_BGG4);
+	n = number_i((int64_t)PF_SENSOR_RAW);
 	CFDictionarySetValue(d, kCVPixelBufferPixelFormatTypeKey, n);
 	CFRelease(n);
 	CFDictionarySetValue(d, kCVPixelBufferIOSurfacePropertiesKey, io);
@@ -2301,9 +2309,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera)
 	active_format_dims(s, &dw, &dh);
 	put(s->extra_configs, "Depth", make_metadata_feature_cfg(dw, dh, PF_420F));
 	put(s->extra_configs, "StillImageIntermediateTap", make_metadata_feature_cfg(dw, dh, PF_420F));
-	put(s->extra_configs, "StillImageRaw", make_metadata_feature_cfg(dw, dh, PF_BGG4));
-	put(s->extra_configs, "Raw", make_metadata_feature_cfg(dw, dh, PF_BGG4));
-	put(s->extra_configs, "StillImageQuadra", make_metadata_feature_cfg(dw, dh, PF_BGG4));
+	put(s->extra_configs, "StillImageRaw", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
+	put(s->extra_configs, "Raw", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
+	put(s->extra_configs, "StillImageQuadra", make_metadata_feature_cfg(dw, dh, PF_SENSOR_RAW));
 	put(s->extra_configs, "HueMap", make_metadata_feature_cfg(dw, dh, PF_L008));
 	put(s->extra_configs, "FrontEndPyramidScale0", make_metadata_feature_cfg(dw, dh, PF_420F));
 	put(s->extra_configs, "FrontEndPyramidScale1", make_metadata_feature_cfg(dw, dh, PF_420F));

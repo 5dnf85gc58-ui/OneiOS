@@ -1312,6 +1312,7 @@ Python scripts here until 2026-11-21 (`ios-sign.py`, `macho-check.py`, `make-tbd
 scripts/setup/ios-toolchain.sh          # one line: "ios toolchain: ok: SDK ..., <linker>, <clang>, iOS 27 stubs N"
                                         #        or "ios toolchain: missing: A; B" (each with the command that makes it)
 scripts/bg.sh ios-ld scripts/setup/ios-toolchain.sh --ld      # Linux, once: ld64 with .tbd support -> out/ios-toolchain (about 6 min)
+                                        # (its tools find libtapi by $ORIGIN, so out/ios-toolchain survives a moved or removed worktree)
 scripts/setup/ios-toolchain.sh --tbd     # once per image set: the iOS 27 stubs -> out/ios27-tbd (about 5 s)
 scripts/setup/ios-toolchain.sh --test   # builds, signs and checks out/ios-test/hello
 ```
