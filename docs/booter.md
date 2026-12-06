@@ -345,6 +345,11 @@ A port of DarwinBoot with no firmware under it (C until 2026-11-23, now the crat
   MobileGestalt's `MGIsDeviceOfType` compares it, and CoreMotion finds its platform and motion sensors only through it
   (docs/hardware.md 7i). Line: `identity: /product product-id 198f2278... (the iPhone18,2's) (product-id=auto;
   MobileGestalt's MGIsDeviceOfType, CoreMotion's platform)`, or with `off` `none: every MGIsDeviceOfType is NO, ...`.
+  Guard (2026-12-07): if `oneios-motion` is enabled and the loaded `kernel.kc` still contains the pre-`6cc8538f`
+  trailing `{0xff0c, 3}` Wake Gesture HID descriptor (`06 0c ff 09 03 a1 01 c0`, as in the Dec 1 release kernels
+  `f0de0d88fa28`/`7a5d4b40cdfd`), `xnuhost` skips `product-id` and logs `skipped: kernel still advertises {0xff0c, 3}
+  Wake Gesture beside oneios-motion ...` so an older kernel does not hit SpringBoard's `CMWakeGestureManager` 3×
+  `SIGABRT` / `initproc exited` reboot loop.
   With the A56's OpenGL ES (since 2026-11-25: xnuhost found `OneiOSRadeonGL.bundle` in the gpuaddon of the amdgpu
   renderer it picked, and the boot arguments' first `oneios-gpu-amd-gl=` word is `=1`: `config::ios16_gl_driver`) the
   fixup is left out, because the bundle answers CoreImage's EAGLContext. Line: `ios16: CoreImage's GL fallback fixup

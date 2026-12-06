@@ -5515,10 +5515,13 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
   Sensor" collection on every motion descriptor), decoded the orientation device's 8-byte `mach_absolute_time()` vendor
   clear report as a Wake Gesture struct (`IsSuppressionActive:192`), and aborted SpringBoard 3× in
   `+[CMWakeGestureManager toPropertyC:]` (`CMWakeGesturePhone.mm:591`), triggering a launchd recovery reboot.
-  **Fix (`staged/hid_motion.rs`, `OneiOSHidInput.cpp`):** strip `{0xff0c, 3}` from all four staged motion descriptors and
-  register exact `IOHIDEventDriver` personalities (`{"SPU", 0xff00, 3|9|0xa}` and `{"SPU", 0x20, 0x8a}`, score 100000)
-  directly. `prelink roots` still leaves `com.apple.driver.AppleSPU` and the four kexts that link it out of both
-  collections (`kernel/prelink/README.md`), and xnuhost / `oneios_motion_register` keep their AppleSPU clash guards.
+  **Fix (`staged/hid_motion.rs`, `OneiOSHidInput.cpp`, `session/board.rs`):** strip `{0xff0c, 3}` from all four staged
+  motion descriptors and register exact `IOHIDEventDriver` personalities (`{"SPU", 0xff00, 3|9|0xa}` and
+  `{"SPU", 0x20, 0x8a}`, score 100000) directly. `prelink roots` still leaves `com.apple.driver.AppleSPU` and the four
+  kexts that link it out of both collections (`kernel/prelink/README.md`), and xnuhost / `oneios_motion_register` keep
+  their AppleSPU clash guards. In addition, xnuhost (`session/board.rs`) checks the loaded `kernel.kc` for the legacy
+  `{0xff0c, 3}` descriptor bytes (`06 0c ff 09 03 a1 01 c0`) and skips injecting `product-id` when `oneios-motion` is
+  active against a pre-`6cc8538f` kernel (such as `v0.1.58` running with the stale `7a5d4b40cdfd` release kernel).
 - Light (`oneios-als-spu=1`): the light sensor as an iPhone's SPU ALS `{0xff00, 4}` (Transport SPU, Built-In, VendorID
   0x5ac, `ALSCurveInfo`: Jesvi-iOS's reading of CoreBrightness), wrapped via `OneiOSALSEvents.cpp` to emit
   `kIOHIDEventTypeAmbientLightSensor` (12) with `kIsBuiltIn=1` and full millilux 16.16 `IOFixed` illuminance
