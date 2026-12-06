@@ -35,6 +35,7 @@ void
 oneios_camera_say(const char *fmt, ...)
 {
 	static int console = -2;
+	static bool log_denied;
 	char line[512];
 	va_list ap;
 	int n;
@@ -57,9 +58,13 @@ oneios_camera_say(const char *fmt, ...)
 #ifdef ONEIOS_CAMERA_SAY_STDERR
 	(void)write(2, line, (size_t)n);        /* the host tests */
 #endif
-	if ((f = fopen(LOG_FILE, "a")) != NULL) {
-		fputs(line, f);
-		fclose(f);
+	if (!log_denied) {
+		if ((f = fopen(LOG_FILE, "a")) != NULL) {
+			fputs(line, f);
+			fclose(f);
+		} else if (errno == EPERM || errno == EACCES) {
+			log_denied = true;
+		}
 	}
 }
 

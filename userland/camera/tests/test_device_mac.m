@@ -106,16 +106,19 @@ int main(void)
     CHECK(mi && mi[@"sensorID"] != nil && mi[@"ModuleLensID"] != nil && mi[@"ModuleActuatorID"] != nil &&
           mi[@"ModuleIntegratorID"] != nil && mi[@"ModuleFocusID"] != nil && [mi[@"ModuleFocusID"] intValue] != 0 &&
           mi[@"ModuleIRFilterID"] != nil);
-    // SensorRawOutputBufferPoolRequirements & ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements:
+    // SensorRawOutputBufferPoolRequirements (NSDictionary) &
+    // ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements (NSArray<NSDictionary *>):
     // all 6 CoreVideo keys checked by BWFigVideoCaptureDevice sensorRawPixelFormat
-    for (NSString *rawKey in @[ @"SensorRawOutputBufferPoolRequirements",
-                                @"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements" ]) {
-      NSDictionary *rawReqs = (__bridge_transfer NSDictionary *)prop(stream, rawKey.UTF8String);
-      CHECK(rawReqs && rawReqs[(id)kCVPixelBufferPoolMinimumBufferCountKey] != nil &&
-            rawReqs[(id)kCVPixelBufferWidthKey] != nil && rawReqs[(id)kCVPixelBufferHeightKey] != nil &&
-            rawReqs[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
-            rawReqs[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
-            [rawReqs[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
+    NSDictionary *rawReqs = (__bridge_transfer NSDictionary *)prop(stream, "SensorRawOutputBufferPoolRequirements");
+    NSArray *rawReqsArr = (__bridge_transfer NSArray *)prop(stream, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements");
+    CHECK([rawReqs isKindOfClass:[NSDictionary class]]);
+    CHECK([rawReqsArr isKindOfClass:[NSArray class]] && rawReqsArr.count == 1 && [rawReqsArr[0] isKindOfClass:[NSDictionary class]]);
+    for (NSDictionary *d in @[ rawReqs ?: @{}, (rawReqsArr.count ? rawReqsArr[0] : @{}) ]) {
+      CHECK(d[(id)kCVPixelBufferPoolMinimumBufferCountKey] != nil &&
+            d[(id)kCVPixelBufferWidthKey] != nil && d[(id)kCVPixelBufferHeightKey] != nil &&
+            d[(id)kCVPixelBufferBytesPerRowAlignmentKey] != nil &&
+            d[(id)kCVPixelBufferPlaneAlignmentKey] != nil &&
+            [d[(id)kCVPixelBufferPixelFormatTypeKey] unsignedIntValue] == kCVPixelFormatType_14Bayer_BGGR);
     }
     // WhiteBalanceGain: listed (CMCapture asks it with requireSupported) and 1.0 each in 4.12 fixed point
     NSDictionary *wb = (__bridge_transfer NSDictionary *)prop(stream, "WhiteBalanceGain");

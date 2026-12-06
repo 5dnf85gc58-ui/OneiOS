@@ -187,11 +187,33 @@ blocker in `BWSmartStyleLearningNode` (188/188 failures across Back and Front).*
     capture intact.
   - Advertise and answer `"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements"` with
     `raw_pool_requirements(s)` in `OneiOSCaptureDevice.c`.
+- **Build & live S24 Ultra boot14 verification (`out/boot14-pulled-ioslog/ioslog.txt`):** `9a085acf...` fired
+  `smartstyle: disabled ANE-only SmartStyle/TextureStyle on no-ANE host (8/10 methods)` cleanly and **completely
+  eliminated** `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements (-12787)` and
+  `BWSmartStyleLearningNode (-31701 / -12780)` / `FigCaptureCameraSourcePipeline (-12786)`.
+
+**2026-12-06 (S24 Ultra boot14, `out/boot14-pulled-ioslog/ioslog.txt`, iOS 27.2.1 `24B156`, `H9ISP.mediacapture` CDHash
+`9a085acf...`): `cameracaptured` crashed with `SIGABRT` (`NSInvalidArgumentException`) 10 ms after `set VideoOutputHandlers`.**
+- **Root cause (verified via `ReportCrashService` ASI + `oneios-tool sym` on 24B156 `CMCapture`, slide `0xa890000`):**
+  - Uncaught exception: `-[__NSCFConstantString objectForKeyedSubscript:]: unrecognized selector sent to instance 0x1eff3b4b8`
+    at `0x1b0651f78` (`-[BWFigVideoCaptureDevice _copyActiveNondisruptiveSwitchingSensorRawBufferPoolRequirements]`,
+    called by `0x1b0651d1c` -> `sensorRawPixelFormat` `0x1b0651b00` -> `_updateOutputRequirements` `0x1b0645afc`).
+  - `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` expects a **`CFArrayRef` of requirement
+    `CFDictionaryRef`s** (`NSArray<NSDictionary *>`), NOT a single flat `CFDictionaryRef` (unlike
+    `SensorRawOutputBufferPoolRequirements`). Fast-enumerating the bare dict yielded its string keys and crashed when
+    subscripting them with the 6 CoreVideo keys.
+- **Fix (`OneiOSCaptureDevice.c`, `OneiOSCamera.c`, `tests/test_device_mac.m`, built + host-tested, NOT yet phone-booted):**
+  - Return a 1-element `CFArrayRef` wrapping `raw_pool_requirements(s)` for
+    `ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements` (keeping bare `CFDictionaryRef` for
+    `SensorRawOutputBufferPoolRequirements`), and preserve arbitrary `CFTypeRef` (array or dict) for
+    `SensorRawOutputBufferPools` and `SensorRawOutputRetainedBufferCounts`.
+  - Cache `EPERM`/`EACCES` on `/private/var/oneios/log/camera.log` in `oneios_camera_say()` to stop repeated sandbox
+    violation log spam.
 - **Build & host checks:** `oneios-tool build guest camera --build 24B156` (arm64e, 4 KiB pages, CDHash
-  `9a085acf49b0104f9d4b18f371ffda5d8359eb98`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
+  `74dd384370ae7d3acaa27ec104869d63c72079c4`), `oneios-tool ios macho-check --sdk` PASS (141/141 symbols bound),
   `userland/camera/tests/host.sh` PASS (28 reader + 126 formats/scalers/pool checks, 0 failed),
   `.github/scripts/check-invariants.sh` PASS. Remember to repack the **COMBINED** `.gpuaddon` (Metal + camera +
-  sapd/FairPlay) and update `owner-trust.json`/manifest before boot14!
+  sapd/FairPlay) and update `owner-trust.json`/manifest before boot15!
 
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 

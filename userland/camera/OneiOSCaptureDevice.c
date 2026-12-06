@@ -1071,8 +1071,8 @@ struct stream {
 	CFMutableDictionaryRef extra_enabled;   /* VideoOutputsEnabled for non-video outputs */
 	CFMutableDictionaryRef extra_handlers;  /* Handler dicts of passive outputs (StillImageRaw, Raw, Depth, Metadata, ...) */
 	CFTypeRef raw_pool;                     /* SensorRawOutputBufferPool */
-	CFDictionaryRef raw_pools;              /* SensorRawOutputBufferPools */
-	CFDictionaryRef raw_retained_counts;    /* SensorRawOutputRetainedBufferCounts */
+	CFTypeRef raw_pools;                    /* SensorRawOutputBufferPools (array or dict) */
+	CFTypeRef raw_retained_counts;          /* SensorRawOutputRetainedBufferCounts (array or dict) */
 	int raw_retained_count;                 /* SensorRawOutputRetainedBufferCount */
 	double raw_pool_max_fps;                /* MaximumFrameRateForSensorRawOutputBufferPoolRequirements */
 	int sensor_id;                  /* ModuleInfo sensorID (CameraSetup.plist DefaultSensorIDs) */
@@ -1556,11 +1556,22 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "HasAutoFocusPositionSensor") || key_is(key, "DeferAdditionOfAttachments") ||
 	    key_is(key, "LTMThumbnailMetadataEnabled") || key_is(key, "DeliverLTMThumbnailMetadataOnStreamingOutputs")) {
 		value = CFRetain(kCFBooleanFalse);
-	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements") ||
-	    key_is(key, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements")) {
+	} else if (key_is(key, "SensorRawOutputBufferPoolRequirements")) {
 		pthread_mutex_lock(&s->lock);
 		value = raw_pool_requirements(s);
 		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements")) {
+		/* BWFigVideoCaptureDevice _copyActiveNondisruptiveSwitchingSensorRawBufferPoolRequirements (24B156
+		 * CMCapture 0x1b0651e10..0x1b0651fb0) fast-enumerates this property as an NSArray<NSDictionary *> and
+		 * subscripts each entry with the 6 CoreVideo keys; returning a bare CFDictionary causes an uncaught
+		 * -[__NSCFConstantString objectForKeyedSubscript:] NSInvalidArgumentException -> SIGABRT. */
+		CFDictionaryRef req;
+
+		pthread_mutex_lock(&s->lock);
+		req = raw_pool_requirements(s);
+		pthread_mutex_unlock(&s->lock);
+		value = CFArrayCreate(NULL, (const void **)&req, 1, &kCFTypeArrayCallBacks);
+		CFRelease(req);
 	} else if (key_is(key, "SensorRawOutputBufferPool")) {
 		pthread_mutex_lock(&s->lock);
 		value = s->raw_pool != NULL ? CFRetain(s->raw_pool) : NULL;
@@ -1773,7 +1784,7 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		if (s->raw_pools != NULL) {
 			CFRelease(s->raw_pools);
 		}
-		s->raw_pools = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
+		s->raw_pools = value != NULL ? CFRetain(value) : NULL;
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
@@ -1788,7 +1799,7 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		if (s->raw_retained_counts != NULL) {
 			CFRelease(s->raw_retained_counts);
 		}
-		s->raw_retained_counts = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ? CFRetain(value) : NULL;
+		s->raw_retained_counts = value != NULL ? CFRetain(value) : NULL;
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
