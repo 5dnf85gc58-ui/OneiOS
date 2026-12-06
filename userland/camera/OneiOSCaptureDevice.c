@@ -1260,6 +1260,105 @@ is_thumbnail_config_key(CFStringRef key)
 	    key_is(key, "PostColorProcessingThumbnailConfiguration");
 }
 
+/*
+ * The colour each output was told to carry (Boot 15h, 2026-12-06). An ISP tags every output's buffers with the colour
+ * the source node asked for and reports those tags in VideoOutputsColorInfo; -[BWMultiStreamCameraSourceNode
+ * _verifyColorSpacePropertiesForAllOutputs] compares them with +[BWVideoFormat pixelBufferAttachmentsForColorSpace
+ * Properties:] for each output and fails the graph -12780 (BWMultiStreamCameraSourceNode.m:15630) on any mismatch.
+ * CMCapture never sets the property here, so the plug-in's check wrapper (OneiOSCamera.c) hands each output's
+ * expected attachments to oneios_camera_learn_output_colour(); the stream then reports them and tags that output's
+ * frames with them. Process-wide: every stream reports the one sRGB ColorSpace.
+ */
+static pthread_mutex_t colour_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFMutableDictionaryRef learned_colour;
+
+void
+oneios_camera_learn_output_colour(const void *output, const void *attachments)
+{
+	if (output == NULL || attachments == NULL || CFGetTypeID(output) != CFStringGetTypeID() ||
+	    CFGetTypeID(attachments) != CFDictionaryGetTypeID()) {
+		return;
+	}
+	pthread_mutex_lock(&colour_lock);
+	if (learned_colour == NULL) {
+		learned_colour = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	CFDictionarySetValue(learned_colour, output, attachments);
+	pthread_mutex_unlock(&colour_lock);
+}
+
+/* A copy of the learned colours (an empty dictionary when none), for VideoOutputsColorInfo. */
+static CFDictionaryRef
+learned_colour_copy(void)
+{
+	CFDictionaryRef d;
+
+	pthread_mutex_lock(&colour_lock);
+	d = learned_colour != NULL ? CFDictionaryCreateCopy(NULL, learned_colour) : NULL;
+	pthread_mutex_unlock(&colour_lock);
+	return d != NULL ? d : new_dict();
+}
+
+/* VideoOutputsColorInfo when CMCapture never set one: the source node's expected attachments of each of the stream's
+ * outputs (the rendered ones and the passive ones it configured), asked while the node allocates its pools
+ * (oneios_camera_node_colour_info); outside that, the colours learned before. With s->lock held. */
+static CFDictionaryRef
+node_colour_info(const struct stream *s)
+{
+	const char *names[OUTPUTS + 24];
+	char extra[24][64];
+	size_t n = 0;
+	const void *d;
+
+	for (int i = 0; i < OUTPUTS; i++) {
+		names[n++] = output_names[i];
+	}
+	if (s->extra_configs != NULL) {
+		CFIndex count = CFDictionaryGetCount(s->extra_configs);
+		const void **keys = calloc((size_t)count + 1, sizeof(void *));
+
+		if (keys != NULL) {
+			CFDictionaryGetKeysAndValues(s->extra_configs, keys, NULL);
+			for (CFIndex i = 0; i < count && n < OUTPUTS + 24; i++) {
+				if (CFGetTypeID(keys[i]) == CFStringGetTypeID() &&
+				    CFStringGetCString(keys[i], extra[n - OUTPUTS], sizeof(extra[0]), kCFStringEncodingUTF8)) {
+					names[n] = extra[n - OUTPUTS];
+					n++;
+				}
+			}
+			free(keys);
+		}
+	}
+	d = oneios_camera_node_colour_info(names, n);
+	return d != NULL ? d : learned_colour_copy();
+}
+
+/* Tags pb with the colour learned for output (true), or leaves it (false: the caller's defaults apply). */
+static bool
+tag_learned_colour(CVPixelBufferRef pb, const char *output)
+{
+	CFStringRef name = CFStringCreateWithCString(NULL, output, kCFStringEncodingUTF8);
+	CFDictionaryRef a = NULL;
+
+	pthread_mutex_lock(&colour_lock);
+	if (learned_colour != NULL && name != NULL) {
+		a = CFDictionaryGetValue(learned_colour, name);
+		if (a != NULL) {
+			CFRetain(a);
+		}
+	}
+	pthread_mutex_unlock(&colour_lock);
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	if (a == NULL) {
+		return false;
+	}
+	CVBufferSetAttachments(pb, a, kCVAttachmentMode_ShouldPropagate);
+	CFRelease(a);
+	return true;
+}
+
 static CFMutableDictionaryRef
 make_metadata_feature_cfg(int width, int height, uint32_t pf)
 {
@@ -1533,7 +1632,10 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
 		pthread_mutex_lock(&s->lock);
-		value = s->colour_info != NULL ? CFRetain(s->colour_info) : new_dict();
+		value = s->colour_info != NULL ? CFRetain(s->colour_info) : NULL;
+		if (value == NULL) {
+			value = node_colour_info(s);
+		}
 		pthread_mutex_unlock(&s->lock);
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(s->supported);
@@ -1925,11 +2027,13 @@ deliver_locked(struct stream *s, struct output *out, bool still, const struct on
 	}
 	/* Clear recycled pool buffer attachments so metadata from prior frames cannot leak across frames. */
 	CVBufferRemoveAllAttachments(pb);
-	if (pf != PF_BGRA) {
-		CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+	if (!tag_learned_colour(pb, out->name)) {
+		if (pf != PF_BGRA) {
+			CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
+		}
+		CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	}
-	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-	CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	if (md_attachment != NULL) {
 		CFMutableDictionaryRef m = new_dict();
 

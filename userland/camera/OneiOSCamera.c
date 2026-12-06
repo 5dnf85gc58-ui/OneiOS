@@ -486,6 +486,130 @@ oneios_camera_disable_responsive_shutter(void)
 	oneios_camera_say("shutter: responsiveShutterSupported -> NO on %d of 2 still pipeline configurations (no "
 	    "compressed shot buffer: it would compress raw frames a software ISP never writes)", set);
 }
+
+/*
+ * Each output's colour, as an ISP reports it (Boot 15h/15i, 2026-12-06). With the sensor raw fixed the graph built,
+ * and every session start then failed -12780 at -[BWMultiStreamCameraSourceNode _verifyColorSpacePropertiesForAllOutputs]
+ * (BWMultiStreamCameraSourceNode.m:15630): for each output it compares the stream's VideoOutputsColorInfo[output] with
+ * +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:] of the node's colour-space properties for that
+ * output (properties 0 skip the check). An ISP tags every output's buffers that way and reports the tags (H16ISP's
+ * CopyVideoOutputsColorInfo); CMCapture never sets the property here, and the properties (0, 1 and 2 are all
+ * ColorSpace 0, sRGB) are the node's own, so the stream cannot work them out alone. The check, the node's
+ * _colorSpacePropertiesForOuputID: and _bringStreamUpToDate are all called directly (Boot 15i: wrapping the check
+ * changed nothing), so -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:], sent through
+ * objc_msgSend and calling _bringStreamUpToDate, notes its node for the length of the call; the stream's
+ * VideoOutputsColorInfo read inside it (OneiOSCaptureDevice.c) asks oneios_camera_node_colour_info() for that node's
+ * expected attachments of each output, reports them and tags that output's frames with them.
+ */
+static void *(*orig_allocate_pools)(void *, void *, void *);
+static _Thread_local void *colour_node;
+static int colour_logs;
+
+static void *
+hook_allocate_pools(void *self, void *cmd, void *source)
+{
+	void *saved = colour_node, *r;
+
+	colour_node = self;
+	r = orig_allocate_pools(self, cmd, source);
+	colour_node = saved;
+	return r;
+}
+
+const void *
+oneios_camera_node_colour_info(const char *const *outputs, size_t count)
+{
+	/*
+	 * _colorSpacePropertiesForOuputID: is compiled objc_direct (no ObjC method list entry, so
+	 * class_respondsToSelector returns NO; Boot 15l). Its public getter -[BWMultiStreamCameraSourceNode
+	 * colorSpaceProperties] reads the exact same _colorSpaceProperties ivar used for preview/video/intermediate
+	 * outputs; StillImage uses the same value on our sRGB stream unless firmware still image forces 10-bit or
+	 * limited-range sRGB (props 1) or wide (props 3).
+	 */
+	void *props_sel = objc.sel != NULL ? objc.sel("colorSpaceProperties") : NULL;
+	void *attach_sel = objc.sel != NULL ? objc.sel("pixelBufferAttachmentsForColorSpaceProperties:") : NULL;
+	void *format_cls, *dict_cls, *string_cls, *dict, *pool, *cfg;
+	int node_props, still_props;
+	char text[DESCRIPTION_MAX];
+
+	if (colour_node == NULL || props_sel == NULL || attach_sel == NULL ||
+	    !objc.responds(objc.object_class(colour_node), props_sel)) {
+		return NULL;
+	}
+	format_cls = objc.get_class("BWVideoFormat");
+	dict_cls = objc.get_class("NSMutableDictionary");
+	string_cls = objc.get_class("NSString");
+	if (format_cls == NULL || dict_cls == NULL || string_cls == NULL || !objc.responds(objc.object_class(format_cls), attach_sel)) {
+		return NULL;
+	}
+	node_props = ((int (*)(void *, void *))objc.msg_send)(colour_node, props_sel);
+	if (node_props == 0) {
+		return NULL;
+	}
+	still_props = node_props;
+	cfg = send0(colour_node, "configuration");
+	if (cfg != NULL) {
+		void *fw_sel = objc.sel("usesFirmwareStillImageOutput");
+		void *force_sel = objc.sel("forceFirmwareStillImageOutputEnabled");
+		void *bit10_sel = objc.sel("stillImageOutputRequires10BitPixelFormat");
+		void *cfg_cls = objc.object_class(cfg);
+		bool fw_still = (fw_sel != NULL && objc.responds(cfg_cls, fw_sel) &&
+		    ((bool (*)(void *, void *))objc.msg_send)(cfg, fw_sel)) ||
+		    (force_sel != NULL && objc.responds(cfg_cls, force_sel) &&
+		    ((bool (*)(void *, void *))objc.msg_send)(cfg, force_sel));
+		bool req10 = bit10_sel != NULL && objc.responds(cfg_cls, bit10_sel) &&
+		    ((bool (*)(void *, void *))objc.msg_send)(cfg, bit10_sel);
+		if (fw_still && req10) {
+			still_props = (node_props == 3 || node_props == 4 || node_props == 7 || node_props == 8) ? 3 : 1;
+		}
+	}
+	dict = send0(send0(dict_cls, "alloc"), "init");      /* retained: the caller releases it (CFRelease) */
+	pool = objc.pool_push != NULL ? objc.pool_push() : NULL;
+	for (size_t i = 0; dict != NULL && i < count; i++) {
+		int props = strcmp(outputs[i], "StillImage") == 0 ? still_props : node_props;
+		void *name = ((void *(*)(void *, void *, const char *))objc.msg_send)(string_cls, objc.sel("stringWithUTF8String:"), outputs[i]);
+		void *expected;
+
+		if (name == NULL || props == 0) {
+			continue;
+		}
+		expected = ((void *(*)(void *, void *, int))objc.msg_send)(format_cls, attach_sel, props);
+		if (expected == NULL) {
+			continue;
+		}
+		((void (*)(void *, void *, void *, void *))objc.msg_send)(dict, objc.sel("setObject:forKey:"), expected, name);
+		oneios_camera_learn_output_colour(name, expected);
+		if (colour_logs < FORMAT_FAILURE_LOGS) {
+			colour_logs++;
+			oneios_camera_say("colour: %s: the node's properties %d: reported and tagged %s", outputs[i], props,
+			    describe(expected, NULL, text, sizeof(text)));
+		}
+	}
+	if (pool != NULL) {
+		objc.pool_pop(pool);
+	}
+	return dict;
+}
+
+void
+oneios_camera_learn_output_colours(void)
+{
+	static bool done;
+	void *cls, *m;
+
+	if (done || oneios_camera_off() || objc.get_class == NULL || objc.sel == NULL || objc.instance_method == NULL ||
+	    objc.set_imp == NULL || objc.responds == NULL || objc.object_class == NULL || objc.msg_send == NULL) {
+		return;
+	}
+	done = true;
+	cls = objc.get_class("BWMultiStreamCameraSourceNode");
+	m = cls != NULL ? objc.instance_method(cls, objc.sel("allocateOrReuseBufferPoolsFromSourceNode:")) : NULL;
+	if (m != NULL) {
+		orig_allocate_pools = (void *(*)(void *, void *, void *))objc.set_imp(m, (oneios_objc_imp_t)hook_allocate_pools);
+	}
+	oneios_camera_say("colour: output colours %s", orig_allocate_pools != NULL ?
+	    "from the source node (allocateOrReuseBufferPoolsFromSourceNode: wrapped)" : "not learned (no allocateOrReuseBufferPoolsFromSourceNode:)");
+}
 __attribute__((constructor))
 static void
 oneios_camera_load(void)
@@ -495,4 +619,5 @@ oneios_camera_load(void)
 	oneios_camera_name_format_failures();
 	oneios_camera_disable_pocket_detection();
 	oneios_camera_disable_responsive_shutter();
+	oneios_camera_learn_output_colours();
 }

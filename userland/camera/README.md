@@ -215,6 +215,26 @@ blocker in `BWSmartStyleLearningNode` (188/188 failures across Back and Front).*
   `.github/scripts/check-invariants.sh` PASS. Remember to repack the **COMBINED** `.gpuaddon` (Metal + camera +
   sapd/FairPlay) and update `owner-trust.json`/manifest before boot15!
 
+**2026-12-06 (S24 Ultra Boot 15h/15i/15j/15l, iOS 27.2.1 `24B156`): graph builds cleanly (`-16401` resolved via `'bvc8'`
+sensor raw), then hits `-12780` at `BWMultiStreamCameraSourceNode.m:15630` (`_verifyColorSpacePropertiesForAllOutputs`).**
+- **Root cause (`24B156` `CMCapture`):**
+  - `_verifyColorSpacePropertiesForAllOutputs` reads `VideoOutputsColorInfo` from the stream and compares each output's
+    dictionary against `+[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:]` of the node's colour-space
+    properties. Because `CMCapture` never sets `VideoOutputsColorInfo` on our stream, our empty dictionary failed every
+    session start with `-12780`.
+  - `_verifyColorSpacePropertiesForOutputID:matchVideoOutputsColorInfo:`, `_colorSpacePropertiesForOuputID:`, and
+    `_bringStreamUpToDate` are compiled `objc_direct` (Boot 15i/15l: `class_respondsToSelector` returned `NO` for
+    `_colorSpacePropertiesForOuputID:`).
+- **Fix (`OneiOSCamera.c`, `OneiOSCamera.h`, `OneiOSCaptureDevice.c`, built + host-tested as CDHash
+  `dd503111c64dea78aab828c2f82f8130c0002a12`, NOT yet phone-booted):**
+  - Wrap `-[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:]` (standard `objc_msgSend`) to
+    capture the active source node on the calling thread, and query the **public** ObjC getter
+    `-[BWMultiStreamCameraSourceNode colorSpaceProperties]` (plus `configuration` still-image 10-bit rule) inside
+    `oneios_camera_node_colour_info()` to report `VideoOutputsColorInfo` and tag delivered `CVPixelBuffer`s via
+    `tag_learned_colour()`.
+  - Host-tested (`userland/camera/tests/host.sh`: 154/154 passed; `oneios-tool build guest camera --build 24B156`
+    succeeded and packed into `out/boot15m-stage/kernel.kc.gpuaddon`). Not booted yet.
+
 ## Where the camera broke (iOS's own log, sessions of 2026-11-12)
 
 iOS's capture stack never touched our camera. Every start of `cameracaptured` (21 a session) logged, in order:
