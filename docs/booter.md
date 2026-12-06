@@ -1169,11 +1169,12 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   cores it is a wake-up of another CPU (an IPI, the way out of idle) each way. The thermal step's masks still apply: a
   narrowed mask gives the vCPUs of a kind its CPUs in turn. `cpu-pin=0` is the old placement (any core of the kind).
   `cpu-pin=2` also pins with no plan, vCPU *i* on CPU *i* (for `check-arm64.sh bench`).
-  Three opt-in environment overrides (all default off on the S24 Ultra; enabled on `galaxy-s25-ultra` from
-  `DriftCore647/OneiOS-S25-Ultra` `2c07baaf`): `ONEIOS_CPU_FAST_FIRST=1` orders P vCPUs fastest host core first
-  (`CpuPlan::make_ordered`, putting the lowest/busiest P vCPUs on the prime cores), `ONEIOS_CPU_PIN_CORE_CTL=1` keeps
-  1:1 core pins even when Qualcomm `core_ctl` isolation is present, and `ONEIOS_CPU_ALL_P=1` disables lending slow P
-  cores as E vCPUs on all-P SoCs (`CpuPlan::make_with`, no-op where real E cores exist).
+  Three opt-in overrides (all default off on the S24 Ultra; enabled on `galaxy-s25-ultra` from
+  `DriftCore647/OneiOS-S25-Ultra` `2c07baaf`): `ONEIOS_CPU_FAST_FIRST=1` (or `cpu-fast-first=1` in `xnuhost.conf`)
+  orders P vCPUs fastest host core first (`CpuPlan::make_ordered`, putting the lowest/busiest P vCPUs on the prime
+  cores), `ONEIOS_CPU_PIN_CORE_CTL=1` (or `cpu-pin-core-ctl=1` in `xnuhost.conf`) keeps 1:1 core pins even when
+  Qualcomm `core_ctl` isolation is present, and `ONEIOS_CPU_ALL_P=1` disables lending slow P cores as E vCPUs on all-P
+  SoCs (`CpuPlan::make_with`, no-op where real E cores exist).
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with

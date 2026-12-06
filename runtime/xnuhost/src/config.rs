@@ -545,6 +545,8 @@ const GIVEN_KEYS: &[&str] = &[
     "spin-host",
     "spin-task",
     "cpu-pin",
+    "cpu-fast-first",
+    "cpu-pin-core-ctl",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -794,6 +796,10 @@ pub struct Config {
     pub spin_host: Option<u32>,
     pub spin_task: Option<u32>,
     pub cpu_pin: CpuPin,
+    /// cpu-fast-first=0|1: order P vCPUs fastest host core first (None: ONEIOS_CPU_FAST_FIRST env decides).
+    pub cpu_fast_first: Option<bool>,
+    /// cpu-pin-core-ctl=0|1: keep 1:1 core pins even when Qualcomm core_ctl is present (None: ONEIOS_CPU_PIN_CORE_CTL env decides).
+    pub cpu_pin_core_ctl: Option<bool>,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1196,6 +1202,8 @@ impl Config {
             spin_host: None,
             spin_task: None,
             cpu_pin: CpuPin::On,
+            cpu_fast_first: None,
+            cpu_pin_core_ctl: None,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1448,6 +1456,8 @@ impl Config {
                     _ => CpuPin::Off,
                 }
             }
+            "cpu-fast-first" => self.cpu_fast_first = Some(flag(value)?),
+            "cpu-pin-core-ctl" => self.cpu_pin_core_ctl = Some(flag(value)?),
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -1875,6 +1885,8 @@ impl Config {
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
         take!(self, image, "thermal-cap-uclamp-max", thermal_cap_uclamp_max);
         take!(self, image, "cpu-pin", cpu_pin);
+        take!(self, image, "cpu-fast-first", cpu_fast_first);
+        take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {

@@ -958,6 +958,8 @@ pub const KEYS: &[Key] = &[
     int("spin-host", 0, 1000),
     int("spin-task", 0, 1000),
     Key { also: &["2"], ..flag("cpu-pin") },
+    flag("cpu-fast-first"),
+    flag("cpu-pin-core-ctl"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),

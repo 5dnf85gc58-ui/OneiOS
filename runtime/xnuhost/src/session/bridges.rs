@@ -275,9 +275,9 @@ fn log_governors(host: &Topology) {
 /// The CPU plan: E vCPUs first, then P, each placed on its kind of host core; the cpufreq device; the uclamp hook.
 fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
     let n = config.ncpu as usize;
-    // ONEIOS_CPU_FAST_FIRST=1 (a host row's environment, the S25 Ultra's): the P vCPUs XNU fills first on the fastest
-    // cores (bridges/cpu/topology.rs CpuPlan::make_ordered).
-    let fast_first = std::env::var("ONEIOS_CPU_FAST_FIRST").is_ok_and(|v| v == "1");
+    // cpu-fast-first=1 / ONEIOS_CPU_FAST_FIRST=1 (a host row's environment, the S25 Ultra's): the P vCPUs XNU fills
+    // first on the fastest cores (bridges/cpu/topology.rs CpuPlan::make_ordered).
+    let fast_first = config.cpu_fast_first.unwrap_or_else(|| std::env::var("ONEIOS_CPU_FAST_FIRST").is_ok_and(|v| v == "1"));
     // ONEIOS_CPU_ALL_P=1 (the S25 Ultra's row): no host core lent as E (CpuPlan::make_with): every vCPU is P.
     let lend_e = !std::env::var("ONEIOS_CPU_ALL_P").is_ok_and(|v| v == "1");
     let Some((host, plan)) =
@@ -307,12 +307,15 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         Err(_) => None,
     };
     let pin = config.cpu_pin != CpuPin::Off;
-    // ONEIOS_CPU_PIN_CORE_CTL=1 (a host row's environment, the S25 Ultra's): one core a vCPU even where core_ctl may
-    // isolate idle cores. On the SM-S938B the pins held in every session before the cluster masks (0.1.53-s25u.25/.27:
-    // `cpu2` always on host CPU 6); with the masks (0.1.54-s25u.1) the vCPUs and their iOS threads ran on different
-    // cores, the host's irq time went from 12-25 % to 98 %, and backboardd's system calls took 3-8 times as long.
-    let core_ctl_mask =
-        if std::env::var("ONEIOS_CPU_PIN_CORE_CTL").is_ok_and(|v| v == "1") { 0 } else { host.core_ctl_mask() };
+    // cpu-pin-core-ctl=1 / ONEIOS_CPU_PIN_CORE_CTL=1 (a host row's environment, the S25 Ultra's): one core a vCPU even
+    // where core_ctl may isolate idle cores. On the SM-S938B the pins held in every session before the cluster masks
+    // (0.1.53-s25u.25/.27: `cpu2` always on host CPU 6); with the masks (0.1.54-s25u.1) the vCPUs and their iOS threads
+    // ran on different cores, the host's irq time went from 12-25 % to 98 %, and backboardd's system calls took 3-8
+    // times as long.
+    let pin_core_ctl =
+        config.cpu_pin_core_ctl.unwrap_or_else(|| std::env::var("ONEIOS_CPU_PIN_CORE_CTL").is_ok_and(|v| v == "1"));
+    let host_core_ctl = host.core_ctl_mask();
+    let core_ctl_mask = if pin_core_ctl { 0 } else { host_core_ctl };
     let placement = Placement { base: plan.clone(), plan, host: Some(host), pin, core_ctl_mask, cpufreq };
     let p = PLACEMENT.get_or_init(|| placement);
     cpu::set_place(Some(place));
@@ -340,6 +343,11 @@ fn plan_cpus(config: &Config, machine: &mut Machine) -> bool {
         logi!(
             "cpu: Qualcomm core_ctl isolation active on host CPUs {:#x}: using cluster mask instead of single-core pins there",
             core_ctl_mask
+        );
+    } else if pin && pin_core_ctl && host_core_ctl != 0 {
+        logi!(
+            "cpu: keeping 1:1 core pins despite Qualcomm core_ctl on host CPUs {:#x} (ONEIOS_CPU_PIN_CORE_CTL=1)",
+            host_core_ctl
         );
     }
     if pin {
