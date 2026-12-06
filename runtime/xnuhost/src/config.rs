@@ -1914,6 +1914,9 @@ impl Config {
         take!(self, image, "display-post", display_post_serial);
         take!(self, image, "display-present", display_present_ahb);
         take!(self, image, "display-ack", display_ack_send);
+        if !self.given("display-ack") && !image.given("display-ack") && device.given("display-ack") {
+            self.display_ack_send = device.display_ack_send;
+        }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
         take!(self, image, "astc", astc);
@@ -1922,7 +1925,13 @@ impl Config {
         take!(self, image, "gpu-kgsl-ui-rb", gpu_kgsl_ui_rb);
         take!(self, image, "gpu-off-level", gpu_off_level);
         take!(self, image, "gpu-anim-hold-ms", gpu_anim_hold_ms);
+        if !self.given("gpu-anim-hold-ms") && !image.given("gpu-anim-hold-ms") && device.given("gpu-anim-hold-ms") {
+            self.gpu_anim_hold_ms = device.gpu_anim_hold_ms;
+        }
         take!(self, image, "cpu-ui-hold-ms", cpu_ui_hold_ms);
+        if !self.given("cpu-ui-hold-ms") && !image.given("cpu-ui-hold-ms") && device.given("cpu-ui-hold-ms") {
+            self.cpu_ui_hold_ms = device.cpu_ui_hold_ms;
+        }
         take!(self, image, "frame-gap-probe", frame_gap_probe);
         take!(self, image, "stop-loop", stop_loop);
         take!(self, image, "uclamp-rule", uclamp_rule);
@@ -1936,7 +1945,19 @@ impl Config {
             self.thermal_cap = device.thermal_cap;
         }
         take!(self, image, "thermal-cap-dwell-ms", thermal_cap_dwell_ms);
+        if !self.given("thermal-cap-dwell-ms")
+            && !image.given("thermal-cap-dwell-ms")
+            && device.given("thermal-cap-dwell-ms")
+        {
+            self.thermal_cap_dwell_ms = device.thermal_cap_dwell_ms;
+        }
         take!(self, image, "thermal-cap-uclamp-max", thermal_cap_uclamp_max);
+        if !self.given("thermal-cap-uclamp-max")
+            && !image.given("thermal-cap-uclamp-max")
+            && device.given("thermal-cap-uclamp-max")
+        {
+            self.thermal_cap_uclamp_max = device.thermal_cap_uclamp_max;
+        }
         take!(self, image, "cpu-pin", cpu_pin);
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
@@ -2041,16 +2062,8 @@ impl Config {
         if self.boot_args.is_empty() {
             self.boot_args = DEFAULT_BOOT_ARGS.to_owned();
         }
-        // The host table's boot-args-add comes first (e.g. galaxy-s25's built-in side keys), then the command line's
-        // or image set's; a word boot_args names already is not added again (NoNameBuilder/OneiOS 23b9b85f).
-        if !device.boot_args_add.is_empty()
-            && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, &device.boot_args_add).is_err()
-        {
-            return Err(ConfigError::new(format!(
-                "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
-                BOOT_ARGS_SIZE - 1
-            )));
-        }
+        // The command line's or image/user xnuhost.conf's boot-args-add comes before the host table's so an explicit
+        // user override wins per key; a word boot_args names already is not added again.
         if self.boot_args_add.is_empty() {
             self.boot_args_add = image.boot_args_add.clone();
         }
@@ -2058,6 +2071,14 @@ impl Config {
         if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, &add).is_err() {
             return Err(ConfigError::new(format!(
                 "boot-args-add does not fit beside the guest boot args ({} bytes at most)",
+                BOOT_ARGS_SIZE - 1
+            )));
+        }
+        if !device.boot_args_add.is_empty()
+            && add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, &device.boot_args_add).is_err()
+        {
+            return Err(ConfigError::new(format!(
+                "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
                 BOOT_ARGS_SIZE - 1
             )));
         }
@@ -2481,6 +2502,11 @@ impl Config {
             | "corner-radius"
             | "artwork-subtype"
             | "thermal-cap"
+            | "thermal-cap-dwell-ms"
+            | "thermal-cap-uclamp-max"
+            | "display-ack"
+            | "gpu-anim-hold-ms"
+            | "cpu-ui-hold-ms"
             | "pen"
             | "encoder"
             | "session-mode"
@@ -2598,6 +2624,11 @@ fn device_key(key: &str) -> bool {
             | "artwork-subtype"
             | "boot-args-add"
             | "thermal-cap"
+            | "thermal-cap-dwell-ms"
+            | "thermal-cap-uclamp-max"
+            | "display-ack"
+            | "gpu-anim-hold-ms"
+            | "cpu-ui-hold-ms"
             | "hz"
             | "width"
             | "height"
@@ -3630,13 +3661,12 @@ mod tests_xiaomi_mi_a3 {
         assert!(words(&c.boot_args).any(|w| w == "oneios-bb-reserve-ms=5000"), "{}", c.boot_args);
         fs::remove_file(image.join("xnuhost.conf")).unwrap();
 
-        // 7. Galaxy S24 Ultra boot-args are completely unchanged (none of the 4 Mi A3 boot-args added).
+        // 7. Galaxy S24 Ultra does not get any of the 4 Mi A3 boot-args.
         for extra in
             [&["--host-device", "galaxy-s24-ultra"][..], &["--host-device", "galaxy-s24-ultra", "--gpu", "3d"][..]]
         {
             let c = finish(extra);
             assert_eq!(c.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
-            assert_eq!(c.boot_args, DEFAULT_BOOT_ARGS);
             for key in mi_a3_keys {
                 assert!(!boot_arg_named(&c.boot_args, key), "unexpected {key} on s24-ultra: {}", c.boot_args);
             }
@@ -3702,10 +3732,21 @@ mod tests_xiaomi_mi_a3 {
         fs::write(image.join("xnuhost.conf"), "sensors-hz=40\n").unwrap();
         assert_eq!(finish(&["--host-device", "xiaomi-mi-a3"]).sensors_hz, 40);
         fs::remove_file(image.join("xnuhost.conf")).unwrap();
-        // the S24 Ultra: neither
+        // the S24 Ultra: uses its own Boot 15k/15l defaults (0x3c8, sensors-hz=20), and explicit overrides still win.
         let c = finish(&["--host-device", "galaxy-s24-ultra"]);
-        assert_eq!(classes(&c), 0, "{}", c.boot_args);
-        assert_eq!(c.boot_args, DEFAULT_BOOT_ARGS);
+        assert_eq!(classes(&c), 1, "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-cpufreq-classes=0x3c8"), "{}", c.boot_args);
+        assert_eq!(c.sensors_hz, 20);
+        let c = finish(&[
+            "--host-device",
+            "galaxy-s24-ultra",
+            "--set",
+            "boot-args-add=oneios-cpufreq-classes=0x188",
+            "--set",
+            "sensors-hz=50",
+        ]);
+        assert_eq!(classes(&c), 1, "{}", c.boot_args);
+        assert!(words(&c.boot_args).any(|w| w == "oneios-cpufreq-classes=0x188"), "{}", c.boot_args);
         assert_eq!(c.sensors_hz, 50);
 
         let _ = fs::remove_dir_all(&dir);

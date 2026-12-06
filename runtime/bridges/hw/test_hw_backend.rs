@@ -65,6 +65,11 @@ fn host_device() {
                     | "artwork-subtype"
                     | "boot-args-add"
                     | "thermal-cap"
+                    | "thermal-cap-dwell-ms"
+                    | "thermal-cap-uclamp-max"
+                    | "display-ack"
+                    | "gpu-anim-hold-ms"
+                    | "cpu-ui-hold-ms"
                     | "hz"
                     | "width"
                     | "height"
@@ -99,9 +104,15 @@ fn host_device() {
             );
         }
     }
-    // The home device (S24 Ultra): S Pen, hardware codecs, takeover session default, and Boot11-proved fast-first / core_ctl pins.
+    // The home device (S24 Ultra): Boot 15k/15l stable defaults + Boot11-proved fast-first / core_ctl pins.
     assert!(
-        t[0].config == ["pen=auto", "encoder=auto", "session-mode=takeover"]
+        t[0].config.contains(&"pen=auto")
+            && t[0].config.contains(&"encoder=auto")
+            && t[0].config.contains(&"session-mode=takeover")
+            && t[0].config.contains(&"thermal-cap-uclamp-max=448")
+            && t[0].config.contains(&"thermal-cap-dwell-ms=120000")
+            && t[0].config.contains(&"sensors-hz=20")
+            && t[0].config.contains(&"ram-session-reserve=2048M")
             && t[0].env == ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]
             && t[0].takeover
     );
@@ -184,8 +195,18 @@ fn host_device() {
     assert!(
         s25p.config.contains(&"panel-fallback=1440x3120@120") && !s25p.config.iter().any(|c| c.contains("1080x2340"))
     );
-    assert!(s25p.config.contains(&"boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1"));
-    assert!(s25p.config.contains(&"encoder=auto") && s25p.config.contains(&"session-mode=takeover"));
+    assert!(s25p.config.iter().any(|c| c.starts_with("boot-args-add=")
+        && c.contains("oneios-hid-buttons-builtin=1")
+        && c.contains("oneios-button-haptics=1")
+        && c.contains("oneios-malloc-reclaim=backboardd,SpringBoard")));
+    assert!(
+        s25p.config.contains(&"encoder=auto")
+            && s25p.config.contains(&"session-mode=takeover")
+            && s25p.config.contains(&"thermal-cap-uclamp-max=448")
+            && s25p.config.contains(&"thermal-cap-dwell-ms=120000")
+            && s25p.config.contains(&"sensors-hz=20")
+            && s25p.config.contains(&"ram-session-reserve=2048M")
+    );
     assert!(
         s25p.env
             == [
