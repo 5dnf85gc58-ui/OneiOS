@@ -236,7 +236,11 @@ impl Sha256 {
             blocks(&mut self.h, std::slice::from_ref(&b));
             self.fill = 0;
         }
-        let (chunks, rest) = data.as_chunks::<64>();
+        let whole = data.len() / 64;
+        let (head, rest) = data.split_at(whole * 64);
+        // SAFETY: `head` is `whole * 64` bytes and `[u8; 64]` has alignment 1 (slice::as_chunks, stable only since
+        // 1.88; the MSRV is 1.85).
+        let chunks = unsafe { std::slice::from_raw_parts(head.as_ptr().cast::<[u8; 64]>(), whole) };
         blocks(&mut self.h, chunks);
         self.block[..rest.len()].copy_from_slice(rest);
         self.fill = rest.len();
@@ -756,14 +760,7 @@ impl Verify {
         }
         let digest = set.find(&file.hashes).expect("listed").sha256;
         let bytes = (count as usize).div_ceil(8) + 1;
-        Ok(Verify {
-            list,
-            size: image,
-            count,
-            chunk,
-            digest,
-            done: (0..bytes).map(|_| AtomicU8::new(0)).collect(),
-        })
+        Ok(Verify { list, size: image, count, chunk, digest, done: (0..bytes).map(|_| AtomicU8::new(0)).collect() })
     }
 
     /// xh_verify_range: checks every chunk that [offset, offset + length) touches and that was not checked before, by

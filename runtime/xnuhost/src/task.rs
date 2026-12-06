@@ -2179,7 +2179,8 @@ mod machine {
         let hint = v.cpu.perf_hint.load(Relaxed);
         let class = cpu::hint_class(hint);
         if let Some(uclamp) = cpu::uclamp_hook() {
-            let raw_lo = cpu::quantize_uclamp(cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed)));
+            let raw_lo =
+                cpu::quantize_uclamp(cpu::release_floor(hint, uclamp(index), cpu::GPU_VCPU_BOOST.load(Relaxed)));
             // The ceiling: 1024 (none) unless thermal-cap-uclamp-max's step stands (cpu::THERMAL_UCLAMP_MAX); clamp
             // before updating the vCPU's own clamp and ui-hold latch so neither attempts uclamp.min > uclamp.max
             // (EINVAL thrash during thermal step 2).

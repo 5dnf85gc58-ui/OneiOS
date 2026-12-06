@@ -182,8 +182,8 @@ impl LeAdv {
             }
             return EventStep { to_controller: Vec::new(), verdict: Verdict::Pass, to_guest: Vec::new() };
         }
-        let params_status = answer_status(e, OP_LE_SET_EXT_ADV_PARAMS)
-            .or_else(|| answer_status(e, OP_LE_SET_EXT_ADV_PARAMS_V2));
+        let params_status =
+            answer_status(e, OP_LE_SET_EXT_ADV_PARAMS).or_else(|| answer_status(e, OP_LE_SET_EXT_ADV_PARAMS_V2));
         if let Some(status) = params_status {
             if let Some(handle) = self.pending_params.pop_front() {
                 if status == 0x00 && !self.has_in_flight_2035(handle) {
@@ -196,11 +196,7 @@ impl LeAdv {
                         let cmd = build_2035(handle, addr);
                         self.pending_2035.push_back((handle, true));
                         self.replayed += 1;
-                        return EventStep {
-                            to_controller: vec![cmd],
-                            verdict: Verdict::Pass,
-                            to_guest: Vec::new(),
-                        };
+                        return EventStep { to_controller: vec![cmd], verdict: Verdict::Pass, to_guest: Vec::new() };
                     }
                 }
             }

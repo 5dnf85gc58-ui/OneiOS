@@ -127,17 +127,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn spawned_worker_detaches_single_cpu_affinity() {
+        // SAFETY: sysconf takes no pointers.
         let ncpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         if ncpus < 2 {
             return;
         }
         // Run inside a temporary thread so we never alter the test runner thread's affinity.
         let count = std::thread::spawn(|| {
+            // SAFETY: a zeroed cpu_set_t is valid; sched_setaffinity reads it for this thread only.
             unsafe {
                 let mut one: libc::cpu_set_t = std::mem::zeroed();
                 libc::CPU_SET(0, &mut one);
                 let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one);
             }
+            // SAFETY: a zeroed cpu_set_t is valid; sched_getaffinity writes it for this thread.
             spawn("xh-detach-test", || unsafe {
                 let mut got: libc::cpu_set_t = std::mem::zeroed();
                 assert_eq!(libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut got), 0);

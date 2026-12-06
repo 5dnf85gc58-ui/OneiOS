@@ -818,8 +818,8 @@ fn bridge_oslog_streams_and_rotates() {
     let sink = Arc::new(OsLogSink::open(&log_path, 32).unwrap());
     assert_eq!(std::fs::read_to_string(&prev_path).unwrap(), "previous boot line\n");
 
-    let dev = bridge_dev::create(0, 43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() })
-        .unwrap();
+    let dev =
+        bridge_dev::create(0, 43, BridgeConfig { oslog: Some(Arc::clone(&sink)), ..BridgeConfig::default() }).unwrap();
     let mut g = Guest::up(dev, 2, 0);
     g.post1(OB_QUEUE_RX, 1, OB_MAX_MESSAGE, true);
     g.send_message(OB_CH_CONTROL, OB_CTL_HELLO, &ObCtlHello { version: OB_PROTO_VERSION, channels: 0 }.to_bytes());

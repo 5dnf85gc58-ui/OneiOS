@@ -1426,7 +1426,12 @@ fn safari_stale_gov_ratio_and_1hz_playback_no_pingpong() {
     assert_eq!(fg.level, Level::Governor);
     p.frame_done(&fg, 9000);
     assert_eq!(p.level, Level::Mid);
-    assert!(p.gov_x16 >= DOWN_GUESS_X16, "Governor miss must lift stale gov_x16=18 to >= {}, got {}", DOWN_GUESS_X16, p.gov_x16);
+    assert!(
+        p.gov_x16 >= DOWN_GUESS_X16,
+        "Governor miss must lift stale gov_x16=18 to >= {}, got {}",
+        DOWN_GUESS_X16,
+        p.gov_x16
+    );
 
     // 3. Simulate 1 Hz YouTube Music idle ticks (1000 ms gap >= quiet_us) after a prior 120 Hz swipe froze interval_us
     //    at 9239 us: backboardd (4.7 ms) + WebKit.GPU (13.9 ms) 5 ms later must NOT miss or bounce Mid -> Top!

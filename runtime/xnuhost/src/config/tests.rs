@@ -1691,7 +1691,11 @@ fn session_mode() {
     // Unknown phone and non-takeover rows (A56, Mi A3): hosted is the default, and the same config as explicit hosted.
     let plain_pixel = mode_finish(&rig, &pixel, &[]).unwrap();
     assert!(plain_pixel.session_mode == SessionMode::Hosted && !plain_pixel.touch_exclusive);
-    assert!(plain_pixel.takeover_line().is_none() && plain_pixel.reads_side_keys() && plain_pixel.exclusive_touch_text() == "off");
+    assert!(
+        plain_pixel.takeover_line().is_none()
+            && plain_pixel.reads_side_keys()
+            && plain_pixel.exclusive_touch_text() == "off"
+    );
     let mut c = mode_finish(&rig, &pixel, &["--set", "session-mode=hosted"]).unwrap();
     assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
     c.given.remove("session-mode");

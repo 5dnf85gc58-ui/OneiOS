@@ -731,9 +731,8 @@ impl Policy {
                 let mid_too_slow = self.top_us != 0 && self.at_mid(self.top_us) > fit;
                 // Across a brief 100..500 ms stall mid-session (`gap_us < quiet_us`), keep `Top` if we were already
                 // escalated there with active miss backoff instead of dropping `Top -> Mid` and immediately missing.
-                let keep_top = self.level == Level::Top
-                    && gap_us < self.quiet_us as u64
-                    && self.down_need > self.down_frames;
+                let keep_top =
+                    self.level == Level::Top && gap_us < self.quiet_us as u64 && self.down_need > self.down_frames;
                 want = if bg_min_active || mid_too_slow || keep_top {
                     Level::Top
                 } else if in_touch_hold || predict == 0 || predict > fit {
@@ -988,7 +987,8 @@ impl Policy {
             } else if self.top_us != 0 {
                 // What the governor's clock costs this work in a burst, against the top's (bounded by KGSL's own ratio).
                 let r = (gpu_us as u64 * 16 / self.top_us as u64).clamp(16, self.ratio_x16.max(16) as u64) as u32;
-                self.gov_x16 = if self.gov_x16 != 0 { ((self.gov_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
+                self.gov_x16 =
+                    if self.gov_x16 != 0 { ((self.gov_x16 as u64 * 3 + r as u64 + 2) / 4) as u32 } else { r };
             }
         }
         if gpu_us > fit {

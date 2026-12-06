@@ -192,11 +192,8 @@ impl Shared {
                 // priority for S24/S25), then generic Treble thermal zones / power_supply if present.
                 let need_supplement = raw.skin == UNKNOWN || raw.battery == UNKNOWN;
                 let files = need_supplement.then(|| self.sensors.read());
-                let treble_extra = if need_supplement {
-                    self.treble_supplement.as_ref().map(TrebleZones::read)
-                } else {
-                    None
-                };
+                let treble_extra =
+                    if need_supplement { self.treble_supplement.as_ref().map(TrebleZones::read) } else { None };
                 if raw.skin != UNKNOWN {
                     run.case_from = "SKIN";
                 } else if files.as_ref().is_some_and(|f| f.lrp != UNKNOWN) {

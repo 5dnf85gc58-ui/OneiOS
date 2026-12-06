@@ -2349,10 +2349,7 @@ impl Config {
             }
             if self.given_above(image, &over, key, value) {
                 taken.push(format!("{pair} not taken (the command line or the image set gives it)"));
-            } else if key == "session-mode"
-                && value == "takeover"
-                && (self.mode != Mode::Takeover || !self.input)
-            {
+            } else if key == "session-mode" && value == "takeover" && (self.mode != Mode::Takeover || !self.input) {
                 taken.push(format!("{pair} not taken (needs mode=takeover and input=1)"));
             } else {
                 taken.push((*pair).to_owned());

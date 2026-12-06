@@ -132,7 +132,7 @@ impl Gic {
 
     #[inline]
     fn refresh_spi_word(&mut self, w: usize) {
-        if w >= 1 && w < WORDS {
+        if (1..WORDS).contains(&w) {
             if self.spi_word_ready(w) != 0 {
                 self.spi_ready_words |= 1u32 << w;
             } else {

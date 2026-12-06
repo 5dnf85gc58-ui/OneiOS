@@ -219,7 +219,19 @@ mod tests {
         for i in 0..RAM {
             ram_map.bytes_mut()[i] = ((i * 7 + 3) & 0xff) as u8;
         }
-        let slot = Slot { seq: 1, offset: 0, stride: STRIDE as u32, width: W, height: H, nsegs: 2, x: 0, y: 0, w: W, h: H, format: 1 };
+        let slot = Slot {
+            seq: 1,
+            offset: 0,
+            stride: STRIDE as u32,
+            width: W,
+            height: H,
+            nsegs: 2,
+            x: 0,
+            y: 0,
+            w: W,
+            h: H,
+            format: 1,
+        };
         tab_map.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
         let segs = [Seg { offset: 0, length: 96 }, Seg { offset: 512, length: 160 }];
         for (i, seg) in segs.iter().enumerate() {
@@ -272,8 +284,8 @@ mod tests {
         const FRAMES: usize = 30;
         const CHANGED_ROWS: usize = (H as usize) / 20; // 5% of rows (156 rows)
 
-        assert!(FRAME_BYTES <= RAM);
-        assert!(Slot::BYTES + NSEGS * Seg::BYTES <= SLOT_BYTES);
+        const { assert!(FRAME_BYTES <= RAM) };
+        const { assert!(Slot::BYTES + NSEGS * Seg::BYTES <= SLOT_BYTES) };
 
         let ram_fd = memfd("bench-snap-ram", RAM).unwrap();
         let tab_fd = memfd("bench-snap-tab", SLOTS * SLOT_BYTES).unwrap();

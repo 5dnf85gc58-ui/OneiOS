@@ -801,6 +801,7 @@ impl Wlan {
     fn frames_loop(&self) {
         let mut buffers = vec![0u8; RX_BATCH * RX_SLOT_LEN];
         let mut iovecs: [libc::iovec; RX_BATCH] = std::array::from_fn(|i| libc::iovec {
+            // SAFETY: i < RX_BATCH, so the offset stays inside `buffers` (RX_BATCH * RX_SLOT_LEN bytes).
             iov_base: unsafe { buffers.as_mut_ptr().add(i * RX_SLOT_LEN).cast() },
             iov_len: RX_SLOT_LEN,
         });
@@ -882,7 +883,7 @@ impl Wlan {
             let (mut total_taken, mut total_bytes, mut total_full) = (0u64, 0u64, 0u64);
             for i in 0..count {
                 let got = msgs[i].msg_len as usize;
-                if got < VNET_HDR + 14 || got > RX_SLOT_LEN {
+                if !(VNET_HDR + 14..=RX_SLOT_LEN).contains(&got) {
                     continue;
                 }
                 let buffer = &buffers[i * RX_SLOT_LEN..i * RX_SLOT_LEN + got];

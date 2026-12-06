@@ -722,10 +722,7 @@ fn dwell_cap_holds_a_drop_until_it_has_stood() {
 #[test]
 fn clocks_read_with_stat_reuses_discovered_policies() {
     let b = Base::new("clocks-reuse");
-    b.put(
-        "/proc/stat",
-        "cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0\n",
-    );
+    b.put("/proc/stat", "cpu  100 0 50 850 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0\ncpu1 50 0 25 425 0 0 0 0\n");
     b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 100\n2000000 200\n");
     b.put("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "2000000\n");
     b.put("/sys/devices/system/cpu/cpufreq/policy0/related_cpus", "0 1\n");
@@ -740,10 +737,7 @@ fn clocks_read_with_stat_reuses_discovered_policies() {
     // Update only /proc/stat and stats/time_in_state (remove static files to prove cached metadata is reused).
     fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", b.0)).unwrap();
     fs::remove_file(format!("{}/sys/devices/system/cpu/cpufreq/policy0/related_cpus", b.0)).unwrap();
-    b.put(
-        "/proc/stat",
-        "cpu  200 0 100 1700 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0\ncpu1 100 0 50 850 0 0 0 0\n",
-    );
+    b.put("/proc/stat", "cpu  200 0 100 1700 0 0 0 0\ncpu0 100 0 50 850 0 0 0 0\ncpu1 100 0 50 850 0 0 0 0\n");
     b.put("/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state", "1000000 150\n2000000 350\n");
 
     let (_, stat2) = HostLoad::read_with_stat(&b.0);

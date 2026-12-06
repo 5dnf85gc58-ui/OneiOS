@@ -236,6 +236,7 @@ unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
             let off = (i + l) * 8;
             // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
             let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+            // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
             unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
             *lane = (*lane ^ w).wrapping_mul(K).rotate_left(29);
         }
@@ -245,6 +246,7 @@ unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
         let off = i * 8;
         // SAFETY: `off + 8 <= words * 8 <= len`; `src` and `dst` are valid and non-overlapping.
         let w = unsafe { std::ptr::read_unaligned(src.add(off).cast::<u64>()) };
+        // SAFETY: as for the read: `off + 8 <= len` bytes of `dst`.
         unsafe { std::ptr::write_unaligned(dst.add(off).cast::<u64>(), w) };
         h[0] = (h[0] ^ w).wrapping_mul(K).rotate_left(29);
         i += 1;
@@ -252,6 +254,7 @@ unsafe fn copy_and_hash(src: *const u8, dst: *mut u8, len: usize) -> u64 {
     for j in words * 8..len {
         // SAFETY: `j < len`; `src` and `dst` are valid and non-overlapping.
         let b = unsafe { *src.add(j) };
+        // SAFETY: `j < len` bytes of `dst`.
         unsafe { *dst.add(j) = b };
         h[1] = (h[1] ^ u64::from(b)).wrapping_mul(K).rotate_left(29);
     }
