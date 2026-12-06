@@ -324,6 +324,23 @@ pub fn merge(existing: &[AddonFile], added: &[AddonFile]) -> Result<Vec<AddonFil
     Ok(files)
 }
 
+/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, and with
+/// `whole_camera` every `camera/` file (hosted 0090's folder holds only the capture plug-in, so a rebuilt plug-in
+/// replaces all of it, stale names included). The names dropped, in order. Used to rebuild one component of a staged
+/// addon (Boot 15, 2026-12-06: a camera fix over the Metal + camera + sapd sidecar) without assembling it again.
+pub fn replace(existing: &mut Vec<AddonFile>, added: &[AddonFile], whole_camera: bool) -> Vec<String> {
+    let new: BTreeSet<&str> = added.iter().map(|(name, _, _)| name.as_str()).collect();
+    let mut dropped = Vec::new();
+    existing.retain(|(name, _, _)| {
+        let out = new.contains(name.as_str()) || (whole_camera && name.starts_with("camera/"));
+        if out {
+            dropped.push(name.clone());
+        }
+        !out
+    });
+    dropped
+}
+
 /// Read a service tree laid out as `TREE/oneios/{services.d,enabled,sapd,bin}` into sidecar files. Symlinks and every
 /// path outside the service namespaces (including any `bin` file other than `oneios-init`) are refused.
 pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
@@ -490,6 +507,28 @@ mod tests {
         let blob = pack(&files).unwrap();
         assert_eq!(read(&blob).unwrap(), files);
         assert!(merge(&[gpu.clone()], &[gpu]).is_err());
+    }
+
+    #[test]
+    fn replace_swaps_one_component_and_keeps_the_rest() {
+        let gpu = file("addons/NativeAdrenoMetal.publish", b"1\n");
+        let inject = file("addons/libhakios-mescal.dylib", b"hook");
+        let old_camera = file("camera/MediaCapture/H9ISP.mediacapture", b"old");
+        let stale = file("camera/MediaCapture/Old.plist", b"stale");
+        let service = file("oneios/enabled/sapd", b"");
+        let new_camera = file("camera/MediaCapture/H9ISP.mediacapture", b"new");
+        let mut files = vec![gpu.clone(), inject.clone(), old_camera, stale, service.clone()];
+        // a new camera: all of camera/ goes, Metal, the inject dylib and the services stay
+        let dropped = replace(&mut files, std::slice::from_ref(&new_camera), true);
+        assert_eq!(dropped, ["camera/MediaCapture/H9ISP.mediacapture", "camera/MediaCapture/Old.plist"]);
+        files.push(new_camera.clone());
+        let files = merge(&[], &files).unwrap();
+        assert_eq!(files, [gpu.clone(), inject.clone(), service.clone(), new_camera]);
+        // a path-for-path replacement (no camera given) touches only the paths it brings
+        let mut files = vec![gpu, inject.clone(), service];
+        let new_gpu = file("addons/NativeAdrenoMetal.publish", b"2\n");
+        assert_eq!(replace(&mut files, &[new_gpu], false), ["addons/NativeAdrenoMetal.publish"]);
+        assert!(files.contains(&inject) && files.len() == 2);
     }
 
     #[test]

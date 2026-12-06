@@ -380,6 +380,19 @@ oneios-tool build guest camera --camera-out out/userland/camera
 - Off without a rebuild: the boot argument `oneios-camera-plugin=0` (no AppleH9CamIn, no mount), or the file
   `/private/var/oneios/camera/off` (the plug-in makes no device).
 
+## The still-image graph and SceneClassifierVersion (Boot 15, 2026-12-06)
+
+Boot 15 was the first boot past Boot 14's `cameracaptured` SIGABRT (the raw pool requirements array). The session then
+built its graph and failed every time with FigCaptureSession **-16401** (`BWGraph.m:1395` "! error", AVFoundation
+-11800, the viewfinder closed with `RuntimeError`), 71 times in one session. Just before each failure the still-image
+setup set the stream's `SceneClassifierVersion` (to 1282) with requireSupported, and BWFigCaptureStream answered
+**-12787** itself because the name was not in the stream's `SupportedPropertiesDictionary`. The line never appears in a
+boot without the graph failure. The other lines next to it are not the cause: `apsMode does not match` and `Could not
+find sync group` were in Boot 13 189 times with no graph failure. The stream now lists `SceneClassifierVersion`
+(Number, ReadWrite), keeps what is set and reads it back (`tests/test_device_mac.m` checks both). Built 2026-12-06
+(CDHash `3d5638c7`), staged over the Boot 15 addon with `ios addon --merge ... --camera ... --replace`. **Not booted
+yet** when written. Proof: no `failed to set SceneClassifierVersion`, no `(-16401)`, and the viewfinder open.
+
 ## What the next session's logs must show
 
 Kernel log (`xnuhost.log`):

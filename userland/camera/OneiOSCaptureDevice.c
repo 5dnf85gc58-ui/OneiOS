@@ -300,6 +300,12 @@ static const struct prop stream_props[] = {
 	{ "SensorRawOutputRetainedBufferCount", "Number", "ReadWrite" },
 	{ "SensorRawOutputRetainedBufferCounts", "Collection", "ReadWrite" },
 	{ "MaximumFrameRateForSensorRawOutputBufferPoolRequirements", "Number", "ReadWrite" },
+	/* The still-image graph sets it with requireSupported once the source is up; BWFigCaptureStream answers -12787
+	 * itself for a name not listed here, and BWGraph's build then fails (BWGraph.m:1395, FigCaptureSession -16401,
+	 * AVFoundation -11800, the viewfinder closed with RuntimeError). Boot 15 (2026-12-06, the first boot past the
+	 * Boot 14 SIGABRT): "failed to set SceneClassifierVersion (err=-12787) to 1282" before each of its 71 graph
+	 * failures, never in a boot without them. Kept and read back as given; there is no scene classifier here. */
+	{ "SceneClassifierVersion", "Number", "ReadWrite" },
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
@@ -1075,6 +1081,7 @@ struct stream {
 	CFTypeRef raw_retained_counts;          /* SensorRawOutputRetainedBufferCounts (array or dict) */
 	int raw_retained_count;                 /* SensorRawOutputRetainedBufferCount */
 	double raw_pool_max_fps;                /* MaximumFrameRateForSensorRawOutputBufferPoolRequirements */
+	int64_t scene_classifier_version;       /* SceneClassifierVersion as CMCapture set it (0: not set) */
 	int sensor_id;                  /* ModuleInfo sensorID (CameraSetup.plist DefaultSensorIDs) */
 	int format_index;
 	double min_fps, max_fps, zoom;
@@ -1595,6 +1602,10 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 		pthread_mutex_lock(&s->lock);
 		value = number_f(s->raw_pool_max_fps > 0 ? s->raw_pool_max_fps : s->max_fps);
 		pthread_mutex_unlock(&s->lock);
+	} else if (key_is(key, "SceneClassifierVersion")) {
+		pthread_mutex_lock(&s->lock);
+		value = number_i(s->scene_classifier_version);
+		pthread_mutex_unlock(&s->lock);
 	} else {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -1807,6 +1818,13 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_lock(&s->lock);
 		s->raw_pool_max_fps = number_of(value, s->max_fps);
 		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	if (key_is(key, "SceneClassifierVersion")) {
+		pthread_mutex_lock(&s->lock);
+		s->scene_classifier_version = (int64_t)number_of(value, 0);
+		pthread_mutex_unlock(&s->lock);
+		say_once("stream: set (kept, no scene classifier)", key, value);
 		return 0;
 	}
 	say_once("stream: set (taken, not used)", key, value);

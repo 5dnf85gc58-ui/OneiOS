@@ -874,6 +874,7 @@ oneios-tool ios bundle-record ROOT BUNDLE RECORD TARGET [NAME[=COMMIT]...]   # p
 oneios-tool image a56-gpu-place --stage STAGE --out DIR   # the app at Update the kernel: an iOS 16.5 set's kernel.kc.gpuaddon, owner-trust.json, manifest.json
 oneios-tool ios gpuaddon BUNDLE OUTPUT [--gl GLBUNDLE]   # build.sh addon: the kernel.kc.gpuaddon sidecar (NGPUADD2); addons/NativeAdrenoMetal.bundle, or addons/OneiOSRadeonMetal.bundle for a folder of that name (the A56, userland/metal-amd); --gl: the A56's OneiOSRadeonGL.bundle beside it (userland/metal-amd/gl)
 oneios-tool ios addon OUTPUT [--metal BUNDLE] [--camera DIR] [--gl GLBUNDLE]   # the boot addon with the Metal and/or the capture plug-in (and the A56's OpenGL ES), and OUTPUT.cdhashes (hosted 0090)
+oneios-tool ios addon OUTPUT --merge STAGED.gpuaddon --camera DIR --replace   # rebuild one component of a staged addon: the files given replace the same paths (--camera: all of camera/), the rest (Metal, sapd, inject dylibs, services) is kept; without --replace a duplicate path is refused (2026-12-06)
 ```
 
 | Command | Was | Needs | Compared with the script (Linux PC, 2026-11-21) |

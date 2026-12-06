@@ -139,6 +139,11 @@ pub enum Command {
         /// an existing NGPUADD2 sidecar whose files are kept (Metal/camera behavior is not displaced)
         #[arg(long)]
         merge: Option<PathBuf>,
+        /// with --merge: the files of --metal, --gl, --camera and --service-tree replace the same paths of the merged
+        /// sidecar (and --camera all of its camera/), to rebuild one component of a staged addon; without it a
+        /// duplicate path is refused
+        #[arg(long, requires = "merge")]
+        replace: bool,
         /// a TREE/oneios service addon layout: services.d, enabled, sapd payload and optional bin/oneios-init (0121)
         #[arg(long, value_name = "DIR")]
         service_tree: Option<PathBuf>,
@@ -182,8 +187,8 @@ fn run(command: Command) -> anyhow::Result<i32> {
         Command::MetalRecord { root, bundle, record, hooks, target } => metal::record(&root, &bundle, &record, &hooks, &target).map(|()| 0),
         Command::BundleRecord { root, bundle, record, target, sources } => metal::bundle_record(&root, &bundle, &record, &target, &sources).map(|()| 0),
         Command::Gpuaddon { bundle, output, gl } => metal::gpuaddon(&bundle, &output, gl.as_deref()).map(|()| 0),
-        Command::Addon { output, metal, camera, gl, merge, service_tree } => {
-            metal::addon_with(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), service_tree.as_deref()).map(|()| 0)
+        Command::Addon { output, metal, camera, gl, merge, replace, service_tree } => {
+            metal::addon_with(&output, metal.as_deref(), camera.as_deref(), gl.as_deref(), merge.as_deref(), replace, service_tree.as_deref()).map(|()| 0)
         }
     }
 }
