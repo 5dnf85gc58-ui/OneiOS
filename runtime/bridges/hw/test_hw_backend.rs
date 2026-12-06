@@ -73,6 +73,8 @@ fn host_device() {
                     | "astc"
                     | "pen"
                     | "encoder"
+                    | "wifi"
+                    | "gpu-level"
                     | "ram-gpu-reserve"
                     | "ram-tasks"
                     | "ram-tasks-awake"
@@ -87,7 +89,11 @@ fn host_device() {
                 v.starts_with("ONEIOS_BRIGHT_MAX=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
-                    || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL="),
+                    || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                    || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
+                    || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
+                    || v.starts_with("ONEIOS_CPU_ALL_P=")
+                    || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
                 "{v}"
             );
         }

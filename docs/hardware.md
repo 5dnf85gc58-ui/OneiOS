@@ -462,10 +462,12 @@ on: wlan0 (..) is the guest's en0`, `wifi: the vendor's supplicant is the bridge
 or `join failed (status S, code C)`, `wifi: link down (reason R)`, `wifi: 60 s: to iOS ...` (the traffic line, section "After
 the join" below), `wifi: scans while joined: flags 0x...`, `wifi: wlan0's AF_PACKET socket: receive buffer N KiB, send buffer N KiB (...)`, `wifi: closed (...)`, `wifi: wlan0 given back`.
 
-Old (only with `wifi=tap`): `runtime/bridges/net/net.rs` (tap `oneios0`, DHCP answered in the bridge: 192.168.77.2/24)
-and `runtime/bridges/net/oneios-net.sh` (NAT). The script's `ip rule del priority 16000` would delete netd's own rule
-of that priority (netd's `fwmark 0x10063/0x1ffff iif lo lookup local_network` is at 16000 on this phone) when ours is
-absent: a reason not to run it on the phone as it is.
+Tap / cell route (`wifi=tap` and `wifi=cell`): `runtime/bridges/net/net.rs` + `kind.rs` (tap `oneios0`, DHCP answered
+in the bridge: `192.168.77.2/24`, opt-in `DnsRelay` over xnuhost's own socket asking the uplink gateway first, IPv4/L4
+checksum repair on tap RX, and `net: 60 s:` frame/ICMP/DNS counters) and `runtime/bridges/net/oneios-net.sh` (selector-safe
+policy rules at priorities `16010`/`16020` never touching netd's `16000`, `gateway:` output for `DnsRelay`, `ONEIOS_NET_UPLINK`,
+and stateless `follow` run each minute by xnuhost to track Wi-Fi <-> mobile-data uplink changes; `ONEIOS_WIFI_CELL_IF_NO_WIFI=1`
+opts into falling back from `wifi=auto` to `wifi=cell` when One UI has mobile data and no Wi-Fi, off by default).
 
 ### Tested
 

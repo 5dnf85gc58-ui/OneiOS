@@ -15,7 +15,7 @@ public final class OneiOSDisplay {
     private static native int[] nFit(int sw, int sh, int dw, int dh);  // x, y, w, h
     private static native int[] nBuffer(int frameFormat);              // buffer format, dataspace
     // ready: SESSION/ready with --session (the first post waits for it: src/xhd/mod.rs hold_first), null with --socket
-    private static native int nRun(long handle, Object surface, int format, int dataspace, String ready);
+    private static native int nRun(long handle, Object surface, Object layer, int format, int dataspace, String ready);
     private static native void nClose(long handle);
 
     private static final int RGBX_8888 = 2, BGRA_8888 = 5, RGBA_FP16 = 22;
@@ -159,7 +159,7 @@ public final class OneiOSDisplay {
             place(transaction, layer, TOP);
             tx(transaction, "apply", new Class<?>[]{});
             log("layer up");
-            result = nRun(handle, surface, format, dataspace, ready);
+            result = nRun(handle, surface, layer, format, dataspace, ready);
         } finally {
             for (Object gone : new Object[]{layer, back}) {
                 if (gone == null) continue;

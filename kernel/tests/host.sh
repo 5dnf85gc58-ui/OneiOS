@@ -526,4 +526,20 @@ awk '
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
 ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
 
+# Hosted 0125's oneios-disable-jobs-add: oneios_jobs_list_add as the patch adds it, with kernel/patches/oneios-hosted/tests.
+grep -q '^0125-disable-jobs-add\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0125 must stand in the series"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '/^\+oneios_jobs_list_add\(/ { print prev; on = 1 } on { print } on && /^\+}/ { exit } { prev = $0 }' \
+    kernel/patches/oneios-hosted/0125-disable-jobs-add.patch | sed 's/^+//' > "$t/add.c"
+  grep -q 'memcpy(labels + used, s, n)' "$t/add.c" || fail "0125: oneios_jobs_list_add not found in the patch"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -I "$t" kernel/patches/oneios-hosted/tests/test_jobs_add.c -o "$t/test" || fail "0125: build"
+  "$t/test" || fail "0125: add"
+  rm -rf "$t"
+  ok "0125: oneios-disable-jobs-add appends whole labels to the disable list"
+else
+  echo "skipped: 0125's list (no ${CC:-cc})"
+fi
+
 echo "all $pass tests passed"

@@ -302,10 +302,20 @@ static void rate_line(thread_call_param_t, thread_call_param_t) {
     const uint32_t *k = r.kinds;
     char signal[64] = "";   // the RSSI_CHANGED records posted (signal_changed) and the last one's values
     if (r.signals) snprintf(signal, sizeof signal, "; signal records %u (last %d dBm, %d Mb/s)", r.signals, r.signal_dbm, r.signal_mbps);
+    // The data frames since the last line (outputPacket, input): whether iOS sends anything once joined, and what the
+    // driver drops (not joined, not enabled, a transport refusal). Added 2026-11-30: on the S25 Ultra with wifi=cell iOS
+    // joined and the bridge saw no data frame at all, and nothing said whether en0 ever transmitted.
+    static uint64_t last_tx, last_rx, last_dropped;
+    const uint64_t tx = oneios_wifi_tx, rx = oneios_wifi_rx, dropped = oneios_wifi_dropped;
+    char frames[112];
+    snprintf(frames, sizeof frames, "; frames tx %llu rx %llu dropped %llu (state %d, en0 %s)",
+        (unsigned long long)(tx - last_tx), (unsigned long long)(rx - last_rx), (unsigned long long)(dropped - last_dropped),
+        static_cast<int>(gState), gIf ? "attached" : "none");
+    last_tx = tx; last_rx = rx; last_dropped = dropped;
     log("%u s: events %s; scans asked %u (started %u, reused %u, joined %u, refused %u), done %u (%u networks), timed out %u; records %u; "
-        "power sets %u (changed %u); by%s%s", kRateSeconds, events[0] ? events : "none", k[kRateScanAsked], k[kRateScanStarted],
+        "power sets %u (changed %u); by%s%s%s", kRateSeconds, events[0] ? events : "none", k[kRateScanAsked], k[kRateScanStarted],
         k[kRateScanReused], k[kRateScanJoined], k[kRateScanRefused], k[kRateScanDone], r.networks, k[kRateScanTimeout], k[kRateRead], k[kRatePowerSet],
-        k[kRatePowerChanged], who[0] ? who : " nobody", signal);
+        k[kRatePowerChanged], who[0] ? who : " nobody", signal, frames);
 }
 static void rate_arm_locked() {
     if (gRateArmed || !gRateCall) return;

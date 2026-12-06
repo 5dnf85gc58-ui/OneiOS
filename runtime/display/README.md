@@ -220,9 +220,15 @@ so buffers the CPU cannot read lose nothing. Half-float frames keep the window p
 The choice: xnuhost's `display-present=ahb` (the default; docs/switches.md) sets bit 1 of the `options` message
 (`OPTION_PRESENT_AHB`), which comes right after the hello; the poster reads it before its first lock. In the helper's
 own environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins (a test by hand). Their child came from the Java half
-(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half from the layer's window (API 29, their
-fallback) because the choice is known only after the hello, at the first post: so OneiOSDisplay.java is unchanged (its
-`finally` removes the layer, which takes the child with it).
+(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half at the first post, because the choice is known
+only after the hello (OneiOSDisplay.java's `finally` removes the layer, which takes the child with it). First
+`ASurfaceControl_createFromWindow` on the layer's window (API 29, their fallback); when it gives none,
+`ASurfaceControl_create` under the layer's own SurfaceControl, which `nRun` now receives (`layer`) and the native half
+turns into the NDK's with `ASurfaceControl_fromJava`, looked up with `dlsym` (API 34; the runtime links against API 30
+stubs). `src/xhd/child.rs` chooses (tested in `cargo test -p oneios-display`), and the helper says which:
+`oneios-display: display-present=ahb: the child surface by ...`. Why: on an SM-S938B with Android 17
+(`S938BXXUDDZJB`, 2026-11-29/30) every session logged `display-present=ahb: no child surface of the layer
+(ASurfaceControl_createFromWindow gave none): the window path`.
 
 The fallback: whatever is missing (the option, an 8-bit frame, `AHardwareBuffer_isSupported`, the child, one of the
 three allocations; later a lock, a post, or an in-flight completion timeout past `IN_FLIGHT_WAIT`), the helper says why
