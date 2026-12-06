@@ -3078,3 +3078,17 @@ mediaanalysisd (and its service), intelligenceflowd and PerfPowerServices.
 
 **Tested:** `kernel/tests/host.sh` builds `oneios_jobs_list_add` from the patch with `tests/test_jobs_add.c` (7 cases)
 and `git apply --check` applies cleanly on top of 0001-0124. **Not booted.**
+## 0126: Preserve hosted mappings when pages become reusable
+
+`oneios-reusable-keep=1` makes `MADV_FREE_REUSABLE` retain an installed mapping when an internal
+page first becomes reusable, with its normal reusable attribute and ledger updates. VM can clear its own dirty
+flag during deactivation, so pmap conservatively reports the page modified on disconnect. Pageout can compress
+it in guest RAM and retain writes made through the existing mapping. Such pages can take more compressor
+space than stock reusable pages. Until explicit reuse or unmap, a write can leave the page accounted as reusable.
+
+When enabled, this path takes precedence over 0116's early return for `MADV_FREE_REUSABLE`.
+`MADV_FREE` still uses 0116, and the kernel default `oneios-reusable-keep=0` keeps 0116's existing behavior
+for both advice values. The enabled path reports `oneios-perf:   0126: reusable pages kept mapped N`.
+Compare that line, refmod flushes, resident/compressed memory, and frame intervals on the same S25 Ultra
+workload with the option on and off. The backport requires a phone boot and memory-pressure validation.
+[Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
