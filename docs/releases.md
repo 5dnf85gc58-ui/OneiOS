@@ -626,6 +626,21 @@ sapd/oslog, `0117` malloc-reclaim, `0126` reusable-keep) and `6cc8538f` (strips 
   `xnu.macho` `7fce3162…` (25,058,200 B), collection `5fc978bd…` (`audit: 2708 paired, 82 on the stub, 8 data unpaired; 0 failures`,
   `stubs: 666 good, 0 bad`), archive 6,565,714 B, SHA-256 `b0d9861ec9eedd1de0e9585b463b1dfb280d272a513ee11ec2be70b0034c0607` (GitHub digest verified). Same kernel series & `6cc8538f` fix phone-booted on S24 Ultra in Boot 15k/15l (source-crypto); original-crypto build **host-tested / prelink-audited only**. Note: `app`'s `kb-24B156` assets still predate `afa7da0b` (IOSurface metaClass pairing) until the next `OneOS` app update.
 
+The **release kernels of main `402ce695`** (2026-12-07; **uploaded and pinned** from the build laptop for `v0.1.62`; both
+lines of `kernel/release-kernel.txt` replaced): brings PRs #135/#136/#137 (AWDL fixes, Apple ID/activation/location
+shims, AKS selectors, `0127` Data VFS protection, `0128`), concurrent Control Center torch in `drivers/camera/`
+(`oneios_camera_session_torch` + non-locking selector 0 `INFO` and standalone `ONEIOS_CAMERA_TORCH`), Wonder 1.6+
+`OneiOSAwdl` updates (silent `EOPNOTSUPP` for companion Skywalk ioctl 293), and opt-in
+`0129-container-map-and-dataprotect.patch` (`oneios-container-fix=0` by default). Built with
+`oneios-tool build kernel --profile 24A446|24B156 --out rel-20261207-v0162 --crypto original` (213 patches, 0 source
+corecrypto symbols, releasable):
+- `24A446`: [`kernel-xnu-12377.121.6-ios-27.0.1-24A446-c8f4f683cafd`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.0.1-24A446-c8f4f683cafd),
+  `xnu.macho` `73c204c6…` (25,074,520 B), collection `852e0ce0…` (`audit: 2709 paired, 82 on the stub, 7 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive SHA-256 `d2ebf742830f598a3e006ff30612d7fb7442a97bf0c172cbe1435f59e9dddee4`. **Host-tested / prelink-audited only (not phone-booted).**
+- `24B156`: [`kernel-xnu-12377.121.6-ios-27.2.1-24B156-21578d7331e6`](https://github.com/akshaynexus/OneiOS/releases/tag/kernel-xnu-12377.121.6-ios-27.2.1-24B156-21578d7331e6),
+  `xnu.macho` `aa78f3b7…` (25,074,520 B), collection `e682d86c…` (`audit: 2708 paired, 82 on the stub, 8 data unpaired; 0 failures`,
+  `stubs: 666 good, 0 bad`), archive SHA-256 `d0c4de18fcd3564c1f23363c779cfc4cdcb661970d0605ca054eadcf0f44f8ae`. **Host-tested / prelink-audited only (not phone-booted).**
+
 ## Released
 
 | Tag | Date | Commit | What |
