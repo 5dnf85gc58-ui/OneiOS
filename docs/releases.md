@@ -227,28 +227,34 @@ manual-only `.github/workflows/metal-plugin.yml` builds the Metal plug-in for a 
 "build and release" are:
 
 ```
-plan ──┬── runtime    ubuntu-24.04   the runtime package and its checks
-       ├── apk        ubuntu-24.04   the OneOS app (submodule app/) and its checks
-       ├── apk-macos  xcode-27       ./gradlew test of the same app on a Mac
-       └───────────── release        needs runtime and apk; a tag or a dispatch only
+plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
+       ├── host-tests   ubuntu-24.04   elf-check-test.sh + kernel/runtime/drivers/userland */tests/host.sh
+       ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
+       ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
+       ├── apk-macos    xcode-27       ./gradlew test of the same app on a Mac (skipped unless app/ changed or release)
+       └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`runtime`, `apk` and `apk-macos` start together after `plan`. The runtime job does not build or download the optional
-guest plug-ins.
+`checks`, `host-tests`, `runtime`, `apk`, and `apk-macos` start in parallel after `plan` (subject to path filtering).
+The runtime job does not build or download the optional guest plug-ins.
 
 | Trigger | Builds | Releases |
 |---|---|---|
-| a pull request, a push to `main` | runtime, apk, apk-macos; a change of only the `app/` pointer (with `docs/` or top-level `*.md`) skips runtime | nothing (the runtime package and APK are Actions artifacts) |
-| a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all three build jobs | the runtime and the APK on the release of the tag |
-| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | runtime and/or apk as selected; apk-macos with apk | the release `v<version>`, its tag made at the dispatched commit when missing |
+| a pull request, a push to `main` | `checks` always; `host-tests` + `runtime` when non-app/non-doc paths change; `apk` + `apk-macos` only when `app/` (or APK CI scripts) change; docs-only changes run `checks` only | nothing (the runtime package and APK are Actions artifacts) |
+| a tag `vN.N.N` or `vN.N.N-suffix` on `main` | all build jobs (skipped if `release.sh` already published that tag) | the runtime and the APK on the release of the tag |
+| a dispatch on `main` (Actions, "build and release", Run workflow; inputs `version` and `both` / `runtime only` / `apk only`) | `checks` plus runtime (`host-tests` + `runtime`) and/or `apk` (+ `apk-macos`) as selected | the release `v<version>`, its tag made at the dispatched commit when missing |
 | a dispatch of `metal-plugin` (Actions; input `target`, default `iPhone18,2 24A446`) | the selected Metal plug-in on `xcode-27` | no release; a separate Actions artifact |
 
-- **plan**: whether the run releases, the version (`0.0.0-ci` when not), what it builds. For a pull request or a push to
-  a branch whose only changes are the `app/` submodule pointer, `docs/` and top-level `*.md`, it sets `runtime=false`
-  (the runtime job never checks out `app/`); tags, dispatches and any other changed path keep the runtime job. A release's version must be
-  `N.N.N[-suffix]` and its commit on `main`. A tag whose release exists already (published from a build machine by
-  `scripts/release/release.sh`, "Releasing from a build machine" below) does not release again: its run builds and
-  tests only.
+- **plan**: decides whether the run releases, the version (`0.0.0-ci` when not), what it builds, and `refs_key` (the
+  pinned `virglrenderer` + `XnuPrelink` commits for reference caching). For a pull request or a branch push, it
+  path-filters both directions: docs-only (`docs/` and top-level `*.md`) skips both runtime and APK; runtime/kernel/tools
+  changes skip `apk` and `apk-macos`; `app/`-only changes skip `host-tests` and `runtime`. A release's version must be
+  `N.N.N[-suffix]` and its commit on `main`. A tag whose GitHub release already exists (published from a build machine by
+  `scripts/release/release.sh`, "Releasing from a build machine" below) skips the redundant duplicate tag build.
+- **checks**: lightweight ~20s gate on every run: `app/` must be an empty submodule folder; no firmware and no Python in
+  git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
+  `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
+  `tools/oneios-gui`, and `tools/sapd`.
 - **metal-plugin**: manual-only Xcode 27 build on `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
@@ -256,30 +262,19 @@ guest plug-ins.
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- **runtime**: what `ci.yml` and the old `release.yml` did, on every build. `app/` must be an empty submodule
-  folder (this job never checks the fork out); no firmware and no Python in git (`check-tracked-files.sh`: a
-  tracked `*.py`, or an executable with a python shebang, fails it since 2026-11-21); key runtime, kernel, Metal, and
-  release invariants (`.github/scripts/check-invariants.sh`); `bash -n`, `shellcheck -S error` (including
-  `scripts/release/*.sh`); NDK 28.2.13676358, Rust and
-  **oneios-tool** (`.github/scripts/setup-build.sh`: a current stable Rust with `rustfmt` and `clippy`, the targets
-  `aarch64-linux-android` (the runtime and oneios-tool for the phone) and `aarch64-unknown-none` (the task stub and
-  the test kernel), `qemu-user` (the test kernel's boots), `cargo build --release --manifest-path
-  tools/oneios-tool/Cargo.toml`, a few minutes; `runtime/target` is cached with the toolchain, keyed on both
-  `Cargo.lock` files); Droid-VM's virglrenderer (below); the host tests
-  (`runtime/package/elf-check-test.sh`: the link rule of shared objects and the NEEDED and symbol check, above;
-  `runtime/package/test.sh`; `kernel/tests/host.sh`, which runs `kernel series-check` and `kernel build-record
-  --self-test`; every executable `*/tests/host.sh` of another area, among them `runtime/tests/host.sh`: the Rust
-  workspace's `cargo test`, `cargo fmt --check`, `cargo clippy -D warnings` and `runtime/xnuhost/check-arm64.sh smoke
-  check`); the pinned kernel when
-  `kernel/release-kernel.txt` names one (fetched from `akshaynexus/OneiOS`, where `kernel/publish.sh` publishes it);
-  `oneios-tool build package <version>` (the Apple-file refusal and elf-check of the stage, plus `bin/oneios-tool` built for
-  the phone; optional plug-ins are included only when their directories are supplied); the drm2kgsl check and
-  `runtime/package/elf-check.sh` on
-  the unpacked archive; the members check (above); `.github/scripts/check-phone-tool.sh <version>` ("oneios-tool for
-  the phone", below). Artifact `oneios-runtime`: the `.tar.zst`, its `.sha256`, `.runtime.json`, and
-  `oneios-tool-<version>-android-arm64` with its `.sha256`. Its limit is 45 min (the tool's Android build comes on
-  top of the host one).
-- **apk**: what the fork's `.github/workflows/oneios-apk.yml` does, from OneiOS. `git submodule update --init
+- **host-tests** and **runtime**: run in parallel whenever non-app/non-doc paths change (or on a runtime release). Both
+  cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
+  `external/virglrenderer` + `external/XnuPrelink` checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
+  and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
+  `.github/scripts/setup-build.sh`. **host-tests** (`SETUP_QEMU=1`) runs `runtime/package/elf-check-test.sh`,
+  `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
+  `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the pinned kernel
+  from `kernel/release-kernel.txt`, builds the archive via `oneios-tool build package <version>`, verifies `drm2kgsl`,
+  `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
+  `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
+- **apk** and **apk-macos**: run only when `app/` (or APK CI scripts) change or on a release. Both cache Android SDK
+  platform 37 / build-tools 37.0.0 and pass `--parallel --build-cache` plus `maxParallelForks` (via
+  `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
   --remote app` (the head of the branch `.gitmodules` names, `oneios`; the commit recorded in OneiOS is printed beside
   it); the token for tribalfs' packages (below); JDK 21 (Temurin); Gradle (`setup-gradle`, its open-source `basic`
   cache); Android SDK platform 37 and build-tools 37.0.0; the debug key of the secret `ONEIOS_DEBUG_KEYSTORE_B64`
