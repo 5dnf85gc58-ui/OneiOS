@@ -13,17 +13,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// What a folder must hold to be the fork's checkout, whatever its name: the app's build file (the version is
-/// read from it) and the fork's own switch script (upstream OneOS has no `oneios_switch.sh`).
-const MARKS: [&str; 2] = ["app-android/app/build.gradle.kts", "switcher/assets/oneios_switch.sh"];
+/// read from it) and the fork's own OneiOS root script (upstream OneOS has no `oneios_root.sh`).
+const MARKS: [&str; 2] = ["app-android/app/build.gradle.kts", "app-android/app/src/full/assets/root/oneios_root.sh"];
 /// What fills an `app/` that a clone without `--recurse-submodules`, or a new worktree, left empty.
 pub const SUBMODULE: &str = "git submodule update --init --remote app";
 const APK: &str = "app-android/app/build/outputs/apk/full/debug/app-full-debug.apk";
-/// The fork's three scripts and where each goes in the stage.
-const SCRIPTS: [(&str, &str); 3] = [
-    ("switcher/assets/oneios_switch.sh", "oneios_switch.sh"),
-    ("switcher/assets/oneios_return.sh", "oneios_return.sh"),
-    ("app-android/app/src/full/assets/root/oneios_root.sh", "bin/oneios_root.sh"),
-];
+const ROOT_SCRIPT_REL: &str = "app-android/app/src/full/assets/root/oneios_root.sh";
+
+/// Where `stage-scripts` reads each of the three scripts: `oneios_switch.sh` and `oneios_return.sh` come from
+/// OneiOS's `runtime/scripts/` (falling back to `<fork>/switcher/assets/` for older checkouts), while
+/// `oneios_root.sh` stays in the fork's `app-android/app/src/full/assets/root/oneios_root.sh`.
+fn stage_script_sources(repo: Option<&Path>, fork: &Path) -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::with_capacity(3);
+    for name in ["oneios_switch.sh", "oneios_return.sh"] {
+        let from_repo = repo.map(|r| r.join("runtime/scripts").join(name)).filter(|p| p.is_file());
+        let path = from_repo.unwrap_or_else(|| fork.join("switcher/assets").join(name));
+        out.push((path, name));
+    }
+    out.push((fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"));
+    out
+}
 
 pub struct Fork {
     pub dir: PathBuf,
@@ -529,13 +538,14 @@ pub fn install(fork: Option<&Fork>, serial: Option<&str>, apk: Option<&str>, rel
 
 // ---------------------------------------------------------------- stage-scripts
 
-/// Copy the fork's oneios_switch.sh, oneios_return.sh and oneios_root.sh into the stage (for sessions started
-/// without the app), with each one's SHA-256 before and after.
+/// Copy `oneios_switch.sh`, `oneios_return.sh` (from OneiOS's `runtime/scripts/`, falling back to
+/// `<fork>/switcher/assets/`) and the fork's `oneios_root.sh` into the stage (for sessions started without the
+/// app), with each one's SHA-256 before and after.
 pub fn stage_scripts(fork: &Fork, serial: Option<&str>) -> Result<()> {
     say_fork(fork);
+    let repo = crate::cycle::repo_root().ok();
     let mut local = Vec::new();
-    for (src, dst) in SCRIPTS {
-        let path = fork.dir.join(src);
+    for (path, dst) in stage_script_sources(repo.as_deref(), &fork.dir) {
         let (_, sha) = file_facts(&path)?;
         local.push((path, dst, sha));
     }
@@ -543,7 +553,7 @@ pub fn stage_scripts(fork: &Fork, serial: Option<&str>) -> Result<()> {
     adb.need_root()?;
     adb.refuse_in_session()?;
     let sums = |adb: &Adb| -> Result<Vec<String>> {
-        let script: String = SCRIPTS.iter().map(|(_, dst)| format!("sha256sum {STAGE}/{dst} 2>/dev/null | cut -d' ' -f1 | grep . || echo none\n")).collect();
+        let script: String = local.iter().map(|(_, dst, _)| format!("sha256sum {STAGE}/{dst} 2>/dev/null | cut -d' ' -f1 | grep . || echo none\n")).collect();
         Ok(adb.root_ok(&script, "reading the staged scripts' sha256")?.lines().map(str::to_string).collect())
     };
     let before = sums(&adb)?;
@@ -695,10 +705,10 @@ mod tests {
     #[test]
     fn a_checkout_is_told_by_what_it_holds_not_by_its_name() {
         let s = Scratch::new("holds");
-        // app/ with files, but not the fork's: only the build file (upstream's branch has no oneios_switch.sh)
+        // app/ with files, but not the fork's: only the build file (upstream's branch has no oneios_root.sh)
         let app = s.dir("oneios/app/app-android/app");
         fs::write(app.join("build.gradle.kts"), "x").unwrap();
-        assert_eq!(folder(&s.0.join("oneios/app")), Folder::Lacks("switcher/assets/oneios_switch.sh"));
+        assert_eq!(folder(&s.0.join("oneios/app")), Folder::Lacks("app-android/app/src/full/assets/root/oneios_root.sh"));
         fs::write(s.dir("oneios/other").join("README.md"), "x").unwrap();
         assert_eq!(folder(&s.0.join("oneios/other")), Folder::Lacks("app-android/app/build.gradle.kts"));
         assert_eq!(folder(&s.dir("oneios/nothing")), Folder::Empty);
@@ -706,7 +716,7 @@ mod tests {
         // a folder of any name that holds both is one
         assert_eq!(folder(&s.checkout("somewhere/else")), Folder::Checkout);
         let e = format!("{:#}", look(&s.places()).err().unwrap());
-        assert!(e.contains("oneios/app is not the fork's checkout (no switcher/assets/oneios_switch.sh; in "), "{e}");
+        assert!(e.contains("oneios/app is not the fork's checkout (no app-android/app/src/full/assets/root/oneios_root.sh; in "), "{e}");
         // and it is passed over, with a note, for the clone beside
         let beside = s.checkout("OneOS");
         let (fork, notes) = look(&s.places()).unwrap();
@@ -782,7 +792,7 @@ mod tests {
         let s = Scratch::new("none");
         let e = format!("{:#}", look(&s.places()).err().unwrap());
         for want in [
-            "no OneOS checkout (a folder with app-android/app/build.gradle.kts and switcher/assets/oneios_switch.sh): ".to_string(),
+            "no OneOS checkout (a folder with app-android/app/build.gradle.kts and app-android/app/src/full/assets/root/oneios_root.sh): ".to_string(),
             format!("{} is not there; {} is not there", text(&s.0.join("oneios/app")), text(&s.0.join("OneOS"))),
             format!("Name one with --oneos DIR or ONEOS_DIR, or get the submodule (in the OneiOS checkout: {SUBMODULE})"),
         ] {
@@ -791,5 +801,27 @@ mod tests {
         // outside every checkout
         let e = format!("{:#}", look(&Places { option: None, env: None, here: s.dir("x"), root: None, main: None }).err().unwrap());
         assert!(e.contains("the current folder is not inside a OneiOS checkout"), "{e}");
+    }
+
+    #[test]
+    fn stage_script_sources_prefers_runtime_scripts_and_falls_back_to_fork() {
+        let s = Scratch::new("stage-scripts");
+        let repo = s.dir("oneios");
+        let fork = s.checkout("fork");
+        let fallback = stage_script_sources(Some(&repo), &fork);
+        assert_eq!(fallback, vec![
+            (fork.join("switcher/assets/oneios_switch.sh"), "oneios_switch.sh"),
+            (fork.join("switcher/assets/oneios_return.sh"), "oneios_return.sh"),
+            (fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"),
+        ]);
+        let rt_scripts = s.dir("oneios/runtime/scripts");
+        fs::write(rt_scripts.join("oneios_switch.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(rt_scripts.join("oneios_return.sh"), "#!/bin/sh\n").unwrap();
+        let preferred = stage_script_sources(Some(&repo), &fork);
+        assert_eq!(preferred, vec![
+            (rt_scripts.join("oneios_switch.sh"), "oneios_switch.sh"),
+            (rt_scripts.join("oneios_return.sh"), "oneios_return.sh"),
+            (fork.join(ROOT_SCRIPT_REL), "bin/oneios_root.sh"),
+        ]);
     }
 }

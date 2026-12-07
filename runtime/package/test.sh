@@ -95,6 +95,12 @@ for kb_build in 24A446 24B156; do
   [ "$("${J[@]}" get "$T/x/runtime.json" "kbs.$kb_build.path")" = "lib/kb/$kb_build" ] || fail "runtime.json kbs.$kb_build missing"
 done
 ok "lib/kb/: 24A446 and 24B156 prelink pairing files in runtime.json"
+for script in oneios_switch.sh oneios_return.sh; do
+  [ -x "$T/x/scripts/$script" ] || fail "scripts/$script is missing or not executable"
+  cmp -s "$T/x/scripts/$script" "$ROOT/runtime/scripts/$script" || fail "scripts/$script differs from runtime/scripts/"
+  [ "$("${J[@]}" get "$M" "files[path=scripts/$script].mode")" = 0755 ] || fail "scripts/$script is not 0755 in runtime.json"
+done
+ok "scripts/: oneios_switch.sh and oneios_return.sh packed (0755) in runtime.json"
 # Its dynamic ELF files were checked against the NDK's API 30 stubs (elf-check.sh), twice: oneios-tool build runtime on its
 # stage, then oneios-tool build package on the package's content.
 [ "$(grep -c '^elf-check: .* 0 failures$' "$T/log")" = 2 ] || { cat "$T/log"; fail "oneios-tool build package did not run elf-check.sh twice"; }
