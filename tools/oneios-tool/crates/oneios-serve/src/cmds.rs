@@ -1220,8 +1220,11 @@ fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
             pick.retain(|(_, os)| keep(os));
         }
     }
-    let kernel = stage_kernel_profile(stage);
-    narrow(&mut pick, |os| kernel.as_deref() == Some(format!("ios-{}-{}", os.version, os.build).as_str()));
+    let kernels = stage_kernel_profiles(stage);
+    narrow(&mut pick, |os| {
+        let want = format!("ios-{}-{}", os.version, os.build);
+        kernels.iter().any(|k| k == &want)
+    });
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE);
     narrow(&mut pick, |os| os.device == DEFAULT_DEVICE && os.build == DEFAULT_BUILD);
     match pick.as_slice() {
@@ -1234,11 +1237,30 @@ fn stage_profile(stage: &str, indir: &str) -> Result<String, Fail> {
     }
 }
 
-/// The staged kernel's iOS (`runtime.json` `kernel.profile`, e.g. `ios-27.0.1-24A446`), when the runtime has one.
-fn stage_kernel_profile(stage: &str) -> Option<String> {
-    let text = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v["kernel"]["profile"].as_str().map(str::to_string)
+/// Every staged kernel's iOS profile in `runtime.json` (`kernel.profile` plus every `kernels[].profile`, e.g.
+/// `ios-27.0.1-24A446` and `ios-27.2.1-24B156`), so multi-kernel runtimes keep every build they can prelink before
+/// [`DEFAULT_BUILD`] picks the latest (`24B156`).
+fn stage_kernel_profiles(stage: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(format!("{stage}/runtime/runtime.json")) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(p) = v["kernel"]["profile"].as_str() {
+        out.push(p.to_owned());
+    }
+    if let Some(arr) = v["kernels"].as_array() {
+        for k in arr {
+            if let Some(p) = k["profile"].as_str() {
+                if !out.iter().any(|existing| existing == p) {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `runtime.json` "kernels" entry of `build` (iOS 27.2.1's 24B156: `kernel/24B156/xnu.macho`), when the
@@ -1467,4 +1489,52 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
         done = done.f("kernel_sha256", sha.as_str());
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod stage_profile_tests {
+    use super::*;
+
+    #[test]
+    fn stage_profile_prefers_24b156_on_multi_kernel_runtime() {
+        let dir = std::env::temp_dir().join(format!("oneios-serve-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profiles = dir.join("runtime/lib/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let indir = dir.join("in");
+        std::fs::create_dir_all(&indir).unwrap();
+        let repo_profiles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../profiles");
+        std::fs::copy(
+            repo_profiles.join("ios-27.0.1-iPhone18,2.toml"),
+            profiles.join("ios-27.0.1-iPhone18-2.toml"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_profiles.join("ios-27.2.1-iPhone18,2.toml"),
+            profiles.join("ios-27.2.1-iPhone18-2.toml"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_profiles.join("ios-16.5-a56.toml"),
+            profiles.join("ios-16.5-a56.toml"),
+        )
+        .unwrap();
+        // Multi-kernel runtime carrying both 24A446 (primary kernel) and 24B156 (kernels[]) picks DEFAULT_BUILD (24B156).
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.0.1-24A446"},"kernels":[{"build":"24B156","profile":"ios-27.2.1-24B156"}]}"#,
+        )
+        .unwrap();
+        let picked = stage_profile(dir.to_str().unwrap(), indir.to_str().unwrap()).unwrap();
+        assert!(picked.ends_with("ios-27.2.1-iPhone18-2.toml"), "{picked}");
+        // Single-kernel 24A446-only runtime stays on 24A446.
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.0.1-24A446"}}"#,
+        )
+        .unwrap();
+        let picked_old = stage_profile(dir.to_str().unwrap(), indir.to_str().unwrap()).unwrap();
+        assert!(picked_old.ends_with("ios-27.0.1-iPhone18-2.toml"), "{picked_old}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

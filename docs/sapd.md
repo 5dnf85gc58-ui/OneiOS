@@ -195,9 +195,10 @@ Each shim is injected automatically when its dylib is present in `/System/Librar
   `mobileactivationd`: interposes `MGCopyAnswer` strictly inside `mobileactivationd` to answer dev-fuse values
   (`CertificateProductionStatus=0`, `EffectiveProductionStatusAp=0`, `CertificateSecurityMode=1`,
   `EffectiveSecurityModeSEP=1`) and hooks `-[DeviceType should_hactivate]` -> `YES` (leaving
-  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Pair with
-  `identity-production-fuses=1` in `xnuhost.conf` (docs/userland.md section 4c) so the rest of userland sees
-  production fuses while `mobileactivationd` stays activated.
+  `-[MobileActivationDaemon getActivationStateWithCompletionBlock:]` untouched). Opt-in pair with
+  `identity-production-fuses=1` in `xnuhost.conf` (default `0`, docs/userland.md section 4c) only when
+  `liboneios-activation.dylib` is actually staged in the guest addon (without it, `identity-production-fuses=1`
+  causes `Setup.app` to loop on "Unable to Activate", issue #109).
 - `/System/Library/Extensions/liboneios-location.dylib` (`tools/sapd/compat/OneiOSLocation.mm`) -> `locationd`:
   hooks `-[CLMescalSigner initInSilo:]` -> `nil` so `locationd` takes its own SAP-init failure path instead of
   blocking its silo on `fairplayd`.
