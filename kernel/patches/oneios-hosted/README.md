@@ -3159,3 +3159,18 @@ v8 16-byte UUID derived from `/arm-io/data-store` with `kRoot` fallback), `31` (
 **Tested:** `kernel/tests/host.sh` (including `keystore/tests/selectors.cpp` and `display/tests/test_relbuf_info.cpp`),
 `cargo test -p oneios-kernel`, `.github/scripts/check-invariants.sh`, `git apply --check`, and arm64e kernel
 `clang-23` compile checks across all modified sources. **Host-tested only, not phone-booted.**
+
+## 0129-container-map-and-dataprotect.patch (System container mapping, MNT_CPROTECT visibility & __mac_syscall ENOTSUP diag, 2026-12-07)
+
+Ported from `emiliauh/OneiOS@10fc36d8d9` (originally `0127` there, renumbered and rebased cleanly on top of
+`0127-data-vfs-protection-ops.patch` and `0128-display-relbuf-info.patch`).
+
+**Why.** On booted 24B156 sessions, `containermanagerd_system[105]` fails `__mac_syscall("Sandbox", ...)` (`bsd 381 errno 45`, `ENOTSUP`) and 26 daemons (including `com.apple.adid`, `com.apple.akd`, `fairplayd.H2`, `appstored`, `apsd`, `mobileactivationd`, `locationd`) hit `Sandbox: no system container path found for ID`. Tracing XNU VFS against `0004` and `0022` shows `/private/var` (user-mounted APFS Data without `-R`) lacks `MNTK_SYSTEM | MNTK_SYSTEMDATA` (`MNT_EXT_ROOT_DATA_VOL`), does not expose `MNT_CPROTECT` in userland `statfs`/`ATTR_VOL_MOUNTFLAGS` despite `0022` xattr protection-class emulation, and lacks `/private/var/tmp` on upgraded Data stores (causing `akd` SQLite temp-dir probes to hit `EPERM` on `/var/mobile/tmp/` and `ENOENT` on `/var/tmp`). Default `0034` summaries also omit the `__mac_syscall` policy string and op number on `ENOTSUP`.
+
+**What 0129 changes (opt-in `oneios-container-fix=1`, default `0` preserves S24 Ultra behavior):**
+- Marks the verified rw APFS `/private/var` mount with `vfs_setmntsystem` + `vfs_setmntsystemdata` (`MNTK_SYSTEM | MNTK_SYSTEMDATA`, exposing `MNT_EXT_ROOT_DATA_VOL` `0x1` in `f_flags_ext` and `ATTR_VOL_MOUNTEXTFLAGS`).
+- Exposes `MNT_CPROTECT` via `oneios_cp_emul_visflags()` on all userland flag readbacks (`vfs_get_statfs64`, `munge_statfs` 64/32, `VFS_CTL_STATFS64` 64/32, `ATTR_VOL_MOUNTFLAGS`) when both `oneios-container-fix=1` and `owner-dataprotect != 0` hold, while leaving `mp->mnt_flag` itself clear so `apfs.kext` never attempts SEP key wrapping and `0127`'s `oneios_data_volume_unencrypted()` continues to work identically.
+- Runs `oneios_container_dirs()` before `launchd` to idempotently ensure `/private/var/tmp` (`0:0 01777`), `/private/var/mobile`, `/private/var/mobile/tmp`, `/private/var/containers/{Bundle,Data,Data/System,Shared,Shared/SystemGroup,Temp}`, and `/private/var/keybags` exist without altering existing container ownership or contents.
+- Adds a lasting bounded `ENOTSUP` logger (`oneios_log_mac_syscall_enotsup` in `security/mac_base.c`, gated on `error == ENOTSUP` before evaluating caller args, capped at 32 lines per boot, zero output when no `ENOTSUP` occurs, opt-out `oneios-mac-enotsup=0`) reporting `oneios-mac-syscall: <proc>[<pid>] __mac_syscall("<policy>", <call>) -> ENOTSUP (<stage>)`.
+
+**Tested:** `kernel/tests/host.sh` (`tests/test_container_fix.c` + invariants), `.github/scripts/check-invariants.sh`, and zero-offset `git apply --check` against XNU `12377.121.6` + `0001..0128`. **Host-tested only, not phone-booted.**

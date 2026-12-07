@@ -778,4 +778,31 @@ if command -v "${CXX:-c++}" > /dev/null; then
 else
   echo "skipped: 0128 relbuf_info unit test (no C++ compiler)"
 fi
+
+p0129=kernel/patches/oneios-hosted/0129-container-map-and-dataprotect.patch
+grep -qFx '0129-container-map-and-dataprotect.patch' kernel/patches/oneios-hosted/series || fail "0129: missing from series"
+grep -qF 'uint32_t value = 0;' "$p0129" &&
+  grep -qF 'PE_parse_boot_argn("oneios-container-fix"' "$p0129" ||
+  fail "0129: oneios-container-fix must default to 0"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  awk '
+    /^diff --git / { in_kpi = ($0 ~ /bsd\/vfs\/kpi_vfs\.c$/); in_mac = ($0 ~ /security\/mac_base\.c$/); copy = 0; next }
+    in_kpi && /^\+int$/ { copy = 1 }
+    in_kpi && copy && /^\+#endif/ { copy = 0; in_kpi = 0; next }
+    in_mac && /^\+#define ONEIOS_MAC_ENOTSUP_LOG_CAP/ { copy = 1 }
+    in_mac && copy && /^\+#endif/ { copy = 0; in_mac = 0; next }
+    copy && /^\+/ { print substr($0, 2) }
+  ' "$p0129" > "$t/extract.c"
+  grep -qF 'oneios_cp_emul_visflags(' "$t/extract.c" || fail "0129: oneios_cp_emul_visflags not found"
+  grep -qF 'oneios_log_mac_syscall_enotsup(' "$t/extract.c" || fail "0129: oneios_log_mac_syscall_enotsup not found"
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  c0129=(-std=c11 -O1 -g -Wall -Wextra $werror -I "$t" kernel/patches/oneios-hosted/tests/test_container_fix.c -o "$t/test_0129")
+  "${CC:-cc}" -fsanitize=address,undefined "${c0129[@]}" 2> /dev/null || "${CC:-cc}" "${c0129[@]}" || fail "0129: build"
+  "$t/test_0129" || fail "0129: container map and CPROTECT visflags"
+  rm -rf "$t"
+  ok "0129: opt-in container mapping + MNT_CPROTECT visflags and capped __mac_syscall ENOTSUP diagnostics"
+else
+  echo "skipped: 0129 test (no ${CC:-cc})"
+fi
 echo "all $pass tests passed"

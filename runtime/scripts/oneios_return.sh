@@ -684,6 +684,29 @@ while read -r bl lv; do
     if echo "$lv" > "$T$bl" 2>/dev/null; then say "backlight: $bl back to $lv"; else say "backlight: $bl could not be written back (logged only)"; fi
 done < "$CTL/base/backlight" 2>/dev/null
 
+# Best-effort flashlight/torch-off sweep: xnuhost and oneios-camera are gone by
+# here. If AIDL setTorchMode(off) failed or the helper was SIGKILLed while the
+# torch was on, zero any non-zero LED/switch/flash sysfs node so One UI never
+# comes back with the flashlight stuck on. Logged only; never stops the return.
+torch_off() {
+    for tn in "$T"/sys/class/leds/led:torch_*/brightness \
+              "$T"/sys/class/leds/torch-light*/brightness \
+              "$T"/sys/class/leds/led:switch_*/brightness \
+              "$T"/sys/class/camera/flash/rear_flash; do
+        [ -f "$tn" ] || continue
+        tv=$(cat "$tn" 2>/dev/null)
+        case "$tv" in ''|*[!0-9]*) continue ;; esac
+        [ "$tv" -gt 0 ] 2>/dev/null || continue
+        if echo 0 > "$tn" 2>/dev/null; then
+            say "torch: ${tn#"$T"} $tv -> 0"
+        else
+            say "torch: ${tn#"$T"} could not be zeroed (was $tv; logged only)"
+        fi
+    done
+    return 0
+}
+torch_off
+
 # The Android takeover (session-mode=takeover: the switch's control/base/mode; a hosted session has none, and none
 # of the lines below with TAKEOVER=1 runs for it). Its CPU cap must be gone before One UI's clocks go back: a cap
 # that writes after them would leave One UI capped. It was asked to end and killed above; one that is still there

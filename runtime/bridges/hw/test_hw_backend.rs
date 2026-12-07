@@ -113,8 +113,18 @@ fn host_device() {
             && t[0].config.contains(&"thermal-cap-dwell-ms=120000")
             && t[0].config.contains(&"sensors-hz=20")
             && t[0].config.contains(&"ram-session-reserve=2048M")
+            && !t[0].config.iter().any(|c| c.contains("oneios-fault-around="))
             && t[0].env == ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]
             && t[0].takeover
+    );
+    // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8.
+    let s25u = host_find("galaxy-s25-ultra").unwrap();
+    assert!(
+        s25u.config.contains(&"panel-fallback=1440x3120@120")
+            && s25u.config.contains(&"pen=auto")
+            && s25u.config.contains(&"encoder=auto")
+            && s25u.config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around=8"))
+            && s25u.takeover
     );
     assert!(std::ptr::eq(host_find("GALAXY-A56").unwrap(), &t[7]) && host_find("pixel").is_none());
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[8]));

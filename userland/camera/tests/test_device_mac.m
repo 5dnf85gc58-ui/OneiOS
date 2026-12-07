@@ -131,6 +131,10 @@ int main(void)
     CHECK(vt(stream)->base->set(stream, CFSTR("SceneClassifierVersion"), (__bridge CFTypeRef)@1282) == 0);
     NSNumber *scene = (__bridge_transfer NSNumber *)prop(stream, "SceneClassifierVersion");
     CHECK(scene != nil && scene.intValue == 1282);
+    // TorchOverheated: listed read-only and false
+    CHECK([supported[@"TorchOverheated"][@"ReadWriteStatus"] isEqual:@"ReadOnly"]);
+    NSNumber *overheated = (__bridge_transfer NSNumber *)prop(stream, "TorchOverheated");
+    CHECK(overheated != nil && !overheated.boolValue);
     CHECK(prop(stream, "NoSuchProperty") == NULL);
     CHECK(prop(device, "SupportedPropertiesDictionary") != NULL);
 

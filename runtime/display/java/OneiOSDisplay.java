@@ -7,6 +7,7 @@
 // into the layer's buffers are native (src/jni.rs).
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 
 public final class OneiOSDisplay {
     private static native long nOpen(String socket, int waitMs);
@@ -24,7 +25,8 @@ public final class OneiOSDisplay {
     private static final String[] DATASPACE_NAMES = {"auto", "unknown", "srgb", "p3", "scrgb", "scrgb-linear"};
     private static final int[] DATASPACES = {-1, 0, 142671872, 143261696, 411107328, 406913024};
     private static final int TOP = Integer.MAX_VALUE - 1;
-    private static Class<?> SC, TX;
+    private static Class<?> SC, TX, DC;
+    private static boolean dcTried;
 
     private static void log(String line) { System.err.println("oneios-display: " + line); }
 
@@ -307,9 +309,11 @@ public final class OneiOSDisplay {
                     specs.getClass().getField(prefix + "Max").setFloat(specs, (float) hz);
                 }
             }
-            Object set = SC.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
+            String[] via = new String[1];
+            Object set = invokeSetDesiredDisplayModeSpecs(binder, token, specs, via);
             if (set instanceof Boolean && !((Boolean) set)) throw new IllegalStateException("surfaceflinger refused the mode specs");
-            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz)");
+            log("asked surfaceflinger for the native mode (id " + id + ", up to " + hz + " Hz)"
+                + (via[0] != null ? " via " + via[0] : ""));
             return true;
         } catch (Throwable refused) {
             log("the native mode could not be asked for (" + refused + ")");
@@ -317,24 +321,114 @@ public final class OneiOSDisplay {
         }
     }
 
+    /**
+     * Calls SurfaceControl.setDesiredDisplayModeSpecs(IBinder, specs) first (Android 14-16 / S24 Ultra unchanged).
+     * On NoSuchMethodException (Android 17 / One UI 9), falls back to declared (including non-public) 2-arg and
+     * 3-arg (trailing boolean=false) static overloads on SurfaceControl and DisplayControl (services.jar).
+     */
+    private static Object invokeSetDesiredDisplayModeSpecs(Class<?> binder, Object token, Object specs, String[] via) throws Exception {
+        try {
+            return SC.getMethod("setDesiredDisplayModeSpecs", binder, specs.getClass()).invoke(null, token, specs);
+        } catch (NoSuchMethodException missing) {
+            Class<?>[] targets = new Class<?>[]{SC, displayControl()};
+            Method m = findDesiredModeSpecsSetter(targets, binder, token, specs, 2);
+            if (m != null) {
+                via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(2 args)";
+                m.setAccessible(true);
+                return m.invoke(null, token, specs);
+            }
+            m = findDesiredModeSpecsSetter(targets, binder, token, specs, 3);
+            if (m != null) {
+                via[0] = m.getDeclaringClass().getSimpleName() + "." + m.getName() + "(3 args)";
+                m.setAccessible(true);
+                return m.invoke(null, token, specs, Boolean.FALSE);
+            }
+            throw new NoSuchMethodException(missing.getMessage()
+                + "; discovered setDesiredDisplayModeSpecs: " + describeDesiredModeSpecsSetters(targets));
+        }
+    }
+
+    private static Method findDesiredModeSpecsSetter(Class<?>[] targets, Class<?> binder, Object token, Object specs, int arity) {
+        for (Class<?> cls : targets) {
+            if (cls == null) continue;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals("setDesiredDisplayModeSpecs")) continue;
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != arity) continue;
+                boolean ok0 = token != null ? p[0].isInstance(token) : p[0].isAssignableFrom(binder);
+                if (!ok0 || !p[1].isInstance(specs)) continue;
+                if (arity == 3 && p[2] != boolean.class && p[2] != Boolean.class) continue;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static String describeDesiredModeSpecsSetters(Class<?>[] targets) {
+        String exact = formatMethods(targets, true);
+        if (!exact.isEmpty()) return exact;
+        String related = formatMethods(targets, false);
+        return related.isEmpty() ? "none" : "none (other *DisplayModeSpecs*: " + related + ")";
+    }
+
+    private static String formatMethods(Class<?>[] targets, boolean exactName) {
+        StringBuilder sb = new StringBuilder();
+        for (Class<?> cls : targets) {
+            if (cls == null) continue;
+            for (Method m : cls.getDeclaredMethods()) {
+                String name = m.getName();
+                if (exactName ? !name.equals("setDesiredDisplayModeSpecs") : !name.contains("DisplayModeSpecs")) continue;
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(cls.getSimpleName()).append('.').append(name).append('(');
+                Class<?>[] p = m.getParameterTypes();
+                for (int i = 0; i < p.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(p[i].getName());
+                }
+                sb.append(')');
+                if (!Modifier.isPublic(m.getModifiers())) sb.append(" [non-public]");
+                if (!Modifier.isStatic(m.getModifiers())) sb.append(" [instance]");
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Loads com.android.server.display.DisplayControl from services.jar once (Android 14+). */
+    private static Class<?> displayControl() {
+        if (!dcTried) {
+            dcTried = true;
+            try {
+                String jars = System.getenv("SYSTEMSERVERCLASSPATH");
+                if (jars == null || jars.isEmpty()) jars = "/system/framework/services.jar";
+                ClassLoader loader = (ClassLoader) Class.forName("dalvik.system.PathClassLoader")
+                    .getConstructor(String.class, ClassLoader.class).newInstance(jars, ClassLoader.getSystemClassLoader());
+                Class<?> control = loader.loadClass("com.android.server.display.DisplayControl");
+                Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                load.setAccessible(true);
+                load.invoke(Runtime.getRuntime(), control, "android_servers");
+                DC = control;
+            } catch (Throwable unavailable) {
+                DC = null;
+            }
+        }
+        return DC;
+    }
+
     /** The built-in display: {Long id, IBinder token}. */
     private static Object[] display() throws Exception {
-        try {
-            // Android 14 and later: the calls moved to DisplayControl in services.jar (scrcpy's way in).
-            String jars = System.getenv("SYSTEMSERVERCLASSPATH");
-            if (jars == null || jars.isEmpty()) jars = "/system/framework/services.jar";
-            ClassLoader loader = (ClassLoader) Class.forName("dalvik.system.PathClassLoader")
-                .getConstructor(String.class, ClassLoader.class).newInstance(jars, ClassLoader.getSystemClassLoader());
-            Class<?> control = loader.loadClass("com.android.server.display.DisplayControl");
-            Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
-            load.setAccessible(true);
-            load.invoke(Runtime.getRuntime(), control, "android_servers");
-            long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
-        } catch (Throwable older) {
-            long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
-            return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+        Class<?> control = displayControl();
+        if (control != null) {
+            try {
+                // Android 14 and later: the calls moved to DisplayControl in services.jar (scrcpy's way in).
+                long[] ids = (long[]) control.getMethod("getPhysicalDisplayIds").invoke(null);
+                return new Object[]{ids[0], control.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
+            } catch (Throwable older) {
+                // Fall back to SurfaceControl below.
+            }
         }
+        long[] ids = (long[]) SC.getMethod("getPhysicalDisplayIds").invoke(null);
+        return new Object[]{ids[0], SC.getMethod("getPhysicalDisplayToken", long.class).invoke(null, ids[0])};
     }
 
     /**

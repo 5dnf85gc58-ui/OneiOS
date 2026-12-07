@@ -739,3 +739,9 @@
 # unsigned vtable cloning on arm64e PAC. Boot-arg gate checked before any dereference; S24 Ultra default stays 0 until
 # A/B phone-booted. README.md, "0128".
 0128-display-relbuf-info.patch
+# 0129 (2026-12-07, ported from emiliauh/OneiOS@10fc36d8d9): opt-in system container mapping & MNT_CPROTECT userland
+# visibility fix (oneios-container-fix=1, default 0 preserves S24 Ultra behavior; keeps mp->mnt_flag clear so apfs.kext
+# never attempts SEP key wrapping and 0127's oneios_data_volume_unencrypted() stays intact), pre-launchd /private/var/tmp
+# and container dir seeding, plus bounded __mac_syscall ENOTSUP (45) diagnostics (oneios-mac-enotsup=0 opt-out).
+# README.md, "0129".
+0129-container-map-and-dataprotect.patch

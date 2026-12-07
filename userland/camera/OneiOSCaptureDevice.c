@@ -269,7 +269,8 @@ static const struct prop stream_props[] = {
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
-	{ "TorchActive", "Boolean", "ReadOnly" }, { "TorchBeamWidth", "Number", "ReadWrite" },
+	{ "TorchActive", "Boolean", "ReadOnly" }, { "TorchOverheated", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 	{ "LowCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "HighCurrentTorchEnabled", "Boolean", "ReadWrite" },
 	{ "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
@@ -1096,8 +1097,6 @@ struct stream {
 	double torch_level, torch_beam_width;
 	bool low_current_torch, high_current_torch;
 	int flash_mode;
-	_Atomic uint32_t pending_torch_milli;
-	_Atomic bool torch_dirty;
 	unsigned stills_wanted;
 	struct output out[OUTPUTS];
 	pthread_mutex_t lock;
@@ -1111,6 +1110,11 @@ struct stream {
 /* Serializes stream start/stop across all FigCaptureDevice instances (the kernel allows one open client at a time). */
 static pthread_mutex_t lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 static CMBaseObjRef active_stream;
+/* Cross-stream rear torch state and fallback queue when an active worker owns a non-IOKit/legacy kernel client. */
+static _Atomic uint32_t global_torch_milli;
+static _Atomic uint32_t pending_torch_role;
+static _Atomic uint32_t pending_torch_milli;
+static _Atomic bool pending_torch_dirty;
 
 static struct stream *
 stream_of(CMBaseObjRef o)
@@ -1220,7 +1224,8 @@ pb_is_in_use(void *ctx, void *buf)
 		return false;
 	}
 	surf = CVPixelBufferGetIOSurface((CVPixelBufferRef)buf);
-	return surf != NULL && IOSurfaceIsInUse(surf);
+	/* The pool slot's own CVPixelBufferRef holds IOSurface use count 1; only > 1 means another consumer holds it. */
+	return surf != NULL && IOSurfaceGetUseCount(surf) > 1;
 }
 
 static void
@@ -1457,33 +1462,64 @@ merge_metadata_config(CFMutableDictionaryRef dst, CFDictionaryRef src)
 }
 
 /*
+ * Opens a transient camera reader to send ONEIOS_CAMERA_TORCH.
+ * When `iokit_only` is true, succeeds only over AppleH9CamInUserClient (where the kernel handles torch
+ * lock-free without acquiring d.open) and returns -EBUSY on non-IOKit /dev or host stand-in paths so the
+ * caller serializes through lifecycle_lock instead.
+ */
+static int
+send_torch_transient(uint32_t role, uint32_t level_milli, bool iokit_only)
+{
+#ifndef ONEIOS_CAMERA_IOKIT
+	if (iokit_only) {
+		return -EBUSY;
+	}
+#endif
+	oneios_camera_reader tmp;
+	int e = oneios_camera_reader_open(&tmp, NULL);
+
+	if (e != 0) {
+		return e;
+	}
+	if (iokit_only && tmp.connect == 0) {
+		oneios_camera_reader_close(&tmp);
+		return -EBUSY;
+	}
+	e = oneios_camera_reader_set_torch(&tmp, role, level_milli);
+	oneios_camera_reader_close(&tmp);
+	return e;
+}
+
+/*
  * Applies a torch brightness request (0 = off, 1..=1000 = on) to the host bridge via the kernel camera driver.
- * While this stream's worker holds the single kernel client, the update is queued for the worker's open reader;
- * otherwise (e.g. Control Center Flashlight with no active camera stream) a transient reader sends the command.
+ * First attempts a lock-free IOKit torch call WITHOUT taking lifecycle_lock: AppleH9CamInUserClient handles
+ * ONEIOS_CAMERA_TORCH via oneios_camera_session_torch() without d.open, preventing a cameracaptured /
+ * Control Center deadlock when another stream is open or stuck stopping in stream_stop_locked -> pthread_join.
+ * Only falls back to lifecycle_lock (queuing onto active_stream or using a non-IOKit transient reader) on -EBUSY.
  */
 static void
 stream_apply_torch(struct stream *s, uint32_t level_milli)
 {
 	static bool said_unsupported;
-	int e = 0;
+	uint32_t role = s->camera->role;
+	int e;
 
 	if (level_milli > 1000u) {
 		level_milli = 1000u;
 	}
-	pthread_mutex_lock(&lifecycle_lock);
-	if (active_stream != NULL && stream_of(active_stream) == s && atomic_load(&s->running)) {
-		atomic_store(&s->pending_torch_milli, level_milli);
-		atomic_store(&s->torch_dirty, true);
+	e = send_torch_transient(role, level_milli, true);
+	if (e == -EBUSY) {
+		pthread_mutex_lock(&lifecycle_lock);
+		if (active_stream != NULL && atomic_load(&stream_of(active_stream)->running)) {
+			atomic_store(&pending_torch_role, role);
+			atomic_store(&pending_torch_milli, level_milli);
+			atomic_store(&pending_torch_dirty, true);
+			pthread_mutex_unlock(&lifecycle_lock);
+			return;
+		}
+		e = send_torch_transient(role, level_milli, false);
 		pthread_mutex_unlock(&lifecycle_lock);
-		return;
 	}
-	oneios_camera_reader tmp;
-	e = oneios_camera_reader_open(&tmp, NULL);
-	if (e == 0) {
-		e = oneios_camera_reader_set_torch(&tmp, s->camera->role, level_milli);
-		oneios_camera_reader_close(&tmp);
-	}
-	pthread_mutex_unlock(&lifecycle_lock);
 	if (e == 0) {
 		oneios_camera_say("stream %s: torch %u/1000", s->camera->name, level_milli);
 	} else if (e == -EINVAL) {
@@ -1592,13 +1628,23 @@ stream_copy_property(CMBaseObjRef o, CFStringRef key, CFAllocatorRef allocator, 
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel")) {
-		pthread_mutex_lock(&s->lock);
-		value = number_f(s->torch_level);
-		pthread_mutex_unlock(&s->lock);
+		if (!s->camera->front) {
+			value = number_f((double)atomic_load(&global_torch_milli) / 1000.0);
+		} else {
+			pthread_mutex_lock(&s->lock);
+			value = number_f(s->torch_level);
+			pthread_mutex_unlock(&s->lock);
+		}
 	} else if (key_is(key, "TorchActive")) {
-		pthread_mutex_lock(&s->lock);
-		value = CFRetain(s->torch_level > 0.0 ? kCFBooleanTrue : kCFBooleanFalse);
-		pthread_mutex_unlock(&s->lock);
+		if (!s->camera->front) {
+			value = CFRetain(atomic_load(&global_torch_milli) > 0u ? kCFBooleanTrue : kCFBooleanFalse);
+		} else {
+			pthread_mutex_lock(&s->lock);
+			value = CFRetain(s->torch_level > 0.0 ? kCFBooleanTrue : kCFBooleanFalse);
+			pthread_mutex_unlock(&s->lock);
+		}
+	} else if (key_is(key, "TorchOverheated")) {
+		value = CFRetain(kCFBooleanFalse);
 	} else if (key_is(key, "TorchBeamWidth")) {
 		pthread_mutex_lock(&s->lock);
 		value = number_f(s->torch_beam_width);
@@ -1767,6 +1813,7 @@ stream_set_property(CMBaseObjRef o, CFStringRef key, CFTypeRef value)
 		s->torch_level = (double)milli / 1000.0;
 		pthread_mutex_unlock(&s->lock);
 		if (!s->camera->front) {
+			atomic_store(&global_torch_milli, milli);
 			stream_apply_torch(s, milli);
 		}
 		return 0;
@@ -2079,11 +2126,10 @@ worker(void *context)
 		return NULL;
 	}
 	oneios_camera_say("stream %s: reading frames through %s", s->camera->name, reader.connect ? "AppleH9CamIn" : ONEIOS_CAMERA_DEVICE);
-	/* Apply any torch level set before stream_start (e.g. Camera.app video torch). */
+	/* Apply any torch level set before stream_start (e.g. Camera.app video torch or Control Center). */
 	if (!s->camera->front) {
-		pthread_mutex_lock(&s->lock);
-		uint32_t init_torch = s->torch_level > 0.0 ? (uint32_t)(s->torch_level * 1000.0 + 0.5) : 0u;
-		pthread_mutex_unlock(&s->lock);
+		uint32_t init_torch = atomic_load(&global_torch_milli);
+
 		if (init_torch > 0u) {
 			(void)oneios_camera_reader_set_torch(&reader, s->camera->role, init_torch);
 		}
@@ -2093,12 +2139,15 @@ worker(void *context)
 		const uint8_t *picture;
 		uint64_t pts_units;
 
-		if (!s->camera->front && atomic_exchange(&s->torch_dirty, false)) {
-			uint32_t lvl = atomic_load(&s->pending_torch_milli);
-			int te = oneios_camera_reader_set_torch(&reader, s->camera->role, lvl);
+		if (atomic_exchange(&pending_torch_dirty, false)) {
+			uint32_t role = atomic_load(&pending_torch_role);
+			uint32_t lvl = atomic_load(&pending_torch_milli);
+			int te = oneios_camera_reader_set_torch(&reader, role, lvl);
 
 			if (te == 0) {
-				oneios_camera_say("stream %s: torch %u/1000 (streaming)", s->camera->name, lvl);
+				oneios_camera_say("stream %s: torch %u/1000 (role %u, streaming)", s->camera->name, lvl, role);
+			} else {
+				oneios_camera_say("stream %s: torch %u/1000 (role %u, streaming) failed: %s", s->camera->name, lvl, role, strerror(-te));
 			}
 		}
 		if ((e = oneios_camera_reader_next(&reader, &header, &picture)) != 0) {
@@ -2322,6 +2371,7 @@ stream_finalize(CMBaseObjRef o)
 	(void)stream_stop_internal(o, false);
 	if (!s->camera->front && s->torch_level > 0.0) {
 		s->torch_level = 0.0;
+		atomic_store(&global_torch_milli, 0u);
 		stream_apply_torch(s, 0u);
 	}
 	for (int i = 0; i < OUTPUTS; i++) {
