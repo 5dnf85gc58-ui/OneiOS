@@ -50,7 +50,19 @@ Common pieces:
   (network, sound) use standard virtio devices instead.
 - **KeyMint wrapping** is an experimental, opt-in use of bridge channel 7. xnuhost starts a private Android
   Keystore 2 helper for a pre-provisioned alias, and the hosted guest clears key buffers when it regains the
-  virtio slots. Host tests and matching builds only. See [keystore-tee.md](keystore-tee.md).
+  virtio slots. Host tests and matching builds only. See [keystore-tee.md](keystore-tee.md). The software
+  `AppleKeyStore` archive (`kernel/patches/oneios-hosted/keystore`) also answers iOS 27 selectors `8`, `23`
+  (stable per-device RFC 9562 v8 bag UUID), `31`, `32`, `40`, `100`, `102`/`103` (first-unlock notify latch),
+  `107`, `115`, and `139`, releases async wake-port references on success (`releaseAsyncReference64`), and pairs
+  with clean-room Data-volume VFS content-protection ops (`0127-data-vfs-protection-ops.patch`: `FENCRYPTED`,
+  `CN_RAW_ENCRYPTED`, `APFSIOC_VOLUME_CLASSKB_OP`, `F_ASSERT_BG_ACCESS`/`F_RELEASE_BG_ACCESS`); host-tested only,
+  not yet phone-booted.
+- **Display `relbuf_info` (opt-in, `oneios-display-relbuf=1`, default `0`)**: `0128-display-relbuf-info.patch` and
+  `kernel/patches/oneios-hosted/display/OneiOSRelbufInfo.h` wire 24B156's `SupportRelbufInfoCb` (notification type
+  `7`, `EnableNotifications` selector `72`, lock-free 5-word `{swapId, time1_lo, time1_hi, time2_lo, time2_hi}`
+  delivered via `sendAsyncResult64WithOptions(..., kIOUserNotifyOptionCanDrop)` on swap retirement) through
+  arm64e-PAC-safe guarded `IOUserClient.cpp` hooks. S24 Ultra default remains `0` until A/B phone-booted;
+  host-tested only.
 - **Tests**: `cd runtime && cargo test -p onebridges` (part of `runtime/tests/host.sh`, which CI runs; the C suite had 198
   checks, and 48 in `brightness/`, 65 in `battery/`, with ASan and UBSan: every one is a Rust test now), the virtio devices driven
   through xnuhost's real transport (`xh_core::virtio`, `runtime/core/src/virtio.rs`) by a guest made of plain memory; the Android

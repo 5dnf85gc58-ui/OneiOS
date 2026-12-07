@@ -43,7 +43,18 @@ What the guest gets:
   keybagd needs no `systembag.kb`, and `/private/var/keybags` stays empty (`docs/userland.md`, tweak `keybag`).
   The lock state (selector 7) is "unlocked since boot"; the device state (17, 35) is the DER set libaks parses,
   with `sls` = 3 (MobileKeyBag's "no passcode set", Droid-VM's iPadOS 27 value; boot argument `oneios-aks-sls=N`
-  for another). Selectors 0, 4, 5, 9, 12, 13, 26, 27, 55, 101 and 102 succeed with no output.
+  for another). Selectors 0, 4, 5, 8, 9, 12, 13, 26, 27, 32, 55, 100, 101 and 115 succeed with no output.
+- **Additional iOS 27 selectors and async wake-port leak fix** (`OneiOSKeyStoreSelectors.inc`, ported from
+  `brunostjohn/ios-on-switch-lmao` `AKSSelectors.h` / `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
+  `9f681c3358`): `aks_get_bag_uuid` (23) returns a stable 16-byte per-device RFC 9562 v8 UUID for handle 0
+  (derived via SHA-256 from `/arm-io/data-store`'s `oneios,volume-uuid` + `oneios,sha256`, falling back to `kRoot`)
+  and `0xe00002f0` (`kAksNotFound`) for other handles; `aks_get_configuration` (31) and `aks_memento_get_state`
+  (139) answer `0xe00002f0`; `aks_generation` (40) returns `[0]` when a scalar output is requested;
+  `aks_notify_state_set` (102) / `aks_notify_state_is_set` (103) latch and read the first-unlock notification flag;
+  `aks_se_support_in_rm_is_set` (107) answers `[0]`. On any successful async call
+  (`rc == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL`), the staged user client calls
+  `releaseAsyncReference64(args->asyncReference)` so the transferred wake-port send right is not leaked. Host unit
+  test: `keystore/tests/selectors.cpp` (run by `kernel/tests/host.sh`; host-tested only, not phone-booted).
 - **Class keys.** One 256-bit key per protection class (a class is the low five bits of the number libaks passes:
   A to D are 1 to 4, the keychain's classes 6 to 12), made at start as AES-256 of a label and the class number under
   the constant root key. The same on every boot and every phone: keys wrapped on one start unwrap on the next.

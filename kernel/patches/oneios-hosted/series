@@ -725,3 +725,17 @@
 # Opt-in oneios-reusable-keep=1 preserves mappings when pages first become reusable. Keeps reusable accounting
 # and reports dirty on disconnect so reclaim saves later writes. MADV_FREE still uses 0116. README.md, "0126".
 0126-reusable-keep-mapped.patch
+# Clean-room Data volume VFS content-protection ops (2026-12-07, #if XNU_HOSTED, active while owner-dataprotect=1):
+# on the writable unencrypted APFS Data volume (MNT_CPROTECT clear), strips FENCRYPTED in vn_open_auth (create,
+# compound open, open) and CN_RAW_ENCRYPTED in VNOP_LOOKUP / lookup_handle_rsrc_fork; answers APFSIOC_VOLUME_CLASSKB_OP
+# (_IOW('J', 90, ...), 0x80284a5a) in fsctl_internal (op 5 WAIT_UNLOCKED -> 0; op 4 WAIT_LOCKED / other -> ENOTSUP);
+# answers F_ASSERT_BG_ACCESS and F_RELEASE_BG_ACCESS with 0 in sys_fcntl_nocancel after existing platform-binary,
+# regular-file, read-access and copyin checks. Volumes with MNT_CPROTECT or MNT_RDONLY stay untouched. README.md, "0127".
+0127-data-vfs-protection-ops.patch
+# Opt-in 24B156 IOMobileFramebufferRelbufInfo (2026-12-07, oneios-display-relbuf=1, default 0): routes notification
+# port type 7 (is_io_connect_set_notification_port/_64), EnableNotifications selector 72 type 7 (is_io_connect_method),
+# and client close/free detach in IOUserClient.cpp to OneiOSDisplay.cpp's lock-free OneiOSRelbufInfo table
+# (SupportRelbufInfoCb, sendAsyncResult64WithOptions with kIOUserNotifyOptionCanDrop on swap retirement), avoiding
+# unsigned vtable cloning on arm64e PAC. Boot-arg gate checked before any dereference; S24 Ultra default stays 0 until
+# A/B phone-booted. README.md, "0128".
+0128-display-relbuf-info.patch

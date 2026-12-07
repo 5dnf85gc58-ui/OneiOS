@@ -22,16 +22,20 @@ use crate::gen::{self, Compile, Ctx};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-const REQUIRED: [&str; 7] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
-                             "_native_keyevents_allocate", "_native_aks_encode_state", "__ZN13AppleKeyStore10gMetaClassE"];
-pub const EDITS: [(&str, &str); 4] = [
+const REQUIRED: [&str; 8] = ["_oneios_keystore_start", "_oneios_keystore_wrap", "_oneios_keystore_migration", "_oneios_keystore_selector",
+                             "__GLOBAL__sub_I_NativeKeyStoreEvents.cpp", "_native_keyevents_allocate", "_native_aks_encode_state",
+                             "__ZN13AppleKeyStore10gMetaClassE"];
+pub const EDITS: [(&str, &str); 5] = [
     ("namespace {\n",
-     "extern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
+     "extern \"C\" IOReturn oneios_keystore_wrap(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_migration(uint32_t selector, IOExternalMethodArguments *args);\nextern \"C\" IOReturn oneios_keystore_selector(uint32_t selector, IOExternalMethodArguments *args);\nnamespace {\n"),
     ("        default: break;\n",
-     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 93: rc = oneios_keystore_migration(selector, args); break;\n        default: break;\n"),
+     "        case 10: case 11: rc = oneios_keystore_wrap(selector, args); break;\n        case 34: case 93: rc = oneios_keystore_migration(selector, args); break;\n        case 8: case 23: case 31: case 32: case 40: case 100: case 102: case 103: case 107: case 115: case 139: rc = oneios_keystore_selector(selector, args); break;\n        default: break;\n"),
+    ("case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102:\n",
+     "case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101:\n"),
     ("void native_aks_call(uint32_t selector, int32_t result);",
      "void native_aks_call(uint32_t selector, int32_t result, IOExternalMethodArguments *args);"),
-    ("native_aks_call(selector, (int32_t)rc);", "native_aks_call(selector, (int32_t)rc, args);"),
+    ("native_aks_call(selector, (int32_t)rc);",
+     "if (rc == kIOReturnSuccess && args && args->asyncWakePort != MACH_PORT_NULL) releaseAsyncReference64(args->asyncReference);\n        native_aks_call(selector, (int32_t)rc, args);"),
 ];
 
 pub fn main() -> Result<()> {
