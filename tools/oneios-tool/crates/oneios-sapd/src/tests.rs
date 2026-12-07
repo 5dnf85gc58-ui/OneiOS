@@ -295,3 +295,156 @@ fn oslog_service_requires_bootstrap_port_and_stages_beside_init() {
     assert!(conf.contains("bootstrap=1"), "oslog.conf must wait for TASK_BOOTSTRAP_PORT: {conf}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn compat_dylibs_stage_in_addon_extensions_and_seed_tree_and_replace_on_merge() {
+    let dir = materials("compat-dylibs");
+    std::fs::write(dir.join(APPLEID_DYLIB), b"appleid-v1").unwrap();
+    std::fs::write(dir.join(ACTIVATION_DYLIB), b"activation-v1").unwrap();
+    std::fs::write(dir.join(LOCATION_DYLIB), b"location-v1").unwrap();
+
+    // Addon staging places all three compat dylibs under both oneios/sapd/lib/ and addons/.
+    let files = service_addon_files(&dir, None, None, true, None).unwrap();
+    for (addon_path, seed_path, payload) in [
+        (APPLEID_ADDON_PATH, "oneios/sapd/lib/liboneios-appleid.dylib", b"appleid-v1".as_slice()),
+        (ACTIVATION_ADDON_PATH, "oneios/sapd/lib/liboneios-activation.dylib", b"activation-v1".as_slice()),
+        (LOCATION_ADDON_PATH, "oneios/sapd/lib/liboneios-location.dylib", b"location-v1".as_slice()),
+    ] {
+        assert!(
+            files.iter().any(|(n, m, d)| n == addon_path && *m == 0o755 && d.as_slice() == payload),
+            "missing {addon_path}"
+        );
+        assert!(
+            files.iter().any(|(n, m, d)| n == seed_path && *m == 0o755 && d.as_slice() == payload),
+            "missing {seed_path}"
+        );
+    }
+
+    // Merging replaces prior compat dylibs without duplicating or dropping unrelated entries.
+    let mut with_gpu = files;
+    with_gpu.push(("addons/NativeAdrenoMetal.publish".into(), 0o644, b"1\n".to_vec()));
+    let existing = boot_addon::pack(&with_gpu).unwrap();
+    std::fs::write(dir.join(APPLEID_DYLIB), b"appleid-v2").unwrap();
+    std::fs::write(dir.join(ACTIVATION_DYLIB), b"activation-v2").unwrap();
+    std::fs::write(dir.join(LOCATION_DYLIB), b"location-v2").unwrap();
+    let merged = service_addon_files(&dir, None, None, true, Some(&existing)).unwrap();
+    for (addon_path, payload) in [
+        (APPLEID_ADDON_PATH, b"appleid-v2".as_slice()),
+        (ACTIVATION_ADDON_PATH, b"activation-v2".as_slice()),
+        (LOCATION_ADDON_PATH, b"location-v2".as_slice()),
+    ] {
+        assert_eq!(merged.iter().filter(|(n, _, _)| n == addon_path).count(), 1);
+        assert!(merged.iter().any(|(n, _, d)| n == addon_path && d.as_slice() == payload));
+    }
+    assert!(merged.iter().any(|(n, _, _)| n == "addons/NativeAdrenoMetal.publish"));
+
+    // Seed-tree staging copies all three compat dylibs under oneios/sapd/lib/.
+    let tree = dir.join("tree");
+    stage_seed_tree(&tree, &dir, None, true).unwrap();
+    assert_eq!(std::fs::read(tree.join("oneios/sapd/lib/liboneios-appleid.dylib")).unwrap(), b"appleid-v2");
+    assert_eq!(std::fs::read(tree.join("oneios/sapd/lib/liboneios-activation.dylib")).unwrap(), b"activation-v2");
+    assert_eq!(std::fs::read(tree.join("oneios/sapd/lib/liboneios-location.dylib")).unwrap(), b"location-v2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn absinthe_bag_header_has_all_eleven_valid_json_rules() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let header = std::fs::read_to_string(root.join("tools/sapd/compat/AbsintheBag.h"))
+        .expect("read tools/sapd/compat/AbsintheBag.h");
+    assert!(header.contains("SPDX-License-Identifier: BSD-2-Clause-Patent"));
+    // Extract C string literal fragments from kOneiOSAbsintheRequestsJson = "..." ...;
+    let body = header
+        .split("kOneiOSAbsintheRequestsJson =")
+        .nth(1)
+        .expect("kOneiOSAbsintheRequestsJson definition")
+        .split(';')
+        .next()
+        .expect("closing semicolon");
+    let mut json_text = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            while let Some(sc) = chars.next() {
+                if sc == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '"' => json_text.push('"'),
+                            '\\' => json_text.push('\\'),
+                            'n' => json_text.push('\n'),
+                            other => {
+                                json_text.push('\\');
+                                json_text.push(other);
+                            }
+                        }
+                    }
+                } else if sc == '"' {
+                    break;
+                } else {
+                    json_text.push(sc);
+                }
+            }
+        }
+    }
+    let parsed = oneios_common::json::parse(&json_text).expect("AbsintheBag.h JSON must parse cleanly");
+    let rules = match parsed {
+        oneios_common::json::Value::List(items) => items,
+        other => panic!("expected JSON array, got {other:?}"),
+    };
+    assert_eq!(rules.len(), 11, "expected all 11 upstream absinthe-requests rules");
+    for (idx, rule) in rules.iter().enumerate() {
+        let oneios_common::json::Value::Dict(map) = rule else {
+            panic!("rule {idx} must be a JSON object");
+        };
+        assert!(
+            map.iter().any(|(k, _)| k == "criteria"),
+            "rule {idx} missing criteria"
+        );
+        assert!(
+            map.iter().any(|(k, _)| k == "body"),
+            "rule {idx} missing body"
+        );
+    }
+    assert!(json_text.contains("/buyProduct"));
+    assert!(json_text.contains("X-Apple-I-Client-Time"));
+    assert!(json_text.contains("/v1/owl/signToken"));
+    assert!(json_text.contains("/account/reengagement/token/evaluate"));
+    assert!(json_text.contains("/adAttribution/reengagement/token/evaluate"));
+    assert!(json_text.contains("xp_app_install"));
+}
+
+#[test]
+fn compat_sources_and_patch_0124_invariants() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    // Verify BSD-2-Clause-Patent headers and core hooks across all ported compat files.
+    let appleid = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSAppleID.mm")).unwrap();
+    let activation = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSActivation.mm")).unwrap();
+    let location = std::fs::read_to_string(root.join("tools/sapd/compat/OneiOSLocation.mm")).unwrap();
+    for (name, src) in [
+        ("OneiOSAppleID.mm", &appleid),
+        ("OneiOSActivation.mm", &activation),
+        ("OneiOSLocation.mm", &location),
+    ] {
+        assert!(
+            src.contains("SPDX-License-Identifier: BSD-2-Clause-Patent"),
+            "{name} must preserve BSD-2-Clause-Patent"
+        );
+    }
+    assert!(appleid.contains("SecItemAdd") && appleid.contains("SecItemUpdate"));
+    assert!(appleid.contains("ACDKeychain") && appleid.contains("ACDKeychainManager"));
+    assert!(appleid.contains("ISAMSBagShim") && appleid.contains("absinthe-requests"));
+    assert!(appleid.contains("com_apple_driver_FairPlayIOKit") && appleid.contains("AvpFairPlayDriver"));
+    assert!(activation.contains("MGCopyAnswer") && activation.contains("should_hactivate"));
+    assert!(location.contains("CLMescalSigner") && location.contains("initInSilo:"));
+
+    // Verify 0124 supports opt-in oneios-appleid-compat=0 (default off) and colon-joined dylib injection.
+    let patch = std::fs::read_to_string(root.join("kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch")).unwrap();
+    assert!(patch.contains("TUNABLE(int, oneios_appleid_compat, \"oneios-appleid-compat\", 0)"));
+    assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={APPLEID_GUEST_PATH}")));
+    assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={MESCAL_GUEST_PATH}:{APPLEID_GUEST_PATH}")));
+    assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={ACTIVATION_GUEST_PATH}")));
+    assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={LOCATION_GUEST_PATH}")));
+    for leaf in ["akd", "accountsd", "appstored", "itunesstored", "amsaccountsd", "AppStore", "mobileactivationd", "locationd"] {
+        assert!(patch.contains(&format!("\"{leaf}\"")), "patch 0124 missing compat target {leaf:?}");
+    }
+}

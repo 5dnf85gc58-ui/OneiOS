@@ -34,12 +34,21 @@ pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-as
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
 pub const FAIRPLAY_DYLIB: &str = "lib/liboneios-fairplay.dylib";
+pub const APPLEID_DYLIB: &str = "lib/liboneios-appleid.dylib";
+pub const ACTIVATION_DYLIB: &str = "lib/liboneios-activation.dylib";
+pub const LOCATION_DYLIB: &str = "lib/liboneios-location.dylib";
 /// Addon paths mounted at `/System/Library/Extensions/` via hosted 0031 so Apple's Sandbox and System Policy
 /// allow every sandboxed daemon and app to read and `file-map-executable` them (unlike `/private/var/oneios/`).
 pub const MESCAL_ADDON_PATH: &str = "addons/libhakios-mescal.dylib";
 pub const FAIRPLAY_ADDON_PATH: &str = "addons/liboneios-fairplay.dylib";
+pub const APPLEID_ADDON_PATH: &str = "addons/liboneios-appleid.dylib";
+pub const ACTIVATION_ADDON_PATH: &str = "addons/liboneios-activation.dylib";
+pub const LOCATION_ADDON_PATH: &str = "addons/liboneios-location.dylib";
 pub const MESCAL_GUEST_PATH: &str = "/System/Library/Extensions/libhakios-mescal.dylib";
 pub const FAIRPLAY_GUEST_PATH: &str = "/System/Library/Extensions/liboneios-fairplay.dylib";
+pub const APPLEID_GUEST_PATH: &str = "/System/Library/Extensions/liboneios-appleid.dylib";
+pub const ACTIVATION_GUEST_PATH: &str = "/System/Library/Extensions/liboneios-activation.dylib";
+pub const LOCATION_GUEST_PATH: &str = "/System/Library/Extensions/liboneios-location.dylib";
 /// The four pinned Apple files the cache directory must hold (validated by the
 /// build; the stage only checks presence + non-zero size).
 pub const ASSET_NAMES: [&str; 4] = ["CommerceKit", "CommerceCore", "CoreFP", "CoreFP.icxs"];
@@ -181,7 +190,14 @@ fn verify_materials(sapd_dir: &Path) -> Result<()> {
             bail!("empty Apple asset {}", f.display());
         }
     }
-    for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB] {
+    for dylib in [
+        MESCAL_DYLIB,
+        STORE_DYLIB,
+        FAIRPLAY_DYLIB,
+        APPLEID_DYLIB,
+        ACTIVATION_DYLIB,
+        LOCATION_DYLIB,
+    ] {
         if !sapd_dir.join(dylib).is_file() {
             eprintln!("oneios-tool sapd-patch: warning: no {} (the inject library) — the daemons will not be hooked", dylib);
         }
@@ -210,6 +226,9 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
         (&sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
         (&sapd_dir.join(STORE_DYLIB), "oneios/sapd/lib/libhakios-store.dylib"),
         (&sapd_dir.join(FAIRPLAY_DYLIB), "oneios/sapd/lib/liboneios-fairplay.dylib"),
+        (&sapd_dir.join(APPLEID_DYLIB), "oneios/sapd/lib/liboneios-appleid.dylib"),
+        (&sapd_dir.join(ACTIVATION_DYLIB), "oneios/sapd/lib/liboneios-activation.dylib"),
+        (&sapd_dir.join(LOCATION_DYLIB), "oneios/sapd/lib/liboneios-location.dylib"),
     ] {
         if src.is_file() {
             copy_file(src, &tree.join(dest))?;
@@ -307,6 +326,18 @@ fn service_files(
             sapd_dir.join(FAIRPLAY_DYLIB),
             "oneios/sapd/lib/liboneios-fairplay.dylib",
         ),
+        (
+            sapd_dir.join(APPLEID_DYLIB),
+            "oneios/sapd/lib/liboneios-appleid.dylib",
+        ),
+        (
+            sapd_dir.join(ACTIVATION_DYLIB),
+            "oneios/sapd/lib/liboneios-activation.dylib",
+        ),
+        (
+            sapd_dir.join(LOCATION_DYLIB),
+            "oneios/sapd/lib/liboneios-location.dylib",
+        ),
     ] {
         if source.is_file() {
             push(&mut files, &source, dest.into(), 0o755)?;
@@ -317,6 +348,9 @@ fn service_files(
     for (source, dest) in [
         (sapd_dir.join(MESCAL_DYLIB), MESCAL_ADDON_PATH),
         (sapd_dir.join(FAIRPLAY_DYLIB), FAIRPLAY_ADDON_PATH),
+        (sapd_dir.join(APPLEID_DYLIB), APPLEID_ADDON_PATH),
+        (sapd_dir.join(ACTIVATION_DYLIB), ACTIVATION_ADDON_PATH),
+        (sapd_dir.join(LOCATION_DYLIB), LOCATION_ADDON_PATH),
     ] {
         if source.is_file() {
             let data = std::fs::read(&source).with_context(|| source.display().to_string())?;
@@ -352,6 +386,9 @@ fn is_sapd_entry(name: &str) -> bool {
             | "oneios/enabled/sapd"
             | MESCAL_ADDON_PATH
             | FAIRPLAY_ADDON_PATH
+            | APPLEID_ADDON_PATH
+            | ACTIVATION_ADDON_PATH
+            | LOCATION_ADDON_PATH
     ) || name.starts_with("oneios/sapd/")
 }
 

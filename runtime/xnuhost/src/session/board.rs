@@ -916,6 +916,7 @@ impl Session {
         machine.imei = config.identity_imei.clone();
         machine.model_number = config.identity_model.clone();
         machine.udid_version = config.identity_udid_version;
+        machine.production_fuses = config.identity_production_fuses;
         logi!("{identity}");
         machine.display_width = fb_width;
         machine.display_height = fb_height;

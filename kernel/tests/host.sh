@@ -532,7 +532,77 @@ awk '
   /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
   END { exit bad }
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
-ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, and scopes get-task-allow"
+grep -qF 'TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 0)' "$p0124" ||
+  fail "0124 must keep oneios-appleid-compat opt-in (default 0)"
+grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib' "$p0124" ||
+  fail "0124 must colon-join Mescal and AppleID compat dylibs when both are active"
+if command -v "${CC:-cc}" > /dev/null; then
+  t=$(mktemp -d)
+  werror=; "${CC:-cc}" --version 2>/dev/null | grep -q clang && werror=-Werror
+  awk '/^\+static const char \* const oneios_sapd_inject_daemons\[\]/ { on = 1 }
+       /^\+static TUNABLE/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0124" > "$t/inject_defs.h"
+  awk '/oneios_sapd_inject_classify_begin/ { on = 1; next }
+       /oneios_sapd_inject_classify_end/ { on = 0 }
+       on && /^\+/ { print substr($0, 2) }' "$p0124" > "$t/inject_classify.h"
+  [ -s "$t/inject_defs.h" ] && [ -s "$t/inject_classify.h" ] ||
+    fail "0124: failed to extract classify helpers from patch"
+  cat > "$t/test_0124.c" << 'EOF'
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+#include "inject_defs.h"
+#include "inject_classify.h"
+
+int main(void) {
+    /* Default (sapd=1, compat=0): unchanged S24 Ultra behavior. */
+    assert(oneios_sapd_inject_classify("akd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("mobileactivationd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("locationd", 1, 0) == 0);
+    assert(oneios_sapd_inject_classify("appstored", 1, 0) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("accountsd", 1, 0) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("fairplayd.H2", 1, 0) == ONEIOS_INJECT_FAIRPLAY);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_MESCAL), ONEIOS_SAPD_INJECT_ENV) == 0);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_FAIRPLAY), ONEIOS_FAIRPLAY_INJECT_ENV) == 0);
+
+    /* Opt-in (sapd=1, compat=1): colon-joined Mescal + AppleID on shared daemons, scoped shims elsewhere. */
+    assert(oneios_sapd_inject_classify("akd", 1, 1) == ONEIOS_INJECT_APPLEID);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_APPLEID), ONEIOS_APPLEID_INJECT_ENV) == 0);
+    const char *shared[] = {"accountsd", "appstored", "itunesstored", "amsaccountsd", "AppStore"};
+    for (size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); ++i) {
+        int m = oneios_sapd_inject_classify(shared[i], 1, 1);
+        assert(m == (ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_APPLEID));
+        assert(strcmp(oneios_sapd_inject_env(m), ONEIOS_MESCAL_APPLEID_INJECT_ENV) == 0);
+    }
+    assert(oneios_sapd_inject_classify("mobileactivationd", 1, 1) == ONEIOS_INJECT_ACTIVATION);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_ACTIVATION), ONEIOS_ACTIVATION_INJECT_ENV) == 0);
+    assert(oneios_sapd_inject_classify("locationd", 1, 1) == ONEIOS_INJECT_LOCATION);
+    assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_LOCATION), ONEIOS_LOCATION_INJECT_ENV) == 0);
+    assert(oneios_sapd_inject_classify("Weather", 1, 1) == ONEIOS_INJECT_MESCAL);
+    assert(oneios_sapd_inject_classify("SpringBoard", 1, 1) == 0);
+
+    /* Compat-only (sapd=0, compat=1): AppleID/Activation/Location still active without Mescal. */
+    assert(oneios_sapd_inject_classify("appstored", 0, 1) == ONEIOS_INJECT_APPLEID);
+    assert(oneios_sapd_inject_classify("Weather", 0, 1) == 0);
+    assert(oneios_sapd_inject_classify("fairplayd.H2", 0, 1) == 0);
+
+    /* Both disabled (sapd=0, compat=0): inert. */
+    assert(oneios_sapd_inject_classify("appstored", 0, 0) == 0);
+    assert(oneios_sapd_inject_classify("mobileactivationd", 0, 0) == 0);
+    assert(oneios_sapd_inject_classify(NULL, 1, 1) == 0);
+    assert(oneios_sapd_inject_env(0) == NULL);
+    return 0;
+}
+EOF
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror -I "$t" "$t/test_0124.c" -o "$t/test_0124" ||
+    fail "0124: classify test build"
+  "$t/test_0124" || fail "0124: classify and env selection"
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
+    fail "compat logic: build"
+  "$t/test_compat_logic" || fail "compat logic: tests"
+  rm -rf "$t"
+fi
+ok "0124: the sapd DYLD-inject hook is gated before any image read, keeps its opt-out, scopes get-task-allow, and supports opt-in Apple ID/activation/location compat shims"
 
 # 0121 + OB_CH_OSLOG: the service boot addon accepts both oneios/bin/oneios-init and oneios/bin/oneios-oslog
 # (mode 0755, non-empty) and tracks the installed bin leaf for the mount probe; drivers/bridge defines OB_CH_OSLOG=8
