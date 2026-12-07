@@ -2275,6 +2275,11 @@ is the host-table default on Snapdragon Galaxy S-series flagships (`galaxy-s24-u
 `galaxy-s25-plus`, `galaxy-s26-ultra`, `galaxy-s26`, `galaxy-s23`) in normal sessions (`mode=takeover`, `input=1`);
 explicit `session-mode=hosted` in `xnuhost.conf` or `--set session-mode=hosted` overrides it cleanly, bench / `--no-input`
 runs stay `hosted`, and non-matching / unknown / Exynos / Treble rows keep `hosted` as default.
+The OneOS switch passes the mode it runs in to xnuhost, `--set session-mode=takeover` or (since 2026-12-08)
+`--set session-mode=hosted`: a hosted switch (the app's takeover toggle off, no `session-mode=` line) keeps
+SurfaceFlinger, and an xnuhost left on the row's `takeover` default took the display beside it (`display: not the DRM
+master ... (os error 16)`, exit 2: issue #134's S24 Ultra, v0.1.64), so every switch with the toggle off failed on
+these phones.
 
 | Setting | Values | Default | Where |
 |---|---|---|---|
