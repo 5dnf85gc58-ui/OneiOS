@@ -198,6 +198,7 @@ static TABLE: [HostDevice; 10] = [
             "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=120000",
+        "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",

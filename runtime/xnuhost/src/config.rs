@@ -527,6 +527,7 @@ const GIVEN_KEYS: &[&str] = &[
     "product-id",
     "memory-class",
     "brightness-hold-off",
+    "clocks-top",
     "haptic-min-intensity",
     "vm-backend",
     "gunyah-mem-mib",
@@ -768,6 +769,11 @@ pub struct Config {
     pub memory_class: MemoryClass,
     /// brightness-hold-off=0|1 (0): hold non-zero brightness writes while iOS's display is off (brightness bridge)
     pub brightness_hold_off: bool,
+    /// clocks-top=hardware|oneui (hardware): the OneOS switch's CPU clock ceiling for the session, read only by the
+    /// switch through `--host-info` (`clocks-top=oneui` there): oneui keeps One UI's scaling_max_freq and
+    /// cpufreq_max_limit as they were at the switch instead of lifting them to the hardware's top (docs/s25.md, the
+    /// S25 Ultra heat of 2026-12-08). xnuhost itself runs the same either way.
+    pub clocks_top_oneui: bool,
     /// haptic-min-intensity=0..1000 (0): drop vibration requests weaker than N of 1000 (haptics bridge)
     pub haptic_min_intensity: u32,
     /// vm-backend=xnuhost|auto|kvm|gunyah (default xnuhost; docs/gunyah.md): opt-in native EL1 VM backend selection.
@@ -1067,6 +1073,17 @@ fn flag(value: &str) -> Result<bool, BadSetting> {
     }
 }
 
+/// One of two named values: `off` false, `on` true.
+fn named_bool(value: &str, off: &str, on: &str) -> Result<bool, BadSetting> {
+    if value == off {
+        Ok(false)
+    } else if value == on {
+        Ok(true)
+    } else {
+        Err(BadSetting)
+    }
+}
+
 /// A whole decimal number in [lo, hi] (strtol: leading blanks and a sign allowed, nothing after).
 fn number(value: &str, lo: i64, hi: i64) -> Result<u32, BadSetting> {
     match parse::strtol(value, 10) {
@@ -1216,6 +1233,7 @@ impl Config {
             product_id: true,
             memory_class: MemoryClass::Off,
             brightness_hold_off: false,
+            clocks_top_oneui: false,
             haptic_min_intensity: 0,
             vm_backend: VmBackend::Xnuhost,
             gunyah_mem_mib: 0,
@@ -1462,6 +1480,7 @@ impl Config {
             }
             "memory-class" => self.memory_class = named(parse_memory_class(value))?,
             "brightness-hold-off" => self.brightness_hold_off = flag(value)?,
+            "clocks-top" => self.clocks_top_oneui = named_bool(value, "hardware", "oneui")?,
             "haptic-min-intensity" => self.haptic_min_intensity = number(value, 0, 1000)?,
             "vm-backend" => self.vm_backend = named(VmBackend::parse(value))?,
             "gunyah-mem-mib" => self.gunyah_mem_mib = number(value, 0, 65536)?,
@@ -1799,6 +1818,7 @@ impl Config {
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
         take!(self, image, "brightness-hold-off", brightness_hold_off);
+        take!(self, image, "clocks-top", clocks_top_oneui);
         take!(self, image, "haptic-min-intensity", haptic_min_intensity);
         take!(self, image, "vm-backend", vm_backend);
         take!(self, image, "gunyah-mem-mib", gunyah_mem_mib);
@@ -1958,6 +1978,9 @@ impl Config {
             && device.given("brightness-hold-off")
         {
             self.brightness_hold_off = device.brightness_hold_off;
+        }
+        if !self.given("clocks-top") && !image.given("clocks-top") && device.given("clocks-top") {
+            self.clocks_top_oneui = device.clocks_top_oneui;
         }
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
@@ -2487,7 +2510,18 @@ impl Config {
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(ConfigError::new)?;
         Ok(match entry {
             Some(e) => {
-                format!("host-info: device={} takeover={} ({why})", e.name, if e.takeover { "yes" } else { "no" })
+                // clocks-top (the switch reads it here): the command line or the conf files, else the row, else hardware.
+                let oneui = if self.given("clocks-top") {
+                    self.clocks_top_oneui
+                } else {
+                    e.config.contains(&"clocks-top=oneui")
+                };
+                format!(
+                    "host-info: device={} takeover={}{} ({why})",
+                    e.name,
+                    if e.takeover { "yes" } else { "no" },
+                    if oneui { " clocks-top=oneui" } else { "" }
+                )
             }
             None => format!("host-info: device=none takeover=no ({why}; read: {})", bhw::host_describe(&facts)),
         })
@@ -2569,6 +2603,7 @@ impl Config {
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
+            | "clocks-top"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
@@ -2703,6 +2738,7 @@ fn device_key(key: &str) -> bool {
             | "sensors-hz"
             | "memory-class"
             | "brightness-hold-off"
+            | "clocks-top"
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
@@ -3332,6 +3368,7 @@ impl Config {
                 MemoryClass::Fixed(n) => n.to_string(),
             },
             "brightness-hold-off" => on(self.brightness_hold_off),
+            "clocks-top" => (if self.clocks_top_oneui { "oneui" } else { "hardware" }).to_string(),
             "haptic-min-intensity" => self.haptic_min_intensity.to_string(),
             "cpu-ui-hold-ms" => self.cpu_ui_hold_ms.to_string(),
             "frame-gap-probe" => on(self.frame_gap_probe),

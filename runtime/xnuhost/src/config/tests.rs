@@ -1488,6 +1488,7 @@ fn host_device() {
     assert_eq!((c.gpu_anim_hold_ms, c.cpu_ui_hold_ms, c.sensors_hz), (0, 250, 20));
     assert_eq!(c.ram_session_reserve, 2048 << 20);
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms), (Some(320), 120_000));
+    assert!(c.clocks_top_oneui);
     assert!(
         c.boot_args.contains("oneios-hid-buttons-builtin=1")
             && c.boot_args.contains("oneios-button-haptics=1")
@@ -1497,7 +1498,7 @@ fn host_device() {
     assert!(
         c.host_line.contains(
             "; defaults: panel-fallback=1440x3120@120, width=880, height=1912, scale=2, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
-        ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
+        ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
     );
@@ -1518,6 +1519,7 @@ fn host_device() {
     c.ram_session_reserve = off.ram_session_reserve;
     c.ram_fit = off.ram_fit;
     c.thermal_cap_uclamp_max = None;
+    c.clocks_top_oneui = false;
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
     assert_eq!(c, off);
@@ -2029,7 +2031,7 @@ fn session_mode() {
     );
     assert_eq!(
         host_info_line(&rig, &s25u, None),
-        "host-info: device=galaxy-s25-ultra takeover=yes (matched by ro.product.model=SM-S938B)"
+        "host-info: device=galaxy-s25-ultra takeover=yes clocks-top=oneui (matched by ro.product.model=SM-S938B)"
     );
     assert_eq!(
         host_info_line(&rig, &s25, None),
@@ -2127,6 +2129,7 @@ fn the_switches() {
         ("memory-class", ""),
         ("memory-class", " 6"),
         ("brightness-hold-off", "on"),
+        ("clocks-top", "top"),
         ("haptic-min-intensity", "1001"),
         ("haptic-min-intensity", "-1"),
     ] {
@@ -2149,7 +2152,10 @@ fn the_switches() {
         ),
         "{line}"
     );
-    assert!(line.contains(" memory-class=auto brightness-hold-off=1 haptic-min-intensity=150 "), "{line}");
+    assert!(
+        line.contains(" memory-class=auto brightness-hold-off=1 clocks-top=hardware haptic-min-intensity=150 "),
+        "{line}"
+    );
     // Each kernel switch by its key (orumanayurpanjayat-ux/OneiOS 0f57b388): a new switch placed between two others
     // in the summary does not break this check; their order is still checked by the "not at the default" list below.
     for (key, value) in [
@@ -2210,13 +2216,13 @@ fn the_switches() {
     // sensors-als (2026-11-25): the hub's switches after decoder-codecs, then the opt-in conf switches, then the guest's two before oneios-wifi-rssi
     let mut s = Config::default();
     assert!(s.switches_line().contains(
-        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
+        " decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 "
     ));
     assert!(s.set("sensors", "ssc").is_ok() && s.set("sensors-light", "1").is_ok());
     s.boot_args = "oneios-motion=15 oneios-als-spu=1".into();
     let line = s.switches_line();
     assert!(
-        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
+        line.contains(" sensors=ssc sensors-hz=50 sensors-light=1 product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=15 oneios-als-spu=1 "),
         "{line}"
     );
     assert!(line.ends_with("not at the default: sensors sensors-light oneios-motion oneios-als-spu"), "{line}");

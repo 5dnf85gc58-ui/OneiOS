@@ -556,6 +556,19 @@ check_list() {
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
 # /sys/power.
+# clocks-top= (OneiOS runtime/xnuhost: xnuhost.conf, else the phone's host row, else hardware), read from
+# xnuhost --host-info:
+#   hardware: One UI's CPU caps are lifted to the hardware's top for the session (every phone before 2026-12-08);
+#   oneui: each policy's scaling_max_freq and Samsung's cpufreq_max_limit stay at One UI's values at the switch (the
+#   S25 Ultra's row: issue 121's v0.1.64 sessions ran its prime pair at 4.47 GHz where One UI held 3.28, the case to
+#   55.7 C). The floors (scaling_min_freq, cpufreq_min_limit) and the GPU are lifted in both. The Android takeover's
+#   cell cap scales from what is written here (its top: the third column of control/base/clocks).
+CLOCKS_TOP=hardware
+clocks_top_pick() { # <xnuhost to ask>
+    ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
+    case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
+    echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
+}
 clock_top() { # <list of numbers>: the largest
     awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/ && $i + 0 > m) m = $i + 0 } END { if (m) print m }'
 }
@@ -568,7 +581,14 @@ clocks_save() {
     # put back last.
     for n in cpufreq_max_limit cpufreq_min_limit; do
         v=$(cat "$T/sys/devices/system/cpu/cpufreq_limit/$n" 2>/dev/null)
-        case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v -1" >> "$out" ;; esac
+        # oneui keeps Samsung's one ceiling for every cluster too (released, -1, as the policies' are lifted, when it
+        # is under 60 % of the fastest cluster's top: see the policies below).
+        nv=-1
+        if [ "$CLOCKS_TOP:$n" = oneui:cpufreq_max_limit ] && [ "${v#-}" = "$v" ]; then
+            ftop=$(cat "$T"/sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq 2>/dev/null | clock_top)
+            [ -z "$ftop" ] || [ "$v" -lt $((ftop / 100 * 60)) ] || nv=$v
+        fi
+        case "${v#-}" in ''|*[!0-9]*) ;; *) echo "/sys/devices/system/cpu/cpufreq_limit/$n $v $nv" >> "$out" ;; esac
     done
     for pol in "$T"/sys/devices/system/cpu/cpufreq/policy*; do
         [ -d "$pol" ] || continue
@@ -576,7 +596,12 @@ clocks_save() {
         mn=$(cat "$pol/scaling_min_freq" 2>/dev/null); mx=$(cat "$pol/scaling_max_freq" 2>/dev/null)
         case "$lo$hi$mn$mx" in ''|*[!0-9]*) continue ;; esac
         echo "${pol#"$T"}/scaling_min_freq $mn $lo" >> "$out"
-        echo "${pol#"$T"}/scaling_max_freq $mx $hi" >> "$out"
+        top=$hi
+        # oneui: One UI's ceiling, never above the hardware's or under 60 % of it (a warm One UI's 1.7-2.0 GHz caps,
+        # docs/hardware.md 7d, would otherwise hold the whole session there).
+        [ "$CLOCKS_TOP" != oneui ] || [ "$mx" -ge "$hi" ] || top=$mx
+        [ "$top" -ge $((hi / 100 * 60)) ] || top=$((hi / 100 * 60))
+        echo "${pol#"$T"}/scaling_max_freq $mx $top" >> "$out"
     done
     # 2>/dev/null before the <: the shell opens the redirections in order, and a node the phone does not have
     # (no KGSL on the Galaxy A56, issue 73) printed "can't open ..." into switch.log on every switch.
@@ -902,6 +927,7 @@ case "$MODE" in
     --clocks-save|--clocks-tops)
         # The tests' way in (OneiosScriptTest, against a fake sysfs): the same two steps the session takes.
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        CLOCKS_TOP=${ONEIOS_TEST_CLOCKS_TOP:-hardware}
         mkdir -p "$CTL/base"
         if [ "$MODE" = --clocks-save ]; then clocks_save; else clocks_tops; fi
         exit 0 ;;
@@ -1769,6 +1795,8 @@ set -- $(stat -f -c '%a %S' /data 2>/dev/null)
 # The session mode ("THE SESSION MODE" above): hosted adds nothing here; takeover asks the staged xnuhost.
 session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
+# The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
+clocks_top_pick "$X"
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ]; then

@@ -89,6 +89,7 @@ fn host_device() {
                     | "sensors-hz"
                     | "memory-class"
                     | "brightness-hold-off"
+                    | "clocks-top"
                     | "task-trim-idle"
                     | "cpu-pin"
                     | "wifi-cell-if-no-wifi"
