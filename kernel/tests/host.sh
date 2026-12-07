@@ -471,11 +471,15 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/migration.cpp \
     -o "$t/migration" || fail "keystore migration: build"
   "$t/migration" || fail "keystore migration: stash reply, SEP metadata or argument check"
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/selectors.cpp \
+    -o "$t/selectors" || fail "keystore selectors: build"
+  "$t/selectors" || fail "keystore selectors: iOS 27 selectors, notify latch, bag UUID or async release"
   "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/keystore/tests/tee.cpp \
     -o "$t/tee" || fail "keystore TEE: build"
   "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
+  ok "keystore selectors: 8/23/31/32/40/100/102/103/107/115/139, bag UUID v8, notify latch and async release"
   ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
 else
   echo "skipped: keystore migration test (no C++ compiler)"
@@ -667,4 +671,41 @@ grep -qF 'hosted_reusable_keep == 1 && (options & PMAP_OPTIONS_SET_REUSABLE)' "$
   grep -qF 'hosted_madv_should_skip(ctx->vmlc_map, end - start, true)' "$reusable" ||
   fail "0126: keeps reusable accounting and dirty state, or leaves 0116 in charge"
 ok "0126: reusable mapping retention preserves dirty accounting and leaves stock advice as the default"
+
+p0127=kernel/patches/oneios-hosted/0127-data-vfs-protection-ops.patch
+grep -qFx '0127-data-vfs-protection-ops.patch' kernel/patches/oneios-hosted/series || fail "0127: missing from series"
+grep -qF 'oneios_data_volume_unencrypted(vnode_t vp)' "$p0127" &&
+  grep -qF 'vfs_flags(mp) & MNT_CPROTECT' "$p0127" &&
+  grep -qF 'APFSIOC_VOLUME_CLASSKB_OP == 0x80284a5aUL' "$p0127" &&
+  grep -qF 'ONEIOS_APFS_CLASSKB_OP_WAIT_UNLOCKED' "$p0127" &&
+  grep -qF 'F_ASSERT_BG_ACCESS' "$p0127" &&
+  grep -qF 'F_RELEASE_BG_ACCESS' "$p0127" &&
+  grep -qF 'CN_RAW_ENCRYPTED' "$p0127" &&
+  grep -qF 'FENCRYPTED' "$p0127" ||
+  fail "0127: Data volume VFS protection patch is missing required contract checks"
+ok "0127: clean-room Data volume VFS content-protection ops (FENCRYPTED, CN_RAW_ENCRYPTED, CLASSKB_OP, BG_ACCESS)"
+
+p0128=kernel/patches/oneios-hosted/0128-display-relbuf-info.patch
+grep -qFx '0128-display-relbuf-info.patch' kernel/patches/oneios-hosted/series || fail "0128: missing from series"
+grep -qF '+static TUNABLE(uint32_t, hosted_display_relbuf, "oneios-display-relbuf", 0);' "$p0128" ||
+  fail "0128: oneios-display-relbuf must default to 0 until A/B phone-booted"
+grep -qF 'if (hosted_display_relbuf == 1 && notification_type == 7' "$p0128" &&
+  grep -qF 'if (hosted_display_relbuf == 1 && selector == 72' "$p0128" &&
+  grep -qF 'if (hosted_display_relbuf == 1 && &oneios_display_relbuf_detach)' "$p0128" ||
+  fail "0128: every IOUserClient relbuf hook must check hosted_display_relbuf == 1 before dereferencing"
+grep -qF '{"oneios-display-relbuf", 0}' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'SupportRelbufInfoCb' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'sendAsyncResult64WithOptions' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp &&
+  grep -qF 'kIOUserNotifyOptionCanDrop' kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp ||
+  fail "0128: OneiOSDisplay.cpp must keep oneios-display-relbuf=0 default and use droppable async delivery"
+if command -v "${CXX:-c++}" > /dev/null; then
+  t=$(mktemp -d)
+  "${CXX:-c++}" -std=c++11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/display/tests/test_relbuf_info.cpp \
+    -o "$t/test_relbuf_info" || fail "0128 relbuf_info: build"
+  "$t/test_relbuf_info" || fail "0128 relbuf_info: payload/filter/lifecycle/capacity"
+  rm -rf "$t"
+  ok "0128: opt-in 24B156 Display relbuf_info (default off, gated hooks, lock-free table and payload tests)"
+else
+  echo "skipped: 0128 relbuf_info unit test (no C++ compiler)"
+fi
 echo "all $pass tests passed"

@@ -40,7 +40,7 @@
 
 use crate::gen::{self, fail, Compile, Ctx, Stubs};
 use crate::macho_object::Object;
-use crate::staged::{display::{DISPLAY, LEGACY, SCANOUT, VSYNC}, display_header};
+use crate::staged::{display::{DISPLAY, LEGACY, RELBUF, SCANOUT, VSYNC}, display_header};
 use anyhow::{anyhow, Result};
 use oneios_common::json::Value;
 use siphasher::sip::SipHasher24;
@@ -49,9 +49,11 @@ use std::path::{Path, PathBuf};
 
 pub const CLASS: &str = "IOMobileFramebufferLegacy";
 const META: &str = "__ZN25IOMobileFramebufferLegacy10gMetaClassE";
-const REQUIRED: [&str; 9] = ["__ZTV25IOMobileFramebufferLegacy", "_native_legacy_display_probe", "_native_legacy_display_late_probe",
-                             "__GLOBAL__sub_I_NativeLegacyDisplay.cpp", "__ZN19NativeLegacyDisplay10gMetaClassE", "_oneios_display_parent_meta_link",
-                             "_droidvm_virtio_gpu_display_start", "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass", "_native_legacy_vsync_notify"];
+const REQUIRED: [&str; 15] = ["__ZTV25IOMobileFramebufferLegacy", "_native_legacy_display_probe", "_native_legacy_display_late_probe",
+                              "__GLOBAL__sub_I_NativeLegacyDisplay.cpp", "__ZN19NativeLegacyDisplay10gMetaClassE", "_oneios_display_parent_meta_link",
+                              "_droidvm_virtio_gpu_display_start", "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass", "_native_legacy_vsync_notify",
+                              "_oneios_display_relbuf_start", "_oneios_display_relbuf_attach", "_oneios_display_relbuf_notify",
+                              "_oneios_display_relbuf_register_port", "_oneios_display_relbuf_enable", "_oneios_display_relbuf_detach"];
 /// The probes of other archives the staged probe would start: not ours.
 const NO_PROBE: [&str; 5] = ["native_keystore_probe", "sheng_cpufreq_probe", "sheng_gpu_power_probe", "native_touch_probe", "native_hid_input_probe"];
 /// Prototypes of the original slots the owned backend overrides or calls; every other slot is an opaque dispatch target.
@@ -312,6 +314,13 @@ pub fn staged_vsync(text: String) -> Result<String> {
     })
 }
 
+/// NativeLegacyDisplay.cpp with staged/display.rs's opt-in RELBUF (oneios-display-relbuf=1, default 0).
+pub fn staged_relbuf(text: String) -> Result<String> {
+    gen::replace_once(text, RELBUF, |anchor| {
+        format!("build-oneios-display: NativeLegacyDisplay.cpp no longer has exactly one {}", anchor.trim())
+    })
+}
+
 /// DroidVMVirtioGpuDisplay.cpp with the lines of staged/display.rs's SCANOUT: half-float surfaces scanned out as such.
 pub fn staged_scanout(text: String) -> Result<String> {
     gen::replace_once(text, SCANOUT, |anchor| {
@@ -335,7 +344,8 @@ pub fn main() -> Result<()> {
     let out = ctx.tree.join("build/native-legacy-display");
     let sources = [display.join("NativeLegacyDisplay.cpp"), display.join("NativeLegacyRequest.h"), display.join("NativeGOPPresenter.cpp"),
                    display.join("NativeGOPWire.h"), display.join("NativeHalfCodes.h"), package.join("LegacyDisplayProbe.cpp"),
-                   package.join("DroidVMVirtioGpuDisplay.cpp"), package.join("DroidVMVirtioGpu.h"), here.join("OneiOSDisplay.cpp"), abi_path.clone()];
+                   package.join("DroidVMVirtioGpuDisplay.cpp"), package.join("DroidVMVirtioGpu.h"), here.join("OneiOSDisplay.cpp"),
+                   here.join("OneiOSRelbufInfo.h"), abi_path.clone()];
     let mut needed = vec![ctx.repo.join("drivers/sources.txt"), ctx.records.join("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")];
     needed.extend(sources.iter().cloned());
     gen::need_files(&needed, |path| format!("build-oneios-display: {} missing (scripts/setup/get-references.sh NativeMobileDisplay UniXNU-droidvm; \
@@ -363,10 +373,10 @@ pub fn main() -> Result<()> {
     let flags = |items: &[&str]| -> Vec<String> { items.iter().map(|item| item.to_string()).collect() };
     let (out_s, display_s, package_s) = (gen::s(&out), gen::s(&display), gen::s(&package));
 
-    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY), then the vsync tick's grid (VSYNC);
-    // its headers stay in the reference.
+    // Staged with the slowest refresh rate reported (staged/display.rs LEGACY), the vsync tick's grid (VSYNC),
+    // and opt-in 24B156 relbuf_info hooks (RELBUF, default off); its headers stay in the reference.
     let legacy = out.join("NativeLegacyDisplay.cpp");
-    gen::write_text(&legacy, &staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?;
+    gen::write_text(&legacy, &staged_relbuf(staged_vsync(staged_legacy(gen::read_text(&display.join("NativeLegacyDisplay.cpp"))?)?)?)?)?;
     let native = compile_cpp(&legacy,
                              &flags(&["-I", &out_s, "-I", &display_s, "-DPE_parse_boot_argn=oneios_display_boot_arg"]))?;
     let bound = bind(&gen::read_bytes(&native)?, &abi)?;

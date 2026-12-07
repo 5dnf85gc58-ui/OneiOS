@@ -224,10 +224,62 @@ fn the_display_edits_fit_the_pinned_sources() {
     // fix/s24-fps-heat-camera: the slowest refresh rate reported, in NativeMobileDisplay's display (where external/ has it).
     let legacy = repo().join("external/NativeMobileDisplay/NativeLegacyDisplay.cpp");
     if legacy.exists() {
-        let staged = build_oneios_display::staged_legacy(std::fs::read_to_string(&legacy).unwrap()).unwrap();
+        let raw = std::fs::read_to_string(&legacy).unwrap();
+        let staged = build_oneios_display::staged_legacy(raw.clone()).unwrap();
         assert_eq!(staged.matches("sheng-vsync-min").count(), 1);
         assert!(staged.contains("words[2]=longest;words[3]=longestTime;"));
+        let relbuf = build_oneios_display::staged_relbuf(build_oneios_display::staged_vsync(staged).unwrap()).unwrap();
+        assert_eq!(relbuf.matches("oneios_display_relbuf_start(this);").count(), 1);
+        assert_eq!(relbuf.matches("oneios_display_relbuf_attach(*client,task);").count(), 1);
+        assert_eq!(relbuf.matches("oneios_display_relbuf_notify(retiredId,mach_absolute_time());").count(), 1);
+        assert!(relbuf.find("IOMobileFramebufferLegacy::completeCurrentSwap();").unwrap()
+                < relbuf.find("oneios_display_relbuf_notify(retiredId,mach_absolute_time());").unwrap());
     }
+}
+
+#[test]
+fn the_display_relbuf_edit_handles_synthetic_and_rejects_reapply() {
+    let synthetic = concat!(
+        "extern \"C\" void native_legacy_client_observed(IOReturn,IOUserClient *);\n",
+        "    bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {\n",
+        "        if(!activateOnlyPendingSwap(request))return false;\n",
+        "        stat(11);note(6,-1,request);\n",
+        "        removeValidated(request);\n",
+        "        IOMobileFramebufferLegacy::completeCurrentSwap();\n",
+        "        native_legacy_retirement_observed(this);\n",
+        "        return true;\n",
+        "    }\n",
+        "    IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {\n",
+        "        native_legacy_client_observed(status,status==kIOReturnSuccess && client?*client:nullptr);return status;\n",
+        "    }\n",
+        "    bool startHardware() override {\n",
+        "                if(valid)valid=installDefaultSurface(width,height);\n",
+        "    }\n",
+    );
+    let staged = build_oneios_display::staged_relbuf(synthetic.to_string()).unwrap();
+    assert!(staged.contains("memcpy(&retiredId,reinterpret_cast<const unsigned char *>(request)+(kRequestMasks-4),sizeof(retiredId));"));
+    assert!(staged.contains("oneios_display_relbuf_notify(retiredId,mach_absolute_time());"));
+    assert!(staged.contains("oneios_display_relbuf_attach(*client,task);"));
+    assert!(staged.contains("oneios_display_relbuf_start(this);"));
+    assert!(staged.find("memcpy(&retiredId").unwrap() < staged.find("IOMobileFramebufferLegacy::completeCurrentSwap();").unwrap());
+    assert!(staged.find("IOMobileFramebufferLegacy::completeCurrentSwap();").unwrap()
+            < staged.find("oneios_display_relbuf_notify(retiredId,mach_absolute_time());").unwrap());
+    // Applying twice fails on the consumed retireSwap anchor.
+    assert!(build_oneios_display::staged_relbuf(staged).is_err());
+}
+
+#[test]
+fn the_keystore_edit_fits_the_pinned_source() {
+    let source = repo().join("external/Droid-VM-UniXNU/drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp");
+    if !source.exists() {
+        eprintln!("external/Droid-VM-UniXNU is not here: keystore edit checked on synthetic source only");
+        return;
+    }
+    let staged = build_oneios_keystore::staged_text(std::fs::read_to_string(&source).unwrap()).unwrap();
+    assert_eq!(staged.matches("case 102:").count(), 1, "selector 102 must appear exactly once (in extended dispatch)");
+    assert_eq!(staged.matches("oneios_keystore_selector(selector, args)").count(), 1);
+    assert_eq!(staged.matches("releaseAsyncReference64(args->asyncReference)").count(), 1);
+    assert!(build_oneios_keystore::staged_text(staged).is_err());
 }
 
 #[test]

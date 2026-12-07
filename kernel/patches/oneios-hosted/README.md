@@ -3104,3 +3104,58 @@ for both advice values. The enabled path reports `oneios-perf:   0126: reusable 
 Compare that line, refmod flushes, resident/compressed memory, and frame intervals on the same S25 Ultra
 workload with the option on and off. The backport requires a phone boot and memory-pressure validation.
 [Fork patch and measurements](https://github.com/DriftCore647/OneiOS-S25-Ultra/commit/2c07baaf9b9b4c6682d9db0b2d1648ab2d9b14d6)
+
+## 0127-data-vfs-protection-ops.patch (2026-12-07, clean-room Data volume VFS content-protection ops)
+
+**Why.** On the hosted guest, the writable APFS Data volume has no per-file hardware content-protection keys
+(`MNT_CPROTECT` clear; `0022-keystore.patch` keeps protection classes in an extended attribute via
+`owner-dataprotect=1`). Backup, cloud, and system daemons issue raw-encrypted opens (`FENCRYPTED` /
+`CN_RAW_ENCRYPTED`), `APFSIOC_VOLUME_CLASSKB_OP` (`_IOW('J', 90, ...)` / `0x80284a5a`), and
+`F_ASSERT_BG_ACCESS` / `F_RELEASE_BG_ACCESS` against files on Data, which unencrypted APFS rejects.
+
+**What (clean-room `#if XNU_HOSTED` implementation from XNU's APSL VFS sources).**
+- `oneios_data_volume_unencrypted(vnode_t vp)` in `bsd/vfs/kpi_vfs.c` (declared in `bsd/sys/vnode_internal.h`):
+  returns true only when `owner-dataprotect` is active (default 1), the vnode's mount is writable APFS, and
+  `MNT_CPROTECT` is clear (volumes with APFS per-file encryption or read-only volumes are untouched).
+- Strips `CN_RAW_ENCRYPTED` in `VNOP_LOOKUP` (`bsd/vfs/kpi_vfs.c`, restoring after lookup so cross-mount symlinks
+  retain caller flags) and skips `NS_GETRAWENCRYPTED` in `lookup_handle_rsrc_fork` (`bsd/vfs/vfs_lookup.c`).
+- Clears `FENCRYPTED` (and `CN_RAW_ENCRYPTED`) in `vn_open_auth` (`bsd/vfs/vfs_vnops.c`) across
+  `vn_open_auth_do_create`, `VNOP_COMPOUND_OPEN`, and `VNOP_OPEN` so `*fmodep` does not carry `FENCRYPTED` into
+  subsequent `vn_read` (`IO_ENCRYPTED`) calls.
+- Answers `APFSIOC_VOLUME_CLASSKB_OP` (`0x80284a5a`, verified by `_Static_assert`) in `fsctl_internal`
+  (`bsd/vfs/vfs_syscalls.c`) on the unencrypted Data volume: op `5` (`WAIT_UNLOCKED`) -> `0`, op `4`
+  (`WAIT_LOCKED`) or other ops -> `ENOTSUP`.
+- Answers `F_ASSERT_BG_ACCESS` and `F_RELEASE_BG_ACCESS` with `0` in `sys_fcntl_nocancel`
+  (`bsd/kern/kern_descrip.c`) on the unencrypted Data volume only after XNU's existing platform-binary,
+  `DTYPE_VNODE`, regular-file, read-authorization, and `copyin` checks pass.
+
+**Tested:** `git apply --check` clean on top of `0001..0126`, all five modified `bsd/` translation units
+cross-compiled cleanly with arm64e kernel `clang-23`, and `kernel/tests/host.sh` passes. **Host-tested only, not
+phone-booted.**
+
+## 0128-display-relbuf-info.patch & AppleKeyStore iOS 27 selectors (2026-12-07)
+
+**Display `relbuf_info` (opt-in `oneios-display-relbuf=1`, default `0`).** Ported from
+`brunostjohn/ios-on-switch-lmao` (`SwitchRelbufInfo.h`, `NativeLegacyDisplay.cpp`, `BSD-2-Clause-Patent`, commits
+`e4b1b52919` and `a7bb323b42`) to support 24B156's `IOMobileFramebufferRelbufInfo` (`SupportRelbufInfoCb`,
+notification type `7`, `EnableNotifications` selector `72`, lock-free 5-word
+`{swapId, time1_lo, time1_hi, time2_lo, time2_hi}` delivered via `sendAsyncResult64WithOptions(..., kIOUserNotifyOptionCanDrop)`
+right after `completeCurrentSwap()`). Because OneiOS runs on arm64e with PAC, client notification-port, enable, and
+close/free hooks are wired through guarded `#if XNU_HOSTED` checks in `iokit/Kernel/IOUserClient.cpp`
+(`0128-display-relbuf-info.patch`, checking `hosted_display_relbuf == 1` before any dereference) rather than
+cloning unsigned user-client vtables. S24 Ultra defaults stay unchanged (`oneios-display-relbuf=0`) until an A/B
+phone boot compares `frame:`, `touch:`, and `thermal:` lines. Proof line when enabled:
+`oneios-display: relbuf_info enabled (oneios-display-relbuf=1, SupportRelbufInfoCb=1)`.
+
+**AppleKeyStore (`keystore/OneiOSKeyStoreSelectors.inc`, `OneiOSKeyStore.cpp`, `build_oneios_keystore.rs`).** Ported
+from `brunostjohn/ios-on-switch-lmao` (`AKSSelectors.h`, `NativeKeyStoreEvents.cpp`, `BSD-2-Clause-Patent`, commit
+`9f681c3358`): adds iOS 27 selectors `8` (`aks_lock_device`), `23` (`aks_get_bag_uuid`, stable per-device RFC 9562
+v8 16-byte UUID derived from `/arm-io/data-store` with `kRoot` fallback), `31` (`aks_get_configuration` ->
+`0xe00002f0`), `32` (`aks_lock_device_now`), `40` (`aks_generation` -> `[0]`), `100` (`aks_assert_promote`),
+`102`/`103` (`aks_notify_state_set`/`_is_set` latch), `107` (`aks_se_support_in_rm_is_set` -> `[0]`), `115`
+(`aks_prewarm`), and `139` (`aks_memento_get_state` -> `0xe00002f0`), plus the async wake-port send-right leak fix
+(`releaseAsyncReference64(args->asyncReference)` when `rc == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL`).
+
+**Tested:** `kernel/tests/host.sh` (including `keystore/tests/selectors.cpp` and `display/tests/test_relbuf_info.cpp`),
+`cargo test -p oneios-kernel`, `.github/scripts/check-invariants.sh`, `git apply --check`, and arm64e kernel
+`clang-23` compile checks across all modified sources. **Host-tested only, not phone-booted.**
