@@ -1839,7 +1839,7 @@ fn host_rows_leave_boot_args_room() {
             boot_args_hide_vmm_add(&mut args, BOOT_ARGS_SIZE, daemon).unwrap();
         }
         assert!(
-            args.len() + 1 + SWITCH_ROOM <= BOOT_ARGS_SIZE - 1,
+            args.len() + 1 + SWITCH_ROOM < BOOT_ARGS_SIZE,
             "{}: {} of {} bytes with the session's words, under {SWITCH_ROOM} left for a test boot's switch: {args}",
             entry.name,
             args.len(),
