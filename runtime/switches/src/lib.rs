@@ -512,6 +512,17 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            conf("identity-production-fuses", BOOL, "0", None),
+            "iOS",
+            "Production-fused DT identity",
+            "1: publish production fuses (1) in /chosen and root region-info (LL/A) and regulatory-model-number \
+             (pair with oneios-appleid-compat=1 so mobileactivationd stays activated). 0: dev-fused default.",
+        )
+    },
+    Switch {
         auto: Some(
             "xnuhost adds 7 (15 with a magnetometer) with sensors=auto or ssc when the hub has an accelerometer and the \
              kernel collection has no com.apple.driver.AppleSPU",
@@ -856,6 +867,17 @@ pub const SWITCHES: &[Switch] = &[
         "Kernel CPU & madvise diagnostics",
         "1: aggregate madvise and Mach timeout diagnostics in the kernel log (hosted 0114). 0: off.",
     ),
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-appleid-compat", BOOL, "0", None),
+            "iOS",
+            "Apple ID & activation shims",
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
+             akd/accountsd/store daemons, mobileactivationd, and locationd. 0: off (default).",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -1293,6 +1315,18 @@ mod tests {
         let w = switch("oneios-disable-allowed").unwrap().rule();
         assert!(check(&w, "iPhone18,2").is_ok() && check(&w, "0").is_ok());
         assert!(check(&w, "a b").is_err());
+        let pf = switch("identity-production-fuses").unwrap();
+        assert_eq!(pf.place, Place::Conf);
+        assert_eq!(pf.default, "0");
+        assert!(!pf.line);
+        assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
+        assert!(check(&pf.rule(), "2").is_err());
+        let compat = switch("oneios-appleid-compat").unwrap();
+        assert_eq!(compat.place, Place::BootArg);
+        assert_eq!(compat.default, "0");
+        assert!(!compat.line);
+        assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
+        assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
     }
 
     #[test]

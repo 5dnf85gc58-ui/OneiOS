@@ -360,39 +360,158 @@ impl<'a> SapdBuild<'a> {
         let mescal_src = work.join("inject_mescal.m");
         stage_mescal_source(&mescal_src)?;
         let fairplay_src = self.root.join("tools/sapd/fairplay_serve.c");
-        if !fairplay_src.is_file() {
-            return Err(format!("sapd-build: missing {}", fairplay_src.display()).into());
+        let compat_dir = self.root.join("tools/sapd/compat");
+        let appleid_src = compat_dir.join("OneiOSAppleID.mm");
+        let activation_src = compat_dir.join("OneiOSActivation.mm");
+        let location_src = compat_dir.join("OneiOSLocation.mm");
+        for src in [&fairplay_src, &appleid_src, &activation_src, &location_src] {
+            if !src.is_file() {
+                return Err(format!("sapd-build: missing {}", src.display()).into());
+            }
         }
+
+        // If neither out/ios27-tbd nor the SDK carries libMobileGestalt.tbd, emit a minimal TBD v4
+        // stub for /usr/lib/libMobileGestalt.dylib so OneiOSActivation.mm links with a proper
+        // two-level namespace binding (never -undefined dynamic_lookup).
+        let mg_stub_dir = if ios.tbd.join("usr/lib/libMobileGestalt.tbd").is_file()
+            || ios.sdk.join("usr/lib/libMobileGestalt.tbd").is_file()
+        {
+            None
+        } else {
+            let stub_dir = work.join("tbd-stubs");
+            fs::create_dir_all(&stub_dir)?;
+            fs::write(stub_dir.join("libMobileGestalt.tbd"), MOBILE_GESTALT_TBD)?;
+            Some(stub_dir)
+        };
 
         let mescal = work.join("libhakios-mescal.dylib");
         let store = work.join("libhakios-store.dylib");
         let fairplay = work.join("liboneios-fairplay.dylib");
+        let appleid = work.join("liboneios-appleid.dylib");
+        let activation = work.join("liboneios-activation.dylib");
+        let location = work.join("liboneios-location.dylib");
+
+        struct DylibSpec<'b> {
+            source: PathBuf,
+            output: &'b Path,
+            cxx: bool,
+            objc_arc: bool,
+            install_name: Option<&'b str>,
+            include_dir: Option<&'b Path>,
+            frameworks: &'b [&'b str],
+            lib_dir: Option<&'b Path>,
+            libs: &'b [&'b str],
+        }
         let compile = [
-            (mescal_src, &mescal, true, true),
-            (work.join("inject_store.c"), &store, false, true),
-            (fairplay_src, &fairplay, false, false),
+            DylibSpec {
+                source: mescal_src,
+                output: &mescal,
+                cxx: false,
+                objc_arc: true,
+                install_name: None,
+                include_dir: None,
+                frameworks: &["Foundation"],
+                lib_dir: None,
+                libs: &[],
+            },
+            DylibSpec {
+                source: work.join("inject_store.c"),
+                output: &store,
+                cxx: false,
+                objc_arc: false,
+                install_name: None,
+                include_dir: None,
+                frameworks: &["Foundation", "CoreFoundation"],
+                lib_dir: None,
+                libs: &[],
+            },
+            DylibSpec {
+                source: fairplay_src,
+                output: &fairplay,
+                cxx: false,
+                objc_arc: false,
+                install_name: None,
+                include_dir: None,
+                frameworks: &[],
+                lib_dir: None,
+                libs: &[],
+            },
+            DylibSpec {
+                source: appleid_src,
+                output: &appleid,
+                cxx: true,
+                objc_arc: true,
+                install_name: Some("/System/Library/Extensions/liboneios-appleid.dylib"),
+                include_dir: Some(&compat_dir),
+                frameworks: &["CoreFoundation", "Foundation", "Security"],
+                lib_dir: None,
+                libs: &[],
+            },
+            DylibSpec {
+                source: activation_src,
+                output: &activation,
+                cxx: true,
+                objc_arc: true,
+                install_name: Some("/System/Library/Extensions/liboneios-activation.dylib"),
+                include_dir: Some(&compat_dir),
+                frameworks: &["CoreFoundation", "Foundation"],
+                lib_dir: mg_stub_dir.as_deref(),
+                libs: &["MobileGestalt"],
+            },
+            DylibSpec {
+                source: location_src,
+                output: &location,
+                cxx: true,
+                objc_arc: true,
+                install_name: Some("/System/Library/Extensions/liboneios-location.dylib"),
+                include_dir: Some(&compat_dir),
+                frameworks: &["Foundation"],
+                lib_dir: None,
+                libs: &[],
+            },
         ];
         pool.install(|| {
-            compile
-                .par_iter()
-                .try_for_each(|(source, output, objc, foundation)| -> Result<()> {
-                    let mut clang = Command::new(self.root.join("scripts/ios/ios-clang"));
-                    clang.arg("-dynamiclib");
-                    if *objc {
-                        clang.arg("-fobjc-arc");
-                    }
-                    if *foundation {
-                        clang.arg("-framework").arg("Foundation");
-                        if !objc {
-                            clang.arg("-framework").arg("CoreFoundation");
-                        }
-                    }
-                    clang.arg(source).arg("-o").arg(output);
-                    ios.apply(&mut clang);
-                    checked(&mut clang, "compile sapd injection dylib")
-                })
+            compile.par_iter().try_for_each(|spec| -> Result<()> {
+                let tool = if spec.cxx {
+                    "scripts/ios/ios-clang++"
+                } else {
+                    "scripts/ios/ios-clang"
+                };
+                let mut clang = Command::new(self.root.join(tool));
+                clang.arg("-dynamiclib");
+                if spec.cxx {
+                    clang.args([
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-Wl,-not_for_dyld_shared_cache",
+                    ]);
+                }
+                if spec.objc_arc {
+                    clang.arg("-fobjc-arc");
+                }
+                if let Some(install_name) = spec.install_name {
+                    clang.arg("-install_name").arg(install_name);
+                }
+                if let Some(dir) = spec.include_dir {
+                    clang.arg("-I").arg(dir);
+                }
+                for fw in spec.frameworks {
+                    clang.arg("-framework").arg(fw);
+                }
+                if let Some(lib_dir) = spec.lib_dir {
+                    clang.arg("-L").arg(lib_dir);
+                }
+                for lib in spec.libs {
+                    clang.arg(format!("-l{lib}"));
+                }
+                clang.arg(&spec.source).arg("-o").arg(spec.output);
+                ios.apply(&mut clang);
+                checked(&mut clang, "compile sapd injection dylib")
+            })
         })?;
-        for library in [&mescal, &store, &fairplay] {
+        for library in [&mescal, &store, &fairplay, &appleid, &activation, &location] {
             checked(
                 Command::new(&ldid).arg("-S").arg(library),
                 "sign sapd injection dylib",
@@ -403,13 +522,26 @@ impl<'a> SapdBuild<'a> {
             )?;
         }
         println!(
-            "sapd-build: inject dylibs (hakios {} + fairplay_serve.c): {}",
+            "sapd-build: inject dylibs (hakios {} + fairplay_serve.c + compat shims): {}",
             self.inject_commit,
             self.out.join("lib").display()
         );
         Ok(())
     }
 }
+
+/// Minimal TBD v4 stub for `/usr/lib/libMobileGestalt.dylib` used only when neither `out/ios27-tbd`
+/// nor the iPhoneOS SDK provides `usr/lib/libMobileGestalt.tbd`.
+const MOBILE_GESTALT_TBD: &str = "\
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios ]
+install-name:    '/usr/lib/libMobileGestalt.dylib'
+exports:
+  - targets:         [ arm64-ios, arm64e-ios ]
+    symbols:         [ _MGCopyAnswer ]
+...
+";
 
 /// Stage OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
 /// 1. Mirror `say()` to `os_log` and cache `/dev/console` `EPERM`/`EACCES` so sandboxed apps

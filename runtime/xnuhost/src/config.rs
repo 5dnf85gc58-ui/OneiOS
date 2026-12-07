@@ -565,6 +565,7 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-ecid",
     "identity-model",
     "identity-udid-version",
+    "identity-production-fuses",
     "display-post",
     "display-present",
     "display-ack",
@@ -841,6 +842,9 @@ pub struct Config {
     pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
+    /// identity-production-fuses=0|1 (default 0): report production-fused DT properties globally in `/chosen` and
+    /// root `region-info`/`regulatory-model-number` (pair with `oneios-appleid-compat=1` for scoped activation).
+    pub identity_production_fuses: bool,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
@@ -1017,8 +1021,9 @@ impl Config {
             (None, _) => "unset (MobileGestalt's own)".to_owned(),
         };
         let model = self.identity_model.as_deref().unwrap_or("unset");
+        let fuses = if self.identity_production_fuses { ", production-fuses 1" } else { "" };
         format!(
-            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}",
+            "identity: profile serial {}, mlb {}, imei {}, model {model}, ecid {ecid}, udid-version {udid}{fuses}",
             text(&self.identity_serial),
             text(&self.identity_mlb),
             text(&self.identity_imei)
@@ -1246,6 +1251,7 @@ impl Config {
             identity_ecid: None,
             identity_model: None,
             identity_udid_version: None,
+            identity_production_fuses: false,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,
@@ -1518,6 +1524,7 @@ impl Config {
                 self.identity_udid_version =
                     if value == "off" { None } else { Some(named(identity::parse_udid_version(value))?) };
             }
+            "identity-production-fuses" => self.identity_production_fuses = flag(value)?,
             "astc" => self.astc = flag(value)?,
             "display-post" => {
                 self.display_post_serial = named(match value {
@@ -1808,6 +1815,7 @@ impl Config {
         take!(self, image, "identity-model", identity_model);
         take!(self, image, "identity-ecid", identity_ecid);
         take!(self, image, "identity-udid-version", identity_udid_version);
+        take!(self, image, "identity-production-fuses", identity_production_fuses);
         take!(self, image, "takeover-stops", takeover_stops);
         take!(self, image, "takeover-reclaim", takeover_reclaim);
         take!(self, image, "takeover-swappiness", takeover_swappiness);
@@ -3279,6 +3287,7 @@ impl Config {
             "gunyah-vcpus" => self.gunyah_vcpus.to_string(),
             "gunyah-crosvm" => self.gunyah_crosvm.clone(),
             "gunyah-force" => on(self.gunyah_force),
+            "identity-production-fuses" => on(self.identity_production_fuses),
             _ => return None,
         })
     }
