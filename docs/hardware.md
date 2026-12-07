@@ -1920,12 +1920,13 @@ create, a refused frequency, a refused up (`-EBUSY`), a failed socket, a receive
 without `SET_FILTER` and `SET_FIXED_TX_RATE`, a signal, `wlan0` back after 3 s, lost, and not associated before)).
 **Not run on the phone.**
 
-### Ported AWDL / AirDrop stack (2026-11-28; backport audit 2026-11-29 from `brunostjohn/ios-on-switch-lmao` `e3f17fb2a9`)
+### Ported AWDL / AirDrop stack (2026-11-28; backport audits 2026-11-29 & 2026-12-07 from `brunostjohn/ios-on-switch-lmao` `fdf962b832`)
 
 Instead of GPL-3.0 OWL, OneiOS ports the clean-room `BSD-2-Clause-Patent` AWDL stack and AirDrop kernel/Bluetooth fixes
-from `brunostjohn/ios-on-switch-lmao` (audited through `main` `e3f17fb2a9`: `0150b66424`, `fcb9e9c885`, `0b26efb5b8`,
-`d2895be2d8`, `689af8c5a9`, `9e92dc2526`, `b215cb3f18`) into the hosted kernel and bridges its raw 802.11 action and
-data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuhost`:
+from `brunostjohn/ios-on-switch-lmao` (audited through `main` `fdf962b832`: `0150b66424`, `fcb9e9c885`, `0b26efb5b8`,
+`d2895be2d8`, `689af8c5a9`, `9e92dc2526`, `b215cb3f18`, `f9dfdec090`, `a841150da5`; per-file `BSD-2-Clause-Patent`
+SPDX headers verified, no `GPL-2.0-only` files copied) into the hosted kernel and bridges its raw 802.11 action and
+data frames onto Samsung / Google Wonder 1.5/1.6 (`wonder0` / `wondertap0`) in `xnuhost`:
 
 ```
  iOS 27: sharingd (BLE type 0x05 + HTTPS/Bonjour) <-> wifip2pd (awdl0 ioctls + 64 KiB event ring)
@@ -1972,6 +1973,21 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
     "data active"/"data idle" every ~2.2 s mid-transfer (each dip to 2 of 16 AWDL slots deafens for most of a second;
     peers hit "lost (timeout)"), and with the longer hold every flowing mark refreshes it, so the engaged 4/16-slot
     sequence survives until 4 s of quiet.
+  - Coex, log-noise, and offload updates (2026-12-07, from `f9dfdec090` & `a841150da5`, host-tested only, not yet
+    booted on phone):
+    - Wildcard `A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION` (`00:00:00:00:00:00`, e.g. `catspolicy`) is tracked
+      separately from `peer_traffic_registrations` in `awdl_apple80211.{h,c}`, keeping AWDL active without escalating
+      off-channel airtime to the peer-traffic slot mask.
+    - `ONEIOS_A80211_AWDL_CLIENT_PROCESS` grants `"wifip2pd,wifid"` on `OneiOSAwdlInterface` / `OneiOSAwdlUserClient`.
+    - `awdl_run_election()` and `switch_awdl_core_fw_role()` in `awdl_core.c` log only on role transitions (`root`
+      <-> `follower`), eliminating repeated log lines on parent/root MAC rotation.
+    - Per-packet TCP trace logging in `awdl_data.c` is compile-gated behind `SWITCH_AWDL_TCP_TRACE` (off by default in
+      kernel builds, eliminating per-packet TCP header parsing and 800-line trace spam).
+    - `switch_awdl_pack_service_responses()` (`awdl_services.c`) and `switch_awdl_core_pack_fullmac()` (`awdl_tx.c`)
+      pack service responses by priority tier (AirDrop `0xc0 0x07/0x08/0x09` > `_asquic` > others; PTR/SRV/TXT within
+      each tier) into bounded buffers without dropping already-packed records, alongside clean-room `offload_af` /
+      `offload_data` firmware-offload peer/role/TX-retry/FIFO support (`switch_awdl_core_fw_peer`,
+      `switch_awdl_core_fw_role`, 3x `SWITCH_AWDL_TX_UNACKED` retries with 802.11 Retry bit `0x08`).
 - **Guest `awdl0` (`kernel/patches/oneios-hosted/net/OneiOSAwdl.{h,cpp}`, `OneiOSAwdlNeighbor.{h,c}`,
   `OneiOSAwdlPresence.h`, `OneiOSAwdlInput.h`)**:
   - `OneiOSWifi.cpp` advertises Apple80211 capability bit 32 (`A80211_CAP_AWDL`) once xnuhost answers `OW_HELLO` with
@@ -1982,10 +1998,12 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
     the bridge advertises — (falling back to `1420` against older
     xnuhost builds), and registers `OneiOSAwdlInterface` (`IO80211InterfaceRole="AirLink"`) + `OneiOSAwdlUserClient`
     (64 KiB read-only event ring type 1, 4 KiB state page type 2, selectors 0-5 and 7).
-  - Hardening (2026-11-29): `oneios_awdl_host_caps` guards `initCoreLocked()` with `gCoreInitialized` so duplicate
-    `OW_AWDL_CAPS` only refreshes channels instead of wiping a running core; explicit disable in `awdlRequest()` clears
-    `gHostError` and `gStartPending`; Wonder MAC updates in `oneios_awdl_host_state()` flush stale `gInputHead` mbufs and
-    refresh the facade; `oneios_awdl_active()` exposes a lock-free atomic flag for Bluetooth coexistence.
+  - Hardening (2026-11-29 & 2026-12-07): `oneios_awdl_host_caps` guards `initCoreLocked()` with `gCoreInitialized` so
+    duplicate `OW_AWDL_CAPS` only refreshes channels instead of wiping a running core; explicit disable in
+    `awdlRequest()` clears `gHostError` and `gStartPending`; Wonder MAC updates in `oneios_awdl_host_state()` flush
+    stale `gInputHead` mbufs and refresh the facade; `oneios_awdl_active()` and `oneios_awdl_infra_freq()` expose
+    lock-free atomics (with `oneios_awdl_set_infra()` updating the atomic frequency even before `gLock` exists or when
+    `oneios-awdl=0`) for 3-mode Bluetooth coexistence.
   - Subclasses only kernel-builtin `IOService` / `IOUserClient` (not `IONetworkingFamily`), keeping `OneiOSWifi.late.o`
     vtable bindings untouched.
 - **Host Wonder 1.5/1.6 bridge (`runtime/bridges/wifi/awdl.rs`, `wonder.rs`, `wlan.rs`)**:
@@ -2035,20 +2053,27 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
   - On `OW_AWDL_ENABLE { enable: 0 }`, `VIRTUAL_IF_DELETE`, or `Wlan::close_session()` / `Drop`, `AwdlSession::disable()`
     closes `AF_PACKET`, brings `wonder0` down (closing `wondertap0`), and deletes `wonder0` so One UI's Wi-Fi and
     Quick Share remain clean.
-- **Bluetooth BLE AirDrop discovery & 2.4 GHz coexistence (`drivers/bluetooth/oneios_bt_coex.h`, `oneios_bt_h4.c`,
-  `oneios_bt.h`, `oneios_bt_ios.c`, from `fcb9e9c885`)**:
+- **Bluetooth BLE AirDrop discovery & 3-mode 5 GHz / 2.4 GHz coexistence (`drivers/bluetooth/oneios_bt_coex.h`,
+  `oneios_bt_h4.c`, `oneios_bt.h`, `oneios_bt_ios.c`, from `fcb9e9c885`, `f9dfdec090`, `a841150da5`)**:
   - `bluetoothd` sends Broadcom VSC `0xfce2` sub-op `0x1e` (duplicate-filter bypass) so repeated AirDrop/Continuity BLE
     adverts reach `sharingd`. `obt_local_answer` tracks `s->dup_bypass` (cleared on `HCI Reset` `0x0c03`) and
     `obt_fix_command` clears `Filter_Duplicates` on `LE Set Scan Enable` (`0x200c`) and `LE Set Extended Scan Enable`
     (`0x2042`) while bypass is active.
-  - While `awdl0` is active (`oneios_awdl_active() != 0`), `obt_fix_command` shapes `LE Set Scan Parameters` (`0x200b`)
-    and multi-PHY `LE Set Extended Scan Parameters` (`0x2041`) via `oneios_bt_coex_le_scan_shape()` to `<=10 ms` (16
-    slots) windows and `<=10%` passive / `<=20%` active duty cycles (preserving lower requested duty cycles
-    proportionally) so aggressive 30/40 ms or 30/30 ms BLE scans do not starve 2.4 GHz AWDL excursions.
+  - `obt_fix_command` computes the clamp mode via `oneios_bt_coex_le_scan_clamp_mode(awdl_active, infra_freq)` using
+    lock-free `oneios_awdl_active()` and `oneios_awdl_infra_freq()` and shapes `LE Set Scan Parameters` (`0x200b`) and
+    multi-PHY `LE Set Extended Scan Parameters` (`0x2041`) via `oneios_bt_coex_le_scan_shape_mode()` across three modes
+    (preserving lower requested duty cycles proportionally and capping windows to `<=10 ms` / `16` slots):
+    - `ONEIOS_COEX_LE_CLAMP_NONE` (0): 5 GHz/6 GHz or unassociated Wi-Fi infra with AWDL inactive -> untouched.
+    - `ONEIOS_COEX_LE_CLAMP_AWDL_5G` (1): 5 GHz/6 GHz or unassociated infra with AWDL active -> `<=25%` passive
+      (`div = 4`) / `<=33%` active (`div = 3`), avoiding over-clamping BLE discovery when 5 GHz infra has its own RF chain.
+    - `ONEIOS_COEX_LE_CLAMP_2G` (2): 2.4 GHz Wi-Fi infra (`2412..2484` MHz, whether AWDL is active or not) -> `<=10%`
+      passive (`div = 10`) / `<=20%` active (`div = 5`).
 - **Tested (host only; not yet booted on phone)**:
   - `drivers/net/awdl/test/run_tests.sh` (ASan + UBSan): AWDL core, OWL frame/sync/election/iOS 26 capture interop,
-    shared-radio scheduler, D2D service discovery, radio backpressure/recovery (`switch_awdl_core_tx_done`), RFC 1042
-    >1500 B frame unwrap, election/channel maps.
+    shared-radio scheduler, D2D service discovery, AirDrop/`_asquic` priority service packing (`switch_awdl_core_pack_fullmac`),
+    wildcard vs peer traffic registration coex, `offload_af` / `offload_data` schedule/TX-retry/FIFO/bypass, role-only
+    election logging, radio backpressure/recovery (`switch_awdl_core_tx_done`), RFC 1042 >1500 B frame unwrap,
+    election/channel maps.
   - `kernel/tests/host.sh` + `git apply --check` on patched XNU `bsd/net/{necp.h,necp.c}`: `0113` NECP patch applies
     cleanly and satisfies all static hook/invariant checks.
   - `cd runtime && cargo test -p onebridges -p xnuhost-abi`: `wifi::proto` C header layout parity (`OW_AWDL_TX_DONE`,
@@ -2058,7 +2083,8 @@ data frames onto Samsung / Google Wonder 1.5 (`wonder0` / `wondertap0`) in `xnuh
   - `cd tools/oneios-tool && cargo test -p oneios-kernel`: `net_transport` synthetic + pinned `DroidVMVirtioNet.c`
     jumbo `0x88b5` TX staging test.
   - `drivers/tests/host.sh` (`drivers/bluetooth/test_bt_env.c`): `0xfce2` sub-op `0x1e` dup-bypass, `0x0c03` reset
-    clearing dup-bypass, and `0x200b` / multi-PHY `0x2041` AWDL coex scan shaping.
+    clearing dup-bypass, and all three BT LE coex clamp modes (`NONE`, `AWDL_5G`, `2G`), band/interval/window
+    boundaries, multi-PHY `0x2041`, and mode transitions.
 - **Phone proof lines (after rebuilding `kernel.kc` with `0113` + `liboneiosnet.a` + `liboneiosdrivers.a` and rebuilding `xnuhost`, then booting on SM-S928B)**:
   - Host (`xnuhost.log`): `awdl: Wonder wiphy ... available for AirDrop/AWDL (channels 6/44/149, max 1600 B)`,
     `awdl: Wonder wonder0 up on 5745 MHz`, `awdl: Wonder wonder0 closed (...)` on disable / return to One UI.
