@@ -715,9 +715,28 @@ oneios-tool devices [--json] [--runtime DIR]   # --json the manifest ({devices: 
 ```
 
 `devices --json` is `{"devices": [{"name", "label", "models": [...], "devices": [...], "socs": [...], "platforms": [...],
-"takeover"}]}`, one object per host row. The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
+"takeover", "tested", "note", "images": [...]}], "images": [...]}`, one object per host row plus the image-build catalog.
+The OneOS app reads it with `OneiosSystem.hostDevicesOf` (docs/oneios.md,
 "the device list is de-centralized into the OneiOS repo") and matches a phone's `ro.product.model`/soc with
-`offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+`hostDeviceFor` / `offeredOnHost`. Test: `devices.rs`'s `the_manifest_lists_every_host_row`.
+
+## checks: hardware-check catalog and classifier (2026-12-07)
+
+`oneios-tool checks` (crate `crates/oneios-phone`, `checks.rs`) owns the 14 hardware-check definitions and their
+tool-specific stdout classifier (`bridgectl`, `gpuctl`, `displayctl`, `brightctl`, `camctl`), so OneOS does not
+duplicate tool output parsers in Kotlin.
+
+```sh
+oneios-tool checks --json                                     # catalog written to lib/checks.json
+oneios-tool checks classify <id> --exit N [--kv] < tool.log   # outcome/line/hint (JSON or key=value)
+oneios-tool checks classify <id> --timeout S [--kv] < tool.log
+oneios-tool checks classify <id> --missing TOOL [--kv]
+```
+
+`oneios-tool log summary <LOG> --json` and `oneios-tool serve`'s `log-summary` command (`crates/oneios-log`,
+`app_summary.rs`) provide the structured session-log summary (`stage`, `stages`, `panic`, `deaths`, `end`,
+`summary_lines`) for the OneOS app, and `oneios-serve` (`plain.rs`) attaches `plain_title` and `plain_line` to
+`refused`/`failed` events.
 
 **The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
 so the OneOS app can fetch it from

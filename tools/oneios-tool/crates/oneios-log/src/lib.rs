@@ -1,6 +1,7 @@
 //! oneios-tool log: read an xnuhost session log (`/data/local/tmp/oneios/session/xnuhost.log`, the formats of
 //! `runtime/core/src/log.rs` (xh-core) and of the hosted kernel's report lines).
 
+pub mod app_summary;
 pub mod diff;
 pub mod parse;
 pub mod reports;
@@ -342,7 +343,18 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
             )),
         },
         "timeline" => Ok(timeline::report(&load(&a.paths[0])?)),
-        "summary" => Ok(summary::report(&load(&a.paths[0])?, a.window, a.all)),
+        "summary" => match a.format {
+            Format::Json => {
+                let bytes = std::fs::read(&a.paths[0])
+                    .map_err(|e| anyhow!("{}: {e}", a.paths[0].display()))?;
+                let text = String::from_utf8_lossy(&bytes);
+                let s = app_summary::summarize(text.lines(), true);
+                let mut out = serde_json::to_string_pretty(&s.to_json())?;
+                out.push('\n');
+                Ok(out)
+            }
+            _ => Ok(summary::report(&load(&a.paths[0])?, a.window, a.all)),
+        },
         "diff" => {
             let (first, second) = rayon::join(|| load(&a.paths[0]), || load(&a.paths[1]));
             Ok(diff::report(&first?, &second?, a.words, a.all))

@@ -1787,10 +1787,19 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
     b.put("stage/runtime/kernel/24B156/xnu.macho", &noise(4096, 44));
     let mut b272 = app.clone();
     b272["profile"] = json!(b.stage("runtime/lib/profiles/ios-27.2.1-iPhone18-2.toml"));
+    let last = s.ask(b272.clone());
+    assert_eq!(last["code"].as_str(), Some("not-found"), "{last}");
+    assert!(last["text"].as_str().unwrap().contains(&b.stage("kb-24B156/profile.toml")), "27.2.1's legacy pairing files: {last}");
+    nothing_left(&b, "the 27.2.1 request");
+    // When the runtime bundles lib/kb/<build>/ (recorded in runtime.json "kbs"), make-image prefers runtime/lib/kb/<build>/
+    // over legacy <stage>/kb-<build>/.
+    b.put("stage/runtime/runtime.json", br#"{"format": 1, "kernel": {"path": "kernel/xnu.macho", "profile": "ios-27.0.1-24A446"}, "kernels": [{"path": "kernel/xnu.macho", "profile": "ios-27.0.1-24A446", "build": "24A446"}, {"path": "kernel/24B156/xnu.macho", "profile": "ios-27.2.1-24B156", "build": "24B156"}], "kbs": {"24A446": {"path": "lib/kb/24A446"}, "24B156": {"path": "lib/kb/24B156"}}}"#);
+    std::fs::create_dir_all(b.stage("runtime/lib/kb/24B156")).unwrap();
     let last = s.ask(b272);
     assert_eq!(last["code"].as_str(), Some("not-found"), "{last}");
-    assert!(last["text"].as_str().unwrap().contains(&b.stage("kb-24B156/profile.toml")), "27.2.1's pairing files: {last}");
-    nothing_left(&b, "the 27.2.1 request");
+    assert!(last["text"].as_str().unwrap().contains(&b.stage("runtime/lib/kb/24B156/profile.toml")), "27.2.1's runtime-bundled pairing files: {last}");
+    std::fs::remove_dir_all(b.stage("runtime/lib/kb")).unwrap();
+    nothing_left(&b, "the 27.2.1 runtime-kb request");
     // and without "profile", 27.0.1 (the staged kernel's)
     let last = s.ask(app.clone());
     assert!(last["text"].as_str().unwrap().contains(&b.stage("kb/profile.toml")), "{last}");
@@ -2073,6 +2082,44 @@ fn make_image_decrypts_the_aea_members_with_the_key_services_key() {
     assert!(last["text"].as_str().unwrap_or("").contains("not a raw APFS image"), "{last}");
     assert_eq!(std::fs::read(b.stage("make/inputs/001-00001-001.dmg")).unwrap(), noise(9000, 31));
     nothing_left(&b, "make-aea, no fetch");
+    let (status, rest, _) = s.end(true);
+    assert_eq!(status, 0);
+    clean_bye(&rest, "eof");
+}
+
+#[test]
+fn log_summary_and_plain_error_fields() {
+    let b = Box::new("log-summary");
+    b.put(
+        "stage/session/xnuhost.log",
+        b"[    0.001] xnuhost I xnuhost: session ABI 1\n\
+          [    0.100] xnuhost I cpu0: entering the kernel at 0xfffffe0007004000\n\
+          [    0.500] guest     Darwin Kernel Version 27.0.1\n\
+          [    5.000] guest     panic(cpu 0 caller 0xfffffe001234abcd): oops\n\
+          [    5.100] xnuhost I stopping: the guest halted (reason 2, code 0)\n\
+          [    5.200] xnuhost I exit 4\n",
+    );
+    let mut s = Serve::start(&b, &[]);
+    let ok = s.ask(json!({"id": "s1", "cmd": "log-summary", "file": "session"}));
+    assert_eq!(ok["ev"], "ok", "{ok}");
+    assert_eq!(ok["summary"]["stage"], "KERNEL");
+    assert_eq!(ok["summary"]["end"]["kind"], "PANIC");
+    assert_eq!(ok["summary"]["end"]["exit_code"], 4);
+    assert_eq!(ok["summary"]["panic"], "oops");
+    assert_eq!(ok["summary"]["complete"], true);
+
+    let ok2 = s.ask(json!({"id": "s2", "cmd": "log-summary", "log_lines": ["[    0.001] xnuhost I xnuhost: session ABI 1", "[    0.010] xnuhost I exit 0"], "complete": false}));
+    assert_eq!(ok2["ev"], "ok", "{ok2}");
+    assert_eq!(ok2["summary"]["stage"], "HOST");
+    assert_eq!(ok2["summary"]["end"]["exit_code"], 0);
+    assert_eq!(ok2["summary"]["complete"], false);
+
+    let missing = s.ask(json!({"id": "s3", "cmd": "log-summary", "file": "xnuhost-999"}));
+    assert_eq!(missing["ev"], "refused", "{missing}");
+    assert_eq!(missing["code"], "not-found");
+    assert_eq!(missing["plain_title"], "A file is missing");
+    assert!(missing["plain_line"].as_str().unwrap_or("").contains("not on the phone"));
+
     let (status, rest, _) = s.end(true);
     assert_eq!(status, 0);
     clean_bye(&rest, "eof");

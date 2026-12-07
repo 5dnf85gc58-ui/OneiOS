@@ -483,6 +483,21 @@ fn catalogs(root: &Path, stage: &Path) -> Result<()> {
     )?;
     fs::write(&devices, data.stdout)?;
     mode(&devices, 0o644)?;
+    let checks = lib.join("checks.json");
+    let data = output(
+        Command::new(&tool).args(["checks", "--json"]),
+        "oneios-tool checks --json",
+    )?;
+    fs::write(&checks, data.stdout)?;
+    mode(&checks, 0o644)?;
+    for build in oneios_phone::kb::BUILDS {
+        let kb_dir = lib.join("kb").join(build);
+        oneios_phone::kb::stage_to(root, &kb_dir, build)
+            .map_err(|error| Failure::new(format!("stage lib/kb/{build}: {error:#}")))?;
+        for relative in walk_files(&kb_dir)? {
+            mode(&kb_dir.join(relative), 0o644)?;
+        }
+    }
     Ok(())
 }
 

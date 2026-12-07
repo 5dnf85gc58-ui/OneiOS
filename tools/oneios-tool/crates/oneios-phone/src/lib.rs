@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod app;
+pub mod checks;
 pub mod cpu;
 pub mod cycle;
 pub mod devices;
@@ -26,6 +27,7 @@ pub mod sim;
 pub mod sparse;
 pub mod wifi;
 
+pub use checks::{checks_main, ChecksCli};
 pub use devices::{devices_main, DevicesCli};
 
 use adb::Adb;

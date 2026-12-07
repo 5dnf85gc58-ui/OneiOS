@@ -499,3 +499,43 @@ fn kernel_modules_are_refused() {
     // Non-.ko filenames are not falsely rejected.
     assert_eq!(refusal("kmod-ok", &[("bin/oneios-gunyah", b"\x7fELF"), ("notes/ko.txt", b"ok"), ("foo.kobj", b"ok")]), "");
 }
+
+#[test]
+fn runtime_kb_folders_are_validated_and_recorded_in_manifest() {
+    let pairs = b"{}";
+    let pairs_sha = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    let kc_sha = "349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3";
+    let kb_json = format!(
+        "{{\"kb\":2,\"build\":\"24A446\",\"device\":\"iPhone18,2\",\"kernelcache_sha256\":\"{kc_sha}\",\"profile\":\"profile.toml\",\"files\":{{\"pairs.json\":\"{pairs_sha}\"}}}}"
+    );
+    let root = stage(
+        "kb-ok",
+        &[
+            ("bin/xnuhost", b"#!/bin/sh\n"),
+            ("lib/kb/24A446/pairs.json", pairs),
+            ("lib/kb/24A446/kb.json", kb_json.as_bytes()),
+        ],
+    );
+    std::fs::set_permissions(root.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    manifest(&root, "0.1.0", "00", "0", "0.4.80", "0").unwrap();
+    let doc = json::load(root.join(MANIFEST)).unwrap();
+    let kb = doc.get("kbs").and_then(|k| k.get("24A446")).expect("runtime.json kbs.24A446");
+    assert_eq!(kb.get("path").and_then(Value::as_str), Some("lib/kb/24A446"));
+    assert_eq!(kb.get("build").and_then(Value::as_str), Some("24A446"));
+    assert_eq!(kb.get("device").and_then(Value::as_str), Some("iPhone18,2"));
+    assert_eq!(kb.get("kernelcache_sha256").and_then(Value::as_str), Some(kc_sha));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Mismatched sha256 inside lib/kb/<build> is refused.
+    let bad = stage(
+        "kb-bad",
+        &[
+            ("bin/xnuhost", b"#!/bin/sh\n"),
+            ("lib/kb/24A446/pairs.json", b"{\"x\":1}"),
+            ("lib/kb/24A446/kb.json", kb_json.as_bytes()),
+        ],
+    );
+    std::fs::set_permissions(bad.join("bin/xnuhost"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(manifest(&bad, "0.1.0", "00", "0", "0.4.80", "0"), Err(Stop::Refused(m)) if m.contains("does not match kb.json")));
+    let _ = std::fs::remove_dir_all(&bad);
+}

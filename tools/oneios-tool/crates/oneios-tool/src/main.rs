@@ -138,6 +138,8 @@ enum Tool {
     /// for the OneOS app's device-support check and the switch's host-row warning; --json, --runtime DIR (README
     /// "devices")
     Devices(oneios_phone::DevicesCli),
+    /// Hardware checks catalog (`--json` -> `lib/checks.json`) and output classifier (`checks classify <id>`)
+    Checks(oneios_phone::ChecksCli),
     /// An image's xnuhost.conf: show, check, set, unset, write, restore (README "conf")
     Conf {
         #[command(subcommand)]
@@ -297,6 +299,7 @@ fn main() {
             Tool::Ios { command } => oneios_ios::main(command),
             Tool::Switches(cli) => oneios_conf::switches_main(cli),
             Tool::Devices(cli) => oneios_phone::devices_main(cli),
+            Tool::Checks(cli) => oneios_phone::checks_main(cli),
             Tool::Conf { command } => oneios_conf::main(command),
             Tool::A64 { command } => oneios_a64::main(command),
             Tool::Corefp { command } => oneios_corefp::main(command),

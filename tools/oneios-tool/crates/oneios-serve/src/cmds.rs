@@ -55,6 +55,7 @@ pub static ALL: &[Spec] = &[
     Spec { name: "ioslog-show", heavy: true, pausable: false, steps: &[("read", "Reading iOS's log")], run: ioslog_show },
     Spec { name: "log-list", heavy: false, pausable: false, steps: &[], run: log_list },
     Spec { name: "log", heavy: false, pausable: false, steps: &[], run: log },
+    Spec { name: "log-summary", heavy: false, pausable: false, steps: &[], run: log_summary },
     Spec { name: "cpu", heavy: false, pausable: false, steps: &[], run: cpu },
 ];
 
@@ -921,15 +922,49 @@ fn tweaks(rq: &Rq) -> Result<Done, Fail> {
 
 fn prelink(rq: &Rq) -> Result<Done, Fail> {
     use oneios_prelink::build::{self, Refused};
+    let kb_dir = match rq.req.opt_str("kb")? {
+        Some(_) => Some(rq.existing("kb")?),
+        None => None,
+    };
+    let from_kb = |key: &str, rel: &str| -> Result<String, Fail> {
+        match rq.req.opt_str(key)? {
+            Some(_) => rq.existing(key),
+            None => match &kb_dir {
+                Some(dir) => {
+                    let p = format!("{}/{rel}", dir.trim_end_matches('/'));
+                    if Path::new(&p).exists() {
+                        Ok(p)
+                    } else {
+                        Err(Fail::refused("not-found", format!("{p} is not there")))
+                    }
+                }
+                None => rq.existing(key),
+            },
+        }
+    };
+    let more_reviewed = {
+        let given = rq.req.list("more_reviewed")?;
+        if !given.is_empty() {
+            given
+        } else if let Some(dir) = &kb_dir {
+            ["lead.json", "user.json"]
+                .into_iter()
+                .map(|name| format!("{}/{name}", dir.trim_end_matches('/')))
+                .filter(|p| Path::new(p).is_file())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let args = build::Args {
         kernel: rq.existing("kernel")?,
         kernelcache: rq.existing("kernelcache")?,
-        profile: rq.existing("profile")?,
-        reviewed: rq.existing("reviewed")?,
-        more_reviewed: rq.req.list("more_reviewed")?,
-        pairs: rq.existing("pairs")?,
-        stubs: rq.existing("stubs")?,
-        xnuprelink: rq.existing("xnuprelink")?,
+        profile: from_kb("profile", "profile.toml")?,
+        reviewed: from_kb("reviewed", "reviewed.json")?,
+        more_reviewed,
+        pairs: from_kb("pairs", "pairs.json")?,
+        stubs: from_kb("stubs", "stubs.json")?,
+        xnuprelink: from_kb("xnuprelink", "match")?,
         reference: match rq.req.opt_str("reference")? {
             Some(_) => Some(rq.existing("reference")?),
             None => None,
@@ -1097,6 +1132,47 @@ fn log(rq: &Rq) -> Result<Done, Fail> {
     Ok(done)
 }
 
+fn log_summary(rq: &Rq) -> Result<Done, Fail> {
+    let file = rq.req.opt_str("file")?;
+    let log_lines = rq.req.list("log_lines")?;
+    let complete_arg = rq.req.opt_flag("complete")?;
+    rq.req.done()?;
+    let (summary, text_path) = if let Some(spec) = file {
+        if !log_lines.is_empty() {
+            return Err(Fail::usage("log-summary: \"file\" or \"log_lines\", not both"));
+        }
+        let path = if spec.starts_with('/') {
+            crate::plain_path(&spec).map_err(|why| Fail::usage(format!("log-summary: \"file\" {why}")))?;
+            spec
+        } else {
+            let mapped = if spec == "session" {
+                "xnuhost".to_string()
+            } else if spec.starts_with("xnuhost-") && spec["xnuhost-".len()..].bytes().all(|b| b.is_ascii_digit()) {
+                format!("logs/{spec}.log")
+            } else {
+                spec
+            };
+            let rel = oneios_phone::log::rel_path_of(&mapped).map_err(|e| Fail::usage(format!("log-summary: {e}")))?;
+            format!("{}/{rel}", rq.cx.stage.trim_end_matches('/'))
+        };
+        if !Path::new(&path).is_file() {
+            return Err(Fail::refused("not-found", format!("{path} is not there")));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let complete = complete_arg.unwrap_or(true);
+        (oneios_log::app_summary::summarize(text.lines(), complete), Some(path))
+    } else {
+        let complete = complete_arg.unwrap_or(false);
+        (oneios_log::app_summary::summarize(log_lines.iter().map(String::as_str), complete), None)
+    };
+    let mut done = Done::new(summary.end.short.clone()).f("summary", summary.to_json());
+    if let Some(p) = text_path {
+        done = done.f("path", p);
+    }
+    Ok(done)
+}
+
 fn cpu(rq: &Rq) -> Result<Done, Fail> {
     rq.req.done()?;
     let cpus = oneios_phone::local::cpu(&rq.cx.sys_root, &rq.cx.stage).map_err(|e| Fail::refused("not-found", format!("{e:#}")))?;
@@ -1193,13 +1269,41 @@ fn stage_kernel(stage: &str, build: Option<&str>) -> Result<String, Fail> {
     }
 }
 
-/// The stage's pairing files for that kernel: `<stage>/kb-<build>` for a "kernels" entry (the app writes it from its
-/// `assets/kb-<build>/`), else `<stage>/kb`.
+/// The pairing files for that kernel: first the staged runtime's own `lib/kb/<build>` (recorded in `runtime.json`
+/// `"kbs"` or present under `runtime/lib/kb/<build>/`, default `24A446`), falling back to legacy `<stage>/kb-<build>`
+/// or `<stage>/kb` for older runtimes that do not bundle `lib/kb/`.
 fn stage_kb(stage: &str, build: Option<&str>) -> String {
-    match runtime_json(stage).ok().and_then(|v| kernels_entry(&v, build)).and_then(|k| k["build"].as_str().map(str::to_string)) {
+    let v = runtime_json(stage).ok();
+    let other_build = v.as_ref().and_then(|v| kernels_entry(v, build)).and_then(|k| k["build"].as_str().map(str::to_string));
+    let kb_build = other_build.as_deref().unwrap_or("24A446");
+    if let Some(rel) = v.as_ref().and_then(|v| v["kbs"][kb_build]["path"].as_str()).filter(|p| !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == "..")) {
+        let rt = format!("{stage}/runtime/{rel}");
+        if Path::new(&rt).is_dir() {
+            return rt;
+        }
+    }
+    let rt_dir = format!("{stage}/runtime/lib/kb/{kb_build}");
+    if Path::new(&rt_dir).is_dir() {
+        return rt_dir;
+    }
+    match other_build {
         Some(b) => format!("{stage}/kb-{b}"),
         None => format!("{stage}/kb"),
     }
+}
+
+/// The stage's writable cached Apple kernelcache (`<stage>/kb-<build>/kernelcache.macho` or `<stage>/kb/kernelcache.macho`),
+/// used when `kb` lives inside read-only `runtime/lib/kb/` and the IPSW profile has no kernelcache member (e.g. A56 20F66).
+fn stage_cached_kernelcache(stage: &str, build: Option<&str>) -> Option<String> {
+    let other_build = runtime_json(stage)
+        .ok()
+        .and_then(|v| kernels_entry(&v, build))
+        .and_then(|k| k["build"].as_str().map(str::to_string));
+    let path = match other_build {
+        Some(b) => format!("{stage}/kb-{b}/kernelcache.macho"),
+        None => format!("{stage}/kb/kernelcache.macho"),
+    };
+    Path::new(&path).is_file().then_some(path)
 }
 
 /// The staged runtime's guest plug-ins: the default target's (`runtime.json` "metal" `bundle` and "camera" `path`,
@@ -1307,6 +1411,8 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
             let mut prelink = Prelink::from_kb(&xnu, &kb);
             if kernelcache.is_some() {
                 prelink.kernelcache = kernelcache;
+            } else if prelink.kernelcache.is_none() {
+                prelink.kernelcache = stage_cached_kernelcache(&stage, image_build.as_deref());
             }
             Kernel::Prelink(prelink)
         }

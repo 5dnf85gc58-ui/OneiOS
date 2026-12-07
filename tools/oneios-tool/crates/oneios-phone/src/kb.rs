@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 /// The default build: its folder is `assets/kb/` (the one every APK since 0.5.46 has).
 pub const DEFAULT_BUILD: &str = "24A446";
 
+/// Every Apple build whose prelink pairing files are packed into `lib/kb/<BUILD>/` of the OneiOS runtime package.
+pub const BUILDS: &[&str] = &["24A446", "24B156"];
+
 /// The folder of `build` in the fork, relative to the fork's checkout.
 pub fn folder(build: &str) -> String {
     if build == DEFAULT_BUILD {
@@ -120,6 +123,23 @@ pub fn manifest(build: &str, files: &[(String, Vec<u8>)]) -> Result<String> {
     kb.set("kernelcache_sha256", get("kernelcache_sha256")?);
     kb.set("profile", "profile.toml");
     Ok(json::dumps(&kb, Some(1), false))
+}
+
+/// Stage `build`'s pairing files and `kb.json` into `dest` (used by `oneios-tool build package` for `lib/kb/<BUILD>/`).
+pub fn stage_to(repo: &Path, dest: &Path, build: &str) -> Result<usize> {
+    let mut files = Vec::new();
+    for (name, path) in sources(repo, build)? {
+        files.push((name, fs::read(&path).with_context(|| path.display().to_string())?));
+    }
+    let kb_json = manifest(build, &files)?;
+    files.push(("kb.json".to_string(), kb_json.into_bytes()));
+    fs::create_dir_all(dest).with_context(|| dest.display().to_string())?;
+    for (name, bytes) in &files {
+        let at = dest.join(name);
+        fs::create_dir_all(at.parent().unwrap()).with_context(|| at.display().to_string())?;
+        fs::write(&at, bytes).with_context(|| at.display().to_string())?;
+    }
+    Ok(files.len())
 }
 
 /// Write (or with `check`, compare) `build`'s folder in the fork. Prints one line per file that is (or would be)

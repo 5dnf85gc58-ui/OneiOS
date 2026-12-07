@@ -487,12 +487,77 @@ pub fn check(stage: &Path) -> Result<Option<Value>> {
     checked(stage).map(|c| c.kernel)
 }
 
+/// runtime.json's "kbs": every build packed under `lib/kb/<build>/kb.json` (sorted by build), each verified against its
+/// own `files` SHA-256 table so the app and `oneios-tool serve` can trust the staged runtime's pairing files directly.
+fn kb_entries(stage: &Path) -> Result<Value> {
+    let dir = stage.join("lib/kb");
+    let mut out = Value::dict();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    let mut builds = Vec::new();
+    for entry in io(std::fs::read_dir(&dir), &dir)? {
+        let entry = io(entry, &dir)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if io(entry.file_type(), &entry.path())?.is_dir() {
+            builds.push(name);
+        }
+    }
+    builds.sort();
+    for build in builds {
+        let rel_dir = format!("lib/kb/{build}");
+        let kb_path = stage.join(&rel_dir).join("kb.json");
+        if !kb_path.is_file() {
+            return refused(format!("{rel_dir}: missing kb.json"));
+        }
+        let parsed = json::load(&kb_path).map_err(|e| Stop::Refused(format!("{rel_dir}/kb.json: {e}")))?;
+        if !matches!(parsed.get("kb"), Some(Value::Int(2))) {
+            return refused(format!("{rel_dir}/kb.json: unsupported kb format (expected 2)"));
+        }
+        if parsed.get("build").and_then(Value::as_str) != Some(build.as_str()) {
+            return refused(format!("{rel_dir}/kb.json: build does not match folder {build}"));
+        }
+        let device = parsed.get("device").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| Stop::Refused(format!("{rel_dir}/kb.json: missing device")))?;
+        let kc_sha = parsed
+            .get("kernelcache_sha256")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .ok_or_else(|| Stop::Refused(format!("{rel_dir}/kb.json: malformed kernelcache_sha256")))?;
+        let files = match parsed.get("files") {
+            Some(Value::Dict(map)) if !map.is_empty() => map,
+            _ => return refused(format!("{rel_dir}/kb.json: missing files map")),
+        };
+        for (name, sum) in files {
+            let Some(want) = sum.as_str() else {
+                return refused(format!("{rel_dir}/kb.json: file {name} has no sha256 string"));
+            };
+            let file_path = stage.join(&rel_dir).join(name);
+            if !file_path.is_file() {
+                return refused(format!("{rel_dir}/{name}: listed in kb.json but missing"));
+            }
+            let got = sha256(&file_path)?;
+            if got != want {
+                return refused(format!("{rel_dir}/{name}: sha256 {got} does not match kb.json ({want})"));
+            }
+        }
+        let mut entry = Value::dict();
+        entry.set("path", rel_dir.as_str());
+        entry.set("build", build.as_str());
+        entry.set("device", device);
+        entry.set("kernelcache_sha256", kc_sha);
+        out.set(&build, entry);
+    }
+    Ok(out)
+}
+
 /// What the check found: the kernel's build record (with "path" set to the kernel's), and runtime.json's "metal"
 /// and "camera" (lib/guest/; null without them).
 struct Checked {
     kernel: Option<Value>,
     /// Another iOS build's kernels (kernel/<build>/xnu.macho: iOS 27.2.1's 24B156 beside 24A446's), their records.
     kernels: Vec<Value>,
+    /// runtime.json "kbs": prelink pairing folders packed under `lib/kb/<build>/` (empty dict when absent)
+    kbs: Value,
     metal: Value,
     camera: Value,
     metals: Value,
@@ -547,6 +612,7 @@ fn checked(stage: &Path) -> Result<Checked> {
     }
     let (metal, camera, metals, cameras) = guest_entries(stage, &guest)?;
     let metal_a56 = a56_entry(stage, &guest)?;
+    let kbs = kb_entries(stage)?;
     if let Some(other) = kernels.first() {
         let Some(default) = &kernel else {
             return refused(format!("{}: another build's kernel without the default one (kernel/xnu.macho), which runtime.json \"kernel\" names", other.get("path").and_then(Value::as_str).unwrap_or_default()));
@@ -555,12 +621,12 @@ fn checked(stage: &Path) -> Result<Checked> {
             return refused(format!("kernel/: two kernels for {}", default.get("profile").and_then(Value::as_str).unwrap_or_default()));
         }
     }
-    Ok(Checked { kernel, kernels, metal, camera, metals, cameras, metal_a56 })
+    Ok(Checked { kernel, kernels, kbs, metal, camera, metals, cameras, metal_a56 })
 }
 
 /// STAGE/runtime.json: every file with its size, SHA-256 and mode (which is set to 0755 or 0644 on the way).
 pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork: &str, placeholder: &str) -> Result<()> {
-    let Checked { kernel, kernels, metal, camera, metals, cameras, metal_a56 } = checked(stage)?;
+    let Checked { kernel, kernels, kbs, metal, camera, metals, cameras, metal_a56 } = checked(stage)?;
     let mut entries = Value::list();
     let mut has_xnuhost = false;
     let mut has_gunyah_runner = false;
@@ -613,6 +679,9 @@ pub fn manifest(stage: &Path, version: &str, commit: &str, dirty: &str, min_fork
     }
     document.set("kernel", kernel.map(|record| kernel_entry(&record)));
     document.set("kernels", all);
+    if !matches!(&kbs, Value::Dict(map) if map.is_empty()) {
+        document.set("kbs", kbs);
+    }
     document.set("metal", metal);
     document.set("camera", camera);
     document.set("metals", metals);

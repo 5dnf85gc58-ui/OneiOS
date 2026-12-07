@@ -14,6 +14,7 @@
 
 mod capture;
 mod cmds;
+mod plain;
 pub mod proto;
 
 use capture::Capture;
@@ -477,10 +478,15 @@ fn stop_fail(stop: &Stop) -> Fail {
 }
 
 fn fail_ev(id: &str, cmd: &str, fail: &Fail) -> Ev {
-    match fail {
-        Fail::Refused(code, text) => Ev::of("refused", id).f("cmd", cmd).f("code", *code).f("text", text.as_str()),
-        Fail::Failed(code, text) => Ev::of("failed", id).f("cmd", cmd).f("code", *code).f("text", text.as_str()),
+    let (ev_name, code, text) = match fail {
+        Fail::Refused(code, text) => ("refused", *code, text.as_str()),
+        Fail::Failed(code, text) => ("failed", *code, text.as_str()),
+    };
+    let mut ev = Ev::of(ev_name, id).f("cmd", cmd).f("code", code).f("text", text);
+    if let Some((title, line)) = plain::for_error(cmd, code, text) {
+        ev = ev.f("plain_title", title).f("plain_line", line);
     }
+    ev
 }
 
 /// The running request's sink, for the hooks other crates call without knowing the request.
