@@ -759,7 +759,10 @@ The script refuses:
 - a tag or release that already exists;
 - publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
   is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
-  `metal2vulkan-rt`, as happened in v0.1.37).
+  `metal2vulkan-rt`, as happened in v0.1.37);
+- stale `app/app-android/app/src/full/assets/kb/` or `kb-24B156/` prelink pairing files relative to `kernel/prelink/`
+  (`.github/scripts/check-invariants.sh` M-2, added 2026-12-07 after issue #134; refresh with `oneios-tool app kb 24A446`
+  / `oneios-tool app kb 24B156`).
 
 Notes on the build:
 - Unlike CI, the APK is built from the commit checked out in `app/`, not from the head of `oneios`. `git -C app
