@@ -1122,7 +1122,7 @@ pub(crate) mod tests {
         use crate::meta::tests::Builder;
         use crate::meta::{CamInfo, CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS};
 
-        let meta = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\05\052\058\0").finish();
+        let meta = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
         assert_eq!(CamInfo::physical_ids(&meta[..]), vec!["2", "5", "52", "58"]);
     }
 

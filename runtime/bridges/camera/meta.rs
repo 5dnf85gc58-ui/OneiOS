@@ -585,9 +585,9 @@ pub(crate) mod tests {
 
     #[test]
     fn logical_physical_ids() {
-        let m = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\05\052\058\0").finish();
+        let m = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"2\x005\x0052\x0058\x00").finish();
         assert_eq!(CamInfo::physical_ids(&m[..]), vec!["2", "5", "52", "58"]);
-        let dup = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"\02\0\05\02\0").finish();
+        let dup = Builder::new().bytes(CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS, b"\x002\x00\x005\x002\x00").finish();
         assert_eq!(CamInfo::physical_ids(&dup[..]), vec!["2", "5"]);
         let absent = Builder::new().bytes(CAM_TAG_LENS_FACING, &[1]).finish();
         assert!(CamInfo::physical_ids(&absent[..]).is_empty());
