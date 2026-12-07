@@ -162,6 +162,10 @@ static TABLE: [HostDevice; 10] = [
     //   panel-fallback, S Pen, and hardware encoder stay enabled.
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log showing 129,245 table fills/30 s
     //   with fault-around maps 0): maps up to 8 adjacent resident pages on a fill, cutting page-fault churn on SM8750.
+    // - com.apple.biomed and com.apple.modelcatalogd added to oneios-disable-jobs-add (2026-12-08, the owner's decision;
+    //   [F] emiliauh's SM-S938 logs: biomed at 86-99% of one CPU for a whole session). The line passes 1023 bytes with
+    //   them, so it needs a kernel with hosted 0130 (4096 bytes); on an older kernel xnuhost drops these two labels first
+    //   (config::fit_old_kernel) and logs them. Not booted yet.
     // Heat (2026-12-08, issue #121's two SM-S938B v0.1.64 logs, both a first boot of a new Data store; not booted with
     // this row yet): the host at 650-750% of 800 for 10+ minutes, every Oryon policy at its top clock 96-100% of the
     // time, the case 37 -> 55.7 C and the cell to 47.9 C. What this row changes, each a setting that already exists:
@@ -187,7 +191,7 @@ static TABLE: [HostDevice; 10] = [
             "height=1912",
             "scale=2",
             "hz=60",
-            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
+            "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices,com.apple.biomed,com.apple.modelcatalogd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
