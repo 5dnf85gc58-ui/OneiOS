@@ -162,6 +162,18 @@ static TABLE: [HostDevice; 10] = [
     //   panel-fallback, S Pen, and hardware encoder stay enabled.
     // - oneios-fault-around=8 [F] (hosted 0046+0050; DriftCore 2c07baaf + live SM-S938B log showing 129,245 table fills/30 s
     //   with fault-around maps 0): maps up to 8 adjacent resident pages on a fill, cutting page-fault churn on SM8750.
+    // Heat (2026-12-08, issue #121's two SM-S938B v0.1.64 logs, both a first boot of a new Data store; not booted with
+    // this row yet): the host at 650-750% of 800 for 10+ minutes, every Oryon policy at its top clock 96-100% of the
+    // time, the case 37 -> 55.7 C and the cell to 47.9 C. What this row changes, each a setting that already exists:
+    // - width=880 height=1912 scale=2 hz=60 [F DriftCore647 2c07baaf, sessions 8-19]: iPhone18,2's own 440x956 points
+    //   (the 1440x3120 @3x frame gave 480x1040 points, issue #119) and 1.68 of 4.49 million pixels a frame at half the
+    //   rate; DriftCore's sessions at 1080x2340/120 Hz reached a 48-49.6 C case, at this frame 34-45 C. hz=120 in
+    //   xnuhost.conf takes 120 Hz back.
+    // - gpu-level=deadline (the built-in default; was the S24 Ultra's hold + gpu-anim-hold-ms=1200): Adreno 830 drew
+    //   a frame in 1.2-1.5 ms at its top 1200 MHz, yet hold kept every frame there ("frames 879, at the top 879").
+    // - ONEIOS_THERMAL_SKIN=39,42,44,46,47 and thermal-cap-uclamp-max=320: the step (SLEEPING) from a 47 C case
+    //   instead of 50 C (iOS's TRAPPING stays at 46 C) and a lower ceiling: at 448 the step held the policies at a
+    //   mean 2.7-3.0 GHz and the case still rose 50.2 -> 55.7 C in five minutes.
     HostDevice {
         name: "galaxy-s25-ultra",
         label: "Galaxy S25 Ultra (SM-S938, SM8750)",
@@ -171,22 +183,27 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["sun"],
         config: &[
             "panel-fallback=1440x3120@120",
+            "width=880",
+            "height=1912",
+            "scale=2",
+            "hz=60",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.PerfPowerServices oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
             "pen=auto",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
-            "gpu-level=hold",
-            "gpu-anim-hold-ms=1200",
+            "gpu-level=deadline",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
             "ram-session-reserve=2048M",
-            "thermal-cap-uclamp-max=448",
+            "thermal-cap-uclamp-max=320",
             "thermal-cap-dwell-ms=120000",
+        "clocks-top=oneui",
         ],
         env: &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_THERMAL_SKIN=39,42,44,46,47",
             "ONEIOS_CPU_FAST_FIRST=1",
             "ONEIOS_CPU_PIN_CORE_CTL=1",
             "ONEIOS_CPU_ALL_P=1",

@@ -439,6 +439,14 @@ pub const SWITCHES: &[Switch] = &[
          locked panel. 0: write immediately, as before.",
     ),
     text(
+        conf("clocks-top", Kind::Choice(&["hardware", "oneui"]), "hardware", None),
+        "Thermal",
+        "CPU clock ceiling at the switch",
+        "hardware: the switch lifts One UI's CPU caps to the hardware's top for the session (every phone before \
+         2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
+         S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
+    ),
+    text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
         "Haptics minimum intensity",

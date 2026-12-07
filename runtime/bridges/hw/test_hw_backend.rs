@@ -89,6 +89,7 @@ fn host_device() {
                     | "sensors-hz"
                     | "memory-class"
                     | "brightness-hold-off"
+                    | "clocks-top"
                     | "task-trim-idle"
                     | "cpu-pin"
                     | "wifi-cell-if-no-wifi"
@@ -101,6 +102,7 @@ fn host_device() {
                 v.starts_with("ONEIOS_BRIGHT_MAX=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
+                    || v.starts_with("ONEIOS_THERMAL_SKIN=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
@@ -123,10 +125,16 @@ fn host_device() {
             && t[0].env == ["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"]
             && t[0].takeover
     );
-    // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8.
+    // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
+    // since 2026-12-08 the cooler frame and GPU rule (880x1912 @2x at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
+            && ["width=880", "height=1912", "scale=2", "hz=60", "gpu-level=deadline", "thermal-cap-uclamp-max=320"]
+                .iter()
+                .all(|k| s25u.config.contains(k))
+            && !s25u.config.iter().any(|c| c.starts_with("gpu-anim-hold-ms=") || *c == "gpu-level=hold")
+            && s25u.env.contains(&"ONEIOS_THERMAL_SKIN=39,42,44,46,47")
             && s25u.config.contains(&"pen=auto")
             && s25u.config.contains(&"encoder=auto")
             && s25u.config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around=8"))
