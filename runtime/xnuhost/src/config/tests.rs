@@ -1332,6 +1332,11 @@ struct HostRig {
 impl HostRig {
     /// The command line of the OneOS fork's session plus the host settings, finished.
     fn finish(&self, props: Option<&str>, device: Option<&str>, extra: Option<&str>) -> Result<Config, ConfigError> {
+        let extras: Vec<&str> = extra.into_iter().collect();
+        self.finish_sets(props, device, &extras)
+    }
+
+    fn finish_sets(&self, props: Option<&str>, device: Option<&str>, extras: &[&str]) -> Result<Config, ConfigError> {
         let ram_meminfo = format!("ram-meminfo={}", self.meminfo);
         let host_root = format!("host-root={}", self.root);
         let mut a: Vec<String> = ["--image", &self.image, "--ram", "4G", "--set", &ram_meminfo, "--set", &host_root]
@@ -1343,8 +1348,8 @@ impl HostRig {
         if let Some(d) = device {
             a.extend(["--set".into(), format!("host-device={d}")]);
         }
-        if let Some(e) = extra {
-            a.extend(["--set".into(), e.to_owned()]);
+        for e in extras {
+            a.extend(["--set".into(), (*e).to_owned()]);
         }
         run(&a.iter().map(String::as_str).collect::<Vec<_>>())
     }
@@ -1472,14 +1477,15 @@ fn host_device() {
         assert!(c.host.is_none() && c.host_line.contains("unknown phone (read: no property area)"));
         assert_eq!(host_clear(c), off);
     }
-    // The S25 Ultra: 1440x3120@120 panel fallback, an 880x1912 @2x frame at 60 Hz (DriftCore647), built-in side keys, deferred libmalloc reclaim, background job
+    // The S25 Ultra: 1440x3120@120 panel fallback, a 1179x2556 @3x frame (subtype 2556, corner-radius 19) at 60 Hz, built-in side keys, deferred libmalloc reclaim, background job
     // disables, S Pen, hardware encoder, and SoC thermal + Oryon CPU placement environment defaults (set by the
     // session, not here).
     let props = host_props(&dir, "s25u", "SM-S938B", "SM8750");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s25-ultra"));
     assert_eq!(c.panel_fallback, Some(PanelMode { width: 1440, height: 3120, hz: 120 }));
-    assert_eq!((c.width, c.height, c.scale, c.hz), (880, 1912, 2, 60));
+    assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 60));
+    assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 19));
     assert_eq!(c.pen, Pen::Auto);
     assert_eq!(c.encoder, Encoder::Auto);
     assert_eq!(c.session_mode, SessionMode::Takeover);
@@ -1497,16 +1503,30 @@ fn host_device() {
     );
     assert!(
         c.host_line.contains(
-            "; defaults: panel-fallback=1440x3120@120, width=880, height=1912, scale=2, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
+            "; defaults: panel-fallback=1440x3120@120, width=1179, height=2556, scale=3, artwork-subtype=2556, corner-radius=19, hz=60, boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard"
         ) && c.host_line.contains("thermal-cap-uclamp-max=320, thermal-cap-dwell-ms=120000, clocks-top=oneui, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_THERMAL_SKIN=39,42,44,46,47"),
         "{}",
         c.host_line
+    );
+    // Switches UI presets on S25 Ultra: display-resolution=native + display-hz=120 opt into full panel resolution & 120 Hz while keeping corner-radius=19.
+    let native120 = rig.finish_sets(Some(&props), None, &["display-resolution=native", "display-hz=120"]).unwrap();
+    assert_eq!((native120.width, native120.height, native120.scale, native120.hz), (0, 0, 3, 120));
+    assert_eq!((native120.artwork_subtype, native120.corner_radius), (0, 19));
+    // Explicit hz= still overrides display-hz=, and display-resolution=balanced works on any phone (e.g. S24 Ultra).
+    let explicit_hz = rig.finish_sets(Some(&props), None, &["display-hz=120", "hz=90"]).unwrap();
+    assert_eq!(explicit_hz.hz, 90);
+    let s24_props = host_props(&dir, "s24u-bal", "SM-S928B", "SM8650");
+    let s24_bal = rig.finish_sets(Some(&s24_props), None, &["display-resolution=balanced", "display-hz=60"]).unwrap();
+    assert_eq!(
+        (s24_bal.width, s24_bal.height, s24_bal.scale, s24_bal.artwork_subtype, s24_bal.hz),
+        (1179, 2556, 3, 2556, 60)
     );
     assert!(std::env::var_os("ONEIOS_THERMAL_SOC_TRIPS").is_none());
     assert!(std::env::var_os("ONEIOS_CPU_FAST_FIRST").is_none());
     let mut c = host_clear(c);
     c.panel_fallback = None;
     (c.width, c.height, c.scale, c.hz) = (off.width, off.height, off.scale, off.hz);
+    (c.artwork_subtype, c.corner_radius) = (off.artwork_subtype, off.corner_radius);
     c.pen = Pen::Off;
     c.encoder = Encoder::Off;
     c.session_mode = SessionMode::Hosted;

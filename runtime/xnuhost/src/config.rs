@@ -211,6 +211,15 @@ named!(
     DisplayFormat { Bgrx8 = "bgrx", Rgba16f = "rgba16f" }
 );
 named!(
+    /// display-resolution=: auto (default: this phone's default guest frame), balanced (1179x2556 @3x, artwork-subtype 2556),
+    /// or native (full host panel resolution at @3x, bypassing any device-row downscale while keeping corner-radius).
+    DisplayResolution { Auto = "auto", Balanced = "balanced", Native = "native" }
+);
+named!(
+    /// display-hz=: auto (default: this phone's default refresh rate), 60 (cooler 60 Hz cap), or 120 (120 Hz ProMotion).
+    DisplayHz { Auto = "auto", Hz60 = "60", Hz120 = "120" }
+);
+named!(
     /// gpu=: auto (3D when the host has KGSL, udmabuf and a dma heap; on an amdgpu host without KGSL, the amdgpu
     /// renderer when the gpuaddon carries OneiOSRadeonMetal and its self-test passes), 3d (or do not start), 2d.
     Gpu { Auto = "auto", ThreeD = "3d", TwoD = "2d" }
@@ -571,6 +580,8 @@ const GIVEN_KEYS: &[&str] = &[
     "identity-model",
     "identity-udid-version",
     "identity-production-fuses",
+    "display-resolution",
+    "display-hz",
     "display-post",
     "display-present",
     "display-ack",
@@ -861,6 +872,10 @@ pub struct Config {
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
     /// instead of decoding them on the CPU; 0: both dropped, as before 2026-11-25 (runtime/loader machine.rs set_featuresets)
     pub astc: bool,
+    /// display-resolution (auto): preset for guest frame resolution (auto | balanced | native); explicit width/height win.
+    pub display_resolution: DisplayResolution,
+    /// display-hz (auto): preset for guest refresh rate (auto | 60 | 120); explicit hz= wins.
+    pub display_hz: DisplayHz,
     /// display-post (apart): the display helper reads and answers each frame while it waits for a buffer and posts
     /// the last (fix/frame-path); serial: it reads no frame until the last is posted (before 2026-11-24)
     pub display_post_serial: bool,
@@ -1277,6 +1292,8 @@ impl Config {
             identity_udid_version: None,
             identity_production_fuses: false,
             astc: true,
+            display_resolution: DisplayResolution::Auto,
+            display_hz: DisplayHz::Auto,
             display_post_serial: false,
             display_present_ahb: true,
             display_ack_send: false,
@@ -1551,6 +1568,8 @@ impl Config {
             }
             "identity-production-fuses" => self.identity_production_fuses = flag(value)?,
             "astc" => self.astc = flag(value)?,
+            "display-resolution" => self.display_resolution = named(DisplayResolution::parse(value))?,
+            "display-hz" => self.display_hz = named(DisplayHz::parse(value))?,
             "display-post" => {
                 self.display_post_serial = named(match value {
                     "apart" => Some(false),
@@ -2042,6 +2061,8 @@ impl Config {
                 "haptics-native-impacts=1 needs bridges=1, haptics=auto, hw-backend-haptics=treble and hw-backend-fallback=0",
             ));
         }
+        take!(self, image, "display-resolution", display_resolution);
+        take!(self, image, "display-hz", display_hz);
         if self.height == 0 {
             self.height = image.height;
         }
@@ -2049,7 +2070,11 @@ impl Config {
             self.hz = image.hz;
         }
         if self.hz == 0 {
-            self.hz = device.hz; // the host phone's rate (the galaxy-a56 row: 60, the fork's CPU-composited A56)
+            self.hz = match self.display_hz {
+                DisplayHz::Auto => device.hz, // the host phone's rate (S25 Ultra / A56: 60; S24 Ultra: 0 = panel 120)
+                DisplayHz::Hz60 => 60,
+                DisplayHz::Hz120 => 120,
+            };
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
@@ -2095,11 +2120,27 @@ impl Config {
         if !self.given("sensors-hz") && !image.given("sensors-hz") && device.given("sensors-hz") {
             self.sensors_hz = device.sensors_hz;
         }
-        if self.width == 0 && self.height == 0 && device.width != 0 && device.height != 0 {
-            self.width = device.width;
-            self.height = device.height;
-            if device.given("scale") && !self.given("scale") {
-                self.scale = device.scale;
+        match self.display_resolution {
+            DisplayResolution::Auto => {
+                if self.width == 0 && self.height == 0 && device.width != 0 && device.height != 0 {
+                    self.width = device.width;
+                    self.height = device.height;
+                    if device.given("scale") && !self.given("scale") {
+                        self.scale = device.scale;
+                    }
+                }
+            }
+            DisplayResolution::Balanced => {
+                if self.width == 0 && self.height == 0 {
+                    self.width = 1179;
+                    self.height = 2556;
+                    if !self.given("scale") && !image.given("scale") {
+                        self.scale = 3;
+                    }
+                }
+            }
+            DisplayResolution::Native => {
+                // Keep width/height at 0 (host panel's native mode) unless explicitly set; ignore device-row downscale.
             }
         }
         take!(self, image, "scale-fixup", scale_fixup);
@@ -2108,8 +2149,20 @@ impl Config {
             self.corner_radius = device.corner_radius;
         }
         take!(self, image, "artwork-subtype", artwork_subtype);
-        if !self.given("artwork-subtype") && !image.given("artwork-subtype") && device.given("artwork-subtype") {
-            self.artwork_subtype = device.artwork_subtype;
+        if !self.given("artwork-subtype") && !image.given("artwork-subtype") {
+            match self.display_resolution {
+                DisplayResolution::Auto => {
+                    if device.given("artwork-subtype") {
+                        self.artwork_subtype = device.artwork_subtype;
+                    }
+                }
+                DisplayResolution::Balanced => {
+                    if self.width == 1179 && self.height == 2556 {
+                        self.artwork_subtype = 2556;
+                    }
+                }
+                DisplayResolution::Native => {}
+            }
         }
         take!(self, image, "ios16-fixup", ios16_fixup);
         if self.text_fixups.is_empty() {
@@ -2575,19 +2628,32 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
-            "hz" => self.hz != 0 || image.hz != 0,
-            // the frame is taken as one (width, height, scale): not where a width or a height is given above
+            "hz" => {
+                self.hz != 0
+                    || image.hz != 0
+                    || self.display_hz != DisplayHz::Auto
+                    || image.display_hz != DisplayHz::Auto
+            }
+            // the frame is taken as one (width, height, scale): not where a width/height or display-resolution override is given above
             "width" | "height" | "scale" => {
-                self.width != 0
+                let res_override = self.display_resolution != DisplayResolution::Auto
+                    || image.display_resolution != DisplayResolution::Auto;
+                res_override
+                    || self.width != 0
                     || self.height != 0
                     || image.width != 0
                     || image.height != 0
                     || (key == "scale" && self.given("scale"))
             }
+            "artwork-subtype" => {
+                self.given(key)
+                    || image.given(key)
+                    || self.display_resolution != DisplayResolution::Auto
+                    || image.display_resolution != DisplayResolution::Auto
+            }
             "return-graceful-ms"
             | "astc"
             | "corner-radius"
-            | "artwork-subtype"
             | "thermal-cap"
             | "thermal-cap-dwell-ms"
             | "thermal-cap-uclamp-max"
@@ -3355,6 +3421,8 @@ impl Config {
             "wifi-joined-scan" => self.wifi_joined_scan.as_str().to_string(),
             "encoder-10bit" => self.encoder_10bit.as_str().to_string(),
             "encoder-warmup" => on(self.encoder_warmup),
+            "display-resolution" => self.display_resolution.as_str().to_string(),
+            "display-hz" => self.display_hz.as_str().to_string(),
             "display-post" => (if self.display_post_serial { "serial" } else { "apart" }).to_string(),
             "display-ack" => (if self.display_ack_send { "send" } else { "done" }).to_string(),
             "display-present" => (if self.display_present_ahb { "ahb" } else { "window" }).to_string(),
