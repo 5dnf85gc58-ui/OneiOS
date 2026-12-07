@@ -3248,17 +3248,17 @@ fn identity_profile_from_the_session_config() {
     assert!(line.contains("serial ******2345") && line.contains("ecid identity-ecid"), "{line}");
     assert!(line.contains("model MXYZ3HN/A"), "{line}");
     assert!(line.contains("udid-version 2 (UDID *********************1A2B)"), "{line}");
-    assert!(!line.contains("production-fuses"), "{line}");
-    assert!(!c.identity_production_fuses);
-
-    // Opt-in identity-production-fuses=1 from session config, overridden by CLI --set identity-production-fuses=0.
-    write(dir.join("config/xnuhost.conf"), "identity-serial=BCDFGH2345\nidentity-production-fuses=1\n");
-    let c = run(&base).unwrap();
-    assert!(c.identity_production_fuses);
-    let line = c.identity_line(None);
     assert!(line.contains("production-fuses 1"), "{line}");
-    let c = run(&[&base[..], &["--set", "identity-production-fuses=0"]].concat()).unwrap();
+    assert!(c.identity_production_fuses);
+
+    // Opt-out identity-production-fuses=0 from session config, overridden by CLI --set identity-production-fuses=1.
+    write(dir.join("config/xnuhost.conf"), "identity-serial=BCDFGH2345\nidentity-production-fuses=0\n");
+    let c = run(&base).unwrap();
     assert!(!c.identity_production_fuses);
+    let line = c.identity_line(None);
+    assert!(!line.contains("production-fuses"), "{line}");
+    let c = run(&[&base[..], &["--set", "identity-production-fuses=1"]].concat()).unwrap();
+    assert!(c.identity_production_fuses);
     assert!(Config::default().set("identity-production-fuses", "maybe").is_err());
     let _ = fs::remove_dir_all(&dir);
 }

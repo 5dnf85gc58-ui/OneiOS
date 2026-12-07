@@ -842,8 +842,8 @@ pub struct Config {
     pub identity_model: Option<String>,
     /// identity-udid-version: /product udid-version (2: UniqueDeviceID is CHIPID-ECID, as on the iPhone18,2)
     pub identity_udid_version: Option<u32>,
-    /// identity-production-fuses=0|1 (default 0): report production-fused DT properties globally in `/chosen` and
-    /// root `region-info`/`regulatory-model-number` (pair with `oneios-appleid-compat=1` for scoped activation).
+    /// identity-production-fuses=0|1 (default 1): report production-fused DT properties globally in `/chosen` and
+    /// root `region-info`/`regulatory-model-number` (paired with `oneios-appleid-compat=1` for scoped activation).
     pub identity_production_fuses: bool,
     /// astc (1): the device tree's GPU feature sets keep APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC
     /// and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, DVMLinearTextureLayout)
@@ -1251,7 +1251,7 @@ impl Config {
             identity_ecid: None,
             identity_model: None,
             identity_udid_version: None,
-            identity_production_fuses: false,
+            identity_production_fuses: true,
             astc: true,
             display_post_serial: false,
             display_present_ahb: true,

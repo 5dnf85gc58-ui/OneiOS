@@ -515,11 +515,11 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         ..text(
-            conf("identity-production-fuses", BOOL, "0", None),
+            conf("identity-production-fuses", BOOL, "1", Some("0")),
             "iOS",
             "Production-fused DT identity",
             "1: publish production fuses (1) in /chosen and root region-info (LL/A) and regulatory-model-number \
-             (pair with oneios-appleid-compat=1 so mobileactivationd stays activated). 0: dev-fused default.",
+             (default, paired with oneios-appleid-compat=1 so mobileactivationd stays activated). 0: dev-fused opt-out.",
         )
     },
     Switch {
@@ -871,11 +871,12 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         ..text(
-            arg("oneios-appleid-compat", BOOL, "0", None),
+            arg("oneios-appleid-compat", BOOL, "1", Some("0")),
             "iOS",
             "Apple ID & activation shims",
             "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
-             akd/accountsd/store daemons, mobileactivationd, and locationd. 0: off (default).",
+             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
+             0: off.",
         )
     },
 ];
@@ -1317,13 +1318,13 @@ mod tests {
         assert!(check(&w, "a b").is_err());
         let pf = switch("identity-production-fuses").unwrap();
         assert_eq!(pf.place, Place::Conf);
-        assert_eq!(pf.default, "0");
+        assert_eq!(pf.default, "1");
         assert!(!pf.line);
         assert!(check(&pf.rule(), "0").is_ok() && check(&pf.rule(), "1").is_ok() && check(&pf.rule(), "yes").is_ok());
         assert!(check(&pf.rule(), "2").is_err());
         let compat = switch("oneios-appleid-compat").unwrap();
         assert_eq!(compat.place, Place::BootArg);
-        assert_eq!(compat.default, "0");
+        assert_eq!(compat.default, "1");
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());

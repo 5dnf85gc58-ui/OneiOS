@@ -437,9 +437,9 @@ fn compat_sources_and_patch_0124_invariants() {
     assert!(activation.contains("MGCopyAnswer") && activation.contains("should_hactivate"));
     assert!(location.contains("CLMescalSigner") && location.contains("initInSilo:"));
 
-    // Verify 0124 supports opt-in oneios-appleid-compat=0 (default off) and colon-joined dylib injection.
+    // Verify 0124 enables oneios-appleid-compat by default (with =0 opt-out) and colon-joined dylib injection.
     let patch = std::fs::read_to_string(root.join("kernel/patches/oneios-hosted/0124-sapd-dyld-inject.patch")).unwrap();
-    assert!(patch.contains("TUNABLE(int, oneios_appleid_compat, \"oneios-appleid-compat\", 0)"));
+    assert!(patch.contains("TUNABLE(int, oneios_appleid_compat, \"oneios-appleid-compat\", 1)"));
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={APPLEID_GUEST_PATH}")));
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={MESCAL_GUEST_PATH}:{APPLEID_GUEST_PATH}")));
     assert!(patch.contains(&format!("DYLD_INSERT_LIBRARIES={ACTIVATION_GUEST_PATH}")));

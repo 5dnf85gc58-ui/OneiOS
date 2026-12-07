@@ -239,12 +239,12 @@ pub struct Machine {
     /// of RegionInfo from it, and Settings > General > About shows it as "Model Number". 6 to 15 of A-Z, 0-9 and `/`
     /// ([`model_number_property`]). None: no property, as before. (xnuhost's identity-model=.)
     pub model_number: Option<String>,
-    /// Opt-in production-fused device-tree identity (`identity-production-fuses=1`, default false so S24 Ultra boots
-    /// stay untouched until phone-booted A/B): sets `/chosen` `certificate-production-status`,
-    /// `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, and
-    /// `effective-security-mode-sep` to `1`, and populates root `region-info` (`LL/A` unless `region_info` is set)
-    /// and `regulatory-model-number` (public model code unless `regulatory_model_number` is set). Pair with
-    /// `oneios-appleid-compat=1` so `liboneios-activation.dylib` scopes dev-fuse answers to `mobileactivationd`.
+    /// Production-fused device-tree identity (`identity-production-fuses=1`, default true; opt out with `=0`):
+    /// sets `/chosen` `certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`,
+    /// `effective-security-mode-ap`, and `effective-security-mode-sep` to `1`, and populates root `region-info`
+    /// (`LL/A` unless `region_info` is set) and `regulatory-model-number` (public model code unless
+    /// `regulatory_model_number` is set). Paired with `oneios-appleid-compat=1` (default on) so
+    /// `liboneios-activation.dylib` scopes dev-fuse answers to `mobileactivationd`.
     pub production_fuses: bool,
     /// Optional override for root `region-info` (e.g. `LL/A`, NUL-padded to 32 bytes). Default None (emits `LL/A`
     /// only when `production_fuses` is true).
@@ -334,7 +334,7 @@ impl Default for Machine {
             imei: None,
             udid_version: None,
             model_number: None,
-            production_fuses: false,
+            production_fuses: true,
             region_info: None,
             regulatory_model_number: None,
             text_fixups: None,
@@ -879,9 +879,9 @@ impl Machine {
             chosen.put_u32("chip-id", c.chip);
         }
         chosen.put_str("osenvironment", "main");
-        // Default (production_fuses == false): dev-fused (0) so mobileactivationd hactivates natively without shims.
-        // Opt-in (identity-production-fuses=1): report production-fused globally (all 5 keys = 1); pair with
+        // Default (production_fuses == true): report production-fused globally (all 5 keys = 1); paired with
         // oneios-appleid-compat=1 so liboneios-activation.dylib scopes dev-fuse answers to mobileactivationd alone.
+        // Opt-out (identity-production-fuses=0): dev-fused (0) so mobileactivationd hactivates natively without shims.
         let prod = u32::from(self.production_fuses);
         chosen.put_u32("certificate-production-status", prod);
         chosen.put_u32("effective-production-status-ap", prod);
@@ -1469,9 +1469,10 @@ mod production_fuses_tests {
     }
 
     #[test]
-    fn default_keeps_dev_fuses_and_no_extra_root_properties() {
-        let m = base_machine();
-        assert!(!m.production_fuses);
+    fn opt_out_dev_fuses_keeps_no_extra_root_properties() {
+        let mut m = base_machine();
+        assert!(m.production_fuses);
+        m.production_fuses = false;
         let t = m.tree().unwrap();
         let chosen = t.child("chosen").unwrap();
         assert_eq!(u32_prop(chosen, "certificate-production-status"), Some(0));
@@ -1486,10 +1487,12 @@ mod production_fuses_tests {
     }
 
     #[test]
-    fn opt_in_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
-        let off_tree = base_machine().tree().unwrap();
+    fn default_production_fuses_sets_all_five_chosen_keys_and_root_metadata() {
+        let mut off = base_machine();
+        off.production_fuses = false;
+        let off_tree = off.tree().unwrap();
         let mut m = base_machine();
-        m.production_fuses = true;
+        assert!(m.production_fuses);
         let t = m.tree().unwrap();
         let chosen = t.child("chosen").unwrap();
         for key in [

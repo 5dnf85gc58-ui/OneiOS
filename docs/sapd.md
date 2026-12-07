@@ -172,12 +172,12 @@ The gate is `oneios-sapd-inject` (default on; `oneios-sapd-inject=0` is the opt-
 inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
 `OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/...` to `xnuhost.log`.
 
-**Opt-in Apple ID, Scoped Activation, and Location compatibility shims (`oneios-appleid-compat=1`, default `0`;
-host-tested only, not yet phone-booted).** Ported from `brunostjohn/ios-on-switch-lmao` (`9f681c3358`, merged in
-`90764160f4`, `BSD-2-Clause-Patent`) into `tools/sapd/compat/` and staged into the same NGPUADD2 addon under
-`addons/` (union-mounted at `/System/Library/Extensions/` by hosted 0031). All three remain completely inert
-unless `boot-args-add=oneios-appleid-compat=1` is set and the corresponding dylib is present in
-`/System/Library/Extensions/`:
+**Apple ID, Scoped Activation, and Location compatibility shims (`oneios-appleid-compat=1` by default, opt-out
+`oneios-appleid-compat=0`; owner-approved default on 2026-12-07, host-tested only, not yet phone-booted).** Ported from
+`brunostjohn/ios-on-switch-lmao` (`9f681c3358`, merged in `90764160f4`, `BSD-2-Clause-Patent`) into `tools/sapd/compat/`
+and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/System/Library/Extensions/` by hosted 0031).
+Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
+`boot-args-add=oneios-appleid-compat=0`:
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as

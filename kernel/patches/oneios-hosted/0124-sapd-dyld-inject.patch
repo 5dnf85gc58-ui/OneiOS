@@ -43,8 +43,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +#if XNU_HOSTED
 +/*
 + * OneiOS hosted (0124): load the storefront-signing (sapd) Mescal hook into the store/AMS/Weather/media
-+ * daemons and apps, the FairPlay companion into fairplayd.H2, and (when opt-in oneios-appleid-compat=1
-+ * is set) the Apple ID / activation / location compat shims into akd, accountsd, appstored, itunesstored,
++ * daemons and apps, the FairPlay companion into fairplayd.H2, and (by default, unless
++ * oneios-appleid-compat=0 is set) the Apple ID / activation / location compat shims into akd, accountsd, appstored, itunesstored,
 + * amsaccountsd, AppStore, mobileactivationd, and locationd without rewriting Apple's OS image or launchd
 + * cache (docs/sapd.md). All dylibs are staged into the addon's addons/ directory so hosted 0031
 + * union-mounts them at /System/Library/Extensions/, where Apple's Sandbox and System Policy permit
@@ -87,8 +87,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +
 +/* Kill-switch: oneios-sapd-inject=0 turns the sapd Mescal/FairPlay hook off; default on, gated by the marker below. */
 +static TUNABLE(int, oneios_sapd_inject, "oneios-sapd-inject", 1);
-+/* Opt-in: oneios-appleid-compat=1 enables liboneios-{appleid,activation,location}.dylib injection (default off on S24 Ultra). */
-+static TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 0);
++/* Kill-switch: oneios-appleid-compat=0 turns liboneios-{appleid,activation,location}.dylib injection off; default on, gated by each dylib's presence under /System/Library/Extensions/. */
++static TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1);
 +
 +/* The exec's executable leaf name, read from the saved executable_path. NULL-safe. */
 +static const char *

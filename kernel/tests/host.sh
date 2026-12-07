@@ -536,8 +536,8 @@ awk '
   /^\+.*imgp->ip_csflags \|= CS_GET_TASK_ALLOW;/ { if (!guarded || NR - guarded > 3) { bad = 1 } }
   END { exit bad }
 ' "$p0124" || fail "0124: CS_GET_TASK_ALLOW must be set only inside the gated oneios_sapd_inject_target() check"
-grep -qF 'TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 0)' "$p0124" ||
-  fail "0124 must keep oneios-appleid-compat opt-in (default 0)"
+grep -qF 'TUNABLE(int, oneios_appleid_compat, "oneios-appleid-compat", 1)' "$p0124" ||
+  fail "0124 must enable oneios-appleid-compat by default (with =0 opt-out)"
 grep -qF 'DYLD_INSERT_LIBRARIES=/System/Library/Extensions/libhakios-mescal.dylib:/System/Library/Extensions/liboneios-appleid.dylib' "$p0124" ||
   fail "0124 must colon-join Mescal and AppleID compat dylibs when both are active"
 if command -v "${CC:-cc}" > /dev/null; then
