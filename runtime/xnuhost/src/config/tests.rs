@@ -1451,8 +1451,20 @@ fn host_device() {
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host.is_none());
     assert!(c.host_line.contains("host: unknown phone (read: ro.product.model=Pixel 11 Pro ro.product.device=(none) "));
-    assert!(c.host_line.contains("ro.soc.model=Tensor G5 ro.soc.manufacturer=QTI): today's defaults (host-device=NAME forces one of galaxy-s24-ultra, "));
-    assert_eq!(host_clear(c), off);
+    assert!(c.host_line.contains("ro.soc.model=Tensor G5 ro.soc.manufacturer=QTI): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one of galaxy-s24-ultra, "));
+    assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(c.hw.fallback_allowed());
+    assert_eq!(c.hw.choose(Bridge::Backlight, Backend::Unset).0, Backend::Samsung);
+    let mut c = host_clear(c);
+    c.hw = HwSettings::default();
+    assert_eq!(c, off);
+    // Explicit hw-backend=samsung or hw-backend-haptics=samsung overrides the unknown-phone Treble haptics default.
+    let c_sam = rig.finish(Some(&props), None, Some("hw-backend=samsung")).unwrap();
+    assert_eq!(c_sam.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
+    assert!(!c_sam.hw.fallback_allowed());
+    let c_hsam = rig.finish(Some(&props), None, Some("hw-backend-haptics=samsung")).unwrap();
+    assert_eq!(c_hsam.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
+    assert!(!c_hsam.hw.fallback_allowed());
     // No property area at all (this PC: no bionic, no file) is an unknown phone too. Not on a bionic build: that reads
     // the property area (qemu-user's has none of a phone's).
     if cfg!(not(target_os = "android")) {
@@ -1579,25 +1591,46 @@ fn host_device() {
     c.thermal_cap_dwell_ms = 0;
     c.boot_args = off.boot_args.clone();
     assert_eq!(c, off);
-    // The base S26 (Snapdragon m1q / SC-51G and Exynos m1s / s5e9965; burugou05-wq/OneiOS e85405f1).
+    // The base S26 (Snapdragon m1q / SC-51G and Exynos m1s / s5e9965; burugou05-wq/OneiOS e85405f1 + community S26 defaults).
     let props = host_props(&dir, "s26", "SC-51G", "SM8850");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host == find("galaxy-s26") && c.panel_fallback == Some(PanelMode { width: 1080, height: 2340, hz: 120 }));
+    assert_eq!((c.width, c.height, c.scale, c.hz), (1179, 2556, 3, 120));
+    assert_eq!((c.artwork_subtype, c.corner_radius), (2556, 39));
     assert_eq!(c.session_mode, SessionMode::Takeover);
-    assert!(c.touch_exclusive);
+    assert!(c.touch_exclusive && c.display_ack_send && c.brightness_hold_off);
+    assert_eq!(c.cpu_pin, CpuPin::On);
+    assert_eq!(c.memory_class, MemoryClass::Auto);
+    assert_eq!(c.ram_session_reserve, 2048 << 20);
+    assert_eq!(c.task_trim_idle, 20);
+    assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(!c.hw.fallback_allowed());
+    assert_eq!((c.wifi_cell_if_no_wifi, c.cell_iradio), (Some(true), Some(true)));
     assert_eq!((c.thermal_cap_uclamp_max, c.thermal_cap_dwell_ms, c.sensors_hz), (Some(448), 120_000, 20));
     assert!(
-        c.host_line.contains("; defaults: panel-fallback=1080x2340@120, encoder=auto, session-mode=takeover")
+        c.host_line.contains("; defaults: panel-fallback=1080x2340@120, width=1179, height=2556, scale=3, hz=120, artwork-subtype=2556, corner-radius=39, encoder=auto, session-mode=takeover")
+            && c.host_line.contains("hw-backend-haptics=treble, wifi-cell-if-no-wifi=1, cell-iradio=1")
             && c.host_line.contains("ONEIOS_BRIGHT_MAX=2300, ONEIOS_THERMAL_SOC_TRIPS=1, ONEIOS_THERMAL_SOC_SAMPLES=3, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"),
         "{}",
         c.host_line
     );
+    // CLI overrides win cleanly over S26 defaults.
+    let c_over = rig.finish(Some(&props), None, Some("task-trim-idle=60")).unwrap();
+    assert_eq!(c_over.task_trim_idle, 60);
+    let c_over = rig.finish(Some(&props), None, Some("brightness-hold-off=0")).unwrap();
+    assert!(!c_over.brightness_hold_off);
+    let c_over = rig.finish(Some(&props), None, Some("memory-class=off")).unwrap();
+    assert_eq!(c_over.memory_class, MemoryClass::Off);
+    let c_over = rig.finish(Some(&props), None, Some("cell-iradio=0")).unwrap();
+    assert_eq!(c_over.cell_iradio, Some(false));
     let props = host_props(&dir, "s26e", "SM-S942B", "s5e9965");
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(
         c.host == find("galaxy-s26-exynos")
             && c.gpu == Gpu::TwoD
             && c.panel_fallback == Some(PanelMode { width: 1080, height: 2340, hz: 120 })
+            && c.hw.choose(Bridge::Haptics, Backend::Unset).0 == Backend::Treble
+            && c.hw.fallback_allowed()
             && c.session_mode == SessionMode::Hosted
             && !c.touch_exclusive
             && c.host_line.contains("ONEIOS_CPU_FAST_FIRST=1")
@@ -1696,10 +1729,27 @@ fn host_device() {
                 "width" => assert_eq!(c.width, want.width),
                 "height" => assert_eq!(c.height, want.height),
                 "scale" => assert_eq!(c.scale, want.scale),
+                "corner-radius" => assert_eq!(c.corner_radius, want.corner_radius),
+                "artwork-subtype" => assert_eq!(c.artwork_subtype, want.artwork_subtype),
                 "return-graceful-ms" => assert_eq!(c.return_graceful_ms, want.return_graceful_ms),
+                "astc" => assert_eq!(c.astc, want.astc),
                 "pen" => assert_eq!(c.pen, want.pen),
                 "encoder" => assert_eq!(c.encoder, want.encoder),
                 "session-mode" => assert_eq!(c.session_mode, want.session_mode),
+                "display-ack" => assert_eq!(c.display_ack_send, want.display_ack_send),
+                "cpu-pin" => assert_eq!(c.cpu_pin, want.cpu_pin),
+                "brightness-hold-off" => assert_eq!(c.brightness_hold_off, want.brightness_hold_off),
+                "memory-class" => assert_eq!(c.memory_class, want.memory_class),
+                "task-trim-idle" => assert_eq!(c.task_trim_idle, want.task_trim_idle),
+                "wifi-cell-if-no-wifi" => assert_eq!(c.wifi_cell_if_no_wifi, want.wifi_cell_if_no_wifi),
+                "cell-iradio" => assert_eq!(c.cell_iradio, want.cell_iradio),
+                "gpu-level" => assert_eq!(c.gpu_level, want.gpu_level),
+                "gpu-anim-hold-ms" => assert_eq!(c.gpu_anim_hold_ms, want.gpu_anim_hold_ms),
+                "cpu-ui-hold-ms" => assert_eq!(c.cpu_ui_hold_ms, want.cpu_ui_hold_ms),
+                "sensors-hz" => assert_eq!(c.sensors_hz, want.sensors_hz),
+                "thermal-cap-uclamp-max" => assert_eq!(c.thermal_cap_uclamp_max, want.thermal_cap_uclamp_max),
+                "thermal-cap-dwell-ms" => assert_eq!(c.thermal_cap_dwell_ms, want.thermal_cap_dwell_ms),
+                "boot-args-add" => {}
                 "ram-gpu-reserve" => assert_eq!(c.ram_gpu_reserve, want.ram_gpu_reserve),
                 "ram-tasks" => assert_eq!(c.ram_tasks, want.ram_tasks),
                 "ram-tasks-awake" => assert_eq!(c.ram_tasks_awake, want.ram_tasks_awake),

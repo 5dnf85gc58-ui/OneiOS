@@ -1945,6 +1945,18 @@ impl Config {
         take!(self, image, "uclamp-rule", uclamp_rule);
         take!(self, image, "task-trim", task_trim);
         take!(self, image, "task-trim-idle", task_trim_idle);
+        if !self.given("task-trim-idle") && !image.given("task-trim-idle") && device.given("task-trim-idle") {
+            self.task_trim_idle = device.task_trim_idle;
+        }
+        if !self.given("memory-class") && !image.given("memory-class") && device.given("memory-class") {
+            self.memory_class = device.memory_class;
+        }
+        if !self.given("brightness-hold-off")
+            && !image.given("brightness-hold-off")
+            && device.given("brightness-hold-off")
+        {
+            self.brightness_hold_off = device.brightness_hold_off;
+        }
         take!(self, image, "timer-coalesce", timer_coalesce);
         take!(self, image, "non-pac-emu", non_pac_emu);
         take!(self, image, "a64-table", a64_table);
@@ -1967,10 +1979,22 @@ impl Config {
             self.thermal_cap_uclamp_max = device.thermal_cap_uclamp_max;
         }
         take!(self, image, "cpu-pin", cpu_pin);
+        if !self.given("cpu-pin") && !image.given("cpu-pin") && device.given("cpu-pin") {
+            self.cpu_pin = device.cpu_pin;
+        }
         take!(self, image, "cpu-fast-first", cpu_fast_first);
         take!(self, image, "cpu-pin-core-ctl", cpu_pin_core_ctl);
         take!(self, image, "wifi-cell-if-no-wifi", wifi_cell_if_no_wifi);
+        if !self.given("wifi-cell-if-no-wifi")
+            && !image.given("wifi-cell-if-no-wifi")
+            && device.given("wifi-cell-if-no-wifi")
+        {
+            self.wifi_cell_if_no_wifi = device.wifi_cell_if_no_wifi;
+        }
         take!(self, image, "cell-iradio", cell_iradio);
+        if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
+            self.cell_iradio = device.cell_iradio;
+        }
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
         if self.hw.has_auto() {
@@ -2387,12 +2411,29 @@ impl Config {
                 ConfigError::new(format!("{why} (host-device: auto, none or one of {})", bhw::host_names()))
             })?;
         let auto_backend = bhw::treble::resolve_auto_backend(&facts, entry);
+        let mut over = self.hw;
+        over.merge(&image.hw);
         let Some(entry) = entry else {
             self.host_line = if self.host_device.eq_ignore_ascii_case("none") {
                 "host: detection off (host-device=none): today's defaults".to_owned()
             } else {
+                // Unknown Android phones lack verified native Samsung evdev FF support: default haptics to the
+                // Treble IVibrator HAL (with evdev fallback) unless CLI/image already configured hw-backend(-haptics).
+                let haptics_default =
+                    facts.props && over.all == Backend::Unset && over.one[Bridge::Haptics as usize] == Backend::Unset;
+                if haptics_default {
+                    device.hw.one[Bridge::Haptics as usize] = Backend::Treble;
+                    if over.fallback.is_none() {
+                        device.hw.fallback = Some(true);
+                    }
+                }
+                let defaults = if haptics_default {
+                    "today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1"
+                } else {
+                    "today's defaults"
+                };
                 format!(
-                    "host: unknown phone (read: {}): today's defaults (host-device=NAME forces one of {})",
+                    "host: unknown phone (read: {}): {defaults} (host-device=NAME forces one of {})",
                     bhw::host_describe(&facts),
                     bhw::host_names()
                 )
@@ -2400,8 +2441,6 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
-        let mut over = self.hw;
-        over.merge(&image.hw);
         let mut taken = Vec::new();
         for pair in entry.config.iter() {
             let bad = |what: &str| ConfigError::new(format!("host table: {}: {pair} is {what}", entry.name));
@@ -2525,7 +2564,13 @@ impl Config {
             | "ram-tasks-awake"
             | "ram-task-cost"
             | "ram-session-reserve"
-            | "sensors-hz" => self.given(key) || image.given(key),
+            | "sensors-hz"
+            | "memory-class"
+            | "brightness-hold-off"
+            | "task-trim-idle"
+            | "cpu-pin"
+            | "wifi-cell-if-no-wifi"
+            | "cell-iradio" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -2654,6 +2699,12 @@ fn device_key(key: &str) -> bool {
             | "ram-task-cost"
             | "ram-session-reserve"
             | "sensors-hz"
+            | "memory-class"
+            | "brightness-hold-off"
+            | "task-trim-idle"
+            | "cpu-pin"
+            | "wifi-cell-if-no-wifi"
+            | "cell-iradio"
     ) || key.starts_with("hw-backend")
 }
 

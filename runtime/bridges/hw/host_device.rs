@@ -260,6 +260,8 @@ static TABLE: [HostDevice; 10] = [
         config: &[
             "panel-fallback=1440x3120@120",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -321,11 +323,16 @@ static TABLE: [HostDevice; 10] = [
         ],
         takeover: true,
     },
-    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1).
-    // [F] SC-51G (docomo SM-S942D), m1q, SM8850, platform canoe, One UI 9.0 / Android 17 (6.12.69, 4 KiB pages),
-    // 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL + /dev/udmabuf, thermal passive
-    // 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a model or device keeps
+    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1 + community S26 tuning
+    // 2026-12-07). [F] SC-51G (docomo SM-S942D), m1q, SM8850, platform canoe, One UI 9.0 / Android 17 (6.12.69, 4 KiB
+    // pages), 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL + /dev/udmabuf, thermal
+    // passive 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a model or device keeps
     // matching galaxy-s26-ultra.
+    // Guest frame 1179x2556 @3x (artwork-subtype=2556, corner-radius=39, hz=120) scales cleanly onto the 1080x2340
+    // physical panel so iOS 27 SpringBoard keeps the modern status bar instead of clipping the clock into the rounded
+    // corner. hw-backend-haptics=treble avoids evdev FF EINVAL errors on the S26 actuator; cpu-pin=1, display-ack=send,
+    // brightness-hold-off=1, memory-class=auto, task-trim-idle=20, wifi-cell-if-no-wifi=1, cell-iradio=1 lock 120 Hz
+    // pacing, 12 GB memory management, and cellular fallback.
     HostDevice {
         name: "galaxy-s26",
         label: "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
@@ -335,14 +342,27 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["canoe"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "width=1179",
+            "height=2556",
+            "scale=3",
+            "hz=120",
+            "artwork-subtype=2556",
+            "corner-radius=39",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
+            "cpu-pin=1",
+            "brightness-hold-off=1",
+            "memory-class=auto",
+            "ram-session-reserve=2048M",
+            "task-trim-idle=20",
+            "hw-backend-haptics=treble",
+            "wifi-cell-if-no-wifi=1",
+            "cell-iradio=1",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
@@ -359,6 +379,7 @@ static TABLE: [HostDevice; 10] = [
     // Galaxy S26 (base model, Exynos 2600 / s5e9965, m1s; burugou05-wq/OneiOS e85405f1). No KGSL on Exynos
     // (Xclipse 960 on amdgpu), so gpu=2d and FHD+ 1080x2340@120 panel fallback until an m1s unit is captured and verified.
     // Asymmetric prime/big Exynos cluster gets ONEIOS_CPU_FAST_FIRST=1 (no Qualcomm core_ctl on Exynos); takeover stays false.
+    // Haptics default to the Treble IVibrator HAL (with evdev fallback) until native FF is verified on m1s.
     HostDevice {
         name: "galaxy-s26-exynos",
         label: "Galaxy S26 (SM-S942 / SM-S941, s5e9965)",
@@ -366,7 +387,7 @@ static TABLE: [HostDevice; 10] = [
         devices: &["m1s"],
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
-        config: &["gpu=2d", "panel-fallback=1080x2340@120"],
+        config: &["gpu=2d", "panel-fallback=1080x2340@120", "hw-backend-haptics=treble", "hw-backend-fallback=1"],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
@@ -478,6 +499,8 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "session-mode=takeover",
             "display-ack=send",
             "gpu-level=hold",
@@ -772,7 +795,25 @@ pub fn host_tool(hw: &mut HwSettings) -> Result<(Option<&'static HostDevice>, St
         let line = if setting.eq_ignore_ascii_case("none") {
             "host: detection off (ONEIOS_HOST_DEVICE=none): today's defaults".to_owned()
         } else {
-            format!("host: unknown phone ({}): today's defaults", host_describe(&f))
+            let mut haptics_default = false;
+            if f.props
+                && hw.all == super::hw_backend::Backend::Unset
+                && hw.one[super::hw_backend::Bridge::Haptics as usize] == super::hw_backend::Backend::Unset
+            {
+                hw.one[super::hw_backend::Bridge::Haptics as usize] = super::hw_backend::Backend::Treble;
+                if hw.fallback.is_none() {
+                    hw.fallback = Some(true);
+                }
+                haptics_default = true;
+            }
+            if haptics_default {
+                format!(
+                    "host: unknown phone ({}): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1",
+                    host_describe(&f)
+                )
+            } else {
+                format!("host: unknown phone ({}): today's defaults", host_describe(&f))
+            }
         };
         return Ok((None, line));
     };

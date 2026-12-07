@@ -122,6 +122,8 @@ pub const TABLE: &[HostDevice] = &[
         config: &[
             "panel-fallback=1440x3120@120",
             "boot-args-add=oneios-hid-buttons-builtin=1 oneios-button-haptics=1 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
@@ -178,14 +180,27 @@ pub const TABLE: &[HostDevice] = &[
         platforms: &["canoe"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "width=1179",
+            "height=2556",
+            "scale=3",
+            "hz=120",
+            "artwork-subtype=2556",
+            "corner-radius=39",
             "encoder=auto",
             "session-mode=takeover",
             "display-ack=send",
+            "cpu-pin=1",
+            "brightness-hold-off=1",
+            "memory-class=auto",
+            "ram-session-reserve=2048M",
+            "task-trim-idle=20",
+            "hw-backend-haptics=treble",
+            "wifi-cell-if-no-wifi=1",
+            "cell-iradio=1",
             "gpu-level=hold",
             "gpu-anim-hold-ms=1200",
             "cpu-ui-hold-ms=250",
             "sensors-hz=20",
-            "ram-session-reserve=2048M",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
             "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
@@ -206,7 +221,7 @@ pub const TABLE: &[HostDevice] = &[
         devices: &["m1s"],
         socs: &["s5e9965"],
         platforms: &["s5e9965", "erd9965"],
-        config: &["gpu=2d", "panel-fallback=1080x2340@120"],
+        config: &["gpu=2d", "panel-fallback=1080x2340@120", "hw-backend-haptics=treble", "hw-backend-fallback=1"],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
@@ -269,6 +284,8 @@ pub const TABLE: &[HostDevice] = &[
         platforms: &["kalama"],
         config: &[
             "panel-fallback=1080x2340@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
             "session-mode=takeover",
             "display-ack=send",
             "gpu-level=hold",
@@ -458,7 +475,7 @@ pub fn line(f: &Facts) -> String {
             let defaults = if defaults.is_empty() { "none (today's)".to_string() } else { defaults.join(", ") };
             format!("host: {} ({}), matched by {why}; defaults: {defaults}", e.name, e.label)
         }
-        None => format!("host: unknown phone ({}): xnuhost keeps today's defaults (host-device=NAME forces one)", describe(f)),
+        None => format!("host: unknown phone ({}): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)", describe(f)),
     }
 }
 
@@ -608,13 +625,16 @@ mod tests {
         );
         assert!(line(&f).ends_with("ONEIOS_BRIGHT_MAX=2300, ONEIOS_AUDIO_PROBE_PREFILL=1, ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
-        assert!(line(&f).starts_with("host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120, session-mode=takeover, display-ack=send"));
+        assert!(line(&f).starts_with("host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120, hw-backend-haptics=treble, hw-backend-fallback=1, session-mode=takeover, display-ack=send"));
         assert!(line(&f).ends_with("ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
+        let f = parse("ro.product.model=SC-51G\nro.product.device=m1q\nro.board.platform=canoe\nro.soc.model=SM8850\n");
+        assert!(line(&f).contains("width=1179, height=2556, scale=3, hz=120, artwork-subtype=2556, corner-radius=39"));
+        assert!(line(&f).contains("cpu-pin=1, brightness-hold-off=1, memory-class=auto, ram-session-reserve=2048M, task-trim-idle=20, hw-backend-haptics=treble, wifi-cell-if-no-wifi=1, cell-iradio=1"));
         let f = parse("ro.product.model=Pixel 11 Pro\nro.soc.model=Tensor G5\nsoc0.soc_id=519\ndt=google,zuma,\n");
         assert_eq!(
             line(&f),
             "host: unknown phone (ro.product.model=Pixel 11 Pro ro.product.device=(none) ro.board.platform=(none) ro.soc.model=Tensor G5 \
-             ro.soc.manufacturer=(none) soc0.soc_id=519 dt=google,zuma): xnuhost keeps today's defaults (host-device=NAME forces one)"
+             ro.soc.manufacturer=(none) soc0.soc_id=519 dt=google,zuma): xnuhost keeps today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one)"
         );
     }
 

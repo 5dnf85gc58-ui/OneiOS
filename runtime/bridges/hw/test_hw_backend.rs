@@ -87,6 +87,12 @@ fn host_device() {
                     | "ram-task-cost"
                     | "ram-session-reserve"
                     | "sensors-hz"
+                    | "memory-class"
+                    | "brightness-hold-off"
+                    | "task-trim-idle"
+                    | "cpu-pin"
+                    | "wifi-cell-if-no-wifi"
+                    | "cell-iradio"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -348,8 +354,42 @@ fn host_device() {
     assert!(
         e.is_none()
             && line.contains("host: unknown phone (ro.product.model=Pixel 11 Pro ")
-            && line.contains("): today's defaults")
+            && line.contains("): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1")
+            && hw.one[Bridge::Haptics as usize] == Backend::Treble
+            && hw.fallback == Some(true)
+            && hw.one[Bridge::Backlight as usize] == Backend::Treble
     );
+    let mut hw_sam = HwSettings::default();
+    hw_sam.setting("hw-backend", "samsung").unwrap();
+    let (e, line) = host_tool(&mut hw_sam).unwrap();
+    assert!(
+        e.is_none()
+            && line.ends_with("): today's defaults")
+            && hw_sam.one[Bridge::Haptics as usize] == Backend::Unset
+            && hw_sam.fallback.is_none()
+    );
+    let s26_base = host_find("galaxy-s26").unwrap();
+    for want in [
+        "panel-fallback=1080x2340@120",
+        "width=1179",
+        "height=2556",
+        "scale=3",
+        "hz=120",
+        "artwork-subtype=2556",
+        "corner-radius=39",
+        "session-mode=takeover",
+        "display-ack=send",
+        "cpu-pin=1",
+        "brightness-hold-off=1",
+        "memory-class=auto",
+        "ram-session-reserve=2048M",
+        "task-trim-idle=20",
+        "hw-backend-haptics=treble",
+        "wifi-cell-if-no-wifi=1",
+        "cell-iradio=1",
+    ] {
+        assert!(s26_base.config.contains(&want), "galaxy-s26 missing {want}");
+    }
     env::set_var("ONEIOS_HOST_DEVICE", "none");
     assert_eq!(
         host_tool(&mut hw).unwrap(),
