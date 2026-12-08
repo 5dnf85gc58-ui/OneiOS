@@ -9,6 +9,7 @@
 #   SM-S948* m3q  SM8850   Galaxy S26 Ultra (docs/s26.md)            Adreno 840, KGSL
 #   SM-S911* dm1q SM8550   Galaxy S23 (docs/s23.md, issue #111)    Adreno 740, KGSL
 #   SM-A566* a56x s5e8855  Galaxy A56 (docs/a56.md)                      Xclipse 540, amdgpu (no 3D host backend here)
+#   SM-A356* a35x s5e8835  Galaxy A35 5G (docs/a35.md)                   Mali-G68, no KGSL/amdgpu (2D)
 #   Mi A3    laurel_sprout SM6125/trinket Xiaomi Mi A3 (docs/laurel-sprout.md) Adreno 610, KGSL (4.14 often lacks udmabuf -> 2D)
 # Stand-in (host tests, scripts/port/test-verify-host.sh): VERIFY_HOST_GETPROP names the getprop to run,
 # VERIFY_HOST_ROOT is prefixed to every /sys and /dev path.
@@ -39,8 +40,9 @@ case "$MODEL" in
     ;;
   SC-51G*|SCG36*) HOST=s26 WANT_DEVICE=m1q WANT_SOC=SM8850 ;;
   SM-A566*) HOST=a56 WANT_DEVICE=a56x WANT_SOC=s5e8855 ;;
+  SM-A356*) HOST=a35 WANT_DEVICE=a35x WANT_SOC=s5e8835 ;;
   "Mi A3"*) HOST=xiaomi-mi-a3 WANT_DEVICE=laurel_sprout WANT_SOC=SM6125 ;;
-  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-S911, SM-S942/SM-S941/SC-51G/SCG36, SM-A566 or Mi A3)" >&2; exit 2 ;;
+  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-S911, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A356 or Mi A3)" >&2; exit 2 ;;
 esac
 if [ "$HOST" = xiaomi-mi-a3 ]; then
   case "$SOC:$BOARD" in
@@ -62,6 +64,9 @@ elif [ "$HOST" = a56 ]; then
   # backend, so gpu=auto gives the guest 2D here (docs/a56.md).
   if [ -e "$R/dev/dri/renderD128" ]; then echo "amdgpu render node: /dev/dri/renderD128 (3D host backend: none in this tree, 2D)"
   else echo "amdgpu render node: none at /dev/dri/renderD128"; fi
+elif [ "$HOST" = a35 ]; then
+  # Mali-G68: neither /dev/kgsl-3d0 nor an amdgpu render node; this tree has no Mali 3D backend, so the row sets gpu=2d.
+  echo "mali: no /dev/kgsl-3d0 and no /dev/dri/renderD128 (no host 3D backend: 2D, gpu=2d)"
 else
   echo "kgsl chipid: none ($R/sys/class/kgsl/kgsl-3d0 missing: xnuhost will run 2D)"
 fi

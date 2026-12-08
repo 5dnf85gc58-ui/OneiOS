@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 10] = [
+static TABLE: [HostDevice; 11] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -442,6 +442,41 @@ static TABLE: [HostDevice; 10] = [
         platforms: &["s5e8855"],
         config: &[
             "gpu=auto",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
+    // Galaxy A35 5G, docs/a35.md, profiles/host-galaxy-a35-s5e8835.toml. [F] public sources (no phone in hand): SM-A356B
+    // / E / N / U / U1 / W (the model prefix covers them), a35x, board s5e8835 (TWRP's a35x tree:
+    // TARGET_BOARD_PLATFORM erd8835), Exynos 1380 (4x Cortex-A78 2.4 GHz + 4x Cortex-A55 2.0 GHz, ARMv8.2-A with PAC),
+    // Mali-G68 MP5 (Valhall), 6/8 GB LPDDR4X, 1080x2340 120 Hz Super AMOLED, goodix_i2c touch, a 5.15 Samsung kernel.
+    // gpu=2d [F]: neither /dev/kgsl-3d0 (Mali) nor /dev/dri/renderD128 (no Xclipse/amdgpu) exists, and this tree has no
+    // host 3D backend for Mali, so the guest gets virtio-gpu 2D and "gpu: 2D only: ..." says why.
+    // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 720x1560 @2x at 60 Hz, return-graceful-ms
+    // =4000, astc=0 and the Treble IVibrator haptics with evdev fallback are the A56's tier ([I]: the closest Exynos row;
+    // 720x1560 is the same 360x780 points as 1080x2340 @3x, 2.25x fewer pixels for the CPU compositor, and the display
+    // helper scales it to the panel). Not set, [U] until an A35 runs: session-mode=takeover (takeover: false; a mid-range
+    // Exynos), pen (no S Pen), the SoC thermal rule, encoder=auto, the backlight cap, and the touch/thermal node names.
+    // The Exynos 1380 is also the Galaxy A54 5G's (a54x, SM-A546): an A54 gets this row by its SoC alone, not by its
+    // model or codename.
+    HostDevice {
+        name: "galaxy-a35",
+        label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
+        models: &["SM-A356"],
+        devices: &["a35x"],
+        socs: &["s5e8835"],
+        platforms: &["s5e8835", "erd8835"],
+        config: &[
+            "gpu=2d",
             "panel-fallback=1080x2340@120",
             "width=720",
             "height=1560",

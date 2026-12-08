@@ -1707,6 +1707,12 @@ elif [ "$S24U" = 1 ]; then
             echo "WARNING: Galaxy S23 (SM8550): using OneiOS's galaxy-s23 host row (1080x2340@120 fallback); this"
             echo "WARNING: switch, the watchdog hand-off and the return to One UI in place are not verified on this"
             echo "WARNING: phone here. A return that fails restarts the phone into One UI." ;;
+        # The Galaxy A35 5G (SM-A356/a35x/s5e8835, docs/a35.md): the galaxy-a35 host row, a 2D display (Mali-G68).
+        SM-A356*:a35x:s5e8835)
+            echo "WARNING: Galaxy A35 5G (Exynos 1380): using OneiOS's galaxy-a35 host row (1080x2340@120 fallback,"
+            echo "WARNING: 2D display: the Mali-G68 has no host 3D backend); this switch, the watchdog hand-off and"
+            echo "WARNING: the return to One UI in place are not verified on this phone here. A return that fails"
+            echo "WARNING: restarts the phone into One UI." ;;
     esac
 fi
 

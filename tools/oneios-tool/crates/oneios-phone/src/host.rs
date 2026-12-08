@@ -255,6 +255,28 @@ pub const TABLE: &[HostDevice] = &[
         takeover: false,
     },
     HostDevice {
+        name: "galaxy-a35",
+        label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
+        models: &["SM-A356"],
+        devices: &["a35x"],
+        socs: &["s5e8835"],
+        platforms: &["s5e8835", "erd8835"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: &[],
+        takeover: false,
+    },
+    HostDevice {
         name: "xiaomi-mi-a3",
         label: "Xiaomi Mi A3 (laurel_sprout, SM6125)",
         models: &["Mi A3"],
@@ -479,6 +501,10 @@ mod tests {
         assert_eq!(name(&facts("SM-S942B", "m1s", "s5e9965", "s5e9965")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("", "m1s", "", "")), "galaxy-s26-exynos");
         assert_eq!(name(&facts("SM-A566E", "a56x", "s5e8855", "s5e8855")), "galaxy-a56");
+        // The Galaxy A35 5G (SM-A356, a35x, Exynos 1380 / s5e8835): by model, codename, SoC and platform.
+        assert_eq!(name(&facts("SM-A356E", "a35x", "s5e8835", "s5e8835")), "galaxy-a35");
+        assert_eq!(name(&facts("", "a35x", "", "")), "galaxy-a35");
+        assert_eq!(name(&facts("SM-A356B", "", "", "s5e8835")), "galaxy-a35");
         // The Galaxy S23 (issue #111): SM-S911, dm1q, SM8550, kalama — by model, codename, SoC and platform.
         assert_eq!(name(&facts("SM-S911B", "dm1q", "kalama", "SM8550")), "galaxy-s23");
         assert_eq!(name(&facts("", "dm1q", "", "")), "galaxy-s23");

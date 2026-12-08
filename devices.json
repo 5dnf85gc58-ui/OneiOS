@@ -189,6 +189,30 @@
     },
     {
       "devices": [
+        "a35x"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy A35 5G (SM-A356, Exynos 1380)",
+      "models": [
+        "SM-A356"
+      ],
+      "name": "galaxy-a35",
+      "note": "On the Galaxy A35 5G this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-a35 host row (1080x2340@120 fallback, 2D display: the Mali-G68 has no host 3D backend); this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy A35 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "s5e8835",
+        "erd8835"
+      ],
+      "socs": [
+        "s5e8835"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
         "laurel_sprout"
       ],
       "images": [

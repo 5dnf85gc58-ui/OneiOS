@@ -1,0 +1,83 @@
+# Host profile for OneiOS on the Galaxy A35 5G (SM-A356, Samsung Exynos 1380 / s5e8835).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (galaxy-a35, the source of truth: docs/hardware.md 7h) and
+# docs/a35.md.
+#
+# One file for every A35 5G model number: SM-A356B, SM-A356E, SM-A356N, SM-A356U, SM-A356U1 and SM-A356W all match the
+# row by ro.product.model's prefix "SM-A356" (host-tested: tools/oneios-tool/crates/oneios-phone/src/host.rs,
+# runtime/bridges/hw/test_hw_backend.rs, scripts/port/verify-host.sh).
+#
+# Marks as in docs/s25.md, docs/s23.md and docs/a35.md: [F] read in a source named below, [I] inferred, [U] unknown
+# until an A35 runs it. No A35 was in hand when this was written: almost everything below is [F] from public data, not
+# from a boot. The first A35 test boot should confirm or correct every [I]/[U] line here.
+
+[host]
+name = "galaxy-a35"
+label = "Galaxy A35 5G (SM-A356, Exynos 1380)"
+models = ["SM-A356"]                 # [F] SM-A356B / E / N / U / U1 / W (public model lists)
+devices = ["a35x"]                   # [F] the a35x device trees (TWRP, LineageOS-compatible)
+socs = ["s5e8835"]                   # [F] Exynos 1380 = S5E8835
+platforms = ["s5e8835", "erd8835"]   # [F] ro.board.platform s5e8835 (a35x device trees: TARGET_BOARD_PLATFORM erd8835)
+takeover = false                     # [I] a mid-range Exynos: hosted sessions only, as the A56
+form = "bar"
+android_os = "Android 14 shipped, up to Android 17 / One UI 9" # [F] public firmware lists
+kernel = "5.15.x-android13"          # [F] public device-info databases (5.15.123 / 5.15.153 builds seen)
+root = "[U]"                         # not read on a device; the port needs KernelSU or Magisk on a rooted A35
+
+[cpu]
+# [F] Exynos 1380, ARMv8.2-A, 5 nm:
+#   4x Cortex-A78 (up to 2.40 GHz, performance cluster)
+#   4x Cortex-A55 (up to 2.00 GHz, efficiency cluster)
+# All Arm implementer 0x41, so the bridges' topology rule makes the A55 cluster E and the A78 cluster P from sysfs
+# capacities (no per-device mask). A78/A55 implement the Armv8.3 PAC extension, so `non-pac-emu` stays off [I].
+topology = "a78-4 + a55-4"
+nvcpu_default = 8
+isa = "armv8.2-a"
+pac = true        # [I] Cortex-A78/A55 implement PAC (Armv8.3-PAuth)
+lse = true        # [I] ARMv8.1 atomics on A78/A55
+rcpc = true       # [I]
+
+[memory]
+# [F] 6 GB or 8 GB LPDDR4X depending on the SKU (public spec sheets; a single unit reports one of the two).
+#      No per-device ram-* defaults yet: the built-in fit is used until an A35 session measures it ([U]). iOS's RAM is
+#      never swapped (docs/booter.md).
+mem_total_gb = "6 or 8"
+dr_type = "LPDDR4X"
+
+[gpu]
+# [F] ARM Mali-G68 MP5 (Valhall), Vulkan 1.3 / OpenGL ES 3.2. Samsung's Mali driver exposes /dev/mali0, not
+#      /dev/kgsl-3d0, and there is no /dev/dri/renderD128 (no Xclipse / amdgpu). This tree has no host 3D backend for
+#      Mali, so the row sets gpu=2d: the guest gets virtio-gpu 2D and xnuhost logs "gpu: 2D only: ..." at the start.
+chip_name = "Mali-G68 MP5"
+backend = "2d"                       # gpu=2d in the host row
+kgsl_device = "-"
+dri_device = "-"
+
+[panel]
+# [F] 6.6" FHD+ 1080x2340 Super AMOLED, 120 Hz (Samsung's spec sheet; 1000 nits HBM).
+#      panel-fallback=1080x2340@120 (host row); only the mode assumed where the display helper cannot read the panel.
+#      The guest frame is the A56's 720x1560 @2x at 60 Hz [I] (same 360x780 points as 1080x2340 @3x, fewer pixels for
+#      the CPU compositor; the display helper scales it to the panel).
+native_resolution = "1080x2340"
+refresh_hz = 120
+fallback = "1080x2340@120"
+guest_frame = "720x1560 @2x, 60 Hz"  # [I] borrowed from galaxy-a56
+modes_hz = "[U] 120/60/30 expected, not read on an A35"
+
+[input]
+# [F] Goodix touch controller (goodix_i2c in public device-info databases). The evdev node name and index are [U].
+touch = "[U] goodix (goodix_i2c), evdev name/index not measured"
+side_keys = "[U] gpio-keys / PMIC (never grabbed)"
+
+[peripherals]
+# [U] bridge status until booted; the A-series parts are named only where a public source says what they are.
+vibrator = "[I] Samsung A-series vibrator via the AIDL/Treble IVibrator HAL, evdev fallback (as the A56)"
+audio = "[U]"
+wifi_bt = "[U]"
+charger = "[U] sm5714 charger (public device-info databases)"
+camera = "[U]"
+fingerprint = "[U] gw9578 (public device-info databases)"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1

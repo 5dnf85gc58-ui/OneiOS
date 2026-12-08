@@ -264,7 +264,7 @@ pub fn classify_device(
         || mfg.contains("samsung")
         || mdl.starts_with("sm-")
         || mdl.contains("galaxy")
-        || matches!(code.as_str(), "e3q" | "dm3q" | "pa3q" | "pa2q" | "a56x" | "e1q" | "e2q")
+        || matches!(code.as_str(), "e3q" | "dm3q" | "pa3q" | "pa2q" | "a56x" | "a35x" | "e1q" | "e2q")
     {
         return DevicePlatform::SamsungOneOs;
     }
