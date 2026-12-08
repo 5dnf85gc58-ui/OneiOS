@@ -1375,7 +1375,7 @@ impl Config {
             "kernel" => self.kernel = text(value, 512)?,
             "identity" => self.identity = text(value, 512)?,
             "boot-args" => self.boot_args = text(value, BOOT_ARGS_SIZE)?,
-            "boot-args-add" => self.boot_args_add = text(value, 512)?,
+            "boot-args-add" => self.boot_args_add = text(value, BOOT_ARGS_SIZE)?,
             "display" => {
                 text(value, 16)?;
                 match DisplayBackend::parse(value) {

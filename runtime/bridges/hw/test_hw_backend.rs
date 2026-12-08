@@ -404,9 +404,15 @@ fn host_device() {
         "hw-backend-haptics=treble",
         "wifi-cell-if-no-wifi=1",
         "cell-iradio=1",
+        "gpu-level=deadline",
+        "gpu-anim-hold-ms=400",
+        "cpu-ui-hold-ms=100",
+        "thermal-cap-uclamp-max=320",
+        "thermal-cap-dwell-ms=60000",
     ] {
         assert!(s26_base.config.contains(&want), "galaxy-s26 missing {want}");
     }
+    assert!(!s26_base.config.contains(&"clocks-top=oneui"));
     env::set_var("ONEIOS_HOST_DEVICE", "none");
     assert_eq!(
         host_tool(&mut hw).unwrap(),

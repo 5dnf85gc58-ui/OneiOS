@@ -347,16 +347,20 @@ static TABLE: [HostDevice; 10] = [
         ],
         takeover: true,
     },
-    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 2 / SM8850; burugou05-wq/OneiOS e85405f1 + community S26 tuning
-    // 2026-12-07). [F] SC-51G (docomo SM-S942D), m1q, SM8850, platform canoe, One UI 9.0 / Android 17 (6.12.69, 4 KiB
-    // pages), 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL + /dev/udmabuf, thermal
-    // passive 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a model or device keeps
-    // matching galaxy-s26-ultra.
+    // Galaxy S26 (base model, Snapdragon 8 Elite Gen 5 / SM8850; burugou05-wq/OneiOS e85405f1 + community S26 tuning
+    // 2026-12-07/08). [F] SC-51G (docomo SM-S942D) & SM-S942U1, m1q, SM8850, platform canoe, One UI 9.0 / Android 17
+    // (6.12.69, 4 KiB pages), 1080x2340@120 Hz panel (mMaxLuminance 1275.0), Oryon 8 cores, Adreno 840 KGSL +
+    // /dev/udmabuf, thermal passive 105-114 C / hot 125 C. Placed after galaxy-s26-ultra so bare SM8850/canoe without a
+    // model or device keeps matching galaxy-s26-ultra.
     // Guest frame 1179x2556 @3x (artwork-subtype=2556, corner-radius=39, hz=120) scales cleanly onto the 1080x2340
     // physical panel so iOS 27 SpringBoard keeps the modern status bar instead of clipping the clock into the rounded
     // corner. hw-backend-haptics=treble avoids evdev FF EINVAL errors on the S26 actuator; cpu-pin=1, display-ack=send,
     // brightness-hold-off=1, memory-class=auto, task-trim-idle=20, wifi-cell-if-no-wifi=1, cell-iradio=1 lock 120 Hz
-    // pacing, 12 GB memory management, and cellular fallback.
+    // pacing, 12 GB memory management, and cellular fallback. Real SM-S942U1 v0.1.66 telemetry (2026-12-08) dropped
+    // 120 Hz battery temp from 51.0 C to 43.5 C (2.3-5.1 ms mean GPU frame times, 0 fence timeouts, 0 dropped frames)
+    // with gpu-level=deadline, gpu-anim-hold-ms=400, cpu-ui-hold-ms=100, thermal-cap-uclamp-max=320,
+    // thermal-cap-dwell-ms=60000, oneios-fault-around=8, and 14 vetted background daemon trims. Keep clocks-top=hardware
+    // (do NOT set clocks-top=oneui: One UI idles policy6 at cpufreq_max_limit=1747200 / 1.75 GHz on S26).
     HostDevice {
         name: "galaxy-s26",
         label: "Galaxy S26 (SM-S942 / SM-S941 / SC-51G, SM8850)",
@@ -383,13 +387,13 @@ static TABLE: [HostDevice; 10] = [
             "hw-backend-haptics=treble",
             "wifi-cell-if-no-wifi=1",
             "cell-iradio=1",
-            "gpu-level=hold",
-            "gpu-anim-hold-ms=1200",
-            "cpu-ui-hold-ms=250",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=400",
+            "cpu-ui-hold-ms=100",
             "sensors-hz=20",
-            "thermal-cap-uclamp-max=448",
-            "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "thermal-cap-uclamp-max=320",
+            "thermal-cap-dwell-ms=60000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,com.apple.modelcatalogd,com.apple.analyticsd,com.apple.photoanalysisd,com.apple.suggestd,com.apple.siriknowledged,com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.tipsd,com.apple.triald,com.apple.tailspind,com.apple.followupd,com.apple.gamed,com.apple.parsec-fbf oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
         env: &[
             "ONEIOS_BRIGHT_MAX=2300",

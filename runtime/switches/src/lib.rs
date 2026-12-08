@@ -954,7 +954,7 @@ pub const KEYS: &[Key] = &[
     path("kernel"),
     path("identity"),
     key("boot-args", Kind::Text { max_len: 4096 }),
-    path("boot-args-add"),
+    key("boot-args-add", Kind::Text { max_len: 4096 }),
     key("display", Kind::Text { max_len: 16 }),
     key("display-format", Kind::Choice(&["bgrx", "rgba16f"])),
     key("gpu", Kind::Choice(&["auto", "3d", "2d"])),
