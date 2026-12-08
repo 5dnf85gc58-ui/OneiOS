@@ -119,8 +119,8 @@ cell() {
 day() { if [ -n "$1" ]; then printf '%s' "${1:0:10}"; else printf '—'; fi; }   # never empty: tab-separated fields must not be
 badge() {
   case $1 in
-    works) printf '✅ works' ;; in-progress) printf '🟡 in progress' ;; broken) printf '❌ broken' ;;
-    unknown|'') printf '⚪ unknown' ;; *) cell "$1" ;;
+    works) printf 'works' ;; in-progress) printf 'in progress' ;; broken) printf 'not working' ;;
+    unknown|'') printf 'unknown' ;; *) cell "$1" ;;
   esac
 }
 # srclink SOURCE: a link for an http(s) source (label: PATH@SHA7 for a GitHub blob, else the host), else the text.
@@ -231,33 +231,36 @@ render_home() {
     "$(cell "$(dget "$s" name)")" "$TRACKER_URL" "$s" "$(cell "$(dget "$s" status)")"
   v=$(dget "$s" ios_version); [ -z "$v" ] || printf ', %s' "$(cell "$v")"
   v=$(dget "$s" updated); [ -z "$v" ] || printf ' (updated %s)' "$(day "$v")"
-  printf ' — **%s works · %s in progress · %s broken' "$w" "$p" "$b"
-  [ "$u" -eq 0 ] || printf ' · %s unknown' "$u"
-  printf '** ([full per-area notes & sources](%s/device/%s)).\n' "$TRACKER_URL" "$s"
+  printf ' — %s works, %s in progress, %s not working' "$w" "$p" "$b"
+  [ "$u" -eq 0 ] || printf ', %s unknown' "$u"
+  printf ' ([full per-area notes & sources](%s/device/%s)).\n' "$TRACKER_URL" "$s"
   v=$(dget "$s" best_result); [ -z "$v" ] || printf '\n**Best result:** %s\n' "$(cell "$v")"
   echo
-  [ "$w" -eq 0 ] || printf -- '- **✅ Works (%s):** %s\n' "$w" "$works"
-  [ "$p" -eq 0 ] || printf -- '- **🟡 In progress (%s):** %s\n' "$p" "$prog"
-  [ "$b" -eq 0 ] || printf -- '- **❌ Broken / not a goal (%s):** %s\n' "$b" "$broke"
-  [ "$u" -eq 0 ] || printf -- '- **⚪ Unknown / not a goal (%s):** %s\n' "$u" "$unknowns"
+  echo '| Status | Details |'
+  echo '|---|---|'
+  [ "$w" -eq 0 ] || printf '| **Works (%s)** | %s |\n' "$w" "$works"
+  [ "$p" -eq 0 ] || printf '| **In progress (%s)** | %s |\n' "$p" "$prog"
+  [ "$b" -eq 0 ] || printf '| **Not working (%s)** | %s |\n' "$b" "$broke"
+  [ "$u" -eq 0 ] || printf '| **Unknown / out of scope (%s)** | %s |\n' "$u" "$unknowns"
 
   # GPU: compact one-line summary of the accel record and open GPU issues.
-  local label method stack lo hi gpu f=$WORK/$s.json i=0 open=0 all=0
+  local label method stack lo hi gpu f=$WORK/$s.json i=0 open=0 all=0 gpu_cell=
   gpu=$(dget "$s" gpu); label=$(dget "$s" gpu_accel.method_label); method=$(dget "$s" gpu_accel.method)
   stack=$(dget "$s" gpu_accel.stack); lo=$(dget "$s" gpu_accel.fps_low); hi=$(dget "$s" gpu_accel.fps_high)
   while [ -n "$(jget "$f" "device.gpu_issues.$i")" ]; do
     all=$((all + 1)); [ "$(jget "$f" "device.gpu_issues.$i.state")" = fixed ] || open=$((open + 1)); i=$((i + 1))
   done
   if [ -n "$gpu$label$method$stack" ] || [ $all -gt 0 ]; then
-    printf -- '- **GPU:** %s' "$(cell "${gpu:-unknown GPU}")"
+    gpu_cell=$(cell "${gpu:-unknown GPU}")
     if [ -n "$label$method" ]; then
-      printf ', %s' "$(cell "${label:-$method}")"; [ -z "$label" ] || [ -z "$method" ] || printf ' (`%s`)' "$(cell "$method")"
+      gpu_cell="$gpu_cell, $(cell "${label:-$method}")"
+      [ -z "$label" ] || [ -z "$method" ] || gpu_cell="$gpu_cell (\`$(cell "$method")\`)"
     fi
     if [ -n "$lo$hi" ]; then
-      if [ -n "$lo" ] && [ -n "$hi" ]; then printf '; %s-%s fps' "$lo" "$hi"; else printf '; %s fps' "$lo$hi"; fi
+      if [ -n "$lo" ] && [ -n "$hi" ]; then gpu_cell="$gpu_cell; ${lo}-${hi} fps"; else gpu_cell="$gpu_cell; ${lo}${hi} fps"; fi
     fi
-    [ $all -eq 0 ] || printf '; %s open GPU issue(s) (%s tracked)' "$open" "$all"
-    printf '\n'
+    [ $all -eq 0 ] || gpu_cell="$gpu_cell; $open open GPU issue(s) ($all tracked)"
+    printf '| **GPU** | %s |\n' "$gpu_cell"
   fi
 
   # Features (AirDrop, AirPlay, Flashlight, S Pen, Video playback, ...).
@@ -267,7 +270,7 @@ render_home() {
     fn=$(jget "$f" "device.features.$i.name"); fs=$(jget "$f" "device.features.$i.state")
     feats="$feats$fsep$(cell "$fn") ($(badge "$fs"))"; fsep=', '; i=$((i + 1))
   done
-  [ -z "$feats" ] || printf -- '- **Features:** %s\n' "$feats"
+  [ -z "$feats" ] || printf '| **Features** | %s |\n' "$feats"
   echo
   printf 'Updated with `scripts/tracker/sync-readme.sh --write`; the tracker is the source of truth ([docs/fork-backport.md](docs/fork-backport.md) Phase 4).\n'
 }

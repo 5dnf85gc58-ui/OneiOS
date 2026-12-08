@@ -60,6 +60,10 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > the repo's `rustfmt.toml` (`max_width = 120`, `use_small_heuristics = "Max"`), and verify `cargo fmt --all --check`
 > passes before committing so `runtime/host-tests.sh` (`lint`) and CI never fail on formatting drift.
 
+> **No emojis in `README.md` or docs (2026-12-08).** Never put emojis in `README.md`, `scripts/tracker/sync-readme.sh`,
+> or project documentation. Keep status tables concise, professional, and plain text (`Works`, `In progress`,
+> `Not working`, etc.).
+
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
