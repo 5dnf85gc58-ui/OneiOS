@@ -495,6 +495,10 @@ static TABLE: [HostDevice; 11] = [
     // oneios-malloc-reclaim for backboardd,SpringBoard (hosted 0117: libmalloc deferred reclaim, no madvise storm),
     // oneios-fault-around=8 (hosted 0046: fill around an allowed fault, against the per-start fault churn), and
     // ONEIOS_CPU_FAST_FIRST=1 (the s26-exynos row's env: P vCPUs take the fastest A78s first; no core_ctl on Exynos).
+    // oneios-disable-jobs-add (owner-approved, 2026-12-10 evening boot: the lock screen sat at load 25 with
+    // ReportCrash at 141% over corpse-limit widget deaths): the background jobs a demo session does not need
+    // (mobileassetd, triald, duetexpertd, homed, healthd, maild, remindd, itunescloudd, searchd, dasd, and the
+    // Books widget extension that corpse-died). Settings/SpringBoard/backboardd are not jobs here and stay.
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
@@ -523,7 +527,7 @@ static TABLE: [HostDevice; 11] = [
             "display-ack=send",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
