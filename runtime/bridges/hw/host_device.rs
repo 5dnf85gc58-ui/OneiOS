@@ -457,8 +457,13 @@ static TABLE: [HostDevice; 11] = [
     },
     // Galaxy A35 5G, docs/a35.md, profiles/host-galaxy-a35-s5e8835.toml. [F] public sources (no phone in hand): SM-A356B
     // / E / N / U / U1 / W (the model prefix covers them), a35x, board s5e8835 (TWRP's a35x tree:
-    // TARGET_BOARD_PLATFORM erd8835), Exynos 1380 (4x Cortex-A78 2.4 GHz + 4x Cortex-A55 2.0 GHz, ARMv8.2-A with PAC),
-    // Mali-G68 MP5 (Valhall), 6/8 GB LPDDR4X, 1080x2340 120 Hz Super AMOLED, goodix_i2c touch, a 5.15 Samsung kernel.
+    // TARGET_BOARD_PLATFORM erd8835), Exynos 1380 (4x Cortex-A78 2.4 GHz + 4x Cortex-A55 2.0 GHz, ARMv8.2-A without
+    // hardware PAC: an A35 read here `PAC no`, docs/a35.md), Mali-G68 MP5 (Valhall), 6/8 GB LPDDR4X, 1080x2340 120 Hz
+    // Super AMOLED, goodix_i2c touch, a 5.15 Samsung kernel.
+    // non-pac-emu=1 [F] (2026-12-08, first A35 boots): the arm64e iOS 27 kernel needs PAC keys shared across fork and
+    // the A35 has none; `auto` is refused by the kernel loader (session/board.rs: only an explicit `On` allows an arm64e
+    // kernel on a non-PAC host), so the row must say it. Without it the switch stops after 9 s with
+    // "an arm64e kernel needs pointer authentication ..."; with it the guest booted to its first frame.
     // gpu=2d [F]: neither /dev/kgsl-3d0 (Mali) nor /dev/dri/renderD128 (no Xclipse/amdgpu) exists, and this tree has no
     // host 3D backend for Mali, so the guest gets virtio-gpu 2D and "gpu: 2D only: ..." says why.
     // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 720x1560 @2x at 60 Hz, return-graceful-ms
@@ -484,6 +489,7 @@ static TABLE: [HostDevice; 11] = [
             "hz=60",
             "return-graceful-ms=4000",
             "astc=0",
+            "non-pac-emu=1",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],

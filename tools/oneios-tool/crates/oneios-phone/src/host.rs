@@ -270,6 +270,7 @@ pub const TABLE: &[HostDevice] = &[
             "hz=60",
             "return-graceful-ms=4000",
             "astc=0",
+            "non-pac-emu=1",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
         ],

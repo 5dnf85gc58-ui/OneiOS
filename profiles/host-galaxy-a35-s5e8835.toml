@@ -29,11 +29,13 @@ root = "[U]"                         # not read on a device; the port needs Kern
 #   4x Cortex-A78 (up to 2.40 GHz, performance cluster)
 #   4x Cortex-A55 (up to 2.00 GHz, efficiency cluster)
 # All Arm implementer 0x41, so the bridges' topology rule makes the A55 cluster E and the A78 cluster P from sysfs
-# capacities (no per-device mask). A78/A55 implement the Armv8.3 PAC extension, so `non-pac-emu` stays off [I].
+# capacities (no per-device mask). A78/A55 do not have Armv8.3-PAuth in this SoC: an A35 read here reports `PAC no`
+# (docs/a35.md, 2026-12-08), so the row sets non-pac-emu=1 — the arm64e iOS kernel needs software PAC emulation, and
+# `auto` is refused by the kernel loader on a host without it.
 topology = "a78-4 + a55-4"
 nvcpu_default = 8
 isa = "armv8.2-a"
-pac = true        # [I] Cortex-A78/A55 implement PAC (Armv8.3-PAuth)
+pac = false       # [F] 2026-12-08 on an SM-A356B: xnuhost's host line reads `PAC no`; the arm64e kernel needs non-pac-emu=1
 lse = true        # [I] ARMv8.1 atomics on A78/A55
 rcpc = true       # [I]
 

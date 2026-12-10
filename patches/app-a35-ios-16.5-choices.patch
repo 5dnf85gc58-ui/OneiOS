@@ -1,0 +1,162 @@
+diff --git a/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosActions.kt b/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosActions.kt
+index 7c32884..68aea15 100644
+--- a/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosActions.kt
++++ b/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosActions.kt
+@@ -179,7 +179,8 @@ internal object OneiosActions {
+     /**
+      * Make iOS image ([OneiosToolJob.Flow.MAKE_IMAGE]), asked first: which iOS this phone makes when it offers more
+      * than one ([OneiosJob.imageChoices]: "iOS 27.2.1 (24B156), recommended" first, then "iOS 27.0.1 (24A446), older",
+-     * each with its download and the room it needs; the Galaxy A56 only iOS 16.5),
++     * each with its download and the room it needs; the Galaxy A56 only iOS 16.5, the Galaxy A35 both iOS 27 builds
++     * and that same iOS 16.5 third),
+      * then the pick's download (about 11 GB from Apple, once; iOS 16.5 about 5.8 GB), the free room it needs while it
+      * builds (the choice's room; the tool checks the exact room itself before it downloads anything) and the room this
+      * phone has now. The pick is what make-image builds. While the flow runs, its screen opens instead.
+diff --git a/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosSwitchConfirm.kt b/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosSwitchConfirm.kt
+index 4441cd4..22fef7a 100644
+--- a/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosSwitchConfirm.kt
++++ b/app-android/app/src/full/kotlin/com/fahadali/oneos/ui/OneiosSwitchConfirm.kt
+@@ -41,10 +41,16 @@ internal object OneiosSwitchConfirm {
+         }
+         val inflater = LayoutInflater.from(a)
+         val view = inflater.inflate(R.layout.dialog_switch, null)
+-        val title = a.getString(R.string.confirm_switch_title, a.getString(R.string.oneios_short))
++        // The staged set's own name, not "iOS 27" over an iOS 16.5 set (OneiosSystem.shortName; OneiOS issue 73).
++        val short = OneiosSystem.shortName(s.status?.image?.version)
++        val title = a.getString(R.string.confirm_switch_title, short)
+         view.findViewById<TextView>(R.id.switch_title).text = title
+         view.accessibilityPaneTitle = title
+-        view.findViewById<TextView>(R.id.switch_message).text = a.getString(R.string.oneios_switch_message)
++        view.findViewById<TextView>(R.id.switch_message).text = if (OneiosSystem.isIos27(s.status?.image?.version)) {
++            a.getString(R.string.oneios_switch_message)
++        } else {
++            a.getString(R.string.oneios_switch_message_named, short)
++        }
+         val notes = listOfNotNull(s.flow.runtimeLine?.let { a.getString(R.string.oneios_switch_note_runtime, it) }, s.flow.imageLine?.let { a.getString(R.string.oneios_switch_note_image, it) })
+         view.findViewById<TextView>(R.id.switch_notes).apply {
+             text = notes.joinToString("\n")
+@@ -100,7 +106,7 @@ internal object OneiosSwitchConfirm {
+ 
+         val dialog = AlertDialog.Builder(a).setView(view).create()
+         val go = view.findViewById<Button>(R.id.switch_go)
+-        go.setText(R.string.oneios_switch)
++        go.text = a.getString(R.string.switch_go_title, short)
+         fun update() {
+             go.isEnabled = readBox.isChecked && experimentalBox.isChecked && (deviceBox?.isChecked ?: true)
+         }
+diff --git a/app-android/app/src/full/res/values/strings_oneios.xml b/app-android/app/src/full/res/values/strings_oneios.xml
+index 18a3019..d69eec4 100644
+--- a/app-android/app/src/full/res/values/strings_oneios.xml
++++ b/app-android/app/src/full/res/values/strings_oneios.xml
+@@ -201,6 +201,8 @@
+ 
+     <!-- Switch to iOS 27? (the Switch confirm) and the switching screen. -->
+     <string name="oneios_switch_message">One UI closes and iOS 27 starts on this phone\'s own kernel. Nothing of One UI\'s is erased.</string>
++    <!-- The same with the staged set\'s name (OneiOS issue 73): "It starts and iOS 16.5 starts ...". -->
++    <string name="oneios_switch_message_named">One UI closes and %1$s starts on this phone\'s own kernel. Nothing of One UI\'s is erased.</string>
+     <string name="oneios_switch_note_runtime">Runtime: %1$s</string>
+     <string name="oneios_switch_note_image">Image set: %1$s</string>
+     <string name="oneios_ways_four">Four ways back to One UI</string>
+diff --git a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
+index e555d46..be5486b 100644
+--- a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
++++ b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
+@@ -78,6 +78,9 @@ object OneiosSystem {
+         Profiles.ID_S_8850_JP,
+         Profiles.ID_S_9965,
+         Profiles.ID_A56,
++        // The Galaxy A35 5G: OneiOS's host table has a galaxy-a35 row (OneiOS docs/a35.md), so the app offers iOS
++        // on it even before the committed devices.json carries that row; the gate warns it as untested.
++        Profiles.ID_A35,
+     )
+ 
+     /**
+@@ -104,6 +107,7 @@ object OneiosSystem {
+     fun notThisPhoneNote(profile: PhoneProfile?, hostDevice: HostDeviceRow? = null): String? =
+         hostDevice?.note?.takeIf { it.isNotBlank() } ?: when (profile?.id) {
+             Profiles.ID_A56 -> "On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27; this path has not run on an A56 yet. A return that fails restarts the phone into One UI."
++            Profiles.ID_A35 -> "On the Galaxy A35 this app also offers iOS 16.5 (20F66), the set an Exynos A-series phone (the A56) reached a lock screen with; iOS 27 there stopped at its first frame. This path has not run on an A35 yet. A return that fails restarts the phone into One UI."
+             null, Profiles.ID_S_ULTRA_8650 -> null
+             else -> if (profile.id in PROFILE_IDS) "This phone is not verified on hardware through this switch yet. A return that fails restarts the phone into One UI." else null
+         }
+diff --git a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosTool.kt b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosTool.kt
+index 3b5d280..43d0478 100644
+--- a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosTool.kt
++++ b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/OneiosTool.kt
+@@ -425,9 +425,19 @@ data class OneiosImageChoice(
+         /**
+          * What Make iOS image offers on a phone, the recommended one first: the Galaxy A56 only iOS 16.5; every other
+          * phone (or none known) iOS 27.2.1 (24B156), recommended, then iOS 27.0.1 (24A446), older.
++         *
++         * The Galaxy A35 is the second A-series Exynos phone here (SM-A356, a35x, Exynos 1380; OneiOS docs/a35.md),
++         * and it offers the A56's iOS 16.5 (20F66) as a third choice beside both iOS 27 builds ([IOS_16_5_A56]): that
++         * profile pins Apple's iPhone X restore file and the 24A446 kernel, nothing of the A56's hardware, so the same
++         * set is made on either phone, and 20F66 is the build an Exynos A-series phone reached a lock screen with
++         * (docs/a56.md). The profile is the one the staged runtime ships (`lib/profiles/ios-16.5-a56.toml`), which the
++         * app sends; a separate A35-named profile would have to ship in the runtime, which the app cannot add.
+          */
+-        fun choicesOf(profile: PhoneProfile?): List<OneiosImageChoice> =
+-            if (profile?.id == Profiles.ID_A56) listOf(IOS_16_5_A56) else IOS_27_BUILDS
++        fun choicesOf(profile: PhoneProfile?): List<OneiosImageChoice> = when (profile?.id) {
++            Profiles.ID_A56 -> listOf(IOS_16_5_A56)
++            Profiles.ID_A35 -> IOS_27_BUILDS + IOS_16_5_A56
++            else -> IOS_27_BUILDS
++        }
+ 
+         /** The phone's recommended choice ([choicesOf]'s first): iOS 16.5 on the A56, iOS 27.2.1 everywhere else. */
+         fun of(profile: PhoneProfile?): OneiosImageChoice = choicesOf(profile).first()
+diff --git a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
+index 3c7294a..0aa7e47 100644
+--- a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
++++ b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
+@@ -52,7 +52,7 @@ class OneiosTest {
+     fun theS24UltraTheS25sTheS26sAndTheA56AreOfferedOnlyTheS24UltraIsTested() {
+         val offered = setOf(
+             Profiles.ID_S_ULTRA_8650, Profiles.ID_S_ULTRA_8750, Profiles.ID_S_PLUS_8750, Profiles.ID_S_8750, Profiles.ID_S_8550, Profiles.ID_S_ULTRA_8850,
+-            Profiles.ID_S_8850, Profiles.ID_S_8850_JP, Profiles.ID_S_9965, Profiles.ID_A56,
++            Profiles.ID_S_8850, Profiles.ID_S_8850_JP, Profiles.ID_S_9965, Profiles.ID_A56, Profiles.ID_A35,
+         )
+         for (p in Profiles.BUILT_IN) {
+             assertEquals(p.id, p.id in offered, OneiosSystem.offeredOn(p))
+@@ -89,6 +89,10 @@ class OneiosTest {
+         // The Galaxy A56 (OneiOS issue 73): offered, with iOS 16.5; untested on an A56.
+         assertTrue(OneiosSystem.offeredOn("SM-A566B", "a56x", "s5e8855"))
+         assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-A566B", "a56x", "s5e8855").profile))
++        // The Galaxy A35 5G (SM-A356, a35x, Exynos 1380; OneiOS docs/a35.md): offered, untested there, with both
++        // iOS 27 builds and the A56's iOS 16.5 (OneiosImageChoice.choicesOf).
++        assertTrue(OneiosSystem.offeredOn("SM-A356B", "a35x", "s5e8835"))
++        assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-A356B", "a35x", "s5e8835").profile))
+         // The same model number on another chip or codename is not that phone.
+         assertFalse(OneiosSystem.offeredOn("SM-S928B", "e3s", "s5e9945"))
+         assertFalse(OneiosSystem.offeredOn("SM-S938B", "pa3q", "SM8650"))
+@@ -778,11 +782,12 @@ class OneiosTest {
+      * Make iOS image offers both iOS 27 builds on every phone but the A56: latest iOS 27.2.1 (24B156), recommended,
+      * first and the default; older iOS 27.0.1 (24A446) second; each with the download and room its profile gives
+      * (profiles/ios-27.2.1-iPhone18,2.toml: 13 members, 11,718,249,424 bytes = 10.91 GiB, need_gib 32;
+-     * 24A446's 10.59 GiB and need_gib 30). The A56 makes only iOS 16.5. The pick is what make-image builds.
++     * 24A446's 10.59 GiB and need_gib 30). The A56 makes only iOS 16.5; the A35 offers that same 16.5 third, beside
++     * both iOS 27 builds (docs/a35.md). The pick is what make-image builds.
+      */
+     @Test
+     fun everyIos27PhoneOffersBothBuildsTheTestedOneFirst() {
+-        for (p in Profiles.BUILT_IN.filter { it.id != Profiles.ID_A56 } + listOf(null)) {
++        for (p in Profiles.BUILT_IN.filter { it.id != Profiles.ID_A56 && it.id != Profiles.ID_A35 } + listOf(null)) {
+             assertEquals(p?.id, listOf(OneiosImageChoice.IOS_27_2, OneiosImageChoice.IOS_27), OneiosImageChoice.choicesOf(p))
+             assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p))
+             assertEquals(p?.id, OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(p, "24B156"))
+@@ -793,6 +798,15 @@ class OneiosTest {
+         val a56 = Profiles.resolve("SM-A566B", "a56x", "s5e8855").profile
+         assertEquals(listOf(OneiosImageChoice.IOS_16_5_A56), OneiosImageChoice.choicesOf(a56))
+         assertEquals(OneiosImageChoice.IOS_16_5_A56, OneiosImageChoice.of(a56, "24B156"))
++        // The A35 (the A56's Exynos cousin): both iOS 27 builds, recommended first, then the A56's iOS 16.5.
++        val a35 = Profiles.resolve("SM-A356B", "a35x", "s5e8835").profile
++        assertEquals(Profiles.ID_A35, a35?.id)
++        assertEquals(
++            listOf(OneiosImageChoice.IOS_27_2, OneiosImageChoice.IOS_27, OneiosImageChoice.IOS_16_5_A56),
++            OneiosImageChoice.choicesOf(a35),
++        )
++        assertEquals(OneiosImageChoice.IOS_27_2, OneiosImageChoice.of(a35))
++        assertEquals(OneiosImageChoice.IOS_16_5_A56, OneiosImageChoice.of(a35, "20F66"))
+         assertEquals("iOS 27.2.1 (24B156), recommended", OneiosImageChoice.IOS_27_2.label)
+         assertEquals("iOS 27.0.1 (24A446), older", OneiosImageChoice.IOS_27.label)
+         assertEquals("iOS 16.5 (20F66)", OneiosImageChoice.IOS_16_5_A56.label)
