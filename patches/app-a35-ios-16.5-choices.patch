@@ -58,7 +58,7 @@ index 18a3019..d69eec4 100644
      <string name="oneios_switch_note_image">Image set: %1$s</string>
      <string name="oneios_ways_four">Four ways back to One UI</string>
 diff --git a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
-index e555d46..be5486b 100644
+index e555d46..d3d7211 100644
 --- a/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
 +++ b/app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model/Oneios.kt
 @@ -78,6 +78,9 @@ object OneiosSystem {
@@ -75,7 +75,7 @@ index e555d46..be5486b 100644
      fun notThisPhoneNote(profile: PhoneProfile?, hostDevice: HostDeviceRow? = null): String? =
          hostDevice?.note?.takeIf { it.isNotBlank() } ?: when (profile?.id) {
              Profiles.ID_A56 -> "On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27; this path has not run on an A56 yet. A return that fails restarts the phone into One UI."
-+            Profiles.ID_A35 -> "On the Galaxy A35 this app also offers iOS 16.5 (20F66), the set an Exynos A-series phone (the A56) reached a lock screen with; iOS 27 there stopped at its first frame. This path has not run on an A35 yet. A return that fails restarts the phone into One UI."
++            Profiles.ID_A35 -> "On the Galaxy A35 this app also offers iOS 16.5 (20F66), the set an Exynos A-series phone (the A56) reached a lock screen with: an A35 reached that lock screen with it on 2026-12-10, while both iOS 27 sets stopped at SpringBoard's first start. A return that fails restarts the phone into One UI."
              null, Profiles.ID_S_ULTRA_8650 -> null
              else -> if (profile.id in PROFILE_IDS) "This phone is not verified on hardware through this switch yet. A return that fails restarts the phone into One UI." else null
          }
@@ -106,7 +106,7 @@ index 3b5d280..43d0478 100644
          /** The phone's recommended choice ([choicesOf]'s first): iOS 16.5 on the A56, iOS 27.2.1 everywhere else. */
          fun of(profile: PhoneProfile?): OneiosImageChoice = choicesOf(profile).first()
 diff --git a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
-index 3c7294a..0aa7e47 100644
+index 3c7294a..0ec90a6 100644
 --- a/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
 +++ b/app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model/OneiosTest.kt
 @@ -52,7 +52,7 @@ class OneiosTest {
@@ -122,8 +122,8 @@ index 3c7294a..0aa7e47 100644
          // The Galaxy A56 (OneiOS issue 73): offered, with iOS 16.5; untested on an A56.
          assertTrue(OneiosSystem.offeredOn("SM-A566B", "a56x", "s5e8855"))
          assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-A566B", "a56x", "s5e8855").profile))
-+        // The Galaxy A35 5G (SM-A356, a35x, Exynos 1380; OneiOS docs/a35.md): offered, untested there, with both
-+        // iOS 27 builds and the A56's iOS 16.5 (OneiosImageChoice.choicesOf).
++        // The Galaxy A35 5G (SM-A356, a35x, Exynos 1380; OneiOS docs/a35.md): offered, untested through this switch
++        // (its iOS 16.5 set reached a lock screen on 2026-12-10), with both iOS 27 builds and the A56's iOS 16.5.
 +        assertTrue(OneiosSystem.offeredOn("SM-A356B", "a35x", "s5e8835"))
 +        assertFalse(OneiosSystem.testedOn(Profiles.resolve("SM-A356B", "a35x", "s5e8835").profile))
          // The same model number on another chip or codename is not that phone.
