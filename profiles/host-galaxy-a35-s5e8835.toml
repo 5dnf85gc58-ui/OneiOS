@@ -40,9 +40,11 @@ lse = true        # [I] ARMv8.1 atomics on A78/A55
 rcpc = true       # [I]
 
 [memory]
-# [F] 6 GB or 8 GB LPDDR4X depending on the SKU (public spec sheets; a single unit reports one of the two).
-#      No per-device ram-* defaults yet: the built-in fit is used until an A35 session measures it ([U]). iOS's RAM is
-#      never swapped (docs/booter.md).
+# [F] 6 GB or 8 GB LPDDR4X depending on the SKU (public spec sheets; the test unit reports MemTotal 5425 MiB).
+#      Per-device ram-* defaults (2026-12-10, docs/a35.md item 11; computed from the 2026-12-08 boot's ram=auto line,
+#      not booted): ram-gpu-reserve=0 (gpu=2d: no KGSL buffers beside the guest), ram-tasks=200, ram-tasks-awake=100,
+#      ram-task-cost=2M, ram-session-reserve=512M -- at MemAvailable 4064 MiB the guest gets 2816 MiB instead of the
+#      1280 MiB the S24-Ultra terms gave, ~751 MiB left at the peak. iOS's RAM is never swapped (docs/booter.md).
 mem_total_gb = "6 or 8"
 dr_type = "LPDDR4X"
 
@@ -67,8 +69,10 @@ guest_frame = "720x1560 @2x, 60 Hz"  # [I] borrowed from galaxy-a56
 modes_hz = "[U] 120/60/30 expected, not read on an A35"
 
 [input]
-# [F] Goodix touch controller (goodix_i2c in public device-info databases). The evdev node name and index are [U].
-touch = "[U] goodix (goodix_i2c), evdev name/index not measured"
+# [F] sec_touchscreen on /dev/input/event4, read on the SM-A356B 2026-12-10 (getevent -pl: ABS 0..1079/0..2339,
+#      10 MT slots, INPUT_PROP_DIRECT -- the node xnuhost's touch search takes). The controller is Goodix
+#      (goodix_i2c) in public databases, reported by the kernel under Samsung's name.
+touch = "[F] sec_touchscreen /dev/input/event4 (measured 2026-12-10)"
 side_keys = "[U] gpio-keys / PMIC (never grabbed)"
 
 [peripherals]

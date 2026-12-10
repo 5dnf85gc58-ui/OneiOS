@@ -677,8 +677,18 @@ fn treble_multi_soc_zones() {
     b.put("/sys/class/power_supply/mtk-gauge/capacity", "70\n");
     b.put("/sys/class/power_supply/mtk-gauge/temp", "325\n");
 
-    // Samsung Sensors::find does not recognize BIG/G3D/virtual-skin or mtk-gauge.
-    assert!(Sensors::find(&b.0).is_none());
+    // Samsung Sensors::find recognizes the Exynos BIG/MID (Cpu) and G3D (Gpu) since 2026-12-10 (the A35 logged
+    // "0 zones" before, docs/a35.md item 11), still not virtual-skin or mtk-gauge.
+    let s = Sensors::find(&b.0).unwrap();
+    assert_eq!(s.zones.len(), 3);
+    assert_eq!(s.trip_first, 1000);
+    assert_eq!(s.trip_hot, 1150);
+    assert_eq!(s.trip_zones, 2);
+    let raw = s.read();
+    assert_eq!(raw.cpu, 645);
+    assert_eq!(raw.gpu, 612);
+    assert_eq!(raw.soc, 645);
+    assert_eq!(raw.soc_zone, "BIG");
 
     // TrebleZones::find recognizes all of them and extracts kernel trips + skin zone.
     let tz = TrebleZones::find(&b.0).unwrap();

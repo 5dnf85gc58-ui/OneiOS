@@ -433,6 +433,8 @@ static TABLE: [HostDevice; 11] = [
     // A56 keeps its device tree as before; haptics on the AIDL vibrator HAL [I] (the A56 has no FF_PERIODIC/FF_SINE
     // evdev device: "haptics: off: no force-feedback device ..." in issue 73's log; the fork found none either), back to
     // the evdev search if the HAL is not registered (hw-backend-fallback=1: haptics is the row's only treble bridge).
+    // sensors-hz=20 (2026-12-10, with the A35 row): this row inherited xnuhost's 50 Hz default, which the Mi A3
+    // measured as 150 motion reports a second waking backboardd (its row below); every booted flagship row sets 20.
     HostDevice {
         name: "galaxy-a56",
         label: "Galaxy A56 (SM-A566, Exynos 1580)",
@@ -451,6 +453,7 @@ static TABLE: [HostDevice; 11] = [
             "astc=0",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
+            "sensors-hz=20",
         ],
         env: NONE,
         takeover: false,
@@ -470,7 +473,19 @@ static TABLE: [HostDevice; 11] = [
     // =4000, astc=0 and the Treble IVibrator haptics with evdev fallback are the A56's tier ([I]: the closest Exynos row;
     // 720x1560 is the same 360x780 points as 1080x2340 @3x, 2.25x fewer pixels for the CPU compositor, and the display
     // helper scales it to the panel). Not set, [U] until an A35 runs: session-mode=takeover (takeover: false; a mid-range
-    // Exynos), pen (no S Pen), the SoC thermal rule, encoder=auto, the backlight cap, and the touch/thermal node names.
+    // Exynos), pen (no S Pen), encoder=auto and the backlight cap. The SoC thermal rule's trips env stays unset [U]:
+    // the thermal bridge's samsung backend now recognizes the Exynos zone names (thermal/mod.rs Group::of), so the
+    // SoC reading reaches iOS under the default limits, but no A35 boot has read its kernel trips yet.
+    // RAM fit terms + sensors-hz=20 (2026-12-10, docs/a35.md item 11; computed, not booted): the 2026-12-08 boot's
+    // ram=auto line (MemTotal 5425 MiB, MemAvailable 4064 MiB) gave the guest 1280 MiB under the S24-Ultra terms
+    // (reserve 1536M, gpu 256M, 400 tasks at 4M), which on a 6 GB phone starves iOS 16.5 into jetsam/respawn churn.
+    // The Mi A3 row's smaller-phone terms fit instead, with ram-gpu-reserve=0 (gpu=2d here: no KGSL SVM buffers beside
+    // the guest, unlike the Mi A3's current 1024M): fixed = 512+0+(100x2M+100x1M) = 812 MiB, so the same MemAvailable
+    // gives (4064-812)x100/107 = 3039 MiB, rounded down to 2816 MiB, leaving ~751 MiB at the peak (above the 512M
+    // reserve and the 256M valve). sensors-hz=20 as on every booted flagship row (the 50 Hz default is 150 reports/s
+    // of wakeups, the Mi A3's measurement). Touch [F] (2026-12-10, getevent -pl on the SM-A356B): /dev/input/event4
+    // "sec_touchscreen", ABS 0..1079/0..2339, INPUT_PROP_DIRECT -- the name xnuhost's touch search takes, so the
+    // S24 side-key numbering (event4 there is a key) does not lose it.
     // The Exynos 1380 is also the Galaxy A54 5G's (a54x, SM-A546): an A54 gets this row by its SoC alone, not by its
     // model or codename.
     HostDevice {
@@ -492,6 +507,12 @@ static TABLE: [HostDevice; 11] = [
             "non-pac-emu=1",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
+            "ram-gpu-reserve=0",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=512M",
+            "sensors-hz=20",
         ],
         env: NONE,
         takeover: false,

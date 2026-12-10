@@ -2864,11 +2864,13 @@ fn native_impacts_boot_arg(args: &mut String, size: usize) -> Result<(), NoRoom>
 /// The boot arguments an iOS 16.5 (20F66) userland needs on the 24A446 kernel collection beyond the image set's own
 /// (roottweak's 20F66 xnuhost.conf), from the Galaxy A56 fork's switch (Musicalista/OneiOS-A56 e8747cc, c83b9ca;
 /// docs/a56.md). xnuhost adds them for an image set of build 20F66 only, so the user updates the runtime and the
-/// kernel and keeps the image: oneios-hid16=1 (kernel 0103: touch events in 16.5's layout), oneios-grant=configd's
-/// IONetworkStack entitlement (0104: en0 is named, Wi-Fi comes up), oneios-ls-keep=3 (0105: LaunchServices' database
-/// kept), oneios-disable-jobs (0053: 0053's three defaults and the fork's eight idle jobs; 250 bytes, the kernel's list
-/// holds 255).
-pub const IOS16_BOOT_ARGS: &str = "oneios-hid16=1 \
+/// kernel and keeps the image: oneios-legacy-registered-ports=1 (0068's 16.5 registered-ports form, 0107's port
+/// policy, 0109's arm64-slice grading; 2026-12-10: backfilled here too, since only roottweak's conf carried it and a
+/// conf cleared to the defaults silently lost 0068/0107/0109), oneios-hid16=1 (kernel 0103: touch events in 16.5's
+/// layout), oneios-grant=configd's IONetworkStack entitlement (0104: en0 is named, Wi-Fi comes up),
+/// oneios-ls-keep=3 (0105: LaunchServices' database kept), oneios-disable-jobs (0053: 0053's three defaults and the
+/// fork's eight idle jobs; 250 bytes, the kernel's list holds 255).
+pub const IOS16_BOOT_ARGS: &str = "oneios-legacy-registered-ports=1 oneios-hid16=1 \
 oneios-grant=configd:com.apple.networking.ionetworkstack.user-client oneios-ls-keep=3 \
 oneios-disable-jobs=com.apple.accessibility.axassetsd,com.apple.aonsensed,com.apple.prngseedd,com.apple.suggestd,\
 com.apple.spotlightknowledged,com.apple.corespotlightservice,com.apple.siriknowledged,com.apple.tipsd,com.apple.gamed,\

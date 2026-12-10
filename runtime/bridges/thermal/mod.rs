@@ -400,15 +400,29 @@ impl Group {
         // sensors are ~35-37 C. These are hardware trip/threshold pseudo-zones, NOT live CPU temperatures. Exclude by
         // exact family before the broad cpu-* sensor match: otherwise iOS falsely receives TRAPPING pressure at idle
         // (and hides real spikes).
-        if kind.starts_with("cpu-hw-trip-") {
+        // Exynos zones (Galaxy A35/A56, docs/a35.md item 11): the samsung backend matched only the Qualcomm names, so
+        // an A35 session logged "thermal: on: 0 zones" and the SoC stayed UNKNOWN (the rule frozen at NOMINAL) though
+        // the kernel exposes BIG/MID/LITTLE/G3D/MIF. Names are matched lowercased (the kernel writes them upper case
+        // on s5e8855/s5e8835) and exactly as the Treble classifier spells them (hw/treble.rs classify_thermal_zone);
+        // exynos-therm is its Soc class, which here is the Cpu group (raw.soc is the max of Cpu/Gpu/Ddr).
+        let k = kind.to_ascii_lowercase();
+        let named = |names: &[&str]| {
+            names
+                .iter()
+                .any(|n| k == *n || k.strip_prefix(*n).is_some_and(|r| r.starts_with('-') || r.starts_with('_')))
+        };
+        if k.starts_with("cpu-hw-trip-") {
             None
-        } else if kind.starts_with("cpu-") || kind.starts_with("cpuss-") {
+        } else if k.starts_with("cpu-")
+            || k.starts_with("cpuss-")
+            || named(&["cpu", "big", "mid", "little", "exynos-therm"])
+        {
             Some(Group::Cpu)
-        } else if kind.starts_with("gpuss-") {
+        } else if k.starts_with("gpuss-") || named(&["g3d"]) {
             Some(Group::Gpu)
-        } else if kind == "ddr" {
+        } else if k == "ddr" || k == "mif" {
             Some(Group::Ddr)
-        } else if kind == "xo-therm" {
+        } else if k == "xo-therm" {
             Some(Group::Xo)
         } else {
             None
@@ -475,7 +489,8 @@ fn median(mut v: Vec<i32>) -> i32 {
 }
 
 impl Sensors {
-    /// Finds the zones of interest under root/sys/class/thermal (cpu-*, cpuss-*, gpuss-*, ddr, xo-therm). None when no
+    /// Finds the zones of interest under root/sys/class/thermal (cpu-*, cpuss-*, gpuss-*, the Exynos BIG/MID/LITTLE,
+    /// G3D and MIF, ddr, xo-therm). None when no
     /// sensor of any kind can be read (no zone, no thermistor, no battery temperature).
     pub fn find(root: &str) -> Option<Sensors> {
         let dir = format!("{root}/sys/class/thermal");

@@ -250,6 +250,7 @@ pub const TABLE: &[HostDevice] = &[
             "astc=0",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
+            "sensors-hz=20",
         ],
         env: &[],
         takeover: false,
@@ -273,6 +274,12 @@ pub const TABLE: &[HostDevice] = &[
             "non-pac-emu=1",
             "hw-backend-haptics=treble",
             "hw-backend-fallback=1",
+            "ram-gpu-reserve=0",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=512M",
+            "sensors-hz=20",
         ],
         env: &[],
         takeover: false,
@@ -534,7 +541,7 @@ mod tests {
         assert!(line(&f).starts_with("host: galaxy-s24-ultra (Galaxy S24 Ultra (SM-S928, SM8650)), matched by ro.product.model=SM-S928B; defaults: pen=auto, encoder=auto, session-mode=takeover, display-ack=send, gpu-level=hold, gpu-anim-hold-ms=1200, cpu-ui-hold-ms=250, sensors-hz=20, ram-session-reserve=2048M, thermal-cap-uclamp-max=448, thermal-cap-dwell-ms=120000, boot-args-add=oneios-cpufreq-classes=0x3c8"));
         assert!(line(&f).ends_with("ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
         let f = parse("ro.product.model=SM-A566E\nro.soc.model=s5e8855\n");
-        assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1");
+        assert_eq!(line(&f), "host: galaxy-a56 (Galaxy A56 (SM-A566, Exynos 1580)), matched by ro.product.model=SM-A566E; defaults: gpu=auto, panel-fallback=1080x2340@120, width=720, height=1560, scale=2, hz=60, return-graceful-ms=4000, astc=0, hw-backend-haptics=treble, hw-backend-fallback=1, sensors-hz=20");
         let f = parse(
             "ro.product.model=Mi A3\nro.product.device=laurel_sprout\nro.board.platform=trinket\nro.soc.model=\n",
         );
