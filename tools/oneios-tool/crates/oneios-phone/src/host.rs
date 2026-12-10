@@ -280,8 +280,12 @@ pub const TABLE: &[HostDevice] = &[
             "ram-task-cost=2M",
             "ram-session-reserve=512M",
             "sensors-hz=20",
+            "display-ack=send",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8",
         ],
-        env: &[],
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
     HostDevice {

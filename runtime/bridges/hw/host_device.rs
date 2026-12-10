@@ -488,6 +488,13 @@ static TABLE: [HostDevice; 11] = [
     // S24 side-key numbering (event4 there is a key) does not lose it.
     // The Exynos 1380 is also the Galaxy A54 5G's (a54x, SM-A546): an A54 gets this row by its SoC alone, not by its
     // model or codename.
+    // Idle-load pass 2 (2026-12-10, docs/a35.md item 12; not booted): the 17:10 iOS 16.5 session sat at the lock screen
+    // at host load 22-24 with xnuhost at 300-420% CPU. The flagship rows' generic knobs, now on this row only:
+    // display-ack=send (a frame's flush is answered at the send, not after the helper's copy), the thermal cap step's
+    // uclamp ceiling 448 with a 120 s dwell (the step only works since the Exynos zones are recognized, item 11),
+    // oneios-malloc-reclaim for backboardd,SpringBoard (hosted 0117: libmalloc deferred reclaim, no madvise storm),
+    // oneios-fault-around=8 (hosted 0046: fill around an allowed fault, against the per-start fault churn), and
+    // ONEIOS_CPU_FAST_FIRST=1 (the s26-exynos row's env: P vCPUs take the fastest A78s first; no core_ctl on Exynos).
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
@@ -513,8 +520,12 @@ static TABLE: [HostDevice; 11] = [
             "ram-task-cost=2M",
             "ram-session-reserve=512M",
             "sensors-hz=20",
+            "display-ack=send",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=120000",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8",
         ],
-        env: NONE,
+        env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
     },
     // Xiaomi Mi A3 (laurel_sprout, SM6125 / Snapdragon 665 / Trinket; docs/laurel-sprout.md,
