@@ -499,6 +499,9 @@ static TABLE: [HostDevice; 11] = [
     // ReportCrash at 141% over corpse-limit widget deaths): the background jobs a demo session does not need
     // (mobileassetd, triald, duetexpertd, homed, healthd, maild, remindd, itunescloudd, searchd, dasd, and the
     // Books widget extension that corpse-died). Settings/SpringBoard/backboardd are not jobs here and stay.
+    // Max-optimization round (owner, same evening: sound dropped after owner-hide-vmm=audiomxd still gave silence):
+    // analyticsd, assistantd, siriinferenced, transparencyd, identityservicesd, syncdefaultsd, aggregated, awdd,
+    // callservicesd, audiomxd, mediaremoted, donotdisturbd, appstored, geod, findmydeviced also off.
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
@@ -527,7 +530,7 @@ static TABLE: [HostDevice; 11] = [
             "display-ack=send",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.analyticsd,com.apple.assistantd,com.apple.siriinferenced,com.apple.transparencyd,com.apple.identityservicesd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.mediaremoted,com.apple.donotdisturbd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,

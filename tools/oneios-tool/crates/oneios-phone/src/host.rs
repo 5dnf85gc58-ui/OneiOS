@@ -283,7 +283,7 @@ pub const TABLE: &[HostDevice] = &[
             "display-ack=send",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.analyticsd,com.apple.assistantd,com.apple.siriinferenced,com.apple.transparencyd,com.apple.identityservicesd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.mediaremoted,com.apple.donotdisturbd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
