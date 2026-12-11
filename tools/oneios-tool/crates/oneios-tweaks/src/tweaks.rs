@@ -1066,8 +1066,65 @@ fn staged_apps(cx: &mut Context) -> Result<()> {
         );
         return Ok(());
     }
+    // iOS 16.5 (20F66) on the A-series rows: the owner's call (2026-12-11, booted on the A35 by seed surgery the
+    // same night) -- delete the staged apps a demo session does not need instead of staging them. Settings is
+    // sealed (not staged) and stays; Calculator/Contacts/Files/Clock stay. Gated on the build: no other image
+    // set loses apps.
+    const DELETE_APPS_16: &[&str] = &[
+        "AppleTV.app",
+        "Books.app",
+        "Bridge.app",
+        "Compass.app",
+        "FaceTime.app",
+        "FindMy.app",
+        "Fitness.app",
+        "Freeform.app",
+        "Health.app",
+        "Home.app",
+        "Magnifier.app",
+        "Maps.app",
+        "Measure.app",
+        "MobileCal.app",
+        "MobileMail.app",
+        "MobileNotes.app",
+        "MobileStore.app",
+        "Music.app",
+        "News.app",
+        "Passbook.app",
+        "Podcasts.app",
+        "Reminders.app",
+        "SequoiaTranslator.app",
+        "Shortcuts.app",
+        "Stocks.app",
+        "Tips.app",
+        "VoiceMemos.app",
+        "Weather.app",
+    ];
     let mut moved = 0;
+    let mut deleted = 0;
     for name in names {
+        if cx.build == "20F66" && DELETE_APPS_16.contains(&name.as_str()) {
+            let tweak = cx.tweak.clone();
+            for p in [format!("{staged}/{name}"), format!("Applications/{name}")] {
+                if cx.root.lexists(&p)? {
+                    let host = cx.root.host(&p)?;
+                    std::fs::remove_dir_all(&host).with_context(|| format!("rm -rf {}", host.display()))?;
+                    cx.m.record(
+                        "root",
+                        &p,
+                        "removed",
+                        Change { target: Some(&p.clone()), ..Default::default() },
+                        Some(&tweak),
+                    );
+                }
+            }
+            let placeholder = format!("System/Library/AppPlaceholders/{name}");
+            if cx.root.isfile(&placeholder)? {
+                cx.root.remove(&mut cx.m, &placeholder)?;
+            }
+            deleted += 1;
+            continue;
+        }
         if cx.root.lexists(&format!("Applications/{name}"))? {
             continue;
         }
@@ -1090,9 +1147,9 @@ fn staged_apps(cx: &mut Context) -> Result<()> {
         moved += 1;
     }
     cx.say(
-        if moved > 0 { "applied" } else { "kept" },
+        if moved > 0 || deleted > 0 { "applied" } else { "kept" },
         "staged apps",
-        &if moved > 0 { format!("{moved} moved to /Applications") } else { "none staged".into() },
+        &format!("{moved} moved to /Applications, {deleted} deleted (20F66 list)"),
         None,
     );
     Ok(())
