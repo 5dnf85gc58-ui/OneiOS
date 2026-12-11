@@ -1068,14 +1068,18 @@ fn staged_apps(cx: &mut Context) -> Result<()> {
     }
     // iOS 16.5 (20F66) on the A-series rows: the owner's call (2026-12-11, booted on the A35 by seed surgery the
     // same night) -- delete the staged apps a demo session does not need instead of staging them. Settings is
-    // sealed (not staged) and stays; Calculator/Contacts/Files/Clock stay. Gated on the build: no other image
+    // sealed (not staged) and stays; every staged app goes (owner MAX round, same night: Calculator/Contacts/
+    // Files/Clock deleted too, round 2 by seed surgery). Gated on the build: no other image
     // set loses apps.
     const DELETE_APPS_16: &[&str] = &[
         "AppleTV.app",
         "Books.app",
         "Bridge.app",
+        "Calculator.app",
         "Compass.app",
+        "Contacts.app",
         "FaceTime.app",
+        "Files.app",
         "FindMy.app",
         "Fitness.app",
         "Freeform.app",
@@ -1088,6 +1092,7 @@ fn staged_apps(cx: &mut Context) -> Result<()> {
         "MobileMail.app",
         "MobileNotes.app",
         "MobileStore.app",
+        "MobileTimer.app",
         "Music.app",
         "News.app",
         "Passbook.app",

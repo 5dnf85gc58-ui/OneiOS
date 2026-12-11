@@ -502,7 +502,9 @@ static TABLE: [HostDevice; 11] = [
     // Max-optimization round (owner, same evening: sound dropped after owner-hide-vmm=audiomxd still gave silence):
     // siriinferenced, transparencyd, syncdefaultsd, aggregated, awdd, callservicesd, audiomxd, appstored, geod,
     // findmydeviced also off. analyticsd/assistantd/identityservicesd/mediaremoted/donotdisturbd were tried off and
-    // put back the same night (SpringBoard stayed ~210% either way; the keepers are not the burn). hz=30 not 60:
+    // put back (SpringBoard stayed ~210% either way at 60 Hz screen-on; the keepers are not the burn), then off
+    // again in the MAX round with passd/avatarsd/contactsd/sharingd/proximityd/routined/coreduetd/
+    // networkserviceproxy/itunesstored/familycircled/sociald (their apps are deleted from the seed now). hz=30 not 60:
     // at 60 the lock screen's every-frame work doubles for a panel the helper scales anyway.
     HostDevice {
         name: "galaxy-a35",
@@ -532,7 +534,7 @@ static TABLE: [HostDevice; 11] = [
             "display-ack=send",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.siriinferenced,com.apple.transparencyd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.siriinferenced,com.apple.transparencyd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced,com.apple.passd,com.apple.avatarsd,com.apple.contactsd,com.apple.sharingd,com.apple.proximityd,com.apple.routined,com.apple.coreduetd,com.apple.networkserviceproxy,com.apple.itunesstored,com.apple.familycircled,com.apple.sociald,com.apple.analyticsd,com.apple.assistantd,com.apple.identityservicesd,com.apple.mediaremoted,com.apple.donotdisturbd",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
