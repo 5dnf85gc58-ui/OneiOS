@@ -469,7 +469,8 @@ static TABLE: [HostDevice; 11] = [
     // "an arm64e kernel needs pointer authentication ..."; with it the guest booted to its first frame.
     // gpu=2d [F]: neither /dev/kgsl-3d0 (Mali) nor /dev/dri/renderD128 (no Xclipse/amdgpu) exists, and this tree has no
     // host 3D backend for Mali, so the guest gets virtio-gpu 2D and "gpu: 2D only: ..." says why.
-    // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 720x1560 @2x at 30 Hz, return-graceful-ms
+    // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 640x1388 @2x at 30 Hz (320pt wide:
+    // 540x1170's 270pt clips the dock, scale<2 and hz<30 are refused by the config), return-graceful-ms
     // =4000, astc=0 and the Treble IVibrator haptics with evdev fallback are the A56's tier ([I]: the closest Exynos row;
     // 720x1560 is the same 360x780 points as 1080x2340 @3x, 2.25x fewer pixels for the CPU compositor, and the display
     // helper scales it to the panel). Not set, [U] until an A35 runs: session-mode=takeover (takeover: false; a mid-range
@@ -516,8 +517,8 @@ static TABLE: [HostDevice; 11] = [
         config: &[
             "gpu=2d",
             "panel-fallback=1080x2340@120",
-            "width=720",
-            "height=1560",
+            "width=640",
+            "height=1388",
             "scale=2",
             "hz=30",
             "return-graceful-ms=4000",

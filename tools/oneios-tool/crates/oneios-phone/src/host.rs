@@ -265,8 +265,8 @@ pub const TABLE: &[HostDevice] = &[
         config: &[
             "gpu=2d",
             "panel-fallback=1080x2340@120",
-            "width=720",
-            "height=1560",
+            "width=640",
+            "height=1388",
             "scale=2",
             "hz=30",
             "return-graceful-ms=4000",
