@@ -469,7 +469,7 @@ static TABLE: [HostDevice; 11] = [
     // "an arm64e kernel needs pointer authentication ..."; with it the guest booted to its first frame.
     // gpu=2d [F]: neither /dev/kgsl-3d0 (Mali) nor /dev/dri/renderD128 (no Xclipse/amdgpu) exists, and this tree has no
     // host 3D backend for Mali, so the guest gets virtio-gpu 2D and "gpu: 2D only: ..." says why.
-    // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 720x1560 @2x at 60 Hz, return-graceful-ms
+    // panel-fallback=1080x2340@120 [F] (Samsung's spec sheet). The guest frame 720x1560 @2x at 30 Hz, return-graceful-ms
     // =4000, astc=0 and the Treble IVibrator haptics with evdev fallback are the A56's tier ([I]: the closest Exynos row;
     // 720x1560 is the same 360x780 points as 1080x2340 @3x, 2.25x fewer pixels for the CPU compositor, and the display
     // helper scales it to the panel). Not set, [U] until an A35 runs: session-mode=takeover (takeover: false; a mid-range
@@ -500,8 +500,10 @@ static TABLE: [HostDevice; 11] = [
     // (mobileassetd, triald, duetexpertd, homed, healthd, maild, remindd, itunescloudd, searchd, dasd, and the
     // Books widget extension that corpse-died). Settings/SpringBoard/backboardd are not jobs here and stay.
     // Max-optimization round (owner, same evening: sound dropped after owner-hide-vmm=audiomxd still gave silence):
-    // analyticsd, assistantd, siriinferenced, transparencyd, identityservicesd, syncdefaultsd, aggregated, awdd,
-    // callservicesd, audiomxd, mediaremoted, donotdisturbd, appstored, geod, findmydeviced also off.
+    // siriinferenced, transparencyd, syncdefaultsd, aggregated, awdd, callservicesd, audiomxd, appstored, geod,
+    // findmydeviced also off. analyticsd/assistantd/identityservicesd/mediaremoted/donotdisturbd were tried off and
+    // put back the same night (SpringBoard stayed ~210% either way; the keepers are not the burn). hz=30 not 60:
+    // at 60 the lock screen's every-frame work doubles for a panel the helper scales anyway.
     HostDevice {
         name: "galaxy-a35",
         label: "Galaxy A35 5G (SM-A356, Exynos 1380)",
@@ -515,7 +517,7 @@ static TABLE: [HostDevice; 11] = [
             "width=720",
             "height=1560",
             "scale=2",
-            "hz=60",
+            "hz=30",
             "return-graceful-ms=4000",
             "astc=0",
             "non-pac-emu=1",
@@ -530,7 +532,7 @@ static TABLE: [HostDevice; 11] = [
             "display-ack=send",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.analyticsd,com.apple.assistantd,com.apple.siriinferenced,com.apple.transparencyd,com.apple.identityservicesd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.mediaremoted,com.apple.donotdisturbd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced",
+            "boot-args-add=oneios-malloc-reclaim=backboardd,SpringBoard oneios-fault-around=8 oneios-prewarm=1 oneios-prewarm-archive=1 owner-hide-vmm=audiomxd,com.apple.WebKit.GPU oneios-disable-jobs-add=com.apple.mobileassetd,com.apple.triald,com.apple.duetexpertd,com.apple.homed,com.apple.healthd,com.apple.maild,com.apple.remindd,com.apple.itunescloudd,com.apple.searchd,com.apple.dasd,com.apple.BooksWidgetExtension,com.apple.ReportCrash,com.apple.chronod,com.apple.siriinferenced,com.apple.transparencyd,com.apple.syncdefaultsd,com.apple.aggregated,com.apple.awdd,com.apple.callservicesd,com.apple.audiomxd,com.apple.appstored,com.apple.geod,com.apple.findmydeviced",
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1"],
         takeover: false,
